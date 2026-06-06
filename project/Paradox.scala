@@ -124,10 +124,11 @@ object Paradox {
     themeSettings ++
     sourceGeneratorSettings ++
     Seq(
-      Compile / paradox / name := "Pekko",
-      // TODO [sbt2-migration] ApidocPlugin not available in paradox 0.11.0-M4
-      // ApidocPlugin.autoImport.apidocRootPackage := "org.apache.pekko",
-      // TODO [sbt2-migration] Blocked on pekko-sbt-paradox sbt 2 support
-      // Global / pekkoParadoxIncubatorNotice := None
-      )
+      Compile / paradox / name :=
+        "Pekko"
+        // TODO [sbt2-migration] ApidocPlugin not available in paradox 0.11.0-M4
+        // ApidocPlugin.autoImport.apidocRootPackage := "org.apache.pekko",
+        // TODO [sbt2-migration] Blocked on pekko-sbt-paradox sbt 2 support
+        // Global / pekkoParadoxIncubatorNotice := None
+    )
 }

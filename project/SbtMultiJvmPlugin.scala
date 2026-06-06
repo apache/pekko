@@ -121,16 +121,22 @@ object MultiJvmPlugin extends AutoPlugin {
       scalatestOptions := defaultScalatestOptions,
       scalatestClasspath := Def.uncached { managedClasspath.value.filter(_.data.name.contains("scalatest")) },
       multiRunCopiedClassLocation := new File(target.value, "multi-run-copied-libraries"),
-      scalatestScalaOptions := Def.uncached { scalaOptionsForScalatest(
-        scalatestRunner.value,
-        scalatestOptions.value,
-        fullClasspath.value,
-        multiRunCopiedClassLocation.value) },
-      scalatestMultiNodeScalaOptions := Def.uncached { scalaMultiNodeOptionsForScalatest(
-        scalatestRunner.value,
-        scalatestOptions.value) },
+      scalatestScalaOptions := Def.uncached {
+        scalaOptionsForScalatest(
+          scalatestRunner.value,
+          scalatestOptions.value,
+          fullClasspath.value,
+          multiRunCopiedClassLocation.value)
+      },
+      scalatestMultiNodeScalaOptions := Def.uncached {
+        scalaMultiNodeOptionsForScalatest(
+          scalatestRunner.value,
+          scalatestOptions.value)
+      },
       multiTestOptions := Def.uncached { Options(jvmOptions.value, extraOptions.value, scalatestScalaOptions.value) },
-      multiNodeTestOptions := Def.uncached { Options(jvmOptions.value, extraOptions.value, scalatestMultiNodeScalaOptions.value) },
+      multiNodeTestOptions := Def.uncached {
+        Options(jvmOptions.value, extraOptions.value, scalatestMultiNodeScalaOptions.value)
+      },
       appScalaOptions := Def.uncached { scalaOptionsForApps(fullClasspath.value) },
       connectInput := true,
       multiRunOptions := Def.uncached { Options(jvmOptions.value, extraOptions.value, appScalaOptions.value) },
@@ -599,7 +605,9 @@ object MultiJvmPlugin extends AutoPlugin {
       classes.toIndexedSeq,
       padSeqOrDefaultTo(hostsAndUsers, "localhost", max),
       padSeqOrDefaultTo(javas, defaultJava, max))
-    tuple._1.lazyZip(tuple._2).lazyZip(tuple._3).map { case (className: String, hostAndUser: String, _java: String) => (className, hostAndUser, _java) }
+    tuple._1.lazyZip(tuple._2).lazyZip(tuple._3).map { case (className: String, hostAndUser: String, _java: String) =>
+      (className, hostAndUser, _java)
+    }
   }
 
   private def getMultiNodeCommandLineOptions(hosts: Seq[String], index: Int, maxNodes: Int): Seq[String] = {
@@ -658,6 +666,9 @@ final class TestCountingLogger(underlying: Logger) extends Logger {
       counts = Some(new SuiteResult(result, succeeded, failed, 0, 0, ignored, canceled, pending))
     }
     underlying.log(level, msg)
+  }
+}
+
 // Bridge for accessing Tests.Output from code outside the sbt package.
 // Tests.Output is private[sbt] in sbt 2, but MultiNode.scala (in the default package)
 // needs to create and inspect instances.
