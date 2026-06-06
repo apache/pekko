@@ -12,7 +12,7 @@
  */
 
 import sbtheader.HeaderPlugin.autoImport.headerSources
-import sbt.{ Compile, Def, Test, _ }
+import sbt.{ Compile, Def, Test, * }
 
 object CopyrightHeaderForJdk21 extends AutoPlugin {
 
@@ -20,7 +20,7 @@ object CopyrightHeaderForJdk21 extends AutoPlugin {
   override lazy val trigger = allRequirements
 
   private lazy val additionalFiles = Def.setting {
-    import Jdk21._
+    import Jdk21.*
     for {
       dir <- additionalSourceDirectories.value ++ additionalTestSourceDirectories.value
       language <- List("java", "scala")

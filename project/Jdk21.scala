@@ -11,11 +11,11 @@
  * Copyright (C) 2017-2022 Lightbend Inc. <https://www.lightbend.com>
  */
 
-import sbt.Keys._
-import sbt._
+import sbt.Keys.*
+import sbt.*
 
 object Jdk21 extends AutoPlugin {
-  import JdkOptions.JavaVersion._
+  import JdkOptions.JavaVersion.*
 
   private val supportedJavaLTSVersions = List("21")
 
