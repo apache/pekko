@@ -61,16 +61,26 @@ object Jdk21 extends AutoPlugin {
     unmanagedSourceDirectories := additionalTestSourceDirectories.value,
     scalacOptions := PekkoBuild.DefaultScalacOptions.value ++ Seq("-release", majorVersion.toString),
     javacOptions := PekkoBuild.DefaultJavacOptions ++ Seq("--release", majorVersion.toString),
-    compile := compile.dependsOn(CompileJdk21 / compile).value,
-    classpathConfiguration := TestJdk21,
-    externalDependencyClasspath := (Test / externalDependencyClasspath).value)
+    compile := Def.uncached { compile.dependsOn(CompileJdk21 / compile).value },
+    classpathConfiguration := Def.uncached { TestJdk21 },
+    externalDependencyClasspath := Def.uncached { (Test / externalDependencyClasspath).value })
 
   lazy val compileSettings = Seq(
-    Compile / dependencyClasspathAsJars ++= (CompileJdk21 / exportedProducts).value)
+    // It might have been more 'neat' to add the jdk21 products to the jar via packageBin/mappings, but that doesn't work with the OSGi plugin,
+    // so we add them to the fullClasspath instead.
+    //    Compile / packageBin / mappings
+    //      ++= (CompileJdk21 / products).value.flatMap(Path.allSubpaths),
+    // Since sbt-osgi upgrade to 0.9.5, the fullClasspath is no longer used on packaging when use sbt-osgi, so we have to
+    // add jdk21 products to dependencyClasspathAsJars instead.
+    //    Compile / fullClasspath ++= (CompileJdk21 / exportedProducts).value)
+    Compile / dependencyClasspathAsJars := Def.uncached {
+      (Compile / dependencyClasspathAsJars).value ++ (CompileJdk21 / exportedProducts).value
+    })
 
+  // In sbt 2, `test` is an InputTask; use toTask("") to convert to a Task
   lazy val testSettings = Seq((Test / test) := {
-    (Test / test).value
-    (TestJdk21 / test).value
+    (Test / test).toTask("").value
+    (TestJdk21 / test).toTask("").value
   })
 
   override lazy val trigger = noTrigger
