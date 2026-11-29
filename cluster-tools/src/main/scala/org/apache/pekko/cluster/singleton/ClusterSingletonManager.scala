@@ -14,6 +14,7 @@
 package org.apache.pekko.cluster.singleton
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.immutable
 import scala.concurrent.ExecutionContext
@@ -360,6 +361,18 @@ object ClusterSingletonManager {
      */
     final case class AcquireLeaseCompleted(attempt: Long, result: Any) extends DeadLetterSuppression
 
+    /** The `attempt` when no lease acquire is in progress, never the attempt of an acquire. */
+    final val NoLeaseAcquireAttempt = 0L
+
+    /**
+     * The attempts are unique in the JVM, not only in the manager instance. A restarted manager is a new
+     * instance with the same `ActorRef` and mailbox, so it receives the completions of the acquires that the
+     * previous instance started, and must not take them for the completion of its own acquire.
+     */
+    private val leaseAcquireAttempts = new AtomicLong(NoLeaseAcquireAttempt)
+
+    def nextLeaseAcquireAttempt(): Long = leaseAcquireAttempts.incrementAndGet()
+
     /**
      * Notifications of member events that track oldest member are tunneled
      * via this actor (child of ClusterSingletonManager) to be able to deliver
@@ -633,7 +646,7 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   private var leaseAcquireInProgress: Option[Future[Boolean]] = None
   // Identifies the lease acquire whose completion is handled. Changed when a new acquire is started and when
   // the acquire in progress is abandoned, so that completions of earlier acquires are ignored.
-  private var leaseAcquireAttempt = 0L
+  private var leaseAcquireAttempt = NoLeaseAcquireAttempt
 
   // keep track of previously removed members
   var removed = Map.empty[UniqueAddress, Deadline]
@@ -705,7 +718,7 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   }
 
   override def preRestart(reason: Throwable, message: Option[Any]): Unit = {
-    // The default preRestart calls postStop. Preserve lease ownership across that restart.
+    // The default preRestart calls postStop. Preserve the lease ownership of the oldest across that restart.
     restarting = true
     super.preRestart(reason, message)
   }
@@ -715,20 +728,23 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
     cluster.unsubscribe(self)
     memberExitingProgress.trySuccess(Done)
     // A final stop skips onTransition, and the singleton child has already terminated here.
-    if (!restarting) {
-      stateName match {
-        case Oldest if lease.nonEmpty =>
-          logInfo("Releasing lease as manager stopped")
-          releaseLease()
-        case AcquiringLease =>
-          stateData match {
-            case AcquiringLeaseData(true, _) =>
-              logInfo("Manager stopped while acquiring lease, it will be released if acquired")
-              releaseLeaseIfAcquired()
-            case _ =>
-          }
-        case _ =>
-      }
+    stateName match {
+      case Oldest if lease.nonEmpty && !restarting =>
+        logInfo("Releasing lease as manager stopped")
+        releaseLease()
+      case AcquiringLease =>
+        stateData match {
+          case AcquiringLeaseData(true, _) =>
+            // Also when restarting. The restarted manager is a new instance that doesn't know of this acquire
+            // and ignores its completion, so the lease would otherwise be left held if the restarted manager
+            // doesn't acquire it again. If it does, its acquire waits for this release.
+            logInfo(
+              if (restarting) "Manager restarted while acquiring lease, it will be released if acquired"
+              else "Manager stopped while acquiring lease, it will be released if acquired")
+            releaseLeaseIfAcquired()
+          case _ =>
+        }
+      case _ =>
     }
     super.postStop()
   }
@@ -960,13 +976,15 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
           releasesCompleted.flatMap(_ => l.acquire(reason => self ! LeaseLost(reason)))
         }
       leaseAcquireInProgress = Some(acquired)
-      leaseAcquireAttempt += 1
-      val attempt = leaseAcquireAttempt
+      val attempt = nextLeaseAcquireAttempt()
+      leaseAcquireAttempt = attempt
       pipe(acquired.map[Any](AcquireLeaseResult(_)).recover {
         case NonFatal(t) => AcquireLeaseFailure(t)
       }.map(AcquireLeaseCompleted(attempt, _))).to(self)
-    } else
+    } else {
       leaseAcquireInProgress = None
+      leaseAcquireAttempt = NoLeaseAcquireAttempt
+    }
     goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = true, None))
   }
 
@@ -977,7 +995,7 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
     }
 
   /**
-   * Releases the lease when the acquire in progress succeeds, used when the manager stops or leaves
+   * Releases the lease when the acquire in progress succeeds, used when the manager stops, restarts or leaves
    * `AcquiringLease` while acquiring. The result of that acquire is no longer handled, and would otherwise
    * leave the lease held until it expires. The acquire is abandoned, its completion is ignored also when the
    * manager is in `AcquiringLease` again when it arrives.
@@ -994,7 +1012,7 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
         })
     }
     leaseAcquireInProgress = None
-    leaseAcquireAttempt += 1
+    leaseAcquireAttempt = NoLeaseAcquireAttempt
   }
 
   /**
