@@ -20,9 +20,22 @@ package org.apache.pekko.stream.scaladsl
 import scala.concurrent.{ Future, Promise }
 
 import org.apache.pekko
+import pekko.Done
+import pekko.stream.AbruptStageTerminationException
+import pekko.stream.Attributes
+import pekko.stream.Inlet
+import pekko.stream.Materializer
+import pekko.stream.Outlet
+import pekko.stream.SinkShape
+import pekko.stream.SourceShape
+import pekko.stream.stage.AsyncCallback
+import pekko.stream.stage.GraphStageLogic
+import pekko.stream.stage.GraphStageWithMaterializedValue
+import pekko.stream.stage.InHandler
+import pekko.stream.stage.OutHandler
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.Utils._
-import pekko.stream.{ AbruptStageTerminationException, Materializer }
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 
 class EagerFutureSinkSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 1
@@ -30,6 +43,91 @@ class EagerFutureSinkSpec extends StreamSpec("""
   """) {
 
   val ex = TE("")
+
+  private final class SourceControl(
+      val firstPull: Future[Done],
+      val secondPull: Future[Done],
+      signal: AsyncCallback[(Option[Int], Boolean)]) {
+    def send(value: Int, last: Boolean = false): Future[Done] =
+      signal.invokeWithFeedback((Some(value), last))
+
+    def awaitProcessedEvents(): Future[Done] = signal.invokeWithFeedback((None, false))
+    def finish(): Future[Done] = signal.invokeWithFeedback((None, true))
+  }
+
+  private final class ControlledSource extends GraphStageWithMaterializedValue[SourceShape[Int], SourceControl] {
+    private val out = Outlet[Int]("eagerSinkTestSource.out")
+    override val shape: SourceShape[Int] = SourceShape(out)
+
+    override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, SourceControl) = {
+      val firstPull = Promise[Done]()
+      val secondPull = Promise[Done]()
+      class Logic extends GraphStageLogic(shape) with OutHandler {
+        val signal: AsyncCallback[(Option[Int], Boolean)] = getAsyncCallback {
+          case (element, last) =>
+            element.foreach(push(out, _))
+            if (last) completeStage()
+        }
+        override def onPull(): Unit = {
+          if (!firstPull.trySuccess(Done)) secondPull.trySuccess(Done)
+          ()
+        }
+        setHandler(out, this)
+      }
+      val logic = new Logic
+      (logic, new SourceControl(firstPull.future, secondPull.future, logic.signal))
+    }
+  }
+
+  private final class SinkControl(
+      val demand: AsyncCallback[Unit],
+      received: Vector[Future[Int]],
+      val completed: Future[Done]) {
+    def receivedAt(index: Int): Future[Int] = received(index)
+  }
+
+  private final class ControlledSink(expectedElements: Int)
+      extends GraphStageWithMaterializedValue[SinkShape[Int], SinkControl] {
+    private val in = Inlet[Int]("eagerSinkTestSink.in")
+    override val shape: SinkShape[Int] = SinkShape(in)
+
+    override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, SinkControl) = {
+      val received = Vector.fill(expectedElements)(Promise[Int]())
+      val completed = Promise[Done]()
+      class Logic extends GraphStageLogic(shape) with InHandler {
+        private var nextElement = 0
+        val demand: AsyncCallback[Unit] = getAsyncCallback(_ => pull(in))
+        override def onPush(): Unit = {
+          received(nextElement).success(grab(in))
+          nextElement += 1
+        }
+        override def onUpstreamFinish(): Unit = {
+          completed.success(Done)
+          completeStage()
+        }
+        override def onUpstreamFailure(ex: Throwable): Unit = {
+          received.foreach(_.tryFailure(ex))
+          completed.tryFailure(ex)
+          failStage(ex)
+        }
+        setHandler(in, this)
+      }
+      val logic = new Logic
+      (logic, new SinkControl(logic.demand, received.map(_.future), completed.future))
+    }
+  }
+
+  private def startHandoff(expectedElements: Int = 1): (SourceControl, SinkControl) = {
+    val sinkPromise = Promise[Sink[Int, SinkControl]]()
+    // No async boundary: both controlled stages and the eager sink's substream use the same
+    // interpreter actor. It processes the current graph events before the next test callback.
+    val (upstream, inner) = Source.fromGraph(new ControlledSource)
+      .toMat(Sink.eagerFutureSink(sinkPromise.future))(Keep.both)
+      .run()
+    upstream.firstPull.futureValue shouldBe Done
+    sinkPromise.success(Sink.fromGraph(new ControlledSink(expectedElements)))
+    (upstream, inner.futureValue)
+  }
 
   "Sink.eagerFutureSink" must {
 
@@ -51,6 +149,54 @@ class EagerFutureSinkSpec extends StreamSpec("""
 
       sinkPromise.success(Sink.seq[Int])
       result.futureValue shouldBe Seq(1, 2, 3)
+    }
+
+    "reuse the outstanding prefetch when the inner sink requests first" in assertAllStagesStopped {
+      val (upstream, inner) = startHandoff()
+
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      upstream.send(1).futureValue shouldBe Done
+      inner.receivedAt(0).futureValue shouldBe 1
+      upstream.finish().futureValue shouldBe Done
+      inner.completed.futureValue shouldBe Done
+    }
+
+    "buffer the prefetched element when it arrives before the inner sink requests" in assertAllStagesStopped {
+      val (upstream, inner) = startHandoff()
+
+      upstream.send(2).futureValue shouldBe Done
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      inner.receivedAt(0).futureValue shouldBe 2
+      upstream.finish().futureValue shouldBe Done
+      inner.completed.futureValue shouldBe Done
+    }
+
+    "deliver a buffered last element before completing the inner sink" in assertAllStagesStopped {
+      val (upstream, inner) = startHandoff()
+
+      upstream.send(3, last = true).futureValue shouldBe Done
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      inner.receivedAt(0).futureValue shouldBe 3
+      inner.completed.futureValue shouldBe Done
+    }
+
+    "resume upstream demand after delivering a buffered element" in assertAllStagesStopped {
+      val (upstream, inner) = startHandoff(expectedElements = 2)
+
+      upstream.send(20).futureValue shouldBe Done
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      inner.receivedAt(0).futureValue shouldBe 20
+
+      // Observe pending graph events before making the second inner request.
+      upstream.awaitProcessedEvents().futureValue shouldBe Done
+      upstream.secondPull.isCompleted shouldBe false
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      upstream.secondPull.futureValue shouldBe Done
+
+      upstream.send(21).futureValue shouldBe Done
+      inner.receivedAt(1).futureValue shouldBe 21
+      upstream.finish().futureValue shouldBe Done
+      inner.completed.futureValue shouldBe Done
     }
 
     "handle an empty stream with an already-completed future" in {
