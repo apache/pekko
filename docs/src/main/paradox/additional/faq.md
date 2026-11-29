@@ -50,26 +50,26 @@ Read more in @ref:[Message Delivery Reliability](../general/message-delivery-rel
 
 ### Which JVM flags do I need on recent Java versions?
 
-Pekko 2.x requires Java 17 or later and most applications need no extra JVM flags. A few modules reach into JDK
-internals and need a flag, depending on which parts of Pekko you use. This list may not be complete, so check the page
-of each module you use:
+Pekko 1.x runs on Java 8 or later. On Java 8 and Java 11 no extra JVM flags are needed. On Java 17 or later, a few
+modules reach into JDK internals and need a flag, depending on which parts of Pekko you use. This list may not be
+complete, so check the page of each module you use:
 
-* Artery remoting and Cluster: `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED` for Aeron (UDP), and
-  `--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED` because of Agrona 2.x. See @ref:[Artery](../remoting-artery.md)
-  and the @ref:[migration guide](../migration/migration-guide-1.x-2.x.md).
+* Artery remoting with Aeron (UDP): `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED`. See
+  @ref:[Artery](../remoting-artery.md).
 * LMDB, used by the Distributed Data durable store and by Cluster Sharding with `remember-entities-store=ddata`:
   `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED` and `--add-opens=java.base/java.nio=ALL-UNNAMED`. See
   @ref:[Distributed Data](../typed/distributed-data.md) and @ref:[Cluster Sharding](../typed/cluster-sharding.md).
 * LevelDB persistence: `--add-opens=java.base/java.nio=ALL-UNNAMED`. See @ref:[Persistence](../persistence.md).
 * The virtual thread dispatcher (Java 21 or later): `--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED` and
   `--add-opens=java.base/java.lang=ALL-UNNAMED`. See @ref:[Dispatchers](../typed/dispatchers.md).
-* Pekko 1.x on newer JDKs (reported for Java 23 and later): the JDK prints warnings that `sun.misc.Unsafe` methods
-  will be removed. `--sun-misc-unsafe-memory-access=allow` silences them. Pekko 2.x has moved its own use of
-  `sun.misc.Unsafe` to VarHandles, see the @ref:[2.0 release notes](../release-notes/releases-2.0.md), but a library
-  such as Agrona may still use it.
+* `sun.misc.Unsafe` warnings (reported for Java 23 and later): Pekko 1.x uses `sun.misc.Unsafe` and newer JDKs print
+  warnings that its methods will be removed. `--sun-misc-unsafe-memory-access=allow` silences them, and future Java
+  versions may need it for `sun.misc.Unsafe` to be usable at all. Only add it on a JDK that reports these warnings:
+  older JDKs do not recognise the option. Pekko 2.x no longer uses `sun.misc.Unsafe` itself.
 
-Pass the flags to the `java` command, or through `JAVA_TOOL_OPTIONS` or your build tool's JVM options. These flags are
-about the JDK, not Pekko: other libraries on your classpath may need their own.
+Pass the flags to the `java` command, or through `JAVA_TOOL_OPTIONS` or your build tool's JVM options. Java 8 does not
+recognise `--add-opens` and will not start if it is passed. These flags are about the JDK, not Pekko: other libraries
+on your classpath may need their own.
 
 ## Debugging
 
