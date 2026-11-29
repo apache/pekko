@@ -193,6 +193,34 @@ scalafmt
 Pekko has not been compiled or tested with `-optimize` Scala compiler flag. (In sbt, you can specify compiler options in the `scalacOptions` key.)
 Strange behavior has been reported by users that have tried it.
 
+#### The Scala 2 inliner
+
+The Scala 2 optimizer's inliner is switched on for the Scala 2.12 and 2.13 builds by the `sbt-pekko-build` plugin
+(`PekkoInlinePlugin`), which adds the `-opt:l:inline` and `-opt-inline-from:...` compiler options. Scala 3 has no
+optimizer yet, so nothing is added there. When sbt starts it logs whether the inliner is enabled. How the optimizer
+itself works is described in the [Scala compiler options overview](https://docs.scala-lang.org/overviews/compiler-options/optimizer.html).
+
+To compile without it, for example to find out whether it causes a problem you are seeing, start sbt with the
+`pekko.no.inline` system property set (any value, as the plugin only checks that the property exists):
+
+```shell
+sbt -Dpekko.no.inline=true
+```
+
+Guidelines for code that should be inlined:
+
+* Ordinary methods do not need `@inline`: the Scala 2 inliner decides on its own, and an annotation that has no effect
+  when the inliner is off suggests a guarantee that is not there (see #857, which removed most of them). If a method is
+  not inlined where it matters, say so in the pull request or the issue.
+* A small wrapper that must be inlined on both Scala versions is put in version-specific source directories: `@inline def`
+  in `scala-2.13` and `inline def` in `scala-3`. `ReceiveTimeoutCompat` in `actor/src/main/scala-2.13/` and
+  `actor/src/main/scala-3/` (`org/apache/pekko/actor/dungeon`) is an example.
+* Methods that downstream bytecode instrumentation needs to find carry `@noinline` with a comment saying why, for example
+  `ActorCell` and `Mailbox`. Keep the annotation and the comment when you change such a method.
+* What may be inlined from other modules is decided by the plugin's `-opt-inline-from` options, not by annotations in this
+  repository. The promise of backwards binary compatibility holds only for builds that do not enable the inliner, see
+  the [binary compatibility rules](docs/src/main/paradox/common/binary-compatibility-rules.md).
+
 #### Compiling with Graal JIT
 
 Pekko, like most Scala projects, compiles faster with the Graal JIT enabled. The easiest way to use it for compiling Pekko is to:
