@@ -37,8 +37,8 @@ class ByteStringUtilsSpec extends AnyWordSpec with Matchers {
   "ByteStringUtils.toProtoByteStringUnsafe" must {
 
     "convert an empty ByteString" in {
-      ByteStringUtils.toProtoByteStringUnsafe(ByteString.empty) should be theSameInstanceAs ProtoByteString.EMPTY
-      ByteStringUtils.toProtoByteStringUnsafe(Array.emptyByteArray) should be theSameInstanceAs ProtoByteString.EMPTY
+      (ByteStringUtils.toProtoByteStringUnsafe(ByteString.empty) should be).theSameInstanceAs(ProtoByteString.EMPTY)
+      (ByteStringUtils.toProtoByteStringUnsafe(Array.emptyByteArray) should be).theSameInstanceAs(ProtoByteString.EMPTY)
     }
 
     "convert a compact ByteString" in {
