@@ -235,7 +235,10 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
       if (matches.length == 0) {
         warnings += 1
         alert("No match for " + row._1)
-        row._2.foreach { m =>
+        // only the Java methods with a matching name are plausible candidates; listing every
+        // Java method for every unmatched Scala method buries the actual mismatch in noise
+        val sameName = row._2.filter(m => nameMatch(m.s.name, m.j.name))
+        (if (sameName.nonEmpty) sameName else row._2).foreach { m =>
           alert(s" > ${m.j.toString}: ${m.reason}")
         }
       } else if (matches.length == 1) {
