@@ -32,10 +32,13 @@ private[pekko] object ByteStringUtils {
     else if (bytes.isInstanceOf[ByteString1C] || (bytes.isInstanceOf[ByteString1] && bytes.isCompact)) {
       UnsafeByteOperations.unsafeWrap(bytes.toArrayUnsafe())
     } else {
-      // zero copy, reuse the same underlying byte arrays
-      bytes.asByteBuffers.foldLeft(ProtoByteString.EMPTY) { (acc, byteBuffer) =>
-        acc.concat(UnsafeByteOperations.unsafeWrap(byteBuffer))
-      }
+      // zero copy, reuse the same underlying byte arrays. The buffers are array-backed (unlike the read-only
+      // ones from asByteBuffers), so protobuf wraps the arrays themselves and can copy them out with
+      // System.arraycopy when the message is written, rather than going through the ByteBuffer.
+      val buffers = bytes.asByteBuffersUnsafe.iterator
+      var result = UnsafeByteOperations.unsafeWrap(buffers.next())
+      while (buffers.hasNext) result = result.concat(UnsafeByteOperations.unsafeWrap(buffers.next()))
+      result
     }
   }
 
