@@ -38,14 +38,43 @@ import pekko.testkit.PekkoSpec
 import pekko.testkit.TestException
 import pekko.util.OptionVal
 
+object AssociationQueueWrapperSpec {
+
+  /**
+   * The SendQueue stage polls an empty queue twice before it goes idle: once, and then once more
+   * after it has flagged that it needs a wakeup.
+   */
+  private val EmptyPollsBeforeIdle = 2
+
+  /** Counts the polls that found the queue empty, so that a test can tell when the stage has gone idle. */
+  private final class PollCountingQueue extends ManyToOneConcurrentArrayQueue[OutboundEnvelope](16) {
+    val emptyPolls = new AtomicInteger
+
+    override def poll(): OutboundEnvelope = {
+      val envelope = super.poll()
+      if (envelope eq null) emptyPolls.incrementAndGet()
+      envelope
+    }
+  }
+}
+
 class AssociationQueueWrapperSpec extends PekkoSpec {
+  import AssociationQueueWrapperSpec._
 
   private def envelope(msg: String): OutboundEnvelope = OutboundEnvelope(OptionVal.None, msg, OptionVal.None)
 
   private def newWrappers(): List[PendingQueueWrapper] =
-    List(
-      QueueWrapperImpl(new ManyToOneConcurrentArrayQueue[OutboundEnvelope](16)),
-      new LazyQueueWrapper(() => new ManyToOneConcurrentArrayQueue[OutboundEnvelope](16), () => ()))
+    List(QueueWrapperImpl(new PollCountingQueue), new LazyQueueWrapper(() => new PollCountingQueue, () => ()))
+
+  private def emptyPolls(wrapper: PendingQueueWrapper): Int =
+    wrapper.queue.asInstanceOf[PollCountingQueue].emptyPolls.get
+
+  /**
+   * Waits until the stage has polled the wrapper's queue, found it empty and gone idle, once more than
+   * it had when `emptyPollsBefore` was read. After that only a wakeup makes the stage poll the queue.
+   */
+  private def awaitIdleAfterEmptyPoll(wrapper: PendingQueueWrapper, emptyPollsBefore: Int): Unit =
+    awaitAssert(emptyPolls(wrapper) shouldBe (emptyPollsBefore + EmptyPollsBeforeIdle))
 
   /** Materializes a SendQueue for the wrapper's queue, like the outbound streams do when (re)started. */
   private def materialize(wrapper: PendingQueueWrapper)
@@ -57,9 +86,10 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
         .toMat(TestSink[AnyRef]())(Keep.both)
         .run()
     downstream.request(10)
+    val emptyPollsBefore = emptyPolls(wrapper)
     queueValue.inject(wrapper.queue)
-    // let the stage find the queue empty
-    downstream.expectNoMessage(100.millis)
+    // the stage has found the queue empty
+    awaitIdleAfterEmptyPoll(wrapper, emptyPollsBefore)
     (queueValue, downstream)
   }
 
@@ -140,7 +170,7 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
     "wake up the retried stream when it is replaced and handed over while a sender offers to the queue" in {
       // The sender has found the wrapper neither replaced nor handed over, and offers directly to the queue.
       // Meanwhile the restart fails, the wrapper is replaced, and the retried stream finds the queue empty.
-      val queue = new ManyToOneConcurrentArrayQueue[OutboundEnvelope](16)
+      val queue = new PollCountingQueue
       val requests = new AtomicInteger
       var downstream: TestSubscriber.Probe[AnyRef] = null
       lazy val first: LazyQueueWrapper = new LazyQueueWrapper(
@@ -151,8 +181,11 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
           val second = replace(first, () => requests.incrementAndGet())
           val (queueValue, probe) = materialize(second)
           downstream = probe
+          val emptyPollsBefore = emptyPolls(second)
           second.handOver(queueValue)
-          probe.expectNoMessage(100.millis)
+          // The wakeup of the hand over is asynchronous. Wait until the stream has polled the empty queue
+          // for it, so that only the wakeup after the sender's offer can deliver the message.
+          awaitIdleAfterEmptyPoll(second, emptyPollsBefore)
           queue.offer(pending)
         })
 
