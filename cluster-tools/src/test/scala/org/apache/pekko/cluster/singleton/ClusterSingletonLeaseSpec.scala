@@ -21,10 +21,14 @@ import scala.concurrent.duration._
 import scala.util.Success
 
 import org.apache.pekko
+import pekko.Done
 import pekko.actor.Actor
 import pekko.actor.ActorLogging
 import pekko.actor.ActorRef
 import pekko.actor.ExtendedActorSystem
+import pekko.actor.FSM.CurrentState
+import pekko.actor.FSM.SubscribeTransitionCallBack
+import pekko.actor.FSM.Transition
 import pekko.actor.PoisonPill
 import pekko.actor.Props
 import pekko.cluster.Cluster
@@ -32,7 +36,12 @@ import pekko.cluster.ClusterEvent.MemberDowned
 import pekko.cluster.MemberStatus
 import pekko.cluster.Member
 import pekko.cluster.UniqueAddress
-import pekko.cluster.singleton.ClusterSingletonManager.Internal.{ DelayedMemberRemoved, HandOverDone, HandOverToMe }
+import pekko.cluster.singleton.ClusterSingletonManager.Internal.{
+  AcquiringLease,
+  DelayedMemberRemoved,
+  HandOverDone,
+  HandOverToMe
+}
 import pekko.cluster.singleton.ClusterSingletonManager.Internal.OldestChangedBuffer.OldestChanged
 import pekko.coordination.lease.TestLease
 import pekko.coordination.lease.TestLeaseExt
@@ -99,7 +108,8 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
   def leaseNameFor(settings: ClusterSingletonManagerSettings): String =
     s"ClusterSingletonLeaseSpec-singleton-pekko://ClusterSingletonLeaseSpec/user/${settings.singletonName}"
 
-  private def startedSingleton(restartable: Boolean = false): (ActorRef, TestLease, TestProbe) = {
+  /** Starts a manager, and waits for its first lease acquire, which is left in progress. */
+  private def acquiringSingleton(restartable: Boolean): (ActorRef, TestLease, TestProbe) = {
     val lifecycleProbe = TestProbe()
     val settings = nextSettings()
     val singletonProps = Props(new ImportantSingleton(lifecycleProbe.ref))
@@ -118,6 +128,11 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       testLeaseExt.getTestLease(leaseNameFor(settings))
     }
     testLease.probe.expectMsg(AcquireReq(leaseOwner))
+    (manager, testLease, lifecycleProbe)
+  }
+
+  private def startedSingleton(restartable: Boolean = false): (ActorRef, TestLease, TestProbe) = {
+    val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable)
     testLease.initialPromise.success(true)
     lifecycleProbe.expectMsg("preStart")
     (manager, testLease, lifecycleProbe)
@@ -482,6 +497,42 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       lifecycleProbe.expectNoMessage(shortDuration)
 
       // only the acquire in progress starts the singleton
+      secondAcquireResult.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not start the singleton for an acquire of the manager instance before a restart" in {
+      val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable = true)
+      val releaseResult = Promise[Boolean]()
+      testLease.setNextReleaseResult(releaseResult.future)
+      val secondAcquireResult = Promise[Boolean]()
+      testLease.setNextAcquireResult(secondAcquireResult.future)
+
+      // Restart while the first acquire is in progress. The subscription is received by the restarted manager.
+      val transitionProbe = TestProbe()
+      EventFilter[TestException](message = "restart singleton manager", occurrences = 1).intercept {
+        manager ! "crash-manager"
+        manager ! SubscribeTransitionCallBack(transitionProbe.ref)
+        transitionProbe.fishForSpecificMessage() {
+          case CurrentState(_, AcquiringLease)  => Done
+          case Transition(_, _, AcquiringLease) => Done
+        }
+      }
+      // the restarted manager is acquiring again, and its acquire waits for the acquire before the restart
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // the acquire before the restart succeeds, its lease is released and its result must not start the singleton
+      testLease.initialPromise.success(true)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      // only the acquire of the restarted manager starts the singleton
       secondAcquireResult.success(true)
       lifecycleProbe.expectMsg("preStart")
       testLease.probe.expectNoMessage(shortDuration)
