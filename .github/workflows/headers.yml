@@ -23,7 +23,14 @@ on:
 permissions: {}
 
 jobs:
+  classify-changes:
+    uses: ./.github/workflows/classify-pr-changes.yml
+    permissions:
+      contents: read
   check-headers:
+    # Keep emitting this required check; an uncertain classification runs the original job.
+    needs: classify-changes
+    if: always() && !cancelled() && (needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Check headers
     runs-on: ubuntu-22.04
     steps:

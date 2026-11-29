@@ -27,10 +27,16 @@ on:
 permissions: {}
 
 jobs:
+  classify-changes:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/classify-pr-changes.yml
+    permissions:
+      contents: read
   check-binary-compatibility:
+    needs: classify-changes
+    if: always() && !cancelled() && github.repository == 'apache/pekko' && (github.event_name != 'pull_request' || needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Check / Binary Compatibility
     runs-on: ubuntu-22.04
-    if: github.repository == 'apache/pekko'
     strategy:
       fail-fast: false
     env:
