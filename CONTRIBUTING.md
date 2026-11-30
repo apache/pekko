@@ -69,7 +69,7 @@ The steps are exactly the same for everyone involved in the project, including t
    - Please make sure to include a reference to the issue you're solving *in the comment* for the Pull Request, as this will cause the PR to be linked properly with the issue. Examples of good phrases for this are: "Resolves #1234" or "Refs #1234".
 1. If you are a first time contributor, a core member must approve the CI to run for your pull request.
 1. For non-trivial changes, you will be asked to sign the [CLA](https://www.apache.org/licenses/contributor-agreements.html) if you have not done so before.
-1. Now, both committers and interested people will review your code. This process ensures that the code we merge is of the best possible quality and that no silly mistakes slip through. You're expected to follow-up on these comments by adding new commits to the same branch. The commit messages of those commits can be more loose, for example: `Removed debugging using printline`, as they all will be squashed into one commit before merging into the main branch.
+1. Now, both committers and interested people will review your code. This process ensures that the code we merge is of the best possible quality and that no silly mistakes slip through. You're expected to follow-up on these comments by adding new commits to the same branch. Keep those follow-up commits focused so reviewers can review each round.
    - The community and core team are really nice people, so don't be afraid to ask follow-up questions if you didn't understand some comment or would like clarification on how to continue with a given feature. We're here to help, so feel free to ask and discuss any questions you might have during the review process!
 1. After the review, you should fix the issues as needed (pushing a new commit for a new review, etc.), iterating until the reviewers give their approval signaled by GitHub's pull-request approval feature. Usually, a reviewer will add an `LGTM` comment, which means "Looks Good To Me".
    - In general, a PR is expected to get 1 approval from the team before it is merged. Larger or more complicated PRs would ideally have more people look at it before it gets merged.
@@ -403,6 +403,23 @@ Which licenses are compatible with Apache 2 are defined in [this doc](https://ww
 > Each license in this section requires some degree of reciprocity. This may require additional action to minimize the chance that a user of an Apache product will create a derivative work of a differently-licensed portion of an Apache product without being aware of the applicable requirements.
 
 Each project must also create and maintain a list of all dependencies and their licenses, including all their transitive dependencies. This can be done either in the documentation or in the build file next to each dependency.
+
+### Reviewing changes
+
+**Check new-file license headers before pushing or merging.** List added files separately against the
+target mainline (for example, `git diff --name-only --find-renames --diff-filter=A upstream/main...HEAD`).
+For stacked pull requests, also compare against the direct parent branch to identify the files added
+by this layer. Check the origin and header of each added file. New source and test files written
+independently must use the repository's standard ASF Apache-2.0 header without Akka attribution.
+Using an existing API or independently implementing equivalent behavior does not make a file
+Akka-derived. If you copy or adapt upstream code, check its license and preserve the required notices.
+Passing formatting, tests, or CI does not replace this check.
+
+**Keep a stack of focused commits during development and review.** Each commit should explain one
+coherent change. Append focused commits for review feedback so reviewers can see what changed
+since the previous round. Do not squash or force-push simply to tidy a branch under review.
+If the pull request is squash-merged, squash at merge time. For separately reviewable changes
+that depend on each other, use stacked pull requests and identify the order in the descriptions.
 
 ### Creating commits and writing commit messages
 
