@@ -228,7 +228,7 @@ jobs:
           VERSION=$(echo $REF | sed -e "s/.\(.*\)-.*/\\1/")
           echo "$PEKKO_GPG_SECRET_KEY" | gpg --batch --import --import-options import-show
 
-          sbt "set ThisBuild / version := \"$VERSION\"; +publishSigned"
+          sbt -Dpekko.scala2.optimizer=true "set ThisBuild / version := \"$VERSION\"; +publishSigned"
           sbt "set ThisBuild / version := \"$VERSION\"; sonatypePrepare; set ThisBuild / version := \"$VERSION\"; sonatypeBundleUpload; sonatypeClose"
         env:
           REF: ${{ github.ref_name }}
@@ -331,7 +331,11 @@ jobs:
           
           https://github.com/apache/pekko/blob/$BRANCH/README.md#building-from-source
           
-          To verify the binary build, please refer to:
+          To verify the binary build, use the Scala 2 optimizer option documented at:
+
+          https://github.com/apache/pekko/blob/v$RC_VERSION/README.md#scala-2-optimizer
+
+          Then follow the generic verification steps:
           
           https://github.com/apache/pekko-site/wiki/Pekko-Release-Process#verifying-the-binary-build
           

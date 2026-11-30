@@ -58,6 +58,27 @@ To use IntelliJ IDEA, you need to configure your project to use JDK 17. For a vi
     - Or you can add a file called `version.sbt` to the same directory that has the `build.sbt` containing something like
         - `ThisBuild / version := "1.0.0"` 
 
+### Scala 2 optimizer
+
+The Scala 2 optimizer is disabled by default for development and ordinary CI builds because inlining can
+leave stale method bodies during incremental compilation. Scala 3 builds are unchanged.
+
+The official snapshot and signed release candidate builds enable the existing Scala 2 optimizer. For a manual
+release, binary reproducibility check, or optimized benchmark, start with a clean build and pass
+`-Dpekko.scala2.optimizer=true` to sbt. For example:
+
+```sh
+# To build optimized jars locally without publishing:
+sbt -Dpekko.scala2.optimizer=true clean package
+# From the RC tag, use the staged release version (without the RC suffix):
+sbt -Dpekko.scala2.optimizer=true 'set ThisBuild / version := "2.1.0"' '++2.13' clean reproducibleBuildsCheck
+```
+
+Replace `2.1.0` with the version used by the staging job. For manual release staging, add the same option to the
+clean `+publishSigned` build described in the
+[Pekko release process](https://github.com/apache/pekko-site/wiki/Pekko-Release-Process#deploy-the-jars-to-apache-maven-repository-staging).
+The existing `-Dpekko.no.inline` override still takes precedence.
+
 ## Community
 
 There are several ways to interact with the Pekko community:
