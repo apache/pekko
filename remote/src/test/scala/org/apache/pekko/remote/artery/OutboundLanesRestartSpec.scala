@@ -19,6 +19,7 @@ package org.apache.pekko.remote.artery
 
 import org.apache.pekko
 import pekko.actor.ActorRef
+import pekko.actor.DeadLetter
 import pekko.actor.RootActorPath
 import pekko.remote.RARP
 import pekko.testkit.EventFilter
@@ -76,12 +77,17 @@ class OutboundLanesRestartSpec extends ArteryMultiNodeSpec(s"""
             TestException("simulated restart failure")))
           .futureValue
 
-        // the restart fails and the exception is thrown to the sender, the message stays in the queue
-        EventFilter[TestException](occurrences = 1).intercept {
+        val deadLetters = TestProbe()
+        system.eventStream.subscribe(deadLetters.ref, classOf[DeadLetter])
+
+        // The restart fails, which is logged. The message stays in the queue, so the failure is not thrown
+        // to the sender, which would send the message to dead letters although it is sent by the retry.
+        EventFilter.warning(pattern = ".*failed to restart.*simulated restart failure.*", occurrences = 1).intercept {
           echoRef.tell("ping2", localProbe.ref)
         }
         assertOrdinaryLanesActive(association, expected = false)
         localProbe.expectNoMessage()
+        deadLetters.expectNoMessage()
 
         // the next message must retry the restart, and the queued message is sent first
         echoRef.tell("ping3", localProbe.ref)
