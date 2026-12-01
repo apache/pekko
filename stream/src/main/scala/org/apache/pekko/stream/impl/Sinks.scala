@@ -694,6 +694,7 @@ import org.reactivestreams.Subscriber
       }
 
       override def onUpstreamFailure(ex: Throwable): Unit = {
+        bufferedElement = OptionVal.none
         upstreamFailed = OptionVal.Some(ex)
         upstreamClosed = true
       }
@@ -748,8 +749,10 @@ import org.reactivestreams.Subscriber
               }
             }
             override def onDownstreamFinish(cause: Throwable): Unit = {
+              bufferedElement = OptionVal.none
               if (!isClosed(in)) cancel(in, cause)
-              completeStage()
+              // The sub-outlet is already closed; completeStage would overwrite the inlet cancellation cause.
+              setKeepGoing(false)
             }
           })
 

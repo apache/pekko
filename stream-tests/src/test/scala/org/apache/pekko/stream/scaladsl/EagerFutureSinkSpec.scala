@@ -47,6 +47,7 @@ class EagerFutureSinkSpec extends StreamSpec("""
   private final class SourceControl(
       val firstPull: Future[Done],
       val secondPull: Future[Done],
+      val cancelled: Future[Throwable],
       signal: AsyncCallback[(Option[Int], Boolean)]) {
     def send(value: Int, last: Boolean = false): Future[Done] =
       signal.invokeWithFeedback((Some(value), last))
@@ -62,6 +63,7 @@ class EagerFutureSinkSpec extends StreamSpec("""
     override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, SourceControl) = {
       val firstPull = Promise[Done]()
       val secondPull = Promise[Done]()
+      val cancelled = Promise[Throwable]()
       class Logic extends GraphStageLogic(shape) with OutHandler {
         val signal: AsyncCallback[(Option[Int], Boolean)] = getAsyncCallback {
           case (element, last) =>
@@ -72,10 +74,14 @@ class EagerFutureSinkSpec extends StreamSpec("""
           if (!firstPull.trySuccess(Done)) secondPull.trySuccess(Done)
           ()
         }
+        override def onDownstreamFinish(cause: Throwable): Unit = {
+          val _ = cancelled.trySuccess(cause)
+          super.onDownstreamFinish(cause)
+        }
         setHandler(out, this)
       }
       val logic = new Logic
-      (logic, new SourceControl(firstPull.future, secondPull.future, logic.signal))
+      (logic, new SourceControl(firstPull.future, secondPull.future, cancelled.future, logic.signal))
     }
   }
 
@@ -140,15 +146,18 @@ class EagerFutureSinkSpec extends StreamSpec("""
       result.futureValue shouldBe Seq(1, 2, 3)
     }
 
-    "work when the future completes after elements arrive" in {
+    "work when the future completes after elements arrive" in assertAllStagesStopped {
       val sinkPromise = Promise[Sink[Int, Future[Seq[Int]]]]()
-      val result = Source(List(1, 2, 3))
-        .toMat(Sink.eagerFutureSink(sinkPromise.future))(Keep.right)
+      val (upstream, result) = Source.fromGraph(new ControlledSource)
+        .toMat(Sink.eagerFutureSink(sinkPromise.future))(Keep.both)
         .run()
-        .flatten
 
+      upstream.firstPull.futureValue shouldBe Done
+      // The fused interpreter dispatches the last push and completion before the next async input.
+      upstream.send(42, last = true).futureValue shouldBe Done
+      result.isCompleted shouldBe false
       sinkPromise.success(Sink.seq[Int])
-      result.futureValue shouldBe Seq(1, 2, 3)
+      result.flatten.futureValue shouldBe Seq(42)
     }
 
     "reuse the outstanding prefetch when the inner sink requests first" in assertAllStagesStopped {
@@ -209,16 +218,18 @@ class EagerFutureSinkSpec extends StreamSpec("""
       result.futureValue shouldBe Seq.empty
     }
 
-    "handle an empty stream with a pending future" in {
+    "handle an empty stream with a pending future" in assertAllStagesStopped {
       val sinkPromise = Promise[Sink[Int, Future[Seq[Int]]]]()
-      val result = Source
+      val (upstreamFinished, result) = Source
         .empty[Int]
-        .toMat(Sink.eagerFutureSink(sinkPromise.future))(Keep.right)
+        .watchTermination(Keep.right)
+        .toMat(Sink.eagerFutureSink(sinkPromise.future))(Keep.both)
         .run()
-        .flatten
 
+      upstreamFinished.futureValue shouldBe Done
+      result.isCompleted shouldBe false
       sinkPromise.success(Sink.seq[Int])
-      result.futureValue shouldBe Seq.empty
+      result.flatten.futureValue shouldBe Seq.empty
     }
 
     "propagate failure when the future fails" in {
@@ -312,6 +323,23 @@ class EagerFutureSinkSpec extends StreamSpec("""
         .flatten
 
       result.futureValue shouldBe 1
+    }
+
+    "preserve the selected sink failure when cancelling an open upstream" in assertAllStagesStopped {
+      val failure = TE("selected sink failed")
+      val sinkPromise = Promise[Sink[Int, Future[Done]]]()
+      val (upstream, result) = Source.fromGraph(new ControlledSource)
+        .toMat(Sink.eagerFutureSink(sinkPromise.future))(Keep.both)
+        .run()
+
+      upstream.firstPull.futureValue shouldBe Done
+      sinkPromise.success(Sink.foreach[Int](_ => throw failure))
+      val selectedResult = result.futureValue
+      // Do not end the upstream: its outlet must be open when the selected sink fails.
+      upstream.send(1).futureValue shouldBe Done
+
+      (selectedResult.failed.futureValue eq failure) shouldBe true
+      (upstream.cancelled.futureValue eq failure) shouldBe true
     }
 
     "propagate failure when the future fails late" in {
