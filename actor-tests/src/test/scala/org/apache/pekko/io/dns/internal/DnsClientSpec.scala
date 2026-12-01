@@ -17,12 +17,21 @@ import java.net.{ InetAddress, InetSocketAddress }
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.{ immutable => im }
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.Props
 import pekko.actor.Status.Failure
 import pekko.io.Udp
-import pekko.io.dns.internal.DnsClient.{ Answer, DropRequest, Dropped, DuplicateId, Question4, Question6 }
+import pekko.io.dns.internal.DnsClient.{
+  Answer,
+  DropRequest,
+  Dropped,
+  DuplicateId,
+  Question4,
+  Question6,
+  TcpRequestFailed
+}
 import pekko.io.dns.{ ARecord, CachePolicy, RecordClass, RecordType }
 import pekko.testkit.{ ImplicitSender, PekkoSpec, TestProbe }
 
@@ -83,6 +92,61 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       tcpClientProbe.reply(exampleResponse)
 
       expectMsg(exampleResponse)
+    }
+
+    "fail a lookup that fell back to TCP when its TCP request fails" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+
+      client ! exampleRequest
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+
+      expectMsgType[Udp.Send]
+      client ! Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(), dnsServerAddress)
+      tcpClientProbe.expectMsg(exampleRequestMessage)
+
+      // a failure of another request with the same id, that is no longer pending, doesn't fail the lookup
+      val otherQuestion = Question("other.pekko.io", RecordType.A, RecordClass.IN)
+      tcpClientProbe.reply(
+        TcpRequestFailed(exampleRequestMessage.copy(questions = im.Seq(otherQuestion)), new RuntimeException("old")))
+      expectNoMessage(100.millis)
+
+      tcpClientProbe.reply(TcpRequestFailed(exampleRequestMessage, new RuntimeException("connection closed")))
+      expectMsgType[Failure].cause.getMessage should include("connection closed")
+
+      // the request is no longer pending, so its id can be used again
+      client ! exampleRequest
+      expectMsgType[Udp.Send]
+    }
+
+    "fail a lookup whose TCP request is returned because the TCP client is stopped" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+
+      client ! exampleRequest
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+
+      expectMsgType[Udp.Send]
+      client ! Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(), dnsServerAddress)
+      // the supervisor of the TCP client returns the request while the client is stopped after a failure
+      tcpClientProbe.reply(tcpClientProbe.expectMsg(exampleRequestMessage))
+      expectMsgType[Failure]
     }
 
     "Do not accept duplicate transaction ids" in {
