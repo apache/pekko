@@ -68,6 +68,8 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
      pekko.loglevel = INFO
      pekko.actor.provider = cluster
      pekko.remote.artery.canonical.port = 0
+     # a second actor system is started with the same config, so classic remoting must not use a fixed port
+     pekko.remote.classic.netty.tcp.port = 0
 
      pekko.cluster.singleton {
        use-lease = "test-lease"
