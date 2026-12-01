@@ -15,11 +15,14 @@ package org.apache.pekko.io.dns.internal
 
 import java.net.InetSocketAddress
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
+import pekko.PekkoException
 import pekko.actor.{ ActorKilledException, Kill, Props }
 import pekko.io.Tcp
 import pekko.io.Tcp.{ Connected, PeerClosed, Register }
-import pekko.io.dns.internal.DnsClient.Answer
+import pekko.io.dns.internal.DnsClient.{ Answer, TcpRequestFailed }
 import pekko.io.dns.{ RecordClass, RecordType }
 import pekko.testkit.{ EventFilter, ImplicitSender, PekkoSpec, TestProbe }
 
@@ -89,6 +92,80 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       // Expect a reconnect
       tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+    }
+
+    "report the requests that were not answered when the server closes the connection" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val unansweredRequest = exampleRequestMessage.copy(id = 43)
+
+      client ! exampleRequestMessage
+      client ! unansweredRequest
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+      registered ! Tcp.Received(encodeLength(exampleResponseMessage.write().length) ++ exampleResponseMessage.write())
+      answerProbe.expectMsg(Answer(42, Nil))
+
+      registered ! PeerClosed
+      // only the request that was not answered, and only once
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe unansweredRequest
+
+      // a new request reconnects, and the failed request is not reported again when that connection is closed
+      client ! exampleRequestMessage.copy(id = 44)
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      expectMsgType[Tcp.Write]
+      tcpExtensionProbe.lastSender ! PeerClosed
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe exampleRequestMessage.copy(id = 44)
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "report the pending requests when connecting to the server fails" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val secondRequest = exampleRequestMessage.copy(id = 43)
+
+      client ! exampleRequestMessage
+      client ! secondRequest
+
+      val connect = tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      EventFilter[PekkoException](start = "Failed to connect to TCP DNS server", occurrences = 1).intercept {
+        tcpExtensionProbe.lastSender ! Tcp.CommandFailed(connect)
+      }
+
+      val failed = Set(answerProbe.expectMsgType[TcpRequestFailed], answerProbe.expectMsgType[TcpRequestFailed])
+      failed.map(_.request) shouldBe Set(exampleRequestMessage, secondRequest)
+    }
+
+    "report the pending requests when the connection just terminates" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+      val connectionProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+
+      client ! exampleRequestMessage
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      connectionProbe.send(tcpExtensionProbe.lastSender, Connected(dnsServerAddress, localAddress))
+      connectionProbe.expectMsgType[Register]
+      connectionProbe.expectMsgType[Tcp.Write]
+
+      EventFilter[PekkoException](start = "TCP connection terminated", occurrences = 1).intercept {
+        system.stop(connectionProbe.ref)
+      }
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe exampleRequestMessage
     }
 
     "accept a fragmented TCP response" in {
