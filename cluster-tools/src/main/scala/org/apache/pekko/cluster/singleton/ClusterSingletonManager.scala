@@ -965,6 +965,8 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   def tryAcquireLease() = {
     import context.dispatcher
 
+    // this acquire replaces a scheduled retry
+    cancelTimer(LeaseRetryTimer)
     if (!preparingForFullShutdown) {
       val l = lease.get
       // don't acquire before a release in progress completed, it could otherwise release this acquire
@@ -1077,11 +1079,15 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       log.error(t, "failed to get lease (will be retried)")
       startSingleTimer(LeaseRetryTimer, LeaseRetry, leaseRetryInterval)
       stay().using(AcquiringLeaseData(leaseRequestInProgress = false, None))
-    case Event(LeaseRetry, _) =>
-      // If lease was lost (so previous state was oldest) then we don't try and get the lease
-      // until the old singleton instance has been terminated so we know there isn't an
-      // instance in this case
+    case Event(LeaseRetry, AcquiringLeaseData(false, None)) =>
       tryAcquireLease()
+    case Event(LeaseRetry, _) =>
+      // A retry must not start another acquire while one is in progress, that would replace the acquire
+      // that is tracked and its result would no longer be handled. If the lease was lost (so previous
+      // state was oldest) then we don't try and get the lease until the old singleton instance has been
+      // terminated, so we know there isn't an instance in this case.
+      log.debug("Ignoring lease retry, as lease acquire is in progress or old singleton has not terminated")
+      stay()
     case Event(OldestChanged(oldestOption), AcquiringLeaseData(_, singleton)) =>
       handleOldestChanged(singleton, oldestOption)
     case Event(HandOverToMe, AcquiringLeaseData(_, singleton)) =>
@@ -1400,6 +1406,11 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   onTransition {
     case BecomingOldest -> _ => cancelTimer(HandOverRetryTimer)
     case WasOldest -> _      => cancelTimer(TakeOverRetryTimer)
+  }
+
+  onTransition {
+    // a retry scheduled for a failed acquire must not fire when the manager is acquiring again later
+    case (AcquiringLease, to) if to != AcquiringLease => cancelTimer(LeaseRetryTimer)
   }
 
   onTransition {

@@ -40,7 +40,8 @@ import pekko.cluster.singleton.ClusterSingletonManager.Internal.{
   AcquiringLease,
   DelayedMemberRemoved,
   HandOverDone,
-  HandOverToMe
+  HandOverToMe,
+  LeaseRetry
 }
 import pekko.cluster.singleton.ClusterSingletonManager.Internal.OldestChangedBuffer.OldestChanged
 import pekko.coordination.lease.TestLease
@@ -536,6 +537,64 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       secondAcquireResult.success(true)
       lifecycleProbe.expectMsg("preStart")
       testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not start another acquire for a retry scheduled before the manager left AcquiringLease" in {
+      val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable = false)
+      val secondAcquireResult = Promise[Boolean]()
+      testLease.setNextAcquireResult(secondAcquireResult.future)
+      // the unsuccessful acquire schedules a retry
+      EventFilter.info(start = "Acquire lease result false", occurrences = 1).intercept {
+        testLease.initialPromise.success(false)
+      }
+
+      // Leave AcquiringLease before the retry: a removed node is seen as oldest again.
+      val otherNode = UniqueAddress(cluster.selfAddress.copy(port = Some(1)), 1L)
+      manager ! DelayedMemberRemoved(Member(otherNode, Set.empty, cluster.selfMember.appVersion))
+      manager ! OldestChanged(Some(otherNode))
+      // and acquire again, this acquire is in progress when the retry was due
+      manager ! OldestChanged(Some(cluster.selfUniqueAddress))
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+
+      // the retry of the first acquire must not start another acquire
+      testLease.probe.expectNoMessage(
+        ClusterSingletonManagerSettings(system).leaseSettings.get.leaseRetryInterval + 500.millis)
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      // the acquire in progress is still the one that is handled
+      secondAcquireResult.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not acquire the lease for a retry while the old singleton has not terminated" in {
+      val lifecycleProbe = TestProbe()
+      val settings = nextSettings()
+      // the singleton does not stop for the termination message
+      val manager = system.actorOf(
+        ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), "ignored", settings),
+        settings.singletonName)
+      val testLease = awaitAssert {
+        testLeaseExt.getTestLease(leaseNameFor(settings))
+      }
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      testLease.initialPromise.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      val singleton = lifecycleProbe.lastSender
+
+      testLease.getCurrentCallback()(None)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+
+      manager ! LeaseRetry
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // the lease is acquired again once the old singleton has terminated
+      singleton ! PoisonPill
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+      // this singleton doesn't stop for the termination message, don't leave it for the shutdown of the system
+      system.stop(manager)
     }
 
     "not release when the acquire in progress at stop does not succeed" in {
