@@ -230,6 +230,7 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
           // for it, so that only the wakeup after the sender's offer can deliver the message.
           awaitIdleAfterEmptyPoll(second, emptyPollsBefore)
           queue.offer(pending)
+          ()
         })
 
       first.offer(envelope("a")) shouldBe true
