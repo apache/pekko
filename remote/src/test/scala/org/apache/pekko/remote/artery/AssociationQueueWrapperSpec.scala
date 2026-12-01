@@ -128,10 +128,53 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
 
   "A queue wrapper that has been replaced after a failed restart" must {
 
-    def replace(previous: PendingQueueWrapper, requestRestart: () => Unit = () => ()): LazyQueueWrapper = {
-      val next = new LazyQueueWrapper(() => previous.queue, requestRestart)
-      previous.forwardTo(next)
-      next
+    def replace(previous: PendingQueueWrapper, requestRestart: () => Unit = () => ()): LazyQueueWrapper =
+      previous match {
+        case l: LazyQueueWrapper => l.replaceForRetry(requestRestart)
+        case _                   =>
+          val wrapper = new LazyQueueWrapper(() => previous.queue, requestRestart)
+          previous.forwardTo(wrapper)
+          wrapper
+      }
+
+    "keep the message and leave the retry to the next message when the restart fails" in {
+      val retries = new AtomicInteger
+      lazy val first: LazyQueueWrapper = new LazyQueueWrapper(
+        () => new PollCountingQueue,
+        () => {
+          // the failed restart replaces the wrapper before the failure is thrown
+          replace(first, () => retries.incrementAndGet())
+          throw TestException("restart failed")
+        })
+
+      // not thrown to the sender, the message is in the queue, and the retry is not requested right away
+      first.offer(envelope("a")) shouldBe true
+      retries.get shouldBe 0
+
+      first.offer(envelope("b")) shouldBe true
+      retries.get shouldBe 1
+      first.queue.poll().message shouldBe "a"
+      first.queue.poll().message shouldBe "b"
+    }
+
+    "share the queue with the wrappers that replace it, and only allocate it when first used" in {
+      val allocations = new AtomicInteger
+      val first = new LazyQueueWrapper(
+        () => {
+          allocations.incrementAndGet()
+          new PollCountingQueue
+        }, () => ())
+      // replaced twice without having been used, as when another lane retried the restart twice
+      val second = replace(first)
+      val third = replace(second)
+      allocations.get shouldBe 0
+
+      first.offer(envelope("a")) shouldBe true
+      allocations.get shouldBe 1
+      (third.queue should be).theSameInstanceAs(first.queue)
+      (second.queue should be).theSameInstanceAs(first.queue)
+      third.queue.poll().message shouldBe "a"
+      allocations.get shouldBe 1
     }
 
     "wake up the retried stream for offers from senders that still hold the replaced wrapper" in {
