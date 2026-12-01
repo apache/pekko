@@ -656,7 +656,7 @@ private[stream] final class TcpTransportTerminationTracker(system: ActorSystem) 
       if (!observation.localAddress.isCompleted) {
         val cause = submission match {
           case MaterializationRolledBack(cause) => cause
-          case _ =>
+          case _                                =>
             new StreamTcpException("The TCP connection was not established before its ActorSystem stopped.")
         }
         val _ = observation.localAddress.tryFailure(cause)
