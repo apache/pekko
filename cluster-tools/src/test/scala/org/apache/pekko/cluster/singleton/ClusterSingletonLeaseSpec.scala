@@ -132,6 +132,24 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
     (manager, testLease, lifecycleProbe)
   }
 
+  /**
+   * The lease of the started singleton is lost and its release is left in progress. Returns when the manager
+   * is acquiring again, with the acquire waiting for that release.
+   */
+  private def loseLeaseWithReleaseInProgress(
+      testLease: TestLease,
+      lifecycleProbe: TestProbe,
+      releaseResult: Promise[Boolean]): Unit = {
+    testLease.setNextReleaseResult(releaseResult.future)
+    EventFilter.info(start = "Waiting for lease release in progress", occurrences = 1).intercept {
+      // losing the lease releases it, and acquires again once the singleton has terminated
+      testLease.getCurrentCallback()(None)
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+    }
+    testLease.probe.expectNoMessage(shortDuration)
+  }
+
   private def startedSingleton(restartable: Boolean = false): (ActorRef, TestLease, TestProbe) = {
     val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable)
     testLease.initialPromise.success(true)
@@ -438,27 +456,34 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       replacementLifecycleProbe.expectMsg("preStart")
     }
 
-    "release a lease acquired after handing over while the acquire waited for a pending release" in {
+    "not acquire the lease after handing over while the acquire waited for a pending release" in {
       val (manager, testLease, lifecycleProbe) = startedSingleton()
       val releaseResult = Promise[Boolean]()
-      testLease.setNextReleaseResult(releaseResult.future)
-      // losing the lease releases it, and acquires again once the singleton has terminated
-      testLease.getCurrentCallback()(None)
-      lifecycleProbe.expectMsg("postStop")
-      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
-      // the acquire waits for the release in progress
-      testLease.probe.expectNoMessage(shortDuration)
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
 
       val handOverProbe = TestProbe()
       handOverProbe.send(manager, HandOverToMe)
       handOverProbe.expectMsg(HandOverDone)
-      // the acquire hasn't started yet, so nothing to release
       testLease.probe.expectNoMessage(shortDuration)
 
+      // The acquire was abandoned before it started. Acquiring now would compete with the new oldest node.
       releaseResult.success(true)
-      testLease.probe.expectMsg(AcquireReq(leaseOwner))
-      // the acquire succeeded after the manager left AcquiringLease, so the lease is released
-      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      PendingLeaseReleases(system).completed(testLease).futureValue
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
+    }
+
+    "not acquire the lease after the manager stopped while the acquire waited for a pending release" in {
+      val (manager, testLease, lifecycleProbe) = startedSingleton()
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+
+      watch(manager)
+      system.stop(manager)
+      expectTerminated(manager)
+
+      releaseResult.success(true)
+      PendingLeaseReleases(system).completed(testLease).futureValue
       testLease.probe.expectNoMessage(shortDuration)
       lifecycleProbe.expectNoMessage(shortDuration)
     }

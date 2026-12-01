@@ -14,6 +14,7 @@
 package org.apache.pekko.cluster.singleton
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.immutable
@@ -644,6 +645,9 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
 
   // the lease acquire started by the latest tryAcquireLease, if any
   private var leaseAcquireInProgress: Option[Future[Boolean]] = None
+  // Set when the manager abandons that acquire. An acquire that is still waiting for a release in progress
+  // is then not started.
+  private var leaseAcquireAbandoned = new AtomicBoolean(false)
   // Identifies the lease acquire whose completion is handled. Changed when a new acquire is started and when
   // the acquire in progress is abandoned, so that completions of earlier acquires are ignored.
   private var leaseAcquireAttempt = NoLeaseAcquireAttempt
@@ -971,13 +975,20 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       val l = lease.get
       // don't acquire before a release in progress completed, it could otherwise release this acquire
       val releasesCompleted = PendingLeaseReleases(context.system).completed(l)
+      val abandoned = new AtomicBoolean(false)
       val acquired =
         if (releasesCompleted.isCompleted) l.acquire(reason => self ! LeaseLost(reason))
         else {
           logInfo("Waiting for lease release in progress to complete before acquiring lease")
-          releasesCompleted.flatMap(_ => l.acquire(reason => self ! LeaseLost(reason)))
+          releasesCompleted.flatMap { _ =>
+            // Not started when the manager has abandoned it while waiting. Acquiring and then releasing
+            // would compete for the lease with the node that the singleton is moving to.
+            if (abandoned.get) Future.successful(false)
+            else l.acquire(reason => self ! LeaseLost(reason))
+          }
         }
       leaseAcquireInProgress = Some(acquired)
+      leaseAcquireAbandoned = abandoned
       val attempt = nextLeaseAcquireAttempt()
       leaseAcquireAttempt = attempt
       pipe(acquired.map[Any](AcquireLeaseResult(_)).recover {
@@ -1000,9 +1011,12 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
    * Releases the lease when the acquire in progress succeeds, used when the manager stops, restarts or leaves
    * `AcquiringLease` while acquiring. The result of that acquire is no longer handled, and would otherwise
    * leave the lease held until it expires. The acquire is abandoned, its completion is ignored also when the
-   * manager is in `AcquiringLease` again when it arrives.
+   * manager is in `AcquiringLease` again when it arrives. An acquire that is still waiting for a release in
+   * progress is not started, an acquire that has been started can't be cancelled and is released.
    */
   private def releaseLeaseIfAcquired(): Unit = {
+    // before registering the release, so an acquire that sees it unset is released if it succeeds
+    leaseAcquireAbandoned.set(true)
     for (l <- lease; acquired <- leaseAcquireInProgress; release <- leaseReleaser()) {
       import context.dispatcher
       // registered right away, so that a later acquire (by this manager or a replacement manager) waits for it
