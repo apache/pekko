@@ -44,7 +44,7 @@ private[io] class TcpOutgoingConnection(
     transportTermination: Option[Promise[Done]])
     extends TcpConnection(
       _tcp,
-      TcpOutgoingConnection.openChannel(transportTermination),
+      TcpOutgoingConnection.openChannel(transportTermination, commander, connect),
       connect.pullMode)
     with Timers {
 
@@ -186,29 +186,38 @@ private[io] class TcpOutgoingConnection(
 
 @InternalApi
 private[io] object TcpOutgoingConnection {
-  private def openChannel(transportTermination: Option[Promise[Done]]): SocketChannel =
+  private def openChannel(
+      transportTermination: Option[Promise[Done]],
+      commander: ActorRef,
+      connect: Connect): SocketChannel =
     transportTermination match {
       case None              => SocketChannel.open().configureBlocking(false).asInstanceOf[SocketChannel]
-      case Some(termination) =>
-        val channel =
-          try SocketChannel.open()
-          catch {
-            case NonFatal(e) =>
-              termination.trySuccess(Done)
-              throw e
-          }
-        try {
-          channel.configureBlocking(false)
-          channel
-        } catch {
-          case NonFatal(e) =>
-            try channel.close()
-            catch { case NonFatal(closeError) => e.addSuppressed(closeError) }
-            if (channel.isOpen) termination.tryFailure(e)
-            else termination.trySuccess(Done)
-            throw e
-        }
+      case Some(termination) => openObservedChannel(SocketChannel.open(), commander, connect, termination)
     }
+
+  private[io] def openObservedChannel(
+      open: => SocketChannel,
+      commander: ActorRef,
+      connect: Connect,
+      termination: Promise[Done]): SocketChannel = {
+    var channel: SocketChannel = null
+    try {
+      channel = open
+      channel.configureBlocking(false)
+      channel
+    } catch {
+      case NonFatal(cause) =>
+        // This happens during actor construction, before the normal connect-failure handling is installed.
+        if (channel ne null)
+          try channel.close()
+          catch { case NonFatal(closeError) => if (closeError ne cause) cause.addSuppressed(closeError) }
+        if ((channel eq null) || (!channel.isOpen && !channel.isRegistered)) termination.trySuccess(Done)
+        else termination.tryFailure(cause)
+        try commander ! CommandFailed(connect).withCause(cause)
+        catch { case NonFatal(reportError) => if (reportError ne cause) cause.addSuppressed(reportError) }
+        throw cause
+    }
+  }
 
   val FinishConnectNeverReturnedTrueException =
     new ConnectException("Could not establish connection because finishConnect never returned true") with NoStackTrace

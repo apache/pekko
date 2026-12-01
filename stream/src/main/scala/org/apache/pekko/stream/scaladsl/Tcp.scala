@@ -42,6 +42,7 @@ import pekko.stream.impl.fusing.GraphStages.detacher
 import pekko.stream.impl.io.ConnectionSourceStage
 import pekko.stream.impl.io.OutgoingConnectionStage
 import pekko.stream.impl.io.TcpIdleTimeout
+import pekko.stream.impl.io.TcpTransportTerminationTracker
 import pekko.util.ByteString
 
 object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
@@ -86,7 +87,12 @@ object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
   final case class OutgoingConnection(remoteAddress: InetSocketAddress, localAddress: InetSocketAddress)
 
   /**
-   * INTERNAL API. Transport termination is distinct from termination of the materialized stream.
+   * INTERNAL API. `connection` reports establishment separately from the cleanup receipt.
+   *
+   * A successful `transportTerminated` confirms that no channel was opened, or that the connection's Java
+   * `SocketChannel` was closed and no longer registered with a selector when verified.
+   * It does not acknowledge anything from the peer or report when native socket resources are reclaimed.
+   * A failed or pending receipt does not confirm cleanup.
    */
   @InternalStableApi
   private[pekko] final class OutgoingConnectionWithTransportTermination private[stream] (
@@ -118,6 +124,8 @@ object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
 
 final class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
   import Tcp._
+
+  private lazy val transportTerminationTracker = new TcpTransportTerminationTracker(system)
 
   // TODO maybe this should be a new setting, like `pekko.stream.tcp.bind.timeout` / `shutdown-timeout` instead?
   val bindShutdownTimeout: FiniteDuration =
@@ -246,10 +254,12 @@ final class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
   }
 
   /**
-   * INTERNAL API. Starts the ordinary TCP flow to an already resolved destination. A successful
-   * transport-termination future confirms that the dial never started, or that the socket is
-   * closed and flushed out of the selector. Stream termination and loss of the I/O manager
-   * do not confirm cleanup of a submitted dial.
+   * INTERNAL API. Starts the ordinary TCP flow to an already resolved destination.
+   * The `transportTerminated` receipt concerns local channel cleanup, not stream or peer termination.
+   * Stream termination and loss of the I/O manager alone do not confirm cleanup of a submitted dial.
+   * On orderly shutdown of this transport's ActorSystem, any still-pending establishment fails separately.
+   * A remaining receipt that cannot be confirmed fails rather than reporting cleanup. This final safeguard
+   * runs after the actors have stopped; do not wait for it in an earlier Coordinated Shutdown phase.
    */
   @InternalStableApi
   private[pekko] def outgoingConnectionWithTransportTermination(
@@ -268,7 +278,7 @@ final class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
           localAddress,
           options.toList,
           halfClose,
-          connectTimeout).withTransportTermination)
+          connectTimeout).withTransportTermination(transportTerminationTracker))
       .via(detacher[ByteString])
 
     idleTimeout match {

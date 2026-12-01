@@ -14,23 +14,23 @@
 package org.apache.pekko.stream.impl.io
 
 import java.net.InetSocketAddress
-import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.{ AtomicBoolean, AtomicLong }
+import java.util.concurrent.{ RejectedExecutionException, TimeoutException }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicLong, AtomicReference }
 
 import scala.annotation.nowarn
-import scala.collection.immutable
+import scala.collection.{ immutable, mutable }
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.{ Duration, FiniteDuration }
 import scala.concurrent.{ Future, Promise }
 
 import org.apache.pekko
-import pekko.actor.{ ActorRef, Terminated }
+import pekko.actor.{ ActorRef, ActorSystem, Terminated }
 import pekko.annotation.InternalApi
 import pekko.io.Inet.SocketOption
 import pekko.io.Tcp
 import pekko.io.Tcp._
 import pekko.stream._
-import pekko.stream.impl.ReactiveStreamsCompliance
+import pekko.stream.impl.{ MaterializationRollback, ReactiveStreamsCompliance }
 import pekko.stream.impl.fusing.GraphStages.detacher
 import pekko.stream.scaladsl.Tcp.{ OutgoingConnection, ServerBinding }
 import pekko.stream.scaladsl.TcpAttributes
@@ -242,6 +242,12 @@ private[stream] object ConnectionSourceStage {
 
   case class Inbound(connection: ActorRef, halfClose: Boolean, registerCallback: () => Unit) extends TcpRole
 
+  sealed trait ObservedSubmissionState
+  case object AwaitingSubmission extends ObservedSubmissionState
+  case object SubmissionClaimed extends ObservedSubmissionState
+  case object StoppedBeforeClaim extends ObservedSubmissionState
+  final case class MaterializationRolledBack(cause: Throwable) extends ObservedSubmissionState
+
   /*
    * This is a *non-detached* design, i.e. this does not prefetch itself any of the inputs. It relies on downstream
    * stages to provide the necessary prefetch on `bytesOut` and the framework to do the proper prefetch in the buffer
@@ -322,8 +328,7 @@ private[stream] object ConnectionSourceStage {
           fail(failure)
         case f @ CommandFailed(cmd) =>
           fail(new StreamTcpException(s"Tcp command [$cmd] failed${f.causedByString}").initCause(f.cause.orNull))
-        case c: Connected =>
-          role.asInstanceOf[Outbound].localAddressPromise.success(c.localAddress)
+        case c: Connected if reportEstablishment(ob, c.localAddress) =>
           connection = sender
           setHandler(bytesOut, readHandler)
           stageActor.unwatch(ob.manager)
@@ -338,9 +343,22 @@ private[stream] object ConnectionSourceStage {
             // the read side open even when half-close is disabled (issue #3255).
             connection ! (if (role.halfClose) ConfirmedClose else Close)
           else pull(bytesIn)
+        case _: Connected =>
+          // A notification can already be queued on a different materializer when the transport's
+          // ActorSystem stops. Do not adopt that connection after the independent outcome failed.
+          fail(
+            new StreamTcpException("The TCP transport's ActorSystem stopped before the connection could be adopted."))
         case other => log.warning("Unexpected message to connecting TcpStage: [{}]", other.getClass)
       }
     }
+
+    private def reportEstablishment(outbound: Outbound, address: InetSocketAddress): Boolean =
+      outbound.connectCmd match {
+        case _: ConnectWithTransportTermination => outbound.localAddressPromise.trySuccess(address)
+        case _                                  =>
+          outbound.localAddressPromise.success(address)
+          true
+      }
 
     private def sendWriteBuffer(): Unit = {
       connection ! Write(writeBuffer, WriteAck)
@@ -575,6 +593,73 @@ private[stream] object ConnectionSourceStage {
   override def toString = s"TCP-from($remoteAddress)"
 }
 
+/** INTERNAL API. An orderly shutdown did not establish local TCP cleanup. */
+@InternalApi
+private[stream] final class TcpTransportTerminationUnconfirmedException
+    extends StreamTcpException("TCP transport cleanup was not confirmed before its ActorSystem stopped.")
+
+/** INTERNAL API. Tracks only the opt-in outgoing connections of one transport-owning ActorSystem. */
+@InternalApi
+private[stream] final class TcpTransportTerminationTracker(system: ActorSystem) {
+  private final class Observation(val localAddress: Promise[InetSocketAddress], val termination: Promise[Done])
+
+  private val pending = mutable.Set.empty[Observation]
+  private var stopped = false
+
+  try system.registerOnTermination[Unit](stop())
+  catch { case _: RejectedExecutionException => stop() }
+
+  // Claim and owner shutdown are ordered; submission and promise settlement are outside the lock.
+  def tryClaimBeforeSubmit(submission: AtomicReference[TcpConnectionStage.ObservedSubmissionState]): Boolean =
+    synchronized(
+      !stopped && submission.compareAndSet(TcpConnectionStage.AwaitingSubmission, TcpConnectionStage.SubmissionClaimed))
+
+  private[stream] def pendingCount: Int = synchronized(pending.size)
+
+  /** None means registered; Some means the connection must not be submitted. */
+  def registerBeforeSubmit(
+      localAddress: Promise[InetSocketAddress],
+      termination: Promise[Done]): Option[StreamTcpException] = {
+    val observation = new Observation(localAddress, termination)
+    val registered = synchronized(!stopped && pending.add(observation))
+    if (registered) {
+      // Both outcomes matter: an observed cleanup can precede a stage receiving its connect result.
+      termination.future.onComplete { _ =>
+        localAddress.future.onComplete { _ =>
+          synchronized {
+            val _ = pending.remove(observation)
+          }
+        }(ExecutionContext.parasitic)
+      }(ExecutionContext.parasitic)
+      None
+    } else {
+      val cause = new StreamTcpException("The TCP transport is shutting down; the connection was not submitted.")
+      localAddress.tryFailure(cause)
+      termination.trySuccess(Done)
+      Some(cause)
+    }
+  }
+
+  private def stop(): Unit = {
+    val outstanding = synchronized {
+      stopped = true
+      val snapshot = pending.toList
+      pending.clear()
+      snapshot
+    }
+    outstanding.foreach { observation =>
+      // The owner can still have supplied either result. A shutdown is not evidence of TCP cleanup.
+      if (!observation.localAddress.isCompleted) {
+        val _ = observation.localAddress.tryFailure(
+          new StreamTcpException("The TCP connection was not established before its ActorSystem stopped."))
+      }
+      if (!observation.termination.isCompleted) {
+        val _ = observation.termination.tryFailure(new TcpTransportTerminationUnconfirmedException)
+      }
+    }
+  }
+}
+
 /**
  * INTERNAL API
  */
@@ -602,7 +687,7 @@ private[stream] object ConnectionSourceStage {
       eagerMaterializer: Materializer): (GraphStageLogic, Future[StreamTcp.OutgoingConnection]) =
     createConnection(inheritedAttributes, eagerMaterializer, None)
 
-  def withTransportTermination
+  def withTransportTermination(tracker: => TcpTransportTerminationTracker)
       : GraphStageWithMaterializedValue[FlowShape[ByteString, ByteString],
         StreamTcp.OutgoingConnectionWithTransportTermination] =
     new GraphStageWithMaterializedValue[FlowShape[ByteString, ByteString],
@@ -618,7 +703,7 @@ private[stream] object ConnectionSourceStage {
           inheritedAttributes: Attributes,
           eagerMaterializer: Materializer): (GraphStageLogic, StreamTcp.OutgoingConnectionWithTransportTermination) = {
         val termination = Promise[Done]()
-        val (logic, connection) = createConnection(inheritedAttributes, eagerMaterializer, Some(termination))
+        val (logic, connection) = createConnection(inheritedAttributes, eagerMaterializer, Some((termination, tracker)))
         (logic, new StreamTcp.OutgoingConnectionWithTransportTermination(connection, termination.future))
       }
     }
@@ -626,7 +711,8 @@ private[stream] object ConnectionSourceStage {
   private def createConnection(
       inheritedAttributes: Attributes,
       eagerMaterializer: Materializer,
-      transportTermination: Option[Promise[Done]]): (GraphStageLogic, Future[StreamTcp.OutgoingConnection]) = {
+      transportObservation: Option[(Promise[Done], TcpTransportTerminationTracker)])
+      : (GraphStageLogic, Future[StreamTcp.OutgoingConnection]) = {
     // FIXME: A method like this would make soo much sense on Duration (i.e. toOption)
     val connTimeout = connectTimeout match {
       case x: FiniteDuration => Some(x)
@@ -635,16 +721,64 @@ private[stream] object ConnectionSourceStage {
 
     val localAddressPromise = Promise[InetSocketAddress]()
     val connect = Connect(remoteAddress, localAddress, options, connTimeout, pullMode = true)
-    val command = transportTermination match {
-      case Some(termination) => new ConnectWithTransportTermination(connect, termination)
-      case None              => connect
+    val logic = transportObservation match {
+      case Some((termination, tracker)) =>
+        val command = new ConnectWithTransportTermination(connect, termination)
+        new TcpStreamLogic(
+          shape,
+          Outbound(manager, command, localAddressPromise, halfClose),
+          inheritedAttributes,
+          remoteAddress,
+          eagerMaterializer) with MaterializationRollback {
+          private val submission = new AtomicReference[ObservedSubmissionState](AwaitingSubmission)
+          // Register as the last initialization step before the materialized futures can escape.
+          private val registrationFailure = tracker.registerBeforeSubmit(localAddressPromise, termination)
+
+          override def preStart(): Unit = registrationFailure match {
+            case Some(cause)                                      => failStage(cause)
+            case None if tracker.tryClaimBeforeSubmit(submission) => super.preStart()
+            case None                                             =>
+              submission.get() match {
+                case MaterializationRolledBack(cause) =>
+                  settleRolledBack(cause)
+                  failStage(cause)
+                case _ =>
+                  failStage(new StreamTcpException("The TCP connection's ActorSystem stopped before submission."))
+              }
+          }
+
+          override def onMaterializationRollback(cause: Throwable): Unit = {
+            // A materializer failure is proof of no start only if it wins before the opt-in stage claims submission.
+            if (submission.compareAndSet(AwaitingSubmission, MaterializationRolledBack(cause)))
+              settleRolledBack(cause)
+          }
+
+          override def postStop(): Unit =
+            try {
+              // Order the ordinary stop and failed assembly before the inherited generic failure can settle.
+              if (!submission.compareAndSet(AwaitingSubmission, StoppedBeforeClaim)) {
+                submission.get() match {
+                  case MaterializationRolledBack(cause) => settleRolledBack(cause)
+                  case _                                =>
+                }
+              }
+            } finally super.postStop()
+
+          private def settleRolledBack(cause: Throwable): Unit =
+            try {
+              val _ = localAddressPromise.tryFailure(cause)
+            } finally {
+              val _ = termination.trySuccess(Done)
+            }
+        }
+      case None =>
+        new TcpStreamLogic(
+          shape,
+          Outbound(manager, connect, localAddressPromise, halfClose),
+          inheritedAttributes,
+          remoteAddress,
+          eagerMaterializer)
     }
-    val logic = new TcpStreamLogic(
-      shape,
-      Outbound(manager, command, localAddressPromise, halfClose),
-      inheritedAttributes,
-      remoteAddress,
-      eagerMaterializer)
 
     (logic, localAddressPromise.future.map(OutgoingConnection(remoteAddress, _))(ExecutionContext.parasitic))
   }

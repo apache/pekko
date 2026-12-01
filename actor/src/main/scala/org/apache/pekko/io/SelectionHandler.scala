@@ -113,7 +113,19 @@ private[io] object SelectionHandler {
   trait ObservedWorkerCreation {
     def workerNotStarted(): Unit
     def workerCreationUnconfirmed(cause: Throwable): Unit
+    def workerCreationFailureMessage(cause: Throwable): Any
   }
+
+  private[io] def reportWorkerCreationFailure(
+      command: HasFailureMessage,
+      commander: ActorRef,
+      cause: Throwable): Unit =
+    command match {
+      case observed: ObservedWorkerCreation =>
+        try commander ! observed.workerCreationFailureMessage(cause)
+        finally observed.workerCreationUnconfirmed(cause)
+      case _ =>
+    }
 
   final case class WorkerForCommand(
       apiCommand: HasFailureMessage,
@@ -411,10 +423,8 @@ private[io] class SelectionHandler(settings: SelectionHandlerSettings)
             name = newName)
         } catch {
           case NonFatal(e) =>
-            cmd.apiCommand match {
-              case observed: ObservedWorkerCreation => observed.workerCreationUnconfirmed(e)
-              case _                                =>
-            }
+            try reportWorkerCreationFailure(cmd.apiCommand, cmd.commander, e)
+            catch { case NonFatal(reportFailure) => if (reportFailure ne e) e.addSuppressed(reportFailure) }
             throw e
         }
       childCount += 1

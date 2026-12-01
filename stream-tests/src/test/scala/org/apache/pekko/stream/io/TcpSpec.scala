@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.io
 
 import java.net._
+import java.nio.channels.SocketChannel
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -37,10 +38,14 @@ import pekko.actor.Identify
 import pekko.actor.Kill
 import pekko.io.Dns
 import pekko.io.DnsProvider
+import pekko.io.Inet.SocketOption
 import pekko.io.SimpleDnsCache
 import pekko.io.Tcp._
 import pekko.io.dns.DnsProtocol
 import pekko.stream._
+import pekko.stream.impl.io.OutgoingConnectionStage
+import pekko.stream.impl.io.TcpTransportTerminationTracker
+import pekko.stream.impl.io.TcpTransportTerminationUnconfirmedException
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Tcp.IncomingConnection
 import pekko.stream.scaladsl.Tcp.ServerBinding
@@ -123,6 +128,223 @@ class TcpSpec extends StreamSpec("""
       tcpReadProbe.close()
 
       server.close()
+    }
+
+    "observe actual TCP channel deregistration after both sides have closed" in {
+      val server = new Server()
+      try {
+        val channelSeen = Promise[SocketChannel]()
+        val observeChannel = new SocketOption {
+          override def beforeConnect(socket: Socket): Unit = {
+            val _ = channelSeen.success(socket.getChannel)
+          }
+        }
+        val tcpWriteProbe = new TcpWriteProbe()
+        val tcpReadProbe = new TcpReadProbe()
+        val outgoing = Tcp().outgoingConnectionWithTransportTermination(
+          server.address,
+          localAddress = None,
+          options = observeChannel :: Nil,
+          halfClose = true,
+          connectTimeout = Duration.Inf,
+          idleTimeout = Duration.Inf)
+        val receipt = Source
+          .fromPublisher(tcpWriteProbe.publisherProbe)
+          .viaMat(outgoing)(Keep.right)
+          .to(Sink.fromSubscriber(tcpReadProbe.subscriberProbe))
+          .run()
+        val serverConnection = server.waitAccept()
+        receipt.connection.futureValue.remoteAddress shouldBe server.address
+        val clientChannel = channelSeen.future.futureValue
+        clientChannel.isOpen shouldBe true
+        clientChannel.isRegistered shouldBe true
+        receipt.transportTerminated.value shouldBe None
+
+        // Capture the channel state on receipt completion, rather than polling for later cleanup.
+        val observed = receipt.transportTerminated.map { result =>
+          (result, clientChannel.isOpen, clientChannel.isRegistered)
+        }(ExecutionContext.parasitic)
+
+        val reply = ByteString("from-server")
+        serverConnection.write(reply)
+        tcpReadProbe.read(reply.size) shouldBe reply
+        serverConnection.confirmedClose()
+        tcpReadProbe.subscriberProbe.expectComplete()
+        receipt.transportTerminated.value shouldBe None
+
+        val request = ByteString("from-client")
+        serverConnection.read(request.size)
+        tcpWriteProbe.write(request)
+        serverConnection.waitRead() shouldBe request
+        tcpWriteProbe.close()
+
+        observed.futureValue shouldBe ((Done, false, false))
+        serverConnection.expectClosed(ConfirmedClosed)
+        serverConnection.expectTerminated()
+      } finally server.close()
+    }
+
+    "settle observed TCP materialization before stage startup when its transport ActorSystem stops" in {
+      val owner = ActorSystem("observed-tcp-owner", ConfigFactory.parseString("pekko.actor.provider = local"))
+      val manager = TestProbe()
+      try {
+        val tracker = new TcpTransportTerminationTracker(owner)
+        val address = new InetSocketAddress(InetAddress.getLoopbackAddress, 8080)
+        val receivingMaterializer = SystemMaterializer(system).materializer
+        val outgoing = new OutgoingConnectionStage(manager.ref, address).withTransportTermination(tracker)
+        val observed = Source.maybe[ByteString].viaMat(outgoing)(Keep.right)
+
+        val ((establishmentFailure, cleanupFailure), stoppedAtStartup) = observed
+          .mapMaterializedValue { receipt =>
+            // The real materializer runs this transform during fused assembly, before starting the stage.
+            receipt.connection.value shouldBe None
+            receipt.transportTerminated.value shouldBe None
+            tracker.pendingCount shouldBe 1
+
+            val _ = owner.terminate().futureValue
+            system.whenTerminated.value shouldBe None
+
+            val establishment = receipt.connection.failed.futureValue
+            val cleanup = receipt.transportTerminated.failed.futureValue
+            tracker.pendingCount shouldBe 0
+            (establishment, cleanup)
+          }
+          .toMat(Sink.ignore)(Keep.both)
+          .run()(receivingMaterializer)
+
+        establishmentFailure shouldBe a[StreamTcpException]
+        cleanupFailure shouldBe a[TcpTransportTerminationUnconfirmedException]
+        stoppedAtStartup.failed.futureValue.getMessage shouldBe
+        "The TCP connection's ActorSystem stopped before submission."
+
+        val (refused, refusedCompletion) = observed.toMat(Sink.ignore)(Keep.both).run()(receivingMaterializer)
+        val refusal = refused.connection.failed.futureValue
+        refusal shouldBe a[StreamTcpException]
+        refused.transportTerminated.futureValue shouldBe Done
+        (refusedCompletion.failed.futureValue should be).theSameInstanceAs(refusal)
+        tracker.pendingCount shouldBe 0
+        manager.expectNoMessage()
+      } finally {
+        system.stop(manager.ref)
+        TestKit.shutdownActorSystem(owner)
+      }
+    }
+
+    "not adopt a queued TCP establishment when the observed transport owner has stopped" in {
+      val owner = ActorSystem("observed-tcp-late-owner", ConfigFactory.parseString("pekko.actor.provider = local"))
+      try {
+        val receivingMaterializer = Materializer(system)
+        val manager = TestProbe()
+        val worker = TestProbe()
+        try {
+          val tracker = new TcpTransportTerminationTracker(owner)
+          val remote = new InetSocketAddress(InetAddress.getLoopbackAddress, 8080)
+          val local = new InetSocketAddress(InetAddress.getLoopbackAddress, 8081)
+          val outgoing = new OutgoingConnectionStage(manager.ref, remote).withTransportTermination(tracker)
+          val (receipt, completion) = Source.maybe[ByteString]
+            .viaMat(outgoing)(Keep.right)
+            .toMat(Sink.ignore)(Keep.both)
+            .run()(receivingMaterializer)
+          manager.expectMsgType[ConnectWithTransportTermination]
+          val stageActor = manager.lastSender
+          val _ = owner.terminate().futureValue
+          val establishmentFailure = receipt.connection.failed.futureValue
+          establishmentFailure shouldBe a[StreamTcpException]
+          receipt.transportTerminated.failed.futureValue shouldBe a[TcpTransportTerminationUnconfirmedException]
+
+          // A live substitute for the worker keeps DeathWatch from masking adoption of this late notification.
+          worker.send(stageActor, Connected(remote, local))
+          val refusal = completion.failed.futureValue
+          refusal shouldBe a[StreamTcpException]
+          refusal.getMessage shouldBe "The TCP transport's ActorSystem stopped before the connection could be adopted."
+          receipt.connection.failed.futureValue shouldBe establishmentFailure
+          worker.expectNoMessage()
+        } finally {
+          receivingMaterializer.shutdown()
+          system.stop(manager.ref)
+          system.stop(worker.ref)
+        }
+      } finally TestKit.shutdownActorSystem(owner)
+    }
+
+    "settle derived observed TCP results when fused graph assembly fails before submission" in {
+      val owner = ActorSystem("observed-tcp-rollback-owner", ConfigFactory.parseString("pekko.actor.provider = local"))
+      val manager = TestProbe()
+      try {
+        val tracker = new TcpTransportTerminationTracker(owner)
+        val address = new InetSocketAddress(InetAddress.getLoopbackAddress, 8080)
+        val outgoing = new OutgoingConnectionStage(manager.ref, address).withTransportTermination(tracker)
+        val failure = new IllegalStateException("could not assemble the observed graph")
+        var connection = Option.empty[Future[InetSocketAddress]]
+        var cleanup = Option.empty[Future[Done]]
+        val graph = Source.maybe[ByteString]
+          .viaMat(outgoing)(Keep.right)
+          .mapMaterializedValue[Done] { receipt =>
+            // Only downstream Future transformations escape the failing materialized-value callback.
+            connection = Some(receipt.connection.map(_.remoteAddress)(ExecutionContext.parasitic))
+            cleanup = Some(receipt.transportTerminated.map(identity)(ExecutionContext.parasitic))
+            throw failure
+          }
+          .to(Sink.ignore)
+
+        val thrown = intercept[IllegalStateException](graph.run())
+
+        (thrown should be).theSameInstanceAs(failure)
+        (connection.get.failed.futureValue should be).theSameInstanceAs(failure)
+        cleanup.get.futureValue shouldBe Done
+        tracker.pendingCount shouldBe 0
+        owner.whenTerminated.value shouldBe None
+        system.whenTerminated.value shouldBe None
+        manager.expectNoMessage()
+      } finally {
+        system.stop(manager.ref)
+        TestKit.shutdownActorSystem(owner)
+      }
+    }
+
+    "preserve each confirmed observed TCP outcome independently of orderly shutdown" in {
+      val owner = ActorSystem("observed-tcp-outcomes", ConfigFactory.parseString("pekko.actor.provider = local"))
+      try {
+        val tracker = new TcpTransportTerminationTracker(owner)
+        val local = new InetSocketAddress(InetAddress.getLoopbackAddress, 8080)
+        val finishedConnection = Promise[InetSocketAddress]()
+        val finishedCleanup = Promise[Done]()
+        tracker.registerBeforeSubmit(finishedConnection, finishedCleanup) shouldBe None
+        finishedConnection.success(local)
+        finishedCleanup.success(Done)
+        tracker.pendingCount shouldBe 0
+
+        val pendingConnection = Promise[InetSocketAddress]()
+        val verifiedCleanup = Promise[Done]()
+        tracker.registerBeforeSubmit(pendingConnection, verifiedCleanup) shouldBe None
+        verifiedCleanup.success(Done)
+        tracker.pendingCount shouldBe 1
+
+        val establishedConnection = Promise[InetSocketAddress]()
+        val pendingCleanup = Promise[Done]()
+        tracker.registerBeforeSubmit(establishedConnection, pendingCleanup) shouldBe None
+        establishedConnection.success(local)
+        tracker.pendingCount shouldBe 2
+
+        owner.terminate().futureValue
+
+        verifiedCleanup.future.futureValue shouldBe Done
+        pendingConnection.future.failed.futureValue shouldBe a[StreamTcpException]
+        establishedConnection.future.futureValue shouldBe local
+        val unconfirmed = pendingCleanup.future.failed.futureValue
+        unconfirmed shouldBe a[TcpTransportTerminationUnconfirmedException]
+        pendingCleanup.trySuccess(Done) shouldBe false
+        pendingCleanup.future.failed.futureValue shouldBe unconfirmed
+        tracker.pendingCount shouldBe 0
+
+        val lateTracker = new TcpTransportTerminationTracker(owner)
+        val lateConnection = Promise[InetSocketAddress]()
+        val noStart = Promise[Done]()
+        val refusal = lateTracker.registerBeforeSubmit(lateConnection, noStart).get
+        lateConnection.future.failed.futureValue shouldBe refusal
+        noStart.future.futureValue shouldBe Done
+        lateTracker.pendingCount shouldBe 0
+      } finally TestKit.shutdownActorSystem(owner)
     }
 
     "be able to write a sequence of ByteStrings" in {

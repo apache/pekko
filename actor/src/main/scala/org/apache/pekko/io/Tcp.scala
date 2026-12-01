@@ -147,6 +147,7 @@ object Tcp extends ExtensionId[TcpExt] with ExtensionIdProvider {
       with SelectionHandler.ObservedWorkerCreation
       with NoSerializationVerificationNeeded {
     override def failureMessage: CommandFailed = CommandFailed(connect)
+    override def workerCreationFailureMessage(cause: Throwable): CommandFailed = failureMessage.withCause(cause)
     override def workerNotStarted(): Unit = {
       termination.trySuccess(Done)
       ()

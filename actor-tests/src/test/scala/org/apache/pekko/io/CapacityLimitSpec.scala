@@ -13,7 +13,14 @@
 
 package org.apache.pekko.io
 
+import java.io.IOException
+import java.net.{ InetAddress, InetSocketAddress }
+
+import scala.concurrent.Promise
+import scala.util.{ Failure, Success }
+
 import org.apache.pekko
+import pekko.Done
 import Tcp._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -47,6 +54,39 @@ class CapacityLimitSpec extends PekkoSpec("""
       val connectToFail = Connect(endpoint)
       commander.send(IO(Tcp), connectToFail)
       (commander.expectMsgType[CommandFailed].cmd should be).theSameInstanceAs(connectToFail)
+    }
+
+    "report an observed startup failure when no channel was acquired" in {
+      val commander = TestProbe()
+      val connect = Connect(new InetSocketAddress(InetAddress.getLoopbackAddress, 8080))
+      val termination = Promise[Done]()
+      val failure = new IOException("could not open a channel")
+
+      val thrown = intercept[IOException] {
+        TcpOutgoingConnection.openObservedChannel(throw failure, commander.ref, connect, termination)
+      }
+
+      (thrown should be).theSameInstanceAs(failure)
+      val reply = commander.expectMsgType[CommandFailed]
+      (reply.cmd should be).theSameInstanceAs(connect)
+      (reply.cause.get should be).theSameInstanceAs(failure)
+      termination.future.value shouldBe Some(Success(Done))
+    }
+
+    "report an observed selector startup failure separately from unconfirmed cleanup" in {
+      val commander = TestProbe()
+      val connect = Connect(new InetSocketAddress(InetAddress.getLoopbackAddress, 8080))
+      val termination = Promise[Done]()
+      val observed = new ConnectWithTransportTermination(connect, termination)
+      val cause = new IllegalStateException("could not create a worker")
+      try {
+        SelectionHandler.reportWorkerCreationFailure(observed, commander.ref, cause)
+
+        val reply = commander.expectMsgType[CommandFailed]
+        (reply.cmd should be).theSameInstanceAs(connect)
+        (reply.cause.get should be).theSameInstanceAs(cause)
+        termination.future.value shouldBe Some(Failure(cause))
+      } finally system.stop(commander.ref)
     }
 
   }
