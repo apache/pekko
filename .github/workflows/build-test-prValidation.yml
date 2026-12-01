@@ -19,7 +19,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  classify-changes:
+    uses: ./.github/workflows/classify-pr-changes.yml
+    permissions:
+      contents: read
   check-code-style:
+    needs: classify-changes
+    if: always() && !cancelled() && (needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Check / Code Style
     runs-on: ubuntu-22.04
     env:
@@ -53,6 +59,8 @@ jobs:
           -Dsbt.log.noformat=false \
           checkCodeStyle
   pull-request-validation:
+    needs: classify-changes
+    if: always() && !cancelled() && (needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Check / Tests
     runs-on: ubuntu-22.04
     env:
@@ -118,9 +126,10 @@ jobs:
           "++ ${scala_version}! validatePullRequest"
 
   pekko-classic-remoting-tests:
+    needs: classify-changes
+    if: always() && !cancelled() && github.repository == 'apache/pekko' && (needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Pekko Classic Remoting Tests
     runs-on: ubuntu-22.04
-    if: github.repository == 'apache/pekko'
     strategy:
       fail-fast: false
       matrix:
@@ -167,6 +176,8 @@ jobs:
           clean ${{ matrix.command }}
           
   jdk-21-extra-tests:
+    needs: classify-changes
+    if: always() && !cancelled() && (needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Java 21 Extra Tests
     runs-on: ubuntu-22.04
     env:

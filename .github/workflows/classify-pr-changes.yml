@@ -1,0 +1,104 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Classify pull request changes
+
+on:
+  workflow_call:
+    inputs:
+      policy-path:
+        description: Repository-relative path to the classification policy on the PR base
+        type: string
+        default: .github/ci/path-policy.json
+    outputs:
+      validation-plan:
+        description: Validation level (full, prose, or generated)
+        value: ${{ jobs.classify.outputs.validation-plan }}
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    outputs:
+      validation-plan: ${{ steps.changed-paths.outputs.validation-plan }}
+    steps:
+      - id: changed-paths
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          POLICY_PATH: ${{ inputs.policy-path }}
+        run: |
+          # Read the repository's policy from the immutable base, never the PR's proposed policy.
+          # Compare supplies at most 300 files. Missing policy, data, or classifications run full CI.
+          validation_plan=full
+          if [[ "$CHANGED_FILES" =~ ^[1-9][0-9]{0,2}$ && "$CHANGED_FILES" -le 300 &&
+                "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ &&
+                "$POLICY_PATH" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ &&
+                "$POLICY_PATH" != *..* && "/$POLICY_PATH/" != *"/./"* ]]; then
+            if policy=$(gh api "repos/$GITHUB_REPOSITORY/contents/$POLICY_PATH?ref=$BASE_SHA" |
+                  jq -er 'select(.type == "file" and .encoding == "base64") | .content' | base64 --decode) &&
+               result=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" |
+                 jq -r --argjson count "$CHANGED_FILES" --argjson policy "$policy" --arg policy_path "$POLICY_PATH" '
+                   def valid_regex:
+                     . as $pattern |
+                     type == "string" and length > 0 and
+                       (try ("" | test($pattern) | type == "boolean") catch false);
+                   def valid_rule:
+                     (.class == "prose" or .class == "generated-docs")
+                     and (.include | valid_regex)
+                     and (.exclude == null or (.exclude | valid_regex));
+                   def matches($name; $kind):
+                     any($policy.rules[]; .class == $kind and
+                       (.include as $include | .exclude as $exclude |
+                         ($name | test($include)) and ($exclude == null or ($name | test($exclude) | not))));
+                   def path_class:
+                     . as $name |
+                     if type != "string" or length == 0 or $name == $policy_path or
+                        test("^\\.github/(workflows|actions|ci)/") then "full"
+                     elif matches($name; "generated-docs") then "generated"
+                     elif matches($name; "prose") then "prose"
+                     else "full"
+                     end;
+                   def changed_paths:
+                     if .status == "renamed" and (.previous_filename | type == "string")
+                       then [.filename, .previous_filename]
+                     elif (.status == "added" or .status == "removed" or .status == "modified") and .previous_filename == null
+                       then [.filename]
+                     else [null]
+                     end;
+                   if $policy.version != 1 or ($policy.rules | type != "array" or length == 0 or
+                     (all(.[]; valid_rule) | not)) then "full"
+                   elif (.files | type != "array" or length != $count) then "full"
+                   else [.files[] | changed_paths[] | path_class] |
+                     if any(.[]; . == "full") then "full"
+                     elif any(.[]; . == "generated") then "generated"
+                     else "prose"
+                     end
+                   end
+                 '); then
+              case "$result" in
+                prose|generated) validation_plan="$result" ;;
+              esac
+            fi
+          fi
+          echo "validation-plan=$validation_plan" >> "$GITHUB_OUTPUT"

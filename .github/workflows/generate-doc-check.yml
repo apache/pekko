@@ -24,10 +24,15 @@ permissions:
   contents: read
 
 jobs:
+  classify-changes:
+    uses: ./.github/workflows/classify-pr-changes.yml
+    permissions:
+      contents: read
   generate-doc-check:
+    needs: classify-changes
+    if: always() && !cancelled() && github.repository == 'apache/pekko' && (needs.classify-changes.result != 'success' || needs.classify-changes.outputs.validation-plan != 'prose')
     name: Generate doc check
     runs-on: ubuntu-22.04
-    if: github.repository == 'apache/pekko'
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -52,7 +57,14 @@ jobs:
         run: |-
           sudo apt-get install graphviz
 
+      - name: Generate Paradox documentation
+        if: needs.classify-changes.result == 'success' && needs.classify-changes.outputs.validation-plan == 'generated'
+        env:
+          DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
+        run: sbt docs/paradox
+
       - name: Compile testClass&docs for all Scala versions
+        if: needs.classify-changes.result != 'success' || needs.classify-changes.outputs.validation-plan != 'generated'
         env:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
         run: sbt ";+TestJdk21 / compile ; +compile:doc"
