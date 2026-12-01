@@ -22,10 +22,11 @@ import scala.util.{ Failure, Success }
 import org.apache.pekko
 import pekko.Done
 import Tcp._
-import org.scalatest.matchers.should.Matchers
-import org.scalatest.wordspec.AnyWordSpec
 import pekko.testkit.SocketUtil.temporaryServerAddresses
 import pekko.testkit.{ PekkoSpec, TestProbe }
+
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.wordspec.AnyWordSpec
 
 class CapacityLimitSpec extends PekkoSpec("""
     pekko.loglevel = ERROR
