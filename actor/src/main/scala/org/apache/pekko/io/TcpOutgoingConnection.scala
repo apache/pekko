@@ -44,7 +44,7 @@ private[io] class TcpOutgoingConnection(
     transportTermination: Option[Promise[Done]])
     extends TcpConnection(
       _tcp,
-      TcpOutgoingConnection.openChannel(transportTermination, commander, connect),
+      TcpOutgoingConnection.openChannel(SocketChannel.open(), commander, connect, transportTermination),
       connect.pullMode)
     with Timers {
 
@@ -186,20 +186,11 @@ private[io] class TcpOutgoingConnection(
 
 @InternalApi
 private[io] object TcpOutgoingConnection {
-  private def openChannel(
-      transportTermination: Option[Promise[Done]],
-      commander: ActorRef,
-      connect: Connect): SocketChannel =
-    transportTermination match {
-      case None              => SocketChannel.open().configureBlocking(false).asInstanceOf[SocketChannel]
-      case Some(termination) => openObservedChannel(SocketChannel.open(), commander, connect, termination)
-    }
-
-  private[io] def openObservedChannel(
+  private[io] def openChannel(
       open: => SocketChannel,
       commander: ActorRef,
       connect: Connect,
-      termination: Promise[Done]): SocketChannel = {
+      transportTermination: Option[Promise[Done]]): SocketChannel = {
     var channel: SocketChannel = null
     try {
       channel = open
@@ -208,11 +199,22 @@ private[io] object TcpOutgoingConnection {
     } catch {
       case NonFatal(cause) =>
         // This happens during actor construction, before the normal connect-failure handling is installed.
-        if (channel ne null)
-          try channel.close()
-          catch { case NonFatal(closeError) => if (closeError ne cause) cause.addSuppressed(closeError) }
-        if ((channel eq null) || (!channel.isOpen && !channel.isRegistered)) termination.trySuccess(Done)
-        else termination.tryFailure(cause)
+        val cleanupConfirmed =
+          if (channel eq null) true
+          else
+            try {
+              channel.close()
+              !channel.isOpen && !channel.isRegistered
+            } catch {
+              case NonFatal(closeError) =>
+                if (closeError ne cause) cause.addSuppressed(closeError)
+                // A channel can report closed even if its underlying close threw.
+                false
+            }
+        transportTermination.foreach { termination =>
+          if (cleanupConfirmed) termination.trySuccess(Done)
+          else termination.tryFailure(cause)
+        }
         try commander ! CommandFailed(connect).withCause(cause)
         catch { case NonFatal(reportError) => if (reportError ne cause) cause.addSuppressed(reportError) }
         throw cause
