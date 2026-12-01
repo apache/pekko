@@ -601,7 +601,12 @@ private[stream] final class TcpTransportTerminationUnconfirmedException
 /** INTERNAL API. Tracks only the opt-in outgoing connections of one transport-owning ActorSystem. */
 @InternalApi
 private[stream] final class TcpTransportTerminationTracker(system: ActorSystem) {
-  private final class Observation(val localAddress: Promise[InetSocketAddress], val termination: Promise[Done])
+  import TcpConnectionStage._
+
+  private final class Observation(
+      val localAddress: Promise[InetSocketAddress],
+      val termination: Promise[Done],
+      val submission: AtomicReference[ObservedSubmissionState])
 
   private val pending = mutable.Set.empty[Observation]
   private var stopped = false
@@ -610,17 +615,17 @@ private[stream] final class TcpTransportTerminationTracker(system: ActorSystem) 
   catch { case _: RejectedExecutionException => stop() }
 
   // Claim and owner shutdown are ordered; submission and promise settlement are outside the lock.
-  def tryClaimBeforeSubmit(submission: AtomicReference[TcpConnectionStage.ObservedSubmissionState]): Boolean =
-    synchronized(
-      !stopped && submission.compareAndSet(TcpConnectionStage.AwaitingSubmission, TcpConnectionStage.SubmissionClaimed))
+  def tryClaimBeforeSubmit(submission: AtomicReference[ObservedSubmissionState]): Boolean =
+    synchronized(!stopped && submission.compareAndSet(AwaitingSubmission, SubmissionClaimed))
 
   private[stream] def pendingCount: Int = synchronized(pending.size)
 
   /** None means registered; Some means the connection must not be submitted. */
   def registerBeforeSubmit(
       localAddress: Promise[InetSocketAddress],
-      termination: Promise[Done]): Option[StreamTcpException] = {
-    val observation = new Observation(localAddress, termination)
+      termination: Promise[Done],
+      submission: AtomicReference[ObservedSubmissionState]): Option[StreamTcpException] = {
+    val observation = new Observation(localAddress, termination, submission)
     val registered = synchronized(!stopped && pending.add(observation))
     if (registered) {
       // Both outcomes matter: an observed cleanup can precede a stage receiving its connect result.
@@ -648,13 +653,24 @@ private[stream] final class TcpTransportTerminationTracker(system: ActorSystem) 
       snapshot
     }
     outstanding.foreach { observation =>
-      // The owner can still have supplied either result. A shutdown is not evidence of TCP cleanup.
+      // No later claim can succeed. Retire an unclaimed submission, preserving an earlier graph rollback.
+      val submission =
+        if (observation.submission.compareAndSet(AwaitingSubmission, StoppedBeforeClaim)) StoppedBeforeClaim
+        else observation.submission.get()
       if (!observation.localAddress.isCompleted) {
-        val _ = observation.localAddress.tryFailure(
-          new StreamTcpException("The TCP connection was not established before its ActorSystem stopped."))
+        val cause = submission match {
+          case MaterializationRolledBack(cause) => cause
+          case _ =>
+            new StreamTcpException("The TCP connection was not established before its ActorSystem stopped.")
+        }
+        val _ = observation.localAddress.tryFailure(cause)
       }
       if (!observation.termination.isCompleted) {
-        val _ = observation.termination.tryFailure(new TcpTransportTerminationUnconfirmedException)
+        if (submission == SubmissionClaimed) {
+          val _ = observation.termination.tryFailure(new TcpTransportTerminationUnconfirmedException)
+        } else {
+          val _ = observation.termination.trySuccess(Done)
+        }
       }
     }
   }
@@ -732,7 +748,7 @@ private[stream] final class TcpTransportTerminationTracker(system: ActorSystem) 
           eagerMaterializer) with MaterializationRollback {
           private val submission = new AtomicReference[ObservedSubmissionState](AwaitingSubmission)
           // Register as the last initialization step before the materialized futures can escape.
-          private val registrationFailure = tracker.registerBeforeSubmit(localAddressPromise, termination)
+          private val registrationFailure = tracker.registerBeforeSubmit(localAddressPromise, termination, submission)
 
           override def preStart(): Unit = registrationFailure match {
             case Some(cause)                                      => failStage(cause)

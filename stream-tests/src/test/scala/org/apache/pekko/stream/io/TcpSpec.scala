@@ -17,6 +17,7 @@ import java.net._
 import java.nio.channels.SocketChannel
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.nowarn
 import scala.collection.immutable
@@ -44,6 +45,7 @@ import pekko.io.Tcp._
 import pekko.io.dns.DnsProtocol
 import pekko.stream._
 import pekko.stream.impl.io.OutgoingConnectionStage
+import pekko.stream.impl.io.TcpConnectionStage.{ AwaitingSubmission, ObservedSubmissionState }
 import pekko.stream.impl.io.TcpTransportTerminationTracker
 import pekko.stream.impl.io.TcpTransportTerminationUnconfirmedException
 import pekko.stream.scaladsl.Flow
@@ -194,7 +196,7 @@ class TcpSpec extends StreamSpec("""
         val outgoing = new OutgoingConnectionStage(manager.ref, address).withTransportTermination(tracker)
         val observed = Source.maybe[ByteString].viaMat(outgoing)(Keep.right)
 
-        val ((establishmentFailure, cleanupFailure), stoppedAtStartup) = observed
+        val ((establishmentFailure, cleanup), stoppedAtStartup) = observed
           .mapMaterializedValue { receipt =>
             // The real materializer runs this transform during fused assembly, before starting the stage.
             receipt.connection.value shouldBe None
@@ -205,7 +207,7 @@ class TcpSpec extends StreamSpec("""
             system.whenTerminated.value shouldBe None
 
             val establishment = receipt.connection.failed.futureValue
-            val cleanup = receipt.transportTerminated.failed.futureValue
+            val cleanup = receipt.transportTerminated.futureValue
             tracker.pendingCount shouldBe 0
             (establishment, cleanup)
           }
@@ -213,7 +215,7 @@ class TcpSpec extends StreamSpec("""
           .run()(receivingMaterializer)
 
         establishmentFailure shouldBe a[StreamTcpException]
-        cleanupFailure shouldBe a[TcpTransportTerminationUnconfirmedException]
+        cleanup shouldBe Done
         stoppedAtStartup.failed.futureValue.getMessage shouldBe
         "The TCP connection's ActorSystem stopped before submission."
 
@@ -307,22 +309,29 @@ class TcpSpec extends StreamSpec("""
       try {
         val tracker = new TcpTransportTerminationTracker(owner)
         val local = new InetSocketAddress(InetAddress.getLoopbackAddress, 8080)
+
+        def registerClaimed(connection: Promise[InetSocketAddress], cleanup: Promise[Done]): Unit = {
+          val submission = new AtomicReference[ObservedSubmissionState](AwaitingSubmission)
+          tracker.registerBeforeSubmit(connection, cleanup, submission) shouldBe None
+          val _ = tracker.tryClaimBeforeSubmit(submission) shouldBe true
+        }
+
         val finishedConnection = Promise[InetSocketAddress]()
         val finishedCleanup = Promise[Done]()
-        tracker.registerBeforeSubmit(finishedConnection, finishedCleanup) shouldBe None
+        registerClaimed(finishedConnection, finishedCleanup)
         finishedConnection.success(local)
         finishedCleanup.success(Done)
         tracker.pendingCount shouldBe 0
 
         val pendingConnection = Promise[InetSocketAddress]()
         val verifiedCleanup = Promise[Done]()
-        tracker.registerBeforeSubmit(pendingConnection, verifiedCleanup) shouldBe None
+        registerClaimed(pendingConnection, verifiedCleanup)
         verifiedCleanup.success(Done)
         tracker.pendingCount shouldBe 1
 
         val establishedConnection = Promise[InetSocketAddress]()
         val pendingCleanup = Promise[Done]()
-        tracker.registerBeforeSubmit(establishedConnection, pendingCleanup) shouldBe None
+        registerClaimed(establishedConnection, pendingCleanup)
         establishedConnection.success(local)
         tracker.pendingCount shouldBe 2
 
@@ -340,7 +349,9 @@ class TcpSpec extends StreamSpec("""
         val lateTracker = new TcpTransportTerminationTracker(owner)
         val lateConnection = Promise[InetSocketAddress]()
         val noStart = Promise[Done]()
-        val refusal = lateTracker.registerBeforeSubmit(lateConnection, noStart).get
+        val submission = new AtomicReference[ObservedSubmissionState](AwaitingSubmission)
+        val refusal = lateTracker.registerBeforeSubmit(lateConnection, noStart, submission).get
+        lateTracker.tryClaimBeforeSubmit(submission) shouldBe false
         lateConnection.future.failed.futureValue shouldBe refusal
         noStart.future.futureValue shouldBe Done
         lateTracker.pendingCount shouldBe 0
