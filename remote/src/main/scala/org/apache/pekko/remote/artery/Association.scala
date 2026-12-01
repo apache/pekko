@@ -109,8 +109,11 @@ private[remote] object Association {
     def forwardTo(next: PendingQueueWrapper): Unit =
       successor = next
 
-    /** Called after a message has been offered directly to the queue, before the hand over is checked. */
-    protected def offeredToQueue(): Unit
+    /**
+     * Called after a message has been offered directly to the queue, before the hand over is checked.
+     * Returns false if the wrappers that replaced this wrapper should not be followed.
+     */
+    protected def offeredToQueue(): Boolean
 
     final override def offer(message: OutboundEnvelope): Boolean = {
       val l = live
@@ -126,13 +129,16 @@ private[remote] object Association {
           // over has not happened yet and its wakeup will see the message.
           var wrapper = this
           while (wrapper ne null) {
-            wrapper.offeredToQueue()
-            val handedOver = wrapper.live
-            if (handedOver ne null) {
-              if (result) handedOver.wakeup()
+            if (!wrapper.offeredToQueue())
               wrapper = null
-            } else
-              wrapper = wrapper.successor
+            else {
+              val handedOver = wrapper.live
+              if (handedOver ne null) {
+                if (result) handedOver.wakeup()
+                wrapper = null
+              } else
+                wrapper = wrapper.successor
+            }
           }
           result
         }
@@ -141,7 +147,7 @@ private[remote] object Association {
   }
 
   final case class QueueWrapperImpl(queue: Queue[OutboundEnvelope]) extends PendingQueueWrapper {
-    override protected def offeredToQueue(): Unit = ()
+    override protected def offeredToQueue(): Boolean = true
 
     override def isEnabled: Boolean = true
   }
@@ -166,14 +172,37 @@ private[remote] object Association {
   }
 
   /**
+   * A queue that is only allocated when first used. It is shared by the wrappers that replace each other
+   * when a restart is retried, so that they use the same queue without holding on to each other.
+   */
+  final class LazyQueue(newQueue: () => Queue[OutboundEnvelope]) {
+    lazy val queue: Queue[OutboundEnvelope] = newQueue()
+  }
+
+  /**
    * The queue is only allocated when first used, so a stopped stream that is not used again
    * does not hold a queue.
+   *
+   * `materialize` is expected to report its own failures. When it fails for a message that has been
+   * offered, the failure is not thrown to the sender, see `offeredToQueue`.
    */
-  final class LazyQueueWrapper(newQueue: () => Queue[OutboundEnvelope], materialize: () => Unit)
-      extends PendingQueueWrapper {
+  final class LazyQueueWrapper(lazyQueue: LazyQueue, materialize: () => Unit) extends PendingQueueWrapper {
+    def this(newQueue: () => Queue[OutboundEnvelope], materialize: () => Unit) =
+      this(new LazyQueue(newQueue), materialize)
+
     private val onlyOnce = new AtomicBoolean
 
-    override lazy val queue: Queue[OutboundEnvelope] = newQueue()
+    override def queue: Queue[OutboundEnvelope] = lazyQueue.queue
+
+    /**
+     * The wrapper that replaces this wrapper when the restart that it was waiting for failed. It has the
+     * same queue, which is still not allocated if it has not been used, and this wrapper forwards to it.
+     */
+    def replaceForRetry(materialize: () => Unit): LazyQueueWrapper = {
+      val next = new LazyQueueWrapper(lazyQueue, materialize)
+      forwardTo(next)
+      next
+    }
 
     def runMaterialize(): Unit = {
       if (onlyOnce.compareAndSet(false, true))
@@ -181,7 +210,18 @@ private[remote] object Association {
     }
 
     // Enqueue before materializing, the new stream polls the queue when it starts.
-    override protected def offeredToQueue(): Unit = runMaterialize()
+    override protected def offeredToQueue(): Boolean =
+      try {
+        runMaterialize()
+        true
+      } catch {
+        case ShuttingDown => throw ShuttingDown
+        case NonFatal(_)  =>
+          // The message is in the queue and is sent when the restart is retried, so the failure is not
+          // thrown to the sender, which would send the message to dead letters as well. The wrapper
+          // that replaced this one is not followed, the next message retries the restart.
+          false
+      }
 
     override def isEnabled: Boolean = true
   }
@@ -1191,7 +1231,15 @@ private[remote] class Association(
       val gate = new RestartGate(() =>
         try restart()
         catch {
-          case NonFatal(e) =>
+          case ShuttingDown => throw ShuttingDown
+          case NonFatal(e)  =>
+            // Logged here, the failure is not thrown to a sender whose message requested the restart.
+            log.warning(
+              "{} to [{}] failed to restart, it will be retried if used again. {}: {}",
+              streamName,
+              remoteAddress,
+              e.getClass.getName,
+              e.getMessage)
             // Let the next message retry the restart.
             if (!transport.isShutdown && !isRemovedAfterQuarantined())
               installLazyQueues(retryOfFailedRestart = true)
@@ -1203,11 +1251,14 @@ private[remote] class Association(
       val unused = queuesVisibility // volatile read to see latest queues array
       queueIndices.foreach { i =>
         queues(i) = queues(i) match {
+          // The queue is kept, so that the messages that were offered to it while restarting are not
+          // lost. A sender may still hold the previous wrapper, and its restart has already been used,
+          // so it is forwarded to the new wrapper. Otherwise its offers would neither request the retry
+          // nor wake up the stream that the retry starts.
+          case previous: LazyQueueWrapper if retryOfFailedRestart =>
+            // shares the queue holder, the new wrapper doesn't refer to the previous wrappers
+            previous.replaceForRetry(requestRestart)
           case previous: PendingQueueWrapper if retryOfFailedRestart =>
-            // The queue is kept, so that the messages that were offered to it while restarting are not
-            // lost. A sender may still hold the previous wrapper, and its restart has already been used,
-            // so it is forwarded to the new wrapper. Otherwise its offers would neither request the retry
-            // nor wake up the stream that the retry starts.
             val wrapper = new LazyQueueWrapper(() => previous.queue, requestRestart)
             previous.forwardTo(wrapper)
             wrapper
@@ -1220,14 +1271,7 @@ private[remote] class Association(
       // starts the restart if a message was offered while the queues were replaced
       try gate.open()
       catch {
-        case ShuttingDown => // silence it
-        case NonFatal(e)  =>
-          log.warning(
-            "{} to [{}] failed to restart, it will be retried if used again. {}: {}",
-            streamName,
-            remoteAddress,
-            e.getClass.getName,
-            e.getMessage)
+        case NonFatal(_) => // logged by the restart, or shutting down
       }
     }
 
