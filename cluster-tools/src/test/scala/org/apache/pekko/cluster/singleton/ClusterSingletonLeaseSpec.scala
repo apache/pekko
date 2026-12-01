@@ -466,7 +466,7 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       handOverProbe.expectMsg(HandOverDone)
       testLease.probe.expectNoMessage(shortDuration)
 
-      // The acquire was abandoned before it started. Acquiring now would compete with the new oldest node.
+      // No acquire was started while waiting. Acquiring now would compete with the new oldest node.
       releaseResult.success(true)
       PendingLeaseReleases(system).completed(testLease).futureValue
       testLease.probe.expectNoMessage(shortDuration)
@@ -620,6 +620,39 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       lifecycleProbe.expectMsg("preStart")
       // this singleton doesn't stop for the termination message, don't leave it for the shutdown of the system
       system.stop(manager)
+    }
+
+    "keep checking for a release in progress that does not complete, and acquire when it completed" in {
+      val (_, testLease, lifecycleProbe) = startedSingleton()
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+
+      // checked again at the retry interval, which is logged, and no acquire is started
+      EventFilter.info(start = "Waiting for lease release in progress", occurrences = 1).intercept {}
+      testLease.probe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+    }
+
+    "release a lost lease before acquiring it again when the singleton had already terminated" in {
+      val (_, testLease, lifecycleProbe) = startedSingleton()
+      EventFilter.info(pattern = "Singleton actor .* was terminated", occurrences = 1).intercept {
+        lifecycleProbe.lastSender ! PoisonPill
+        lifecycleProbe.expectMsg("postStop")
+      }
+      val releaseResult = Promise[Boolean]()
+      testLease.setNextReleaseResult(releaseResult.future)
+
+      testLease.getCurrentCallback()(None)
+      // an acquire before the release could be released by it
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
     }
 
     "not release when the acquire in progress at stop does not succeed" in {
