@@ -25,6 +25,7 @@ import pekko.Done
 import pekko.actor.Actor
 import pekko.actor.ActorLogging
 import pekko.actor.ActorRef
+import pekko.actor.ActorSystem
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.FSM.CurrentState
 import pekko.actor.FSM.SubscribeTransitionCallBack
@@ -43,7 +44,8 @@ import pekko.cluster.singleton.ClusterSingletonManager.Internal.{
   HandOverDone,
   HandOverToMe,
   LeaseRetry,
-  PendingLeaseReleasesCompleted
+  PendingLeaseReleasesCompleted,
+  WasOldest
 }
 import pekko.cluster.singleton.ClusterSingletonManager.Internal.OldestChangedBuffer.OldestChanged
 import pekko.coordination.lease.LeaseSettings
@@ -822,6 +824,40 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
       testLease.initialPromise.success(false)
       testLease.probe.expectNoMessage(shortDuration)
       lifecycleProbe.expectNoMessage(shortDuration)
+    }
+
+    "observe that it is no longer the oldest while acquiring the lease, and stop when the node leaves" in {
+      val leavingSystem = ActorSystem("ClusterSingletonLeaseSpecLeaving", system.settings.config)
+      try {
+        val leavingCluster = Cluster(leavingSystem)
+        leavingCluster.join(leavingCluster.selfAddress)
+        awaitAssert {
+          leavingCluster.selfMember.status shouldEqual MemberStatus.Up
+        }
+        val lifecycleProbe = TestProbe()(leavingSystem)
+        val settings = ClusterSingletonManagerSettings(leavingSystem).withSingletonName("leaving")
+        val manager = leavingSystem.actorOf(
+          ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), PoisonPill, settings),
+          settings.singletonName)
+        val testLease = awaitAssert {
+          TestLeaseExt(leavingSystem).getTestLease(
+            s"${leavingSystem.name}-singleton-pekko://${leavingSystem.name}/user/${settings.singletonName}")
+        }
+        // the acquire is left in progress, the manager stays in AcquiringLease
+        testLease.probe.expectMsg(AcquireReq(leavingCluster.selfAddress.hostPort))
+
+        val transitionProbe = TestProbe()(leavingSystem)
+        manager ! SubscribeTransitionCallBack(transitionProbe.ref)
+        transitionProbe.expectMsg(CurrentState(manager, AcquiringLease))
+        transitionProbe.watch(manager)
+
+        leavingCluster.leave(leavingCluster.selfAddress)
+        // Without the OldestChanged the manager keeps acquiring until the node is removed, which the
+        // cluster-exiting phase of the coordinated shutdown waits for until it times out.
+        transitionProbe.expectMsg(Transition(manager, AcquiringLease, WasOldest))
+        transitionProbe.expectTerminated(manager)
+        lifecycleProbe.expectNoMessage(shortDuration)
+      } finally shutdown(leavingSystem)
     }
 
     "release lease when leaving oldest" in {
