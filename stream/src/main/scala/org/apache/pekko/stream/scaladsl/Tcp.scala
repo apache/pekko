@@ -257,6 +257,8 @@ final class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
    * INTERNAL API. Starts the ordinary TCP flow to an already resolved destination.
    * The `transportTerminated` receipt concerns local channel cleanup, not stream or peer termination.
    * Stream termination and loss of the I/O manager alone do not confirm cleanup of a submitted dial.
+   * If only the manager stops, the receipt can remain pending until a transport outcome is known or
+   * this transport's ActorSystem stops.
    * On orderly shutdown of this transport's ActorSystem, any still-pending establishment fails separately.
    * A remaining receipt that cannot be confirmed fails rather than reporting cleanup. This final safeguard
    * runs after the actors have stopped; do not wait for it in an earlier Coordinated Shutdown phase.

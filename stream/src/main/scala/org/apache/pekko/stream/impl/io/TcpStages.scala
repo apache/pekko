@@ -320,12 +320,8 @@ private[stream] object ConnectionSourceStage {
       val msg = evt._2
       msg match {
         case Terminated(_) =>
-          val failure = new StreamTcpException("The IO manager actor (TCP) has terminated. Stopping now.")
-          ob.connectCmd match {
-            case observed: ConnectWithTransportTermination => observed.workerCreationUnconfirmed(failure)
-            case _                                         =>
-          }
-          fail(failure)
+          // The manager stopping does not tell us whether an observed worker can still confirm cleanup.
+          fail(new StreamTcpException("The IO manager actor (TCP) has terminated. Stopping now."))
         case f @ CommandFailed(cmd) =>
           fail(new StreamTcpException(s"Tcp command [$cmd] failed${f.causedByString}").initCause(f.cause.orNull))
         case c: Connected if reportEstablishment(ob, c.localAddress) =>

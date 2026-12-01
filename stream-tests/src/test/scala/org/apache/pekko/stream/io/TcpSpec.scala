@@ -232,6 +232,33 @@ class TcpSpec extends StreamSpec("""
       }
     }
 
+    "allow observed TCP cleanup to be confirmed after its manager stops" in {
+      val owner = ActorSystem("observed-tcp-manager-owner", ConfigFactory.parseString("pekko.actor.provider = local"))
+      try {
+        val manager = TestProbe()(owner)
+        val tracker = new TcpTransportTerminationTracker(owner)
+        val address = new InetSocketAddress(InetAddress.getLoopbackAddress, 8080)
+        val outgoing = new OutgoingConnectionStage(manager.ref, address).withTransportTermination(tracker)
+        val (receipt, completion) = Source.maybe[ByteString]
+          .viaMat(outgoing)(Keep.right)
+          .toMat(Sink.ignore)(Keep.both)
+          .run()(SystemMaterializer(owner).materializer)
+        val submitted = manager.expectMsgType[ConnectWithTransportTermination]
+
+        owner.stop(manager.ref)
+        val failure = receipt.connection.failed.futureValue
+        failure.getMessage shouldBe "The IO manager actor (TCP) has terminated. Stopping now."
+        (completion.failed.futureValue should be).theSameInstanceAs(failure)
+        owner.whenTerminated.value shouldBe None
+        receipt.transportTerminated.value shouldBe None
+
+        // Model a later authoritative cleanup result on the actual command's promise.
+        submitted.termination.trySuccess(Done) shouldBe true
+        receipt.transportTerminated.futureValue shouldBe Done
+        tracker.pendingCount shouldBe 0
+      } finally TestKit.shutdownActorSystem(owner)
+    }
+
     "not adopt a queued TCP establishment when the observed transport owner has stopped" in {
       val owner = ActorSystem("observed-tcp-late-owner", ConfigFactory.parseString("pekko.actor.provider = local"))
       try {
