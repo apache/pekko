@@ -551,7 +551,7 @@ Classic remoting over TLS can use a hybrid ML-KEM key exchange in the same ways 
 aware of are the same.
 
 On a Java runtime that supports the hybrid groups, list the groups with the `named-groups` setting. It needs
-JDK 20 or later:
+JDK 20 or later, and it is the TLS implementation of the Java runtime that enforces the list:
 
 ```
 pekko.remote.classic.netty.ssl.security {
@@ -563,14 +563,23 @@ pekko.remote.classic.netty.ssl.security {
 }
 ```
 
-On other Java runtimes, use the `BouncyCastleEngines` or `ConscryptEngines` class of the Artery documentation
-from an `SSLEngineProvider` of classic remoting:
+On other Java runtimes, use the `BouncyCastleEngines` or `ConscryptEngines` class of the
+@ref:[Artery documentation](remote-security.md#ml-kem-bouncy-castle) from an `SSLEngineProvider` of classic
+remoting. For Bouncy Castle:
 
 Scala
-:  @@snip [MlKemTls.scala](/docs/src/test/scala/docs/remoting/MlKemTls.scala) { #bouncy-castle-classic }
+:  @@snip [BouncyCastleClassicSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/BouncyCastleClassicSSLEngineProvider.scala) { #bouncy-castle-classic }
 
 Java
 :  @@snip [BouncyCastleClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/BouncyCastleClassicSSLEngineProvider.java) { #bouncy-castle-classic }
+
+For Conscrypt:
+
+Scala
+:  @@snip [ConscryptClassicSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/ConscryptClassicSSLEngineProvider.scala) { #conscrypt-classic }
+
+Java
+:  @@snip [ConscryptClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/ConscryptClassicSSLEngineProvider.java) { #conscrypt-classic }
 
 The provider is selected by class name, and reads the settings of the `security` section:
 

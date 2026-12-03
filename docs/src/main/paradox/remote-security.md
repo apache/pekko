@@ -218,18 +218,22 @@ in your key store.
 Whether you need to do anything depends on the TLS implementation (the JSSE provider) of your Java runtime, not only
 on its major version. JDK 27 supports the hybrid groups and prefers `X25519MLKEM768` by default
 ([JEP 527](https://openjdk.org/jeps/527)), and some vendors ship the same support in update releases of earlier JDKs.
-On such a runtime, nodes already use ML-KEM with each other, and still accept nodes that do not support it.
+On such a runtime, nodes already offer ML-KEM to each other, and still accept nodes that do not support it.
 
 ### Choosing the named groups
 
 The `named-groups` setting of `pekko.remote.artery.ssl.config-ssl-engine` and of
 `pekko.remote.artery.ssl.rotating-keys-engine` lists the groups of the key exchange, in order of preference.
-It gives you two policies:
+It is passed to the TLS implementation with `SSLParameters.setNamedGroups`, and what it guarantees is what that
+implementation does with it. The following describes the TLS implementation of the JDK (SunJSSE), which is the one
+these two providers use unless another JSSE provider is registered ahead of it. It gives you two policies:
 
- * **Prefer ML-KEM.** List the ML-KEM group first and classical groups after it. ML-KEM is used whenever the peer
-   supports it, and a peer without ML-KEM can still connect with a classical key exchange.
+ * **Prefer ML-KEM.** List the ML-KEM group first and classical groups after it. This is a preference and not a
+   guarantee: a peer without ML-KEM can still connect with a classical key exchange, and a peer with ML-KEM does not
+   necessarily end up using it, see below.
  * **Require ML-KEM.** List only ML-KEM groups. The handshake with any peer that does not support one of them fails.
-   Keep `protocol = "TLSv1.3"`, which is the default: the hybrid groups are not defined for TLS 1.2.
+   Keep `protocol = "TLSv1.3"`, which is the default: the hybrid groups are not defined for TLS 1.2, and a TLS 1.2
+   connection never uses them.
 
 ```
 pekko.remote.artery {
@@ -249,21 +253,33 @@ The default, an empty list, leaves the default groups of the Java runtime in pla
 
 Things to be aware of:
 
+ * Which group a connection uses depends on both nodes. The connecting node sends key shares for the first groups
+   of its list, and the accepting node may use one of those shares even when both nodes support a group that it
+   lists earlier ([RFC 9846, section 4.3.8](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.8)). A node
+   that prefers ML-KEM therefore uses it with a peer that also lists an ML-KEM group first, and may use a classical
+   group with a peer that supports ML-KEM but lists it later. Only a list without classical groups rules them out.
  * Setting `named-groups` needs JDK 20 or later, because it uses `SSLParameters.setNamedGroups`. On earlier versions
    a node with the setting does not start, so that it cannot silently run with other groups than the configured ones.
+   That check is only about the Java API. It does not tell whether the TLS implementation in use enforces the list.
+ * A JSSE provider is allowed to ignore `SSLParameters.setNamedGroups`. If you register another JSSE provider
+   ahead of the one of the JDK, check that it enforces the list before you rely on it to require ML-KEM, by
+   connecting with a peer that only allows classical groups and seeing the handshake fail.
  * The Java runtime ignores names that its TLS implementation does not support. With a list that prefers ML-KEM,
    a runtime without ML-KEM support therefore uses the classical groups without any warning. With a list that only
    has unsupported names, every handshake fails.
  * The JDK does not report which group a connection negotiated. To check your deployment, look at the handshake with
-   `-Djavax.net.debug=ssl:handshake`, or require ML-KEM on one node and see that the others still connect.
+   `-Djavax.net.debug=ssl:handshake`, or require ML-KEM on one node and see that the others still connect. That a
+   node has the groups configured does not show what a connection negotiated.
 
 ### Rolling upgrades
 
 Nodes can only connect when they have a group in common. To move a running cluster to requiring ML-KEM:
 
  1. Roll out a Java runtime, or one of the providers below, that supports ML-KEM, with a policy that prefers it.
-    Old and new nodes keep connecting with a classical key exchange, new nodes use ML-KEM with each other.
- 1. When every node supports ML-KEM, roll out the policy that requires it.
+    Old and new nodes keep connecting with a classical key exchange. New nodes that list an ML-KEM group first
+    offer it to each other, which does not yet guarantee that every connection between them uses it.
+ 1. When every node supports ML-KEM, roll out the policy that requires it. From then on a connection is either
+    made with ML-KEM or not at all.
 
 <a id="ml-kem-bouncy-castle"></a>
 ### Bouncy Castle
@@ -289,7 +305,7 @@ your project. The examples are tested with version $bouncycastle_version$:
 Copy this class into your project. It creates the engines from the same settings as the `ConfigSSLEngineProvider`:
 
 Scala
-:  @@snip [MlKemTls.scala](/docs/src/test/scala/docs/remoting/MlKemTls.scala) { #bouncy-castle }
+:  @@snip [BouncyCastleEngines.scala](/docs/src/test/scala/docs/remoting/BouncyCastleEngines.scala) { #bouncy-castle }
 
 Java
 :  @@snip [BouncyCastleEngines.java](/docs/src/test/java/jdocs/remoting/BouncyCastleEngines.java) { #bouncy-castle }
@@ -297,7 +313,7 @@ Java
 and an `SSLEngineProvider` that uses it:
 
 Scala
-:  @@snip [MlKemTls.scala](/docs/src/test/scala/docs/remoting/MlKemTls.scala) { #bouncy-castle-artery }
+:  @@snip [BouncyCastleSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/BouncyCastleSSLEngineProvider.scala) { #bouncy-castle-artery }
 
 Java
 :  @@snip [BouncyCastleSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/BouncyCastleSSLEngineProvider.java) { #bouncy-castle-artery }
@@ -339,7 +355,7 @@ Things to be aware of:
    of the *connecting* peer's list that it also accepts, so a node that merely lists the ML-KEM groups first does not
    prefer them. The example calls `setUseNamedGroupsOrder(true)` for the accepting side, which makes it select the
    first group of *its own* list that the peer supports. Keep this call if the order of your list is meant as a
-   preference.
+   preference. This behaviour and the call are specific to Bouncy Castle.
  * Create the key managers with the `KeyManagerFactory` of Bouncy Castle, as the example does. With an `SSLContext`
    of Bouncy Castle and key managers of the JDK's own TLS provider, handshakes work for RSA keys and fail for EC keys.
  * The example only allows TLS 1.3, and does not read the `protocol`, `enabled-algorithms` and
@@ -370,12 +386,20 @@ connecting and when accepting a connection. The examples are tested with version
 Copy this class into your project:
 
 Scala
-:  @@snip [MlKemTls.scala](/docs/src/test/scala/docs/remoting/MlKemTls.scala) { #conscrypt }
+:  @@snip [ConscryptEngines.scala](/docs/src/test/scala/docs/remoting/ConscryptEngines.scala) { #conscrypt }
 
 Java
 :  @@snip [ConscryptEngines.java](/docs/src/test/java/jdocs/remoting/ConscryptEngines.java) { #conscrypt }
 
-and use it from an `SSLEngineProvider` in the same way as `BouncyCastleEngines` above.
+and an `SSLEngineProvider` that uses it:
+
+Scala
+:  @@snip [ConscryptSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/ConscryptSSLEngineProvider.scala) { #conscrypt-artery }
+
+Java
+:  @@snip [ConscryptSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/ConscryptSSLEngineProvider.java) { #conscrypt-artery }
+
+It is selected and configured in the same way as the Bouncy Castle provider above.
 
 Things to be aware of:
 
