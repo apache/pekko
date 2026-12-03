@@ -62,9 +62,11 @@ object NamedGroupsSpec {
   def namedGroupsForRuntime: Seq[String] =
     if (NamedGroupsSupport.isSupported) Seq("secp384r1") else Nil
 
-  // SSLParameters.getNamedGroups was added in JDK 20, like setNamedGroups
+  // SSLParameters.getNamedGroups was added in JDK 20, like setNamedGroups. It returns null when
+  // the provider does not tell its groups, which is not the same as the Java API being absent.
   def namedGroupsOf(params: SSLParameters): List[String] =
-    classOf[SSLParameters].getMethod("getNamedGroups").invoke(params).asInstanceOf[Array[String]].toList
+    Option(classOf[SSLParameters].getMethod("getNamedGroups").invoke(params).asInstanceOf[Array[String]])
+      .fold(List.empty[String])(_.toList)
 
   /** Whether the TLS implementation of the Java runtime supports the hybrid ML-KEM group. */
   def runtimeSupportsMlKem: Boolean =

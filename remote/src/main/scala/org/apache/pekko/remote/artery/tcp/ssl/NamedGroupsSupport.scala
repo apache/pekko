@@ -32,6 +32,9 @@ import pekko.annotation.InternalApi
  *
  * Sets the named groups of the TLS key exchange with `SSLParameters.setNamedGroups`. That method
  * was added in JDK 20, so it is looked up with a `MethodHandle` to keep the JDK 17 baseline.
+ *
+ * `isSupported` only tells that the Java runtime has the method. Enforcing the groups is up to
+ * the JSSE provider of the engine, which the JSSE API allows to ignore them.
  */
 @InternalApi
 private[remote] object NamedGroupsSupport {

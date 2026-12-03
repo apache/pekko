@@ -55,6 +55,17 @@ object MlKemTlsDocSpec {
 
   private val password = "kLnCu3rboe"
 
+  /** Whether conscrypt-openjdk-uber has a native library for the platform of this test run. */
+  def conscryptHasNativeLibrary: Boolean = {
+    val os = System.getProperty("os.name").toLowerCase
+    val arch = System.getProperty("os.arch").toLowerCase
+    val x86_64 = arch == "amd64" || arch == "x86_64"
+    val aarch64 = arch == "aarch64"
+    if (os.contains("linux") || os.contains("mac")) x86_64 || aarch64
+    else if (os.contains("windows")) x86_64
+    else false
+  }
+
   private def path(file: String): String = file.replace('\\', '/')
 
   // a trust store with the CA of the node certificate, the examples read key stores from files
@@ -204,6 +215,19 @@ class MlKemTlsDocSpec extends PekkoSpec {
   private def negotiatedGroup(conscryptClient: Engines, server: Engines): String =
     Conscrypt.getGroupName(handshake(conscryptClient, server)).toLowerCase
 
+  /**
+   * For the cases that need Conscrypt, also as the peer that reports the negotiated group.
+   * Conscrypt is native code: where its artifact has no library for the platform these cases
+   * are cancelled, on the platforms that it has one for they must run.
+   */
+  private def requireConscrypt(): Unit =
+    if (!Conscrypt.isAvailable) {
+      if (conscryptHasNativeLibrary)
+        fail("Conscrypt could not load its native library on a platform that its artifact supports")
+      else
+        cancel("Conscrypt has no native library for this platform")
+    }
+
   private def withNodes(configA: Config, configB: Config)(test: (ActorSystem, ActorSystem) => Unit): Unit = {
     val nodeA = ActorSystem("nodeA", configA)
     val nodeB = ActorSystem("nodeB", configB)
@@ -245,10 +269,12 @@ class MlKemTlsDocSpec extends PekkoSpec {
       }
 
       "negotiate X25519MLKEM768 with a peer that supports it" in {
+        requireConscrypt()
         negotiatedGroup(conscrypt(), bouncyCastle(PreferMlKemGroups)) should ===("x25519mlkem768")
       }
 
       "select the group by its own order when it accepts a connection" in {
+        requireConscrypt()
         // the Conscrypt client prefers X25519MLKEM768
         negotiatedGroup(conscrypt(), bouncyCastle(Seq("x25519", "X25519MLKEM768"))) should ===("x25519")
       }
@@ -271,38 +297,46 @@ class MlKemTlsDocSpec extends PekkoSpec {
     s"The Conscrypt example ($language)" must {
 
       "negotiate X25519MLKEM768 by default" in {
+        requireConscrypt()
         negotiatedGroup(conscrypt(), conscrypt()) should ===("x25519mlkem768")
       }
 
       "interoperate with a Bouncy Castle peer that only allows ML-KEM groups" in {
+        requireConscrypt()
         handshake(conscrypt(), bouncyCastle(MlKemGroups))
         handshake(bouncyCastle(MlKemGroups), conscrypt())
       }
 
       "interoperate with a node that uses the provider of the JDK" in {
+        requireConscrypt()
         handshake(conscrypt(), jdkProvider())
         handshake(jdkProvider(), conscrypt())
       }
 
       "require a certificate from the connecting peer" in {
+        requireConscrypt()
         conscrypt().server().getNeedClientAuth should ===(true)
       }
 
       "deliver messages with Artery" in {
+        requireConscrypt()
         val config = arteryConfig(conscryptArtery, Nil)
         withNodes(config, config)(roundTrip)
       }
 
       "deliver messages with Artery to a Bouncy Castle node that only allows ML-KEM groups" in {
+        requireConscrypt()
         withNodes(arteryConfig(conscryptArtery, Nil), arteryConfig(bouncyCastleArtery, MlKemGroups))(roundTrip)
       }
 
       "deliver messages with classic remoting" in {
+        requireConscrypt()
         val config = classicConfig(conscryptClassic, Nil)
         withNodes(config, config)(roundTrip)
       }
 
       "deliver messages with classic remoting to a Bouncy Castle node that only allows ML-KEM groups" in {
+        requireConscrypt()
         withNodes(classicConfig(conscryptClassic, Nil), classicConfig(bouncyCastleClassic, MlKemGroups))(roundTrip)
       }
     }

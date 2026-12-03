@@ -17,6 +17,7 @@
 
 package jdocs.remoting;
 
+// #conscrypt-classic
 import javax.net.ssl.SSLEngine;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.remote.transport.netty.SSLEngineProvider;
@@ -50,3 +51,4 @@ public class ConscryptClassicSSLEngineProvider implements SSLEngineProvider {
     return engines.clientEngine(hostname, port);
   }
 }
+// #conscrypt-classic
