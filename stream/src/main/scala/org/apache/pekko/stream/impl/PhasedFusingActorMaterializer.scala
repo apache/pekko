@@ -20,6 +20,7 @@ import scala.annotation.nowarn
 import scala.collection.immutable.Map
 import scala.concurrent.ExecutionContextExecutor
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -54,6 +55,19 @@ import pekko.util.OptionVal
 import org.reactivestreams.Processor
 import org.reactivestreams.Publisher
 import org.reactivestreams.Subscriber
+
+/**
+ * INTERNAL API. Optional rollback of resources a graph stage acquires during materialization.
+ *
+ * The hook is called on the materializing thread for a logic already returned by its stage.
+ * Earlier islands may already have started. The implementation must synchronize any ownership
+ * change and cannot assume that a failed materialization means the stage never started.
+ * A stage whose own logic factory throws before returning is responsible for its partial work.
+ */
+@InternalApi
+private[stream] trait MaterializationRollback {
+  def onMaterializationRollback(cause: Throwable): Unit
+}
 
 /**
  * INTERNAL API
@@ -415,6 +429,23 @@ private final case class SavedIslandData(
     }
   }
 
+  private[impl] def rollbackMaterialization(rootPhase: PhaseIsland[?], cause: Throwable): Unit = {
+    def rollbackPhase(phase: PhaseIsland[?]): Unit = phase match {
+      case island: GraphStageIsland => island.rollbackStageLogics(cause)
+      case _                        =>
+    }
+
+    // Only nested phases are in this list, including phases already exited or made ready.
+    if (activePhases ne null) {
+      var i = activePhases.size() - 1
+      while (i >= 0) {
+        rollbackPhase(activePhases.get(i))
+        i -= 1
+      }
+    }
+    rollbackPhase(rootPhase)
+  }
+
 }
 
 /**
@@ -506,6 +537,7 @@ private final case class SavedIslandData(
       defaultPhase,
       this,
       islandNamePrefix = createFlowName() + "-")
+    val rootPhase = islandTracking.getCurrentPhase
 
     var current: Traversal = graph.traversalBuilder.traversal
     val attributesStack = new java.util.ArrayDeque[Attributes](8)
@@ -522,75 +554,81 @@ private final case class SavedIslandData(
       println(s"--- Start materialization")
     }
 
-    // Due to how Concat works, we need a stack. This probably can be optimized for the most common cases.
-    while (!traversalStack.isEmpty) {
-      current = traversalStack.removeLast()
-
-      while (current ne EmptyTraversal) {
-        var nextStep: Traversal = EmptyTraversal
-        current match {
-          case MaterializeAtomic(mod, outToSlot) =>
-            if (Debug) println(s"materializing module: $mod")
-            val matAndStage = islandTracking.getCurrentPhase.materializeAtomic(mod, attributesStack.getLast)
-            val logic = matAndStage._1
-            val matValue = matAndStage._2
-            if (Debug) println(s"  materialized value is $matValue")
-            matValueStack.addLast(matValue)
-
-            val stageGlobalOffset = islandTracking.getCurrentOffset
-
-            wireInlets(islandTracking, mod, logic)
-            wireOutlets(islandTracking, mod, logic, stageGlobalOffset, outToSlot)
-
-            if (Debug) println(s"PUSH: $matValue => $matValueStack")
-
-          case Concat(first, next) =>
-            if (next ne EmptyTraversal) traversalStack.addLast(next)
-            nextStep = first
-          case Pop =>
-            val popped = matValueStack.removeLast()
-            if (Debug) println(s"POP: $popped => $matValueStack")
-          case PushNotUsed =>
-            matValueStack.addLast(NotUsed)
-            if (Debug) println(s"PUSH: NotUsed => $matValueStack")
-          case transform: Transform =>
-            val prev = matValueStack.removeLast()
-            val result = transform(prev)
-            matValueStack.addLast(result)
-            if (Debug) println(s"TRFM: $matValueStack")
-          case compose: Compose =>
-            val second = matValueStack.removeLast()
-            val first = matValueStack.removeLast()
-            val result = compose(first, second)
-            matValueStack.addLast(result)
-            if (Debug) println(s"COMP: $matValueStack")
-          case PushAttributes(attr) =>
-            attributesStack.addLast(attributesStack.getLast and attr)
-            if (Debug) println(s"ATTR PUSH: $attr")
-          case PopAttributes =>
-            attributesStack.removeLast()
-            if (Debug) println(s"ATTR POP")
-          case EnterIsland(tag) =>
-            islandTracking.enterIsland(tag, attributesStack.getLast)
-          case ExitIsland =>
-            islandTracking.exitIsland()
-          case _ =>
-        }
-        current = nextStep
-      }
-    }
-
-    def shutdownWhileMaterializingFailure =
-      new IllegalStateException("Materializer shutdown while materializing stream")
     try {
-      islandTracking.getCurrentPhase.onIslandReady()
-      islandTracking.allNestedIslandsReady()
+      // Due to how Concat works, we need a stack. This probably can be optimized for the most common cases.
+      while (!traversalStack.isEmpty) {
+        current = traversalStack.removeLast()
 
-      if (Debug) println("--- Finished materialization")
-      matValueStack.peekLast().asInstanceOf[Mat]
+        while (current ne EmptyTraversal) {
+          var nextStep: Traversal = EmptyTraversal
+          current match {
+            case MaterializeAtomic(mod, outToSlot) =>
+              if (Debug) println(s"materializing module: $mod")
+              val matAndStage = islandTracking.getCurrentPhase.materializeAtomic(mod, attributesStack.getLast)
+              val logic = matAndStage._1
+              val matValue = matAndStage._2
+              if (Debug) println(s"  materialized value is $matValue")
+              matValueStack.addLast(matValue)
 
-    } finally {
-      if (isShutdown) throw shutdownWhileMaterializingFailure
+              val stageGlobalOffset = islandTracking.getCurrentOffset
+
+              wireInlets(islandTracking, mod, logic)
+              wireOutlets(islandTracking, mod, logic, stageGlobalOffset, outToSlot)
+
+              if (Debug) println(s"PUSH: $matValue => $matValueStack")
+
+            case Concat(first, next) =>
+              if (next ne EmptyTraversal) traversalStack.addLast(next)
+              nextStep = first
+            case Pop =>
+              val popped = matValueStack.removeLast()
+              if (Debug) println(s"POP: $popped => $matValueStack")
+            case PushNotUsed =>
+              matValueStack.addLast(NotUsed)
+              if (Debug) println(s"PUSH: NotUsed => $matValueStack")
+            case transform: Transform =>
+              val prev = matValueStack.removeLast()
+              val result = transform(prev)
+              matValueStack.addLast(result)
+              if (Debug) println(s"TRFM: $matValueStack")
+            case compose: Compose =>
+              val second = matValueStack.removeLast()
+              val first = matValueStack.removeLast()
+              val result = compose(first, second)
+              matValueStack.addLast(result)
+              if (Debug) println(s"COMP: $matValueStack")
+            case PushAttributes(attr) =>
+              attributesStack.addLast(attributesStack.getLast and attr)
+              if (Debug) println(s"ATTR PUSH: $attr")
+            case PopAttributes =>
+              attributesStack.removeLast()
+              if (Debug) println(s"ATTR POP")
+            case EnterIsland(tag) =>
+              islandTracking.enterIsland(tag, attributesStack.getLast)
+            case ExitIsland =>
+              islandTracking.exitIsland()
+            case _ =>
+          }
+          current = nextStep
+        }
+      }
+
+      def shutdownWhileMaterializingFailure =
+        new IllegalStateException("Materializer shutdown while materializing stream")
+      try {
+        islandTracking.getCurrentPhase.onIslandReady()
+        islandTracking.allNestedIslandsReady()
+
+        if (Debug) println("--- Finished materialization")
+        matValueStack.peekLast().asInstanceOf[Mat]
+
+      } finally {
+        if (isShutdown) throw shutdownWhileMaterializingFailure
+      }
+    } catch {
+      case NonFatal(cause) =>
+        islandTracking.rollbackMaterialization(rootPhase, cause)
+        throw cause
     }
 
   }
@@ -867,6 +905,22 @@ private[pekko] object GraphStageIsland {
         if (PhasedFusingActorMaterializer.Debug) {
           println(s"Spawned actor [$ref] with shell: $shell")
         }
+    }
+  }
+
+  private[impl] def rollbackStageLogics(cause: Throwable): Unit = {
+    var i = logics.size() - 1
+    while (i >= 0) {
+      logics.get(i) match {
+        case rollback: MaterializationRollback =>
+          try rollback.onMaterializationRollback(cause)
+          catch {
+            case NonFatal(rollbackFailure) =>
+              if (cause ne rollbackFailure) cause.addSuppressed(rollbackFailure)
+          }
+        case _ =>
+      }
+      i -= 1
     }
   }
 

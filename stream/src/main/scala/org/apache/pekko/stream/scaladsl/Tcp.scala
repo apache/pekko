@@ -32,7 +32,7 @@ import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
 import pekko.actor._
-import pekko.annotation.InternalApi
+import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.io.IO
 import pekko.io.Inet.SocketOption
 import pekko.io.{ Tcp => IoTcp }
@@ -42,6 +42,7 @@ import pekko.stream.impl.fusing.GraphStages.detacher
 import pekko.stream.impl.io.ConnectionSourceStage
 import pekko.stream.impl.io.OutgoingConnectionStage
 import pekko.stream.impl.io.TcpIdleTimeout
+import pekko.stream.impl.io.TcpTransportTerminationTracker
 import pekko.util.ByteString
 
 object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
@@ -85,6 +86,19 @@ object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
    */
   final case class OutgoingConnection(remoteAddress: InetSocketAddress, localAddress: InetSocketAddress)
 
+  /**
+   * INTERNAL API. `connection` reports establishment separately from the cleanup receipt.
+   *
+   * A successful `transportTerminated` confirms that no channel was opened, or that the connection's Java
+   * `SocketChannel` was closed and no longer registered with a selector when verified.
+   * It does not acknowledge anything from the peer or report when native socket resources are reclaimed.
+   * A failed or pending receipt does not confirm cleanup.
+   */
+  @InternalStableApi
+  private[pekko] final class OutgoingConnectionWithTransportTermination private[stream] (
+      val connection: Future[OutgoingConnection],
+      val transportTerminated: Future[Done])
+
   def apply()(implicit system: ActorSystem): Tcp = super.apply(system)
 
   override def get(system: ActorSystem): Tcp = super.get(system)
@@ -110,6 +124,8 @@ object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
 
 final class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
   import Tcp._
+
+  private lazy val transportTerminationTracker = new TcpTransportTerminationTracker(system)
 
   // TODO maybe this should be a new setting, like `pekko.stream.tcp.bind.timeout` / `shutdown-timeout` instead?
   val bindShutdownTimeout: FiniteDuration =
@@ -235,6 +251,42 @@ final class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
       case _                 => tcpFlow
     }
 
+  }
+
+  /**
+   * INTERNAL API. Starts the ordinary TCP flow to an already resolved destination.
+   * The `transportTerminated` receipt concerns local channel cleanup, not stream or peer termination.
+   * Stream termination and loss of the I/O manager alone do not confirm cleanup of a submitted dial.
+   * If only the manager stops, the receipt can remain pending until a transport outcome is known or
+   * this transport's ActorSystem stops.
+   * On orderly shutdown of this transport's ActorSystem, any still-pending establishment fails separately.
+   * A remaining receipt that cannot be confirmed fails rather than reporting cleanup. This final safeguard
+   * runs after the actors have stopped; do not wait for it in an earlier Coordinated Shutdown phase.
+   */
+  @InternalStableApi
+  private[pekko] def outgoingConnectionWithTransportTermination(
+      remoteAddress: InetSocketAddress,
+      localAddress: Option[InetSocketAddress],
+      options: immutable.Iterable[SocketOption],
+      halfClose: Boolean,
+      connectTimeout: Duration,
+      idleTimeout: Duration): Flow[ByteString, ByteString, OutgoingConnectionWithTransportTermination] = {
+    require(!remoteAddress.isUnresolved, "The TCP destination must already be resolved.")
+    val tcpFlow = Flow
+      .fromGraph(
+        new OutgoingConnectionStage(
+          IO(IoTcp)(system),
+          remoteAddress,
+          localAddress,
+          options.toList,
+          halfClose,
+          connectTimeout).withTransportTermination(transportTerminationTracker))
+      .via(detacher[ByteString])
+
+    idleTimeout match {
+      case d: FiniteDuration => tcpFlow.join(TcpIdleTimeout(d, Some(remoteAddress)))
+      case _                 => tcpFlow
+    }
   }
 
   /**
