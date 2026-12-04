@@ -76,6 +76,8 @@ final class RotatingKeysSSLEngineProvider(val config: Config, protected val log:
       "TLS/SSL rotating-keys-engine is configured with the default keystore password. " +
       "Set pekko.remote.artery.ssl.rotating-keys-engine.keystore-password to a secure value for production.")
 
+  NamedGroupsSupport.validate(SSLNamedGroups, "pekko.remote.artery.ssl.rotating-keys-engine")
+
   // build a PRNG (created once, reused on every instance of SSLContext
   private val rng: SecureRandom = SecureRandomFactory.createSecureRandom(SSLRandomNumberGenerator, log)
 
@@ -162,6 +164,7 @@ final class RotatingKeysSSLEngineProvider(val config: Config, protected val log:
     engine.setUseClientMode(role == pekko.stream.Client)
     engine.setEnabledCipherSuites(SSLEnabledAlgorithms.toArray)
     engine.setEnabledProtocols(Array(SSLProtocol))
+    NamedGroupsSupport.configure(engine, SSLNamedGroups)
 
     if (role != pekko.stream.Client) engine.setNeedClientAuth(true)
 

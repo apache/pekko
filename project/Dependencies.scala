@@ -51,6 +51,10 @@ object Dependencies {
 
   val zstdJniVersion = "1.6.0-1"
 
+  // for the ML-KEM key exchange examples in the docs, which run as tests
+  val bouncyCastleVersion = "1.87"
+  val conscryptVersion = "2.10.0"
+
   val scalaTestVersion = "3.2.20"
   val scalaTestScalaCheckVersion = "1-19"
   val scalaCheckVersion = "1.19.0"
@@ -119,6 +123,11 @@ object Dependencies {
     object Docs {
       val sprayJson = "io.spray" %% "spray-json" % "1.3.6" % Test
       val gson = "com.google.code.gson" % "gson" % "2.15.0" % Test
+
+      // for the ML-KEM key exchange examples, which run as tests
+      val bcprov = "org.bouncycastle" % "bcprov-jdk18on" % bouncyCastleVersion % Test
+      val bctls = "org.bouncycastle" % "bctls-jdk18on" % bouncyCastleVersion % Test
+      val conscrypt = "org.conscrypt" % "conscrypt-openjdk-uber" % conscryptVersion % Test
     }
 
     object TestDependencies {
@@ -381,6 +390,9 @@ object Dependencies {
     TestDependencies.junit,
     Docs.sprayJson,
     Docs.gson,
+    Docs.bcprov,
+    Docs.bctls,
+    Docs.conscrypt,
     Provided.levelDB)
 
   lazy val benchJmh = l ++= Seq(logback, Provided.levelDB, Provided.levelDBNative, Compile.jctools, zstdJni)

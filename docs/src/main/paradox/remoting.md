@@ -543,6 +543,61 @@ at boot.
 
 @@@
 
+<a id="ml-kem-classic"></a>
+### ML-KEM key exchange
+
+Classic remoting over TLS can use a hybrid ML-KEM key exchange in the same ways as Artery. Read
+@ref:[ML-KEM key exchange](remote-security.md#ml-kem) first: the policies, the rolling upgrade and the things to be
+aware of are the same.
+
+On a Java runtime that supports the hybrid groups, list the groups with the `named-groups` setting. It needs
+JDK 20 or later, and it is the TLS implementation of the Java runtime that enforces the list:
+
+```
+pekko.remote.classic.netty.ssl.security {
+  # prefer ML-KEM
+  named-groups = ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"]
+
+  # require ML-KEM
+  # named-groups = ["X25519MLKEM768"]
+}
+```
+
+On other Java runtimes, use the `BouncyCastleEngines` or `ConscryptEngines` class of the
+@ref:[Artery documentation](remote-security.md#ml-kem-bouncy-castle) from an `SSLEngineProvider` of classic
+remoting. For Bouncy Castle:
+
+Scala
+:  @@snip [BouncyCastleClassicSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/BouncyCastleClassicSSLEngineProvider.scala) { #bouncy-castle-classic }
+
+Java
+:  @@snip [BouncyCastleClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/BouncyCastleClassicSSLEngineProvider.java) { #bouncy-castle-classic }
+
+For Conscrypt:
+
+Scala
+:  @@snip [ConscryptClassicSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/ConscryptClassicSSLEngineProvider.scala) { #conscrypt-classic }
+
+Java
+:  @@snip [ConscryptClassicSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/ConscryptClassicSSLEngineProvider.java) { #conscrypt-classic }
+
+The provider is selected by class name, and reads the settings of the `security` section:
+
+```
+pekko.remote.classic {
+  enabled-transports = [pekko.remote.classic.netty.ssl]
+
+  netty.ssl {
+    ssl-engine-provider = "docs.remoting.BouncyCastleClassicSSLEngineProvider"
+
+    security {
+      # require ML-KEM
+      named-groups = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"]
+    }
+  }
+}
+```
+
 ### Untrusted Mode
 
 As soon as an actor system can connect to another remotely, it may in principle
