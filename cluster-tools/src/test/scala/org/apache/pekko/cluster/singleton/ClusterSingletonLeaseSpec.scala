@@ -21,15 +21,32 @@ import scala.concurrent.duration._
 import scala.util.Success
 
 import org.apache.pekko
+import pekko.Done
 import pekko.actor.Actor
 import pekko.actor.ActorLogging
 import pekko.actor.ActorRef
 import pekko.actor.ExtendedActorSystem
+import pekko.actor.FSM.CurrentState
+import pekko.actor.FSM.SubscribeTransitionCallBack
+import pekko.actor.FSM.Transition
 import pekko.actor.PoisonPill
 import pekko.actor.Props
 import pekko.cluster.Cluster
 import pekko.cluster.ClusterEvent.MemberDowned
 import pekko.cluster.MemberStatus
+import pekko.cluster.Member
+import pekko.cluster.UniqueAddress
+import pekko.cluster.singleton.ClusterSingletonManager.Internal.{
+  AcquiringLease,
+  DelayedMemberRemoved,
+  HandOverDone,
+  HandOverToMe,
+  LeaseRetry,
+  PendingLeaseReleasesCompleted
+}
+import pekko.cluster.singleton.ClusterSingletonManager.Internal.OldestChangedBuffer.OldestChanged
+import pekko.coordination.lease.LeaseSettings
+import pekko.coordination.lease.LeaseUsageSettings
 import pekko.coordination.lease.TestLease
 import pekko.coordination.lease.TestLeaseExt
 import pekko.event.Logging
@@ -58,7 +75,13 @@ class ImportantSingleton(lifeCycleProbe: ActorRef) extends Actor with ActorLoggi
   }
 }
 
-class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
+/** Distinct instances of this lease are equal. */
+class EqualTestLease(settings: LeaseSettings, system: ExtendedActorSystem) extends TestLease(settings, system) {
+  override def equals(other: Any): Boolean = other.isInstanceOf[EqualTestLease]
+  override def hashCode: Int = 1
+}
+
+class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
      pekko.loglevel = INFO
      pekko.actor.provider = cluster
      pekko.remote.artery.canonical.port = 0
@@ -66,6 +89,13 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
      pekko.cluster.singleton {
        use-lease = "test-lease"
        lease-retry-interval = 2000ms
+     }
+
+     equal-test-lease-a {
+       lease-class = ${classOf[EqualTestLease].getName}
+     }
+     equal-test-lease-b {
+       lease-class = ${classOf[EqualTestLease].getName}
      }
   """).withFallback(TestLease.config)) {
   import TestLease.{ AcquireReq, ReleaseReq }
@@ -95,7 +125,8 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
   def leaseNameFor(settings: ClusterSingletonManagerSettings): String =
     s"ClusterSingletonLeaseSpec-singleton-pekko://ClusterSingletonLeaseSpec/user/${settings.singletonName}"
 
-  private def startedSingleton(restartable: Boolean = false): (ActorRef, TestLease, TestProbe) = {
+  /** Starts a manager, and waits for its first lease acquire, which is left in progress. */
+  private def acquiringSingleton(restartable: Boolean): (ActorRef, TestLease, TestProbe) = {
     val lifecycleProbe = TestProbe()
     val settings = nextSettings()
     val singletonProps = Props(new ImportantSingleton(lifecycleProbe.ref))
@@ -114,8 +145,51 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       testLeaseExt.getTestLease(leaseNameFor(settings))
     }
     testLease.probe.expectMsg(AcquireReq(leaseOwner))
+    (manager, testLease, lifecycleProbe)
+  }
+
+  /**
+   * The lease of the started singleton is lost and its release is left in progress. Returns when the manager
+   * is acquiring again, with the acquire waiting for that release.
+   */
+  private def loseLeaseWithReleaseInProgress(
+      testLease: TestLease,
+      lifecycleProbe: TestProbe,
+      releaseResult: Promise[Boolean]): Unit = {
+    testLease.setNextReleaseResult(releaseResult.future)
+    EventFilter.info(start = "Waiting for lease release in progress", occurrences = 1).intercept {
+      // losing the lease releases it, and acquires again once the singleton has terminated
+      testLease.getCurrentCallback()(None)
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+    }
+    testLease.probe.expectNoMessage(shortDuration)
+  }
+
+  private def startedSingleton(restartable: Boolean = false): (ActorRef, TestLease, TestProbe) = {
+    val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable)
     testLease.initialPromise.success(true)
     lifecycleProbe.expectMsg("preStart")
+    (manager, testLease, lifecycleProbe)
+  }
+
+  /** Downs the manager while its first lease acquire is still in progress. */
+  private def stoppedWhileAcquiring(
+      settings: ClusterSingletonManagerSettings = nextSettings()): (ActorRef, TestLease, TestProbe) = {
+    val lifecycleProbe = TestProbe()
+    val manager = system.actorOf(
+      ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), PoisonPill, settings),
+      settings.singletonName)
+    val testLease = awaitAssert {
+      testLeaseExt.getTestLease(leaseNameFor(settings))
+    }
+    testLease.probe.expectMsg(AcquireReq(leaseOwner))
+    val terminationProbe = TestProbe()
+    terminationProbe.watch(manager)
+    manager ! MemberDowned(cluster.selfMember.copy(MemberStatus.Down))
+    terminationProbe.expectTerminated(manager)
+    // nothing to release until the acquire completes
+    testLease.probe.expectNoMessage(shortDuration)
     (manager, testLease, lifecycleProbe)
   }
 
@@ -342,6 +416,349 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       terminationProbe.expectTerminated(manager)
       testLease.probe.expectMsg(ReleaseReq(leaseOwner))
       testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "release a lease acquired after the manager stopped while acquiring it" in {
+      val (_, testLease, lifecycleProbe) = stoppedWhileAcquiring()
+      testLease.initialPromise.success(true)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectNoMessage(shortDuration)
+      // the singleton is never started by a stopped manager
+      lifecycleProbe.expectNoMessage(shortDuration)
+    }
+
+    "not let a replacement manager acquire the lease before the release of a stopped manager completed" in {
+      val settings = nextSettings()
+      val (_, testLease, _) = stoppedWhileAcquiring(settings)
+
+      // same name on the same actor system, so the same lease instance
+      val replacementLifecycleProbe = TestProbe()
+      system.actorOf(
+        ClusterSingletonManager.props(Props(new ImportantSingleton(replacementLifecycleProbe.ref)), PoisonPill,
+          settings),
+        settings.singletonName)
+      // the acquire of the stopped manager is still in progress, and may still need to be released
+      testLease.probe.expectNoMessage(shortDuration)
+      replacementLifecycleProbe.expectNoMessage(shortDuration)
+
+      testLease.initialPromise.success(true)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      // only acquired again after the release completed, so the release can't release the replacement's lease
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      replacementLifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not let a replacement manager acquire the lease before the release of a stopped oldest completed" in {
+      val (manager, testLease, lifecycleProbe) = startedSingleton()
+      val settings = ClusterSingletonManagerSettings(system).withSingletonName(manager.path.name)
+      val releaseResult = Promise[Boolean]()
+      testLease.setNextReleaseResult(releaseResult.future)
+      watch(manager)
+      system.stop(manager)
+      expectTerminated(manager)
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+
+      val replacementLifecycleProbe = TestProbe()
+      system.actorOf(
+        ClusterSingletonManager.props(Props(new ImportantSingleton(replacementLifecycleProbe.ref)), PoisonPill,
+          settings),
+        settings.singletonName)
+      testLease.probe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      replacementLifecycleProbe.expectMsg("preStart")
+    }
+
+    "not acquire the lease after handing over while the acquire waited for a pending release" in {
+      val (manager, testLease, lifecycleProbe) = startedSingleton()
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+
+      val handOverProbe = TestProbe()
+      handOverProbe.send(manager, HandOverToMe)
+      handOverProbe.expectMsg(HandOverDone)
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // No acquire was started while waiting. Acquiring now would compete with the new oldest node.
+      releaseResult.success(true)
+      PendingLeaseReleases(system).completed(testLease).futureValue
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
+    }
+
+    "not acquire the lease after the manager stopped while the acquire waited for a pending release" in {
+      val (manager, testLease, lifecycleProbe) = startedSingleton()
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+
+      watch(manager)
+      system.stop(manager)
+      expectTerminated(manager)
+
+      releaseResult.success(true)
+      PendingLeaseReleases(system).completed(testLease).futureValue
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
+    }
+
+    "not start the singleton for an abandoned acquire that succeeds after the manager is acquiring again" in {
+      val lifecycleProbe = TestProbe()
+      val settings = nextSettings()
+      val manager = system.actorOf(
+        ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), PoisonPill, settings),
+        settings.singletonName)
+      val testLease = awaitAssert {
+        testLeaseExt.getTestLease(leaseNameFor(settings))
+      }
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+
+      // Leave AcquiringLease while the acquire is in progress: a removed node is seen as oldest again.
+      val otherNode = UniqueAddress(cluster.selfAddress.copy(port = Some(1)), 1L)
+      manager ! DelayedMemberRemoved(Member(otherNode, Set.empty, cluster.selfMember.appVersion))
+      manager ! OldestChanged(Some(otherNode))
+      // And acquire again before the abandoned acquire completes, this acquire waits for its release.
+      manager ! OldestChanged(Some(cluster.selfUniqueAddress))
+      testLease.probe.expectNoMessage(shortDuration)
+
+      val releaseResult = Promise[Boolean]()
+      testLease.setNextReleaseResult(releaseResult.future)
+      val secondAcquireResult = Promise[Boolean]()
+      testLease.setNextAcquireResult(secondAcquireResult.future)
+
+      // the abandoned acquire succeeds, its lease is released and its result must not start the singleton
+      testLease.initialPromise.success(true)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      // only the acquire in progress starts the singleton
+      secondAcquireResult.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not start the singleton for an acquire of the manager instance before a restart" in {
+      val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable = true)
+      val releaseResult = Promise[Boolean]()
+      testLease.setNextReleaseResult(releaseResult.future)
+      val secondAcquireResult = Promise[Boolean]()
+      testLease.setNextAcquireResult(secondAcquireResult.future)
+
+      // Restart while the first acquire is in progress. The subscription is received by the restarted manager.
+      val transitionProbe = TestProbe()
+      EventFilter[TestException](message = "restart singleton manager", occurrences = 1).intercept {
+        manager ! "crash-manager"
+        manager ! SubscribeTransitionCallBack(transitionProbe.ref)
+        transitionProbe.fishForSpecificMessage() {
+          case CurrentState(_, AcquiringLease)  => Done
+          case Transition(_, _, AcquiringLease) => Done
+        }
+      }
+      // the restarted manager is acquiring again, and its acquire waits for the acquire before the restart
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // the acquire before the restart succeeds, its lease is released and its result must not start the singleton
+      testLease.initialPromise.success(true)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      // only the acquire of the restarted manager starts the singleton
+      secondAcquireResult.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not start another acquire for a retry scheduled before the manager left AcquiringLease" in {
+      val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable = false)
+      val secondAcquireResult = Promise[Boolean]()
+      testLease.setNextAcquireResult(secondAcquireResult.future)
+      // the unsuccessful acquire schedules a retry
+      EventFilter.info(start = "Acquire lease result false", occurrences = 1).intercept {
+        testLease.initialPromise.success(false)
+      }
+
+      // Leave AcquiringLease before the retry: a removed node is seen as oldest again.
+      val otherNode = UniqueAddress(cluster.selfAddress.copy(port = Some(1)), 1L)
+      manager ! DelayedMemberRemoved(Member(otherNode, Set.empty, cluster.selfMember.appVersion))
+      manager ! OldestChanged(Some(otherNode))
+      // and acquire again, this acquire is in progress when the retry was due
+      manager ! OldestChanged(Some(cluster.selfUniqueAddress))
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+
+      // the retry of the first acquire must not start another acquire
+      testLease.probe.expectNoMessage(
+        ClusterSingletonManagerSettings(system).leaseSettings.get.leaseRetryInterval + 500.millis)
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      // the acquire in progress is still the one that is handled
+      secondAcquireResult.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not acquire the lease for a retry while the old singleton has not terminated" in {
+      val lifecycleProbe = TestProbe()
+      val settings = nextSettings()
+      // the singleton does not stop for the termination message
+      val manager = system.actorOf(
+        ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), "ignored", settings),
+        settings.singletonName)
+      val testLease = awaitAssert {
+        testLeaseExt.getTestLease(leaseNameFor(settings))
+      }
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      testLease.initialPromise.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      val singleton = lifecycleProbe.lastSender
+
+      testLease.getCurrentCallback()(None)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+
+      manager ! LeaseRetry
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // the lease is acquired again once the old singleton has terminated
+      singleton ! PoisonPill
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+      // this singleton doesn't stop for the termination message, don't leave it for the shutdown of the system
+      system.stop(manager)
+    }
+
+    "keep checking for a release in progress that does not complete, and acquire when it completed" in {
+      val (_, testLease, lifecycleProbe) = startedSingleton()
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+
+      // checked again at the retry interval, which is logged, and no acquire is started
+      EventFilter.info(start = "Waiting for lease release in progress", occurrences = 1).intercept {}
+      testLease.probe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+    }
+
+    "ask once to be notified of the completion of a release in progress, however often it is checked" in {
+      val notifications = new AtomicInteger
+      val lifecycleProbe = TestProbe()
+      val settings = nextSettings()
+      val singletonProps = Props(new ImportantSingleton(lifecycleProbe.ref))
+      val props = ClusterSingletonManager.props(singletonProps, PoisonPill, settings)
+      system.actorOf(
+        Props(new ClusterSingletonManager(singletonProps, PoisonPill, settings) {
+          override protected[pekko] def aroundReceive(receive: Actor.Receive, msg: Any): Unit = {
+            msg match {
+              case _: PendingLeaseReleasesCompleted => notifications.incrementAndGet()
+              case _                                =>
+            }
+            super.aroundReceive(receive, msg)
+          }
+        }).withDispatcher(props.dispatcher),
+        settings.singletonName)
+      val testLease = awaitAssert {
+        testLeaseExt.getTestLease(leaseNameFor(settings))
+      }
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      testLease.initialPromise.success(true)
+      lifecycleProbe.expectMsg("preStart")
+
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+      // the release is checked again at each retry interval, without acquiring
+      (1 to 2).foreach { _ =>
+        EventFilter.info(start = "Waiting for lease release in progress", occurrences = 1).intercept {}
+      }
+      testLease.probe.expectNoMessage(shortDuration)
+      notifications.get shouldBe 0
+
+      // acquired once when the release completed
+      testLease.setNextAcquireResult(Future.successful(true))
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+      // the manager was woken up by one notification, not by one for each time that it checked the release
+      notifications.get shouldBe 1
+    }
+
+    "not wait for the release in progress of another lease instance that is equal to its lease" in {
+      def equalLeaseSettings(leaseImplementation: String): ClusterSingletonManagerSettings = {
+        val settings = nextSettings()
+        settings.withLeaseSettings(
+          new LeaseUsageSettings(leaseImplementation, settings.leaseSettings.get.leaseRetryInterval))
+      }
+      def start(settings: ClusterSingletonManagerSettings): (TestLease, TestProbe) = {
+        val lifecycleProbe = TestProbe()
+        system.actorOf(
+          ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), PoisonPill, settings),
+          settings.singletonName)
+        val testLease = awaitAssert {
+          testLeaseExt.getTestLease(leaseNameFor(settings))
+        }
+        testLease.probe.expectMsg(AcquireReq(leaseOwner))
+        (testLease, lifecycleProbe)
+      }
+
+      val (testLeaseA, lifecycleProbeA) = start(equalLeaseSettings("equal-test-lease-a"))
+      testLeaseA.initialPromise.success(true)
+      lifecycleProbeA.expectMsg("preStart")
+      // the manager of lease A waits for the release of A before it acquires A again
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLeaseA, lifecycleProbeA, releaseResult)
+
+      // another lease instance, from another configuration, that is equal to lease A, is acquired meanwhile
+      val (testLeaseB, lifecycleProbeB) = start(equalLeaseSettings("equal-test-lease-b"))
+      testLeaseB should not be theSameInstanceAs(testLeaseA)
+      testLeaseB shouldBe testLeaseA
+      testLeaseB.initialPromise.success(true)
+      lifecycleProbeB.expectMsg("preStart")
+
+      // lease A is still only acquired again after its release has completed
+      testLeaseA.probe.expectNoMessage(shortDuration)
+      testLeaseA.setNextAcquireResult(Future.successful(true))
+      releaseResult.success(true)
+      testLeaseA.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbeA.expectMsg("preStart")
+    }
+
+    "release a lost lease before acquiring it again when the singleton had already terminated" in {
+      val (_, testLease, lifecycleProbe) = startedSingleton()
+      EventFilter.info(pattern = "Singleton actor .* was terminated", occurrences = 1).intercept {
+        lifecycleProbe.lastSender ! PoisonPill
+        lifecycleProbe.expectMsg("postStop")
+      }
+      val releaseResult = Promise[Boolean]()
+      testLease.setNextReleaseResult(releaseResult.future)
+
+      testLease.getCurrentCallback()(None)
+      // an acquire before the release could be released by it
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectNoMessage(shortDuration)
+
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+    }
+
+    "not release when the acquire in progress at stop does not succeed" in {
+      val (_, testLease, lifecycleProbe) = stoppedWhileAcquiring()
+      testLease.initialPromise.success(false)
+      testLease.probe.expectNoMessage(shortDuration)
+      lifecycleProbe.expectNoMessage(shortDuration)
     }
 
     "release lease when leaving oldest" in {
