@@ -301,9 +301,11 @@ final class SubFlow[In, Out, Mat](
       f: function.Function2[? >: R, ? >: Out, ? <: T],
       close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.SubFlow[In, T, Mat] =
     new SubFlow(
-      delegate.mapWithResource(() => create.create())(
+      scaladsl.Flow.viaResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => optionalToScala(close.apply(resource))))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.
