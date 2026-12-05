@@ -66,7 +66,7 @@ class ReplicatorReadRenewalSpec extends PekkoSpec(ReplicatorReadRenewalSpec.conf
   private def expectInitialCounters(probe: TestProbe): Unit = {
     val counters = probe.receiveN(2, timeout).map {
       case change: Changed[GCounter] @unchecked => change.key -> change.get(change.key).value
-      case other                                 => fail(s"Expected a counter change, got [$other]")
+      case other                                => fail(s"Expected a counter change, got [$other]")
     }
     val _ = counters.toMap should ===(Map[Key[GCounter], BigInt](retained -> BigInt(7), unread -> BigInt(19)))
   }
