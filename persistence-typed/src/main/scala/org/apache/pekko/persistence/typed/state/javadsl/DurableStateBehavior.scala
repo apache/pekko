@@ -13,7 +13,7 @@
 
 package org.apache.pekko.persistence.typed.state.javadsl
 
-import java.util.Optional
+import java.util.{ Optional, OptionalInt }
 
 import scala.jdk.OptionConverters._
 
@@ -41,10 +41,14 @@ import com.typesafe.config.Config
  * API May Change
  */
 @ApiMayChange
-abstract class DurableStateBehavior[Command, State] private[pekko] (
+abstract class DurableStateBehavior[Command, State] @InternalApi private[javadsl] (
     val persistenceId: PersistenceId,
-    onPersistFailure: Optional[BackoffSupervisorStrategy])
+    onPersistFailure: Optional[BackoffSupervisorStrategy],
+    initialStashCapacity: OptionalInt)
     extends DeferredBehavior[Command] {
+
+  private[pekko] def this(persistenceId: PersistenceId, onPersistFailure: Optional[BackoffSupervisorStrategy]) =
+    this(persistenceId, onPersistFailure, OptionalInt.empty())
 
   /**
    * @param persistenceId stable unique identifier for the `DurableStateBehavior`
@@ -64,6 +68,21 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
   def this(persistenceId: PersistenceId, @Nullable onPersistFailure: BackoffSupervisorStrategy) = {
     this(persistenceId, Optional.ofNullable(onPersistFailure))
   }
+
+  /**
+   * Use a custom stash capacity for this behavior. The capacity must be greater than zero.
+   * The constructors without a capacity use `pekko.persistence.typed.stash-capacity`.
+   *
+   * @param persistenceId stable unique identifier for the `DurableStateBehavior`
+   * @param onPersistFailure backoff supervision for persist failures, or `null` to use the default
+   * @param stashCapacity capacity of each command stash
+   * @since 2.1.0
+   */
+  def this(
+      persistenceId: PersistenceId,
+      @Nullable onPersistFailure: BackoffSupervisorStrategy,
+      stashCapacity: Int) =
+    this(persistenceId, Optional.ofNullable(onPersistFailure), OptionalInt.of(stashCapacity))
 
   /**
    * Factory of effects.
@@ -153,7 +172,8 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
       persistenceId,
       emptyState,
       (state, cmd) => commandHandler()(state, cmd).asInstanceOf[EffectImpl[State]],
-      getClass)
+      getClass,
+      customStashCapacity = if (initialStashCapacity.isPresent) Some(initialStashCapacity.getAsInt) else None)
       .withTag(tag)
       .snapshotAdapter(snapshotAdapter())
       .withDurableStateStorePluginId(durableStateStorePluginId)
@@ -184,10 +204,14 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
  * There will be compilation errors if the returned effect isn't a [[ReplyEffect]], which can be
  * created with `Effects().reply`, `Effects().noReply`, [[EffectBuilder.thenReply]], or [[EffectBuilder.thenNoReply]].
  */
-abstract class DurableStateBehaviorWithEnforcedReplies[Command, State](
+abstract class DurableStateBehaviorWithEnforcedReplies[Command, State] private (
     persistenceId: PersistenceId,
-    backoffSupervisorStrategy: Optional[BackoffSupervisorStrategy])
-    extends DurableStateBehavior[Command, State](persistenceId, backoffSupervisorStrategy) {
+    backoffSupervisorStrategy: Optional[BackoffSupervisorStrategy],
+    initialStashCapacity: OptionalInt)
+    extends DurableStateBehavior[Command, State](persistenceId, backoffSupervisorStrategy, initialStashCapacity) {
+
+  def this(persistenceId: PersistenceId, backoffSupervisorStrategy: Optional[BackoffSupervisorStrategy]) =
+    this(persistenceId, backoffSupervisorStrategy, OptionalInt.empty())
 
   def this(persistenceId: PersistenceId) = {
     this(persistenceId, Optional.empty[BackoffSupervisorStrategy])
@@ -196,6 +220,21 @@ abstract class DurableStateBehaviorWithEnforcedReplies[Command, State](
   def this(persistenceId: PersistenceId, @Nullable backoffSupervisorStrategy: BackoffSupervisorStrategy) = {
     this(persistenceId, Optional.ofNullable(backoffSupervisorStrategy))
   }
+
+  /**
+   * Use a custom stash capacity for this behavior. The capacity must be greater than zero.
+   * The constructors without a capacity use `pekko.persistence.typed.stash-capacity`.
+   *
+   * @param persistenceId stable unique identifier for the `DurableStateBehavior`
+   * @param backoffSupervisorStrategy backoff supervision for persist failures, or `null` to use the default
+   * @param stashCapacity capacity of each command stash
+   * @since 2.1.0
+   */
+  def this(
+      persistenceId: PersistenceId,
+      @Nullable backoffSupervisorStrategy: BackoffSupervisorStrategy,
+      stashCapacity: Int) =
+    this(persistenceId, Optional.ofNullable(backoffSupervisorStrategy), OptionalInt.of(stashCapacity))
 
   /**
    * Implement by handling incoming commands and return an `Effect()` to persist or signal other effects
