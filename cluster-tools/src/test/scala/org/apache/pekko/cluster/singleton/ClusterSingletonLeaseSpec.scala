@@ -41,9 +41,12 @@ import pekko.cluster.singleton.ClusterSingletonManager.Internal.{
   DelayedMemberRemoved,
   HandOverDone,
   HandOverToMe,
-  LeaseRetry
+  LeaseRetry,
+  PendingLeaseReleasesCompleted
 }
 import pekko.cluster.singleton.ClusterSingletonManager.Internal.OldestChangedBuffer.OldestChanged
+import pekko.coordination.lease.LeaseSettings
+import pekko.coordination.lease.LeaseUsageSettings
 import pekko.coordination.lease.TestLease
 import pekko.coordination.lease.TestLeaseExt
 import pekko.event.Logging
@@ -72,7 +75,13 @@ class ImportantSingleton(lifeCycleProbe: ActorRef) extends Actor with ActorLoggi
   }
 }
 
-class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
+/** Distinct instances of this lease are equal. */
+class EqualTestLease(settings: LeaseSettings, system: ExtendedActorSystem) extends TestLease(settings, system) {
+  override def equals(other: Any): Boolean = other.isInstanceOf[EqualTestLease]
+  override def hashCode: Int = 1
+}
+
+class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
      pekko.loglevel = INFO
      pekko.actor.provider = cluster
      pekko.remote.artery.canonical.port = 0
@@ -80,6 +89,13 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
      pekko.cluster.singleton {
        use-lease = "test-lease"
        lease-retry-interval = 2000ms
+     }
+
+     equal-test-lease-a {
+       lease-class = ${classOf[EqualTestLease].getName}
+     }
+     equal-test-lease-b {
+       lease-class = ${classOf[EqualTestLease].getName}
      }
   """).withFallback(TestLease.config)) {
   import TestLease.{ AcquireReq, ReleaseReq }
@@ -634,6 +650,89 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString("""
       releaseResult.success(true)
       testLease.probe.expectMsg(AcquireReq(leaseOwner))
       lifecycleProbe.expectMsg("preStart")
+    }
+
+    "ask once to be notified of the completion of a release in progress, however often it is checked" in {
+      val notifications = new AtomicInteger
+      val lifecycleProbe = TestProbe()
+      val settings = nextSettings()
+      val singletonProps = Props(new ImportantSingleton(lifecycleProbe.ref))
+      val props = ClusterSingletonManager.props(singletonProps, PoisonPill, settings)
+      system.actorOf(
+        Props(new ClusterSingletonManager(singletonProps, PoisonPill, settings) {
+          override protected[pekko] def aroundReceive(receive: Actor.Receive, msg: Any): Unit = {
+            msg match {
+              case _: PendingLeaseReleasesCompleted => notifications.incrementAndGet()
+              case _                                =>
+            }
+            super.aroundReceive(receive, msg)
+          }
+        }).withDispatcher(props.dispatcher),
+        settings.singletonName)
+      val testLease = awaitAssert {
+        testLeaseExt.getTestLease(leaseNameFor(settings))
+      }
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      testLease.initialPromise.success(true)
+      lifecycleProbe.expectMsg("preStart")
+
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLease, lifecycleProbe, releaseResult)
+      // the release is checked again at each retry interval, without acquiring
+      (1 to 2).foreach { _ =>
+        EventFilter.info(start = "Waiting for lease release in progress", occurrences = 1).intercept {}
+      }
+      testLease.probe.expectNoMessage(shortDuration)
+      notifications.get shouldBe 0
+
+      // acquired once when the release completed
+      testLease.setNextAcquireResult(Future.successful(true))
+      releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+      // the manager was woken up by one notification, not by one for each time that it checked the release
+      notifications.get shouldBe 1
+    }
+
+    "not wait for the release in progress of another lease instance that is equal to its lease" in {
+      def equalLeaseSettings(leaseImplementation: String): ClusterSingletonManagerSettings = {
+        val settings = nextSettings()
+        settings.withLeaseSettings(
+          new LeaseUsageSettings(leaseImplementation, settings.leaseSettings.get.leaseRetryInterval))
+      }
+      def start(settings: ClusterSingletonManagerSettings): (TestLease, TestProbe) = {
+        val lifecycleProbe = TestProbe()
+        system.actorOf(
+          ClusterSingletonManager.props(Props(new ImportantSingleton(lifecycleProbe.ref)), PoisonPill, settings),
+          settings.singletonName)
+        val testLease = awaitAssert {
+          testLeaseExt.getTestLease(leaseNameFor(settings))
+        }
+        testLease.probe.expectMsg(AcquireReq(leaseOwner))
+        (testLease, lifecycleProbe)
+      }
+
+      val (testLeaseA, lifecycleProbeA) = start(equalLeaseSettings("equal-test-lease-a"))
+      testLeaseA.initialPromise.success(true)
+      lifecycleProbeA.expectMsg("preStart")
+      // the manager of lease A waits for the release of A before it acquires A again
+      val releaseResult = Promise[Boolean]()
+      loseLeaseWithReleaseInProgress(testLeaseA, lifecycleProbeA, releaseResult)
+
+      // another lease instance, from another configuration, that is equal to lease A, is acquired meanwhile
+      val (testLeaseB, lifecycleProbeB) = start(equalLeaseSettings("equal-test-lease-b"))
+      testLeaseB should not be theSameInstanceAs(testLeaseA)
+      testLeaseB shouldBe testLeaseA
+      testLeaseB.initialPromise.success(true)
+      lifecycleProbeB.expectMsg("preStart")
+
+      // lease A is still only acquired again after its release has completed
+      testLeaseA.probe.expectNoMessage(shortDuration)
+      testLeaseA.setNextAcquireResult(Future.successful(true))
+      releaseResult.success(true)
+      testLeaseA.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbeA.expectMsg("preStart")
     }
 
     "release a lost lease before acquiring it again when the singleton had already terminated" in {
