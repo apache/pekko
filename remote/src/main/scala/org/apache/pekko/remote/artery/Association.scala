@@ -248,10 +248,82 @@ private[remote] object Association {
       tryStart()
     }
 
+    /**
+     * Opens the gate without running `start`. Returns true if the start has already been requested, in
+     * which case it is not run by anyone else and the caller must run it.
+     */
+    def openAndClaimStart(): Boolean = {
+      opened.set(true)
+      claimStart()
+    }
+
     // each flag is set before the other is read, so at least one of the callers sees both
+    private def claimStart(): Boolean =
+      opened.get && requested.get && started.compareAndSet(false, true)
+
     private def tryStart(): Unit =
-      if (opened.get && requested.get && started.compareAndSet(false, true))
+      if (claimStart())
         start()
+  }
+
+  /**
+   * Coordinates the lazy restart of a stopped outbound stream. Each call of `installQueues` installs a
+   * generation of lazy queues for the stream, and the first message offered to one of them requests the
+   * `restart`, which is started at most once per generation and not before all of its queues have been
+   * installed, see [[RestartGate]].
+   *
+   * When the restart fails a new generation is installed, so that the next message retries it. If such a
+   * message was offered already while the new generation was being installed, the retry is run by the
+   * thread that handled the failure, in a loop. A retry is never started from within the failure handling
+   * of the previous attempt, so repeated failures don't nest the attempts on the call stack.
+   *
+   * @param installQueues installs the lazy queues of a generation. The first parameter is true when it is
+   *   a retry of a failed restart, the second is to be called by the queues to request the restart.
+   * @param restart starts the stream, may throw
+   * @param restartFailed called when `restart` failed, returns true if the restart is to be retried
+   */
+  final class RestartCoordinator(
+      installQueues: (Boolean, () => Unit) => Unit,
+      restart: () => Unit,
+      restartFailed: Throwable => Boolean) {
+
+    /** To be called when the stream has stopped. */
+    def streamStopped(): Unit =
+      // starts the restart if a message was offered while the queues were replaced
+      try newGeneration(retryOfFailedRestart = false).open()
+      catch {
+        case NonFatal(_) => // reported via restartFailed, or shutting down
+      }
+
+    private def newGeneration(retryOfFailedRestart: Boolean): RestartGate = {
+      val gate = new RestartGate(() => runRestart())
+      installQueues(retryOfFailedRestart, () => gate.request())
+      gate
+    }
+
+    /**
+     * Runs in the thread that requested the restart, or in the thread that opened the gate if the restart
+     * had been requested before that. The failure of the last attempt is thrown to that caller.
+     */
+    private def runRestart(): Unit = {
+      var failure: Throwable = null
+      var attempt = true
+      while (attempt) {
+        attempt = false
+        failure = null
+        try restart()
+        catch {
+          case ShuttingDown => throw ShuttingDown
+          case NonFatal(e)  =>
+            failure = e
+            if (restartFailed(e))
+              // Let the next message retry the restart. If it has been requested already it is retried
+              // here, after the failed attempt has unwound.
+              attempt = newGeneration(retryOfFailedRestart = true).openAndClaimStart()
+        }
+      }
+      if (failure ne null) throw failure
+    }
   }
 
   final val ControlQueueIndex = 0
@@ -1216,7 +1288,7 @@ private[remote] class Association(
         _outboundControlIngress = OptionVal.None
       }
       if (!isRemovedAfterQuarantined())
-        installLazyQueues(retryOfFailedRestart = false)
+        restartCoordinator.streamStopped()
 
       queuesVisibility = true // volatile write for visibility of the queues array
       if (notifyPending) afterRestart()
@@ -1227,26 +1299,7 @@ private[remote] class Association(
     // The restart must not start before all queues have been replaced, otherwise a queue that is replaced
     // after the restart has installed its materialized value would never be consumed. A message offered
     // before that only requests the restart, which is then started when the last queue has been replaced.
-    def installLazyQueues(retryOfFailedRestart: Boolean): Unit = {
-      val gate = new RestartGate(() =>
-        try restart()
-        catch {
-          case ShuttingDown => throw ShuttingDown
-          case NonFatal(e)  =>
-            // Logged here, the failure is not thrown to a sender whose message requested the restart.
-            log.warning(
-              "{} to [{}] failed to restart, it will be retried if used again. {}: {}",
-              streamName,
-              remoteAddress,
-              e.getClass.getName,
-              e.getMessage)
-            // Let the next message retry the restart.
-            if (!transport.isShutdown && !isRemovedAfterQuarantined())
-              installLazyQueues(retryOfFailedRestart = true)
-            throw e
-        })
-      val requestRestart: () => Unit = () => gate.request()
-
+    def installLazyQueues(retryOfFailedRestart: Boolean, requestRestart: () => Unit): Unit = {
       @nowarn("msg=never used")
       val unused = queuesVisibility // volatile read to see latest queues array
       queueIndices.foreach { i =>
@@ -1267,13 +1320,23 @@ private[remote] class Association(
         }
       }
       queuesVisibility = true // volatile write for visibility of the queues array
-
-      // starts the restart if a message was offered while the queues were replaced
-      try gate.open()
-      catch {
-        case NonFatal(_) => // logged by the restart, or shutting down
-      }
     }
+
+    // Retries of a failed restart are not nested, see RestartCoordinator.
+    lazy val restartCoordinator: RestartCoordinator = new RestartCoordinator(
+      installLazyQueues,
+      restart,
+      e => {
+        // Logged here, the failure is not thrown to a sender whose message requested the restart.
+        log.warning(
+          "{} to [{}] failed to restart, it will be retried if used again. {}: {}",
+          streamName,
+          remoteAddress,
+          e.getClass.getName,
+          e.getMessage)
+        // Let the next message retry the restart.
+        !transport.isShutdown && !isRemovedAfterQuarantined()
+      })
 
     implicit val ec = materializer.executionContext
     streamCompleted.foreach { _ =>
