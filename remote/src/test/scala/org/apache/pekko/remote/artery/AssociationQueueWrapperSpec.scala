@@ -29,6 +29,7 @@ import org.apache.pekko
 import pekko.remote.artery.Association.LazyQueueWrapper
 import pekko.remote.artery.Association.PendingQueueWrapper
 import pekko.remote.artery.Association.QueueWrapperImpl
+import pekko.remote.artery.Association.RestartCoordinator
 import pekko.remote.artery.Association.RestartGate
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Source
@@ -300,6 +301,101 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
         done.await(10, TimeUnit.SECONDS) shouldBe true
         starts.get shouldBe 1
       }
+    }
+
+    "leave the start to the caller that opens it and claims the start" in {
+      val starts = new AtomicInteger
+      val notRequested = new RestartGate(() => starts.incrementAndGet())
+      notRequested.openAndClaimStart() shouldBe false
+      // still started by the request
+      notRequested.request()
+      starts.get shouldBe 1
+
+      val requested = new RestartGate(() => starts.incrementAndGet())
+      requested.request()
+      requested.openAndClaimStart() shouldBe true
+      requested.request()
+      requested.open()
+      starts.get shouldBe 1
+    }
+  }
+
+  "A RestartCoordinator" must {
+
+    "retry failing restarts that were already requested without nesting the attempts" in {
+      val failures = 1000
+      val generations = new AtomicInteger
+      val attempts = new AtomicInteger
+      var stackDepths = Set.empty[Int]
+      val coordinator = new RestartCoordinator(
+        (_, requestRestart) => {
+          generations.incrementAndGet()
+          // requested while the generation is installed, as by a concurrent sender
+          requestRestart()
+        },
+        () => {
+          stackDepths += Thread.currentThread().getStackTrace.length
+          if (attempts.incrementAndGet() <= failures) throw TestException("restart failed")
+        },
+        _ => true)
+
+      coordinator.streamStopped()
+
+      // recovered when the restart succeeded, with one attempt per generation
+      attempts.get shouldBe (failures + 1)
+      generations.get shouldBe (failures + 1)
+      // every attempt was started at the same call depth
+      stackDepths should have size 1
+    }
+
+    "leave the retry of a failed restart to the next request" in {
+      val attempts = new AtomicInteger
+      var installed = Vector.empty[(Boolean, () => Unit)]
+      val coordinator = new RestartCoordinator(
+        (retryOfFailedRestart, requestRestart) => installed :+= ((retryOfFailedRestart, requestRestart)),
+        () => if (attempts.incrementAndGet() == 1) throw TestException("restart failed"),
+        _ => true)
+
+      coordinator.streamStopped()
+      installed.map(_._1) shouldBe Vector(false)
+      attempts.get shouldBe 0
+
+      // the failure is thrown to the caller that requested the restart
+      intercept[TestException] {
+        installed(0)._2()
+      }
+      attempts.get shouldBe 1
+      // the next generation is not started before it is requested
+      installed.map(_._1) shouldBe Vector(false, true)
+
+      // the restart of a generation is only started once
+      installed(0)._2()
+      attempts.get shouldBe 1
+
+      installed(1)._2()
+      installed(1)._2()
+      attempts.get shouldBe 2
+      installed should have size 2
+    }
+
+    "not install another generation when the failed restart is not to be retried" in {
+      val generations = new AtomicInteger
+      var reported = Vector.empty[Throwable]
+      val failure = TestException("restart failed")
+      val coordinator = new RestartCoordinator(
+        (_, requestRestart) => {
+          generations.incrementAndGet()
+          requestRestart()
+        },
+        () => throw failure,
+        e => {
+          reported :+= e
+          false
+        })
+
+      coordinator.streamStopped()
+      generations.get shouldBe 1
+      reported shouldBe Vector(failure)
     }
   }
 }
