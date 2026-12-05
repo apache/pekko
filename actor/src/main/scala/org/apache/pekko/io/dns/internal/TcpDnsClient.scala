@@ -20,7 +20,7 @@ import pekko.PekkoException
 import pekko.actor.{ Actor, ActorLogging, ActorRef, Stash, Terminated }
 import pekko.annotation.InternalApi
 import pekko.io.Tcp
-import pekko.io.dns.internal.DnsClient.Answer
+import pekko.io.dns.internal.DnsClient.{ Answer, TcpRequestFailed }
 import pekko.util.ByteString
 
 /**
@@ -32,10 +32,15 @@ import pekko.util.ByteString
     with Stash {
   import TcpDnsClient._
 
+  // The requests that have not been answered yet. They are reported to the `answerRecipient` when the
+  // connection is lost or can't be established, as nothing will answer them.
+  private var pending: Map[Short, Message] = Map.empty
+
   override def receive: Receive = idle
 
   val idle: Receive = {
-    case _: Message =>
+    case msg: Message =>
+      pending = pending.updated(msg.id, msg)
       stash()
       log.debug("Connecting to [{}]", ns)
       tcp ! Tcp.Connect(ns)
@@ -44,7 +49,7 @@ import pekko.util.ByteString
 
   val connecting: Receive = {
     case failure @ Tcp.CommandFailed(_: Tcp.Connect) =>
-      throwFailure(s"Failed to connect to TCP DNS server at [$ns]", failure.cause)
+      failPendingAndThrow(s"Failed to connect to TCP DNS server at [$ns]", failure.cause)
     case _: Tcp.Connected =>
       log.debug("Connected to TCP address [{}]", ns)
       val connection = sender()
@@ -52,16 +57,18 @@ import pekko.util.ByteString
       context.watch(connection)
       connection ! Tcp.Register(self)
       unstashAll()
-    case _: Message =>
+    case msg: Message =>
+      pending = pending.updated(msg.id, msg)
       stash()
   }
 
   def ready(connection: ActorRef, buffer: ByteString = ByteString.empty): Receive = {
     case msg: Message =>
+      pending = pending.updated(msg.id, msg)
       val bytes = msg.write()
       connection ! Tcp.Write(encodeLength(bytes.length) ++ bytes)
     case failure @ Tcp.CommandFailed(_: Tcp.Write) =>
-      throwFailure("Write failed", failure.cause)
+      failPendingAndThrow("Write failed", failure.cause)
     case Tcp.Received(newData) =>
       val data = buffer ++ newData
       // TCP DNS responses are prefixed by 2 bytes encoding the length of the response
@@ -73,7 +80,9 @@ import pekko.util.ByteString
         if (data.drop(prefixSize).length < expectedPayloadLength)
           context.become(ready(connection, data))
         else {
-          answerRecipient ! parseResponse(data.drop(prefixSize))
+          val answer = parseResponse(data.drop(prefixSize))
+          pending -= answer.id
+          answerRecipient ! answer
           context.become(ready(connection, ByteString.empty))
           if (data.length > prefixSize + expectedPayloadLength) {
             self ! Tcp.Received(data.drop(prefixSize + expectedPayloadLength))
@@ -81,11 +90,25 @@ import pekko.util.ByteString
         }
       }
     case Tcp.PeerClosed =>
+      failPending(new PekkoException(s"TCP DNS server at [$ns] closed the connection before answering"))
       context.unwatch(connection)
       context.become(idle)
     case Terminated(`connection`) =>
-      throwFailure("TCP connection terminated without closing (register timeout?)", None)
+      failPendingAndThrow("TCP connection terminated without closing (register timeout?)", None)
   }
+
+  private def failPending(cause: Throwable): Unit = {
+    pending.valuesIterator.foreach(request => answerRecipient ! TcpRequestFailed(request, cause))
+    pending = Map.empty
+  }
+
+  private def failPendingAndThrow(message: String, cause: Option[Throwable]): Unit =
+    try throwFailure(message, cause)
+    catch {
+      case failure: PekkoException =>
+        failPending(failure)
+        throw failure
+    }
 
   private def parseResponse(data: ByteString) = {
     val msg = Message.parse(data)

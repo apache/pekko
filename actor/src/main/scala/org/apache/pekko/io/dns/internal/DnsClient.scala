@@ -51,6 +51,12 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       extends NoSerializationVerificationNeeded
 
   final case class DuplicateId(id: Short) extends NoSerializationVerificationNeeded
+
+  /**
+   * Sent by the TCP client for a request that will not be answered, because the connection was lost or
+   * could not be established.
+   */
+  final case class TcpRequestFailed(request: Message, cause: Throwable) extends NoSerializationVerificationNeeded
   final case class DropRequest(question: DnsQuestion)
   final case class Dropped(id: Short) extends NoSerializationVerificationNeeded
 }
@@ -206,9 +212,26 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
         case None =>
           log.debug("Client for id {} not found. Discarding response.", response.id)
       }
+    case TcpRequestFailed(request, cause) =>
+      failTcpRequest(request, cause)
+    case request: Message =>
+      // a request to the TCP client, returned by its supervisor while the client is stopped after a failure
+      failTcpRequest(request, new RuntimeException("TCP client is restarting after a failure"))
     case Udp.Unbind  => socket ! Udp.Unbind
     case Udp.Unbound => context.stop(self)
   }
+
+  // Fails the requester right away, it would otherwise wait for its timeout as nothing will answer the request.
+  private def failTcpRequest(request: Message, cause: Throwable): Unit =
+    inflightRequests.get(request.id) match {
+      // only the request that was sent to the TCP client, not a later request that got the same id
+      case Some((replyTo, orig)) if orig == request =>
+        log.debug("TCP request [{}] to [{}] failed: {}", request.id, ns, cause.getMessage)
+        replyTo ! Failure(new RuntimeException(s"TCP request to nameserver failed: ${cause.getMessage}", cause))
+        inflightRequests -= request.id
+      case _ =>
+        log.debug("TCP request [{}] to [{}] failed, it is no longer pending", request.id, ns)
+    }
 
   private def newInflightRequests(msg: Message, theSender: ActorRef)(func: => Unit): Unit = {
     if (!inflightRequests.contains(msg.id)) {
@@ -256,7 +279,9 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
           childName = "tcpDnsClient",
           minBackoff = 10.millis,
           maxBackoff = 20.seconds,
-          randomFactor = 0.1)),
+          randomFactor = 0.1)
+          // requests sent while the client is stopped after a failure are returned, to be failed right away
+          .withHandlerWhileStopped(self)),
       "tcpDnsClientSupervisor")
   }
 }
