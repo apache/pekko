@@ -34,6 +34,12 @@ import pekko.stream.stage.OutHandler
  */
 private[remote] object SendQueue {
   trait ProducerApi[T] {
+
+    /**
+     * Returns false if the queue is full. A message that was added to the queue is either emitted by the
+     * consuming stage or, when the stage has stopped, passed to the `postStopAction` of the stage. That also
+     * holds when the stage stops while the message is offered.
+     */
     def offer(message: T): Boolean
 
     def isEnabled: Boolean
@@ -44,7 +50,7 @@ private[remote] object SendQueue {
 
     /**
      * Make the stage poll the queue, for messages that were offered directly to the injected queue
-     * instead of via `offer`.
+     * instead of via `offer`. If the stage has stopped those messages are passed to its `postStopAction`.
      */
     def wakeup(): Unit
   }
@@ -67,6 +73,35 @@ private[remote] final class SendQueue[T](postStopAction: Vector[T] => Unit)
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, QueueValue[T]) = {
     @volatile var needWakeup = false
     val queuePromise = Promise[Queue[T]]()
+
+    // Retirement of the queue. Set by `postStop`, before its final drain. From then on the stage doesn't
+    // poll the queue any more and the queue is only polled by `drainRetired`.
+    @volatile var retired = false
+    // the queue that was injected, also read by `drainRetired`
+    @volatile var producerQueue: Queue[T] = null
+    val retiredDrainLock = new Object
+
+    // The final drain of the retired queue, it passes the drained messages to the `postStopAction`.
+    // Called by `postStop`, and also by a producer that finds that the stage has been retired after it
+    // has added a message to the queue, because the drain of `postStop` may have missed that message.
+    // A message that was added to the queue is thereby always drained: when `retired` is not yet set
+    // after the message was added the drain of `postStop` is still to come, otherwise the producer
+    // drains. The queue may be single consumer, so it is only polled while holding the lock.
+    def drainRetired(alwaysRunAction: Boolean): Unit = {
+      val q = producerQueue
+      val pending = Vector.newBuilder[T]
+      if (q ne null)
+        retiredDrainLock.synchronized {
+          var msg = q.poll()
+          while (msg != null) {
+            pending += msg
+            msg = q.poll()
+          }
+        }
+      val drained = pending.result()
+      if (alwaysRunAction || drained.nonEmpty)
+        postStopAction(drained)
+    }
 
     val logic = new GraphStageLogic(shape) with OutHandler with WakeupSignal {
 
@@ -117,16 +152,10 @@ private[remote] final class SendQueue[T](postStopAction: Vector[T] => Unit)
       }
 
       override def postStop(): Unit = {
-        val pending = Vector.newBuilder[T]
-        if (consumerQueue ne null) {
-          var msg = consumerQueue.poll()
-          while (msg != null) {
-            pending += msg
-            msg = consumerQueue.poll()
-          }
-          consumerQueue.clear()
-        }
-        postStopAction(pending.result())
+        // The queue is not cleared after the drain, a message that is added to it from now on is drained
+        // by its producer.
+        retired = true
+        drainRetired(alwaysRunAction = true)
 
         super.postStop()
       }
@@ -135,27 +164,37 @@ private[remote] final class SendQueue[T](postStopAction: Vector[T] => Unit)
     }
 
     val queueValue = new QueueValue[T] {
-      @volatile private var producerQueue: Queue[T] = null
-
       override def inject(q: Queue[T]): Unit = {
         producerQueue = q
         queuePromise.success(q)
+        // the stage may have stopped before the queue was injected, without draining it
+        if (retired) drainRetired(alwaysRunAction = false)
       }
 
       override def offer(message: T): Boolean = {
         val q = producerQueue
         if (q eq null) throw new IllegalStateException("offer not allowed before injecting the queue")
         val result = q.offer(message)
-        if (result && needWakeup) {
-          needWakeup = false
-          logic.wakeup()
+        if (result) {
+          // Checked after the message was added to the queue. A stopped stage doesn't consume the message,
+          // so it is passed to the postStopAction like the messages that were pending when the stage
+          // stopped, instead of being accepted and left in the queue.
+          if (retired) drainRetired(alwaysRunAction = false)
+          else if (needWakeup) {
+            needWakeup = false
+            logic.wakeup()
+          }
         }
         result
       }
 
       override def wakeup(): Unit = {
-        needWakeup = false
-        logic.wakeup()
+        // a stopped stage can't be woken up, see offer
+        if (retired) drainRetired(alwaysRunAction = false)
+        else {
+          needWakeup = false
+          logic.wakeup()
+        }
       }
 
       override def isEnabled: Boolean = true
