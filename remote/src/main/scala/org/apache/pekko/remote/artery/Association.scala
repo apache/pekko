@@ -26,8 +26,10 @@ import scala.annotation.tailrec
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
+import scala.util.Failure
 import scala.util.Success
 import scala.util.control.NoStackTrace
+import scala.util.control.NonFatal
 
 import org.agrona.concurrent.ManyToOneConcurrentArrayQueue
 
@@ -79,8 +81,73 @@ private[remote] object Association {
     def queue: Queue[OutboundEnvelope]
   }
 
-  final case class QueueWrapperImpl(queue: Queue[OutboundEnvelope]) extends QueueWrapper {
-    override def offer(message: OutboundEnvelope): Boolean = queue.offer(message)
+  /**
+   * Wraps the queue before the `SendQueue` stage consuming it has been materialized. A sender may still
+   * hold the wrapper after the materialized value has replaced it in the queues array. A message that is
+   * offered directly to the queue after the stage has found it empty would not wake up the stage, so
+   * such offers are handed over to the materialized value.
+   *
+   * When the restart that the wrapper was waiting for failed, the wrapper is replaced by a new wrapper
+   * of the same queue and forwards to it. A sender that still holds the replaced wrapper thereby requests
+   * the retried restart and reaches the materialized value that is handed over to the new wrapper.
+   */
+  sealed trait PendingQueueWrapper extends QueueWrapper {
+    @volatile private var live: SendQueue.QueueValue[OutboundEnvelope] = null
+    @volatile private var successor: PendingQueueWrapper = null
+
+    /** Must be called after `queueValue` has been injected with this queue. */
+    def handOver(queueValue: SendQueue.QueueValue[OutboundEnvelope]): Unit = {
+      live = queueValue
+      // the stage may have polled the queue before a message was offered directly to it
+      queueValue.wakeup()
+    }
+
+    /**
+     * Must be called when this wrapper is replaced by `next`, which wraps the same queue, without
+     * this wrapper having been handed over.
+     */
+    def forwardTo(next: PendingQueueWrapper): Unit =
+      successor = next
+
+    /**
+     * Called after a message has been offered directly to the queue, before the hand over is checked.
+     * Returns false if the wrappers that replaced this wrapper should not be followed.
+     */
+    protected def offeredToQueue(): Boolean
+
+    final override def offer(message: OutboundEnvelope): Boolean = {
+      val l = live
+      if (l ne null) l.offer(message)
+      else {
+        val s = successor
+        if (s ne null) s.offer(message)
+        else {
+          val result = queue.offer(message)
+          // The message was offered directly to the queue. This wrapper may have been handed over or
+          // replaced meanwhile, so follow the wrappers that replaced it. If one has been handed over,
+          // its stage may already have found the queue empty and must be woken up. Otherwise the hand
+          // over has not happened yet and its wakeup will see the message.
+          var wrapper = this
+          while (wrapper ne null) {
+            if (!wrapper.offeredToQueue())
+              wrapper = null
+            else {
+              val handedOver = wrapper.live
+              if (handedOver ne null) {
+                if (result) handedOver.wakeup()
+                wrapper = null
+              } else
+                wrapper = wrapper.successor
+            }
+          }
+          result
+        }
+      }
+    }
+  }
+
+  final case class QueueWrapperImpl(queue: Queue[OutboundEnvelope]) extends PendingQueueWrapper {
+    override protected def offeredToQueue(): Boolean = true
 
     override def isEnabled: Boolean = true
   }
@@ -104,20 +171,159 @@ private[remote] object Association {
     override def isEnabled: Boolean = false
   }
 
-  final case class LazyQueueWrapper(queue: Queue[OutboundEnvelope], materialize: () => Unit) extends QueueWrapper {
+  /**
+   * A queue that is only allocated when first used. It is shared by the wrappers that replace each other
+   * when a restart is retried, so that they use the same queue without holding on to each other.
+   */
+  final class LazyQueue(newQueue: () => Queue[OutboundEnvelope]) {
+    lazy val queue: Queue[OutboundEnvelope] = newQueue()
+  }
+
+  /**
+   * The queue is only allocated when first used, so a stopped stream that is not used again
+   * does not hold a queue.
+   *
+   * `materialize` is expected to report its own failures. When it fails for a message that has been
+   * offered, the failure is not thrown to the sender, see `offeredToQueue`.
+   */
+  final class LazyQueueWrapper(lazyQueue: LazyQueue, materialize: () => Unit) extends PendingQueueWrapper {
+    def this(newQueue: () => Queue[OutboundEnvelope], materialize: () => Unit) =
+      this(new LazyQueue(newQueue), materialize)
+
     private val onlyOnce = new AtomicBoolean
+
+    override def queue: Queue[OutboundEnvelope] = lazyQueue.queue
+
+    /**
+     * The wrapper that replaces this wrapper when the restart that it was waiting for failed. It has the
+     * same queue, which is still not allocated if it has not been used, and this wrapper forwards to it.
+     */
+    def replaceForRetry(materialize: () => Unit): LazyQueueWrapper = {
+      val next = new LazyQueueWrapper(lazyQueue, materialize)
+      forwardTo(next)
+      next
+    }
 
     def runMaterialize(): Unit = {
       if (onlyOnce.compareAndSet(false, true))
         materialize()
     }
 
-    override def offer(message: OutboundEnvelope): Boolean = {
-      runMaterialize()
-      queue.offer(message)
-    }
+    // Enqueue before materializing, the new stream polls the queue when it starts.
+    override protected def offeredToQueue(): Boolean =
+      try {
+        runMaterialize()
+        true
+      } catch {
+        case ShuttingDown => throw ShuttingDown
+        case NonFatal(_)  =>
+          // The message is in the queue and is sent when the restart is retried, so the failure is not
+          // thrown to the sender, which would send the message to dead letters as well. The wrapper
+          // that replaced this one is not followed, the next message retries the restart.
+          false
+      }
 
     override def isEnabled: Boolean = true
+  }
+
+  /**
+   * Runs `start` once, when it has been requested and the gate has been opened, in whichever
+   * order these happen. Used so that a restart requested by a message offered to one of the new
+   * queues of a stream does not start before all queues of the stream have been replaced.
+   * `start` runs in the thread that calls the second of `request` and `open`, and its exceptions
+   * are thrown to that caller.
+   */
+  final class RestartGate(start: () => Unit) {
+    private val opened = new AtomicBoolean
+    private val requested = new AtomicBoolean
+    private val started = new AtomicBoolean
+
+    def request(): Unit = {
+      requested.set(true)
+      tryStart()
+    }
+
+    def open(): Unit = {
+      opened.set(true)
+      tryStart()
+    }
+
+    /**
+     * Opens the gate without running `start`. Returns true if the start has already been requested, in
+     * which case it is not run by anyone else and the caller must run it.
+     */
+    def openAndClaimStart(): Boolean = {
+      opened.set(true)
+      claimStart()
+    }
+
+    // each flag is set before the other is read, so at least one of the callers sees both
+    private def claimStart(): Boolean =
+      opened.get && requested.get && started.compareAndSet(false, true)
+
+    private def tryStart(): Unit =
+      if (claimStart())
+        start()
+  }
+
+  /**
+   * Coordinates the lazy restart of a stopped outbound stream. Each call of `installQueues` installs a
+   * generation of lazy queues for the stream, and the first message offered to one of them requests the
+   * `restart`, which is started at most once per generation and not before all of its queues have been
+   * installed, see [[RestartGate]].
+   *
+   * When the restart fails a new generation is installed, so that the next message retries it. If such a
+   * message was offered already while the new generation was being installed, the retry is run by the
+   * thread that handled the failure, in a loop. A retry is never started from within the failure handling
+   * of the previous attempt, so repeated failures don't nest the attempts on the call stack.
+   *
+   * @param installQueues installs the lazy queues of a generation. The first parameter is true when it is
+   *   a retry of a failed restart, the second is to be called by the queues to request the restart.
+   * @param restart starts the stream, may throw
+   * @param restartFailed called when `restart` failed, returns true if the restart is to be retried
+   */
+  final class RestartCoordinator(
+      installQueues: (Boolean, () => Unit) => Unit,
+      restart: () => Unit,
+      restartFailed: Throwable => Boolean) {
+
+    /** To be called when the stream has stopped. */
+    def streamStopped(): Unit =
+      // starts the restart if a message was offered while the queues were replaced
+      try newGeneration(retryOfFailedRestart = false).open()
+      catch {
+        case NonFatal(_) => // reported via restartFailed, or shutting down
+      }
+
+    private def newGeneration(retryOfFailedRestart: Boolean): RestartGate = {
+      val gate = new RestartGate(() => runRestart())
+      installQueues(retryOfFailedRestart, () => gate.request())
+      gate
+    }
+
+    /**
+     * Runs in the thread that requested the restart, or in the thread that opened the gate if the restart
+     * had been requested before that. The failure of the last attempt is thrown to that caller.
+     */
+    private def runRestart(): Unit = {
+      var failure: Throwable = null
+      var attempt = true
+      while (attempt) {
+        attempt = false
+        failure = null
+        try restart()
+        catch {
+          case ShuttingDown => throw ShuttingDown
+          case NonFatal(e)  =>
+            failure = e
+            if (restartFailed(e))
+              // Let the next message retry the restart. If it has been requested already it is retried
+              // here, after the failed attempt has unwound.
+              attempt = newGeneration(retryOfFailedRestart = true).openAndClaimStart()
+        }
+      }
+      if (failure ne null) throw failure
+    }
   }
 
   final val ControlQueueIndex = 0
@@ -853,10 +1059,7 @@ private[remote] class Association(
         .toMat(transport.outboundControl(this, postStopAction(handshakeStopped)))(Keep.both)
         .run()(materializer)
 
-    queueValue.inject(wrapper.queue)
-    // replace with the materialized value, still same underlying queue
-    queues(ControlQueueIndex) = queueValue
-    queuesVisibility = true // volatile write for visibility of the queues array
+    publishQueueValue(ControlQueueIndex, wrapper, queueValue)
     _outboundControlIngress = OptionVal.Some(control)
     materializing.countDown()
 
@@ -874,6 +1077,7 @@ private[remote] class Association(
     attachOutboundStreamRestart(
       "Outbound control stream",
       ControlQueueIndex,
+      List(ControlQueueIndex),
       controlQueueSize,
       stopped,
       () => runOutboundControlStream(),
@@ -887,6 +1091,23 @@ private[remote] class Association(
               remoteAddress,
               reason)
         })
+  }
+
+  /**
+   * Replace the wrapper with the materialized value of the stream, still same underlying queue.
+   * Offers by senders that still hold the wrapper are handed over to the materialized value.
+   */
+  private def publishQueueValue(
+      queueIndex: Int,
+      wrapper: QueueWrapper,
+      queueValue: SendQueue.QueueValue[OutboundEnvelope]): Unit = {
+    queueValue.inject(wrapper.queue)
+    queues(queueIndex) = queueValue
+    queuesVisibility = true // volatile write for visibility of the queues array
+    wrapper match {
+      case w: PendingQueueWrapper => w.handOver(queueValue)
+      case _                      =>
+    }
   }
 
   private def getOrCreateQueueWrapper(queueIndex: Int, capacity: Int): QueueWrapper = {
@@ -920,16 +1141,14 @@ private[remote] class Association(
           .toMat(transport.outbound(this)) { case ((a, b), (c, d)) => (a, b, c, d) } // "keep all, exploded"
           .run()(materializer)
 
-      queueValue.inject(wrapper.queue)
-      // replace with the materialized value, still same underlying queue
-      queues(queueIndex) = queueValue
-      queuesVisibility = true // volatile write for visibility of the queues array
+      publishQueueValue(queueIndex, wrapper, queueValue)
       outboundCompressionAccess = Vector(changeCompression)
 
       updateStreamMatValues(OrdinaryQueueIndex, streamKillSwitch, completed)
       attachOutboundStreamRestart(
         "Outbound message stream",
         OrdinaryQueueIndex,
+        List(OrdinaryQueueIndex),
         queueSize,
         completed,
         () => runOutboundOrdinaryMessagesStream())
@@ -955,18 +1174,28 @@ private[remote] class Association(
           case ((q, c), w) => (q, c, w)
         }
 
-      val (mergeHub, transportSinkCompleted) = MergeHub
-        .source[EnvelopeBuffer]
-        .via(streamKillSwitch.flow)
-        .toMat(transport.outboundTransportSink(this))(Keep.both)
-        .run()(materializer)
+      val (transportSinkCompleted, values) =
+        try {
+          val (mergeHub, transportSinkCompleted) = MergeHub
+            .source[EnvelopeBuffer]
+            .via(streamKillSwitch.flow)
+            .toMat(transport.outboundTransportSink(this))(Keep.both)
+            .run()(materializer)
 
-      val values: Vector[(SendQueue.QueueValue[OutboundEnvelope], Encoder.OutboundCompressionAccess, Future[Done])] =
-        (0 until outboundLanes).iterator
-          .map { _ =>
-            lane.to(mergeHub).run()(materializer)
-          }
-          .to(Vector)
+          val values
+              : Vector[(SendQueue.QueueValue[OutboundEnvelope], Encoder.OutboundCompressionAccess, Future[Done])] =
+            (0 until outboundLanes).iterator
+              .map { _ =>
+                lane.to(mergeHub).run()(materializer)
+              }
+              .to(Vector)
+          (transportSinkCompleted, values)
+        } catch {
+          case NonFatal(e) =>
+            // stop the parts that were already materialized
+            streamKillSwitch.abort(e)
+            throw e
+        }
 
       val (queueValues, compressionAccessValues, laneCompletedValues) = values.unzip3
 
@@ -980,20 +1209,29 @@ private[remote] class Association(
         streamKillSwitch.shutdown()
       })
 
-      val allCompleted = Future.sequence(laneCompletedValues).flatMap(_ => transportSinkCompleted)
+      // Complete only when every lane and the transport sink have stopped, so that a restart does not
+      // overlap with the old stream. Fail with the first lane failure, otherwise with the sink's result.
+      val allCompleted: Future[Done] =
+        Future.sequence((laneCompletedValues :+ transportSinkCompleted).map(_.transform(Success(_)))).flatMap {
+          results =>
+            results.collectFirst { case Failure(cause) => cause } match {
+              case Some(cause) => Future.failed(cause)
+              case None        => Future.successful(Done)
+            }
+        }
 
       queueValues.zip(wrappers).zipWithIndex.foreach {
-        case ((q, w), i) =>
-          q.inject(w.queue)
-          queues(OrdinaryQueueIndex + i) = q // replace with the materialized value, still same underlying queue
+        case ((q, w), i) => publishQueueValue(OrdinaryQueueIndex + i, w, q)
       }
-      queuesVisibility = true // volatile write for visibility of the queues array
 
       outboundCompressionAccess = compressionAccessValues
 
+      // needed so that idle and quarantine stops reach the ordinary lanes
+      updateStreamMatValues(OrdinaryQueueIndex, streamKillSwitch, allCompleted)
       attachOutboundStreamRestart(
         "Outbound message stream",
         OrdinaryQueueIndex,
+        OrdinaryQueueIndex until OrdinaryQueueIndex + outboundLanes,
         queueSize,
         allCompleted,
         () => runOutboundOrdinaryMessagesStream())
@@ -1016,23 +1254,26 @@ private[remote] class Association(
       .toMat(transport.outboundLarge(this))(Keep.both)
       .run()(materializer)
 
-    queueValue.inject(wrapper.queue)
-    // replace with the materialized value, still same underlying queue
-    queues(LargeQueueIndex) = queueValue
-    queuesVisibility = true // volatile write for visibility of the queues array
+    publishQueueValue(LargeQueueIndex, wrapper, queueValue)
 
     updateStreamMatValues(LargeQueueIndex, streamKillSwitch, completed)
     attachOutboundStreamRestart(
       "Outbound large message stream",
       LargeQueueIndex,
+      List(LargeQueueIndex),
       largeQueueSize,
       completed,
       () => runOutboundLargeMessagesStream())
   }
 
+  /**
+   * @param queueIndex identifies the stream, for its stop reason and whether it is the control stream
+   * @param queueIndices all queues that are consumed by the stream, they are all replaced when it is restarted
+   */
   private def attachOutboundStreamRestart(
       streamName: String,
       queueIndex: Int,
+      queueIndices: Seq[Int],
       queueCapacity: Int,
       streamCompleted: Future[Done],
       restart: () => Unit,
@@ -1046,17 +1287,56 @@ private[remote] class Association(
         materializing = new CountDownLatch(1)
         _outboundControlIngress = OptionVal.None
       }
-      // LazyQueueWrapper will invoke the `restart` function when first message is offered
-      val wrappedRestartFun: () => Unit = () => {
-        restart()
-      }
-
       if (!isRemovedAfterQuarantined())
-        queues(queueIndex) = LazyQueueWrapper(createQueue(queueCapacity, queueIndex), wrappedRestartFun)
+        restartCoordinator.streamStopped()
 
       queuesVisibility = true // volatile write for visibility of the queues array
       if (notifyPending) afterRestart()
     }
+
+    // Every queue of the stream must be replaced, otherwise messages offered to a queue of the stopped
+    // stream are silently lost. The first message offered to any of the queues restarts the stream once.
+    // The restart must not start before all queues have been replaced, otherwise a queue that is replaced
+    // after the restart has installed its materialized value would never be consumed. A message offered
+    // before that only requests the restart, which is then started when the last queue has been replaced.
+    def installLazyQueues(retryOfFailedRestart: Boolean, requestRestart: () => Unit): Unit = {
+      @nowarn("msg=never used")
+      val unused = queuesVisibility // volatile read to see latest queues array
+      queueIndices.foreach { i =>
+        queues(i) = queues(i) match {
+          // The queue is kept, so that the messages that were offered to it while restarting are not
+          // lost. A sender may still hold the previous wrapper, and its restart has already been used,
+          // so it is forwarded to the new wrapper. Otherwise its offers would neither request the retry
+          // nor wake up the stream that the retry starts.
+          case previous: LazyQueueWrapper if retryOfFailedRestart =>
+            // shares the queue holder, the new wrapper doesn't refer to the previous wrappers
+            previous.replaceForRetry(requestRestart)
+          case previous: PendingQueueWrapper if retryOfFailedRestart =>
+            val wrapper = new LazyQueueWrapper(() => previous.queue, requestRestart)
+            previous.forwardTo(wrapper)
+            wrapper
+          case _ =>
+            new LazyQueueWrapper(() => createQueue(queueCapacity, i), requestRestart)
+        }
+      }
+      queuesVisibility = true // volatile write for visibility of the queues array
+    }
+
+    // Retries of a failed restart are not nested, see RestartCoordinator.
+    lazy val restartCoordinator: RestartCoordinator = new RestartCoordinator(
+      installLazyQueues,
+      restart,
+      e => {
+        // Logged here, the failure is not thrown to a sender whose message requested the restart.
+        log.warning(
+          "{} to [{}] failed to restart, it will be retried if used again. {}: {}",
+          streamName,
+          remoteAddress,
+          e.getClass.getName,
+          e.getMessage)
+        // Let the next message retry the restart.
+        !transport.isShutdown && !isRemovedAfterQuarantined()
+      })
 
     implicit val ec = materializer.executionContext
     streamCompleted.foreach { _ =>
