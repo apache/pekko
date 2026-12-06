@@ -29,6 +29,8 @@ import pekko.testkit.TestProbe
 object ReplicatorReadRenewalSpec {
   val config = """
     pekko.actor.provider = cluster
+    pekko.remote.classic.netty.tcp.hostname = "127.0.0.1"
+    pekko.remote.classic.netty.tcp.port = 0
     pekko.remote.artery.canonical.hostname = "127.0.0.1"
     pekko.remote.artery.canonical.port = 0
     pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
