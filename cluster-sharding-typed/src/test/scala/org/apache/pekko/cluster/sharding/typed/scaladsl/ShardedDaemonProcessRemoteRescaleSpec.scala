@@ -56,6 +56,9 @@ object ShardedDaemonProcessRemoteRescaleSpec {
       pekko.remote.artery.transport = tcp
       pekko.remote.artery.canonical.hostname = 127.0.0.1
       pekko.remote.artery.canonical.port = 0
+      # The classic-remoting CI lane disables Artery.
+      pekko.remote.classic.netty.tcp.hostname = 127.0.0.1
+      pekko.remote.classic.netty.tcp.port = 0
       pekko.cluster.seed-nodes = []
       pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
       pekko.cluster.singleton.role = daemon-coordinator
