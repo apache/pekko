@@ -31,7 +31,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 /**
@@ -292,9 +292,11 @@ final class SubSource[Out, Mat](
       f: function.Function2[? >: R, ? >: Out, ? <: T],
       close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.SubSource[T, Mat] =
     new SubSource(
-      delegate.mapWithResource(() => create.create())(
+      ResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => optionalToScala(close.apply(resource))))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.

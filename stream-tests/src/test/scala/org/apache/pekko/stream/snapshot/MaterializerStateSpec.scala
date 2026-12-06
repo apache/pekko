@@ -14,12 +14,15 @@
 package org.apache.pekko.stream.snapshot
 
 import java.net.InetSocketAddress
+import java.util.Optional
 import javax.net.ssl.SSLContext
 
 import scala.concurrent.Promise
 
 import org.apache.pekko
-import pekko.stream.scaladsl.{ Flow, GraphDSL, Keep, Merge, Partition, Sink, Source, Tcp }
+import pekko.stream.Attributes.{ Name, SourceLocation }
+import pekko.stream.javadsl
+import pekko.stream.scaladsl.{ Flow, GraphDSL, Keep, Merge, Partition, ResourceMapperFixtures, Sink, Source, Tcp }
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.{ FlowShape, Materializer }
 import pekko.testkit.PekkoSpec
@@ -42,6 +45,40 @@ class MaterializerStateSpec extends PekkoSpec() {
           }, remainingOrDefault)
       } finally {
         mat.shutdown()
+      }
+    }
+
+    "attribute live resource mapping to the Scala and Java callbacks" in {
+      val input = Source.single(2).concat(Source.maybe[Int])
+      val scalaSource = input.mapWithResource(() => 3)(ResourceMapperFixtures.ScalaMapper, _ => None)
+      val javaFlow = javadsl.Flow.create[Int]().mapWithResource[Int, Int](
+        () => 3,
+        ResourceMapperFixtures.JavaMapper,
+        _ => Optional.empty[Int]())
+
+      Seq(scalaSource, input.via(javaFlow.asScala)).foreach { source =>
+        implicit val mat = Materializer(system)
+        try {
+          val subscriber = source.runWith(TestSink[Int]())
+          subscriber.request(1).expectNext(5)
+
+          awaitAssert({
+              val logics = MaterializerState
+                .streamSnapshots(mat)
+                .futureValue
+                .flatMap(_.activeInterpreters.flatMap(_.logics))
+              val resource = logics.filter(_.attributes.get[Name].contains(Name("mapWithResource")))
+              resource should have size 1
+              val location = resource.head.attributes.get[SourceLocation].map(_.locationName.takeWhile(_ != ':'))
+              location shouldBe Some("org.apache.pekko.stream.scaladsl-FlowMapWithResourceSpec.scala")
+
+              val upstream = logics.filter(_.attributes.get[Name].contains(Name("MaybeSource")))
+              upstream should have size 1
+              upstream.head.attributes.get[SourceLocation] shouldBe None
+            }, remainingOrDefault)
+        } finally {
+          mat.shutdown()
+        }
       }
     }
 

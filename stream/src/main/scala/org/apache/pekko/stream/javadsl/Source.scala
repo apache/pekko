@@ -38,7 +38,7 @@ import pekko.japi.function.Creator
 import pekko.japi.{ JavaPartialFunction, Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ RangeSource, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ RangeSource, ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.stream.impl.{ LinearTraversalBuilder, UnfoldAsyncJava, UnfoldJava }
 import pekko.util._
 import pekko.{ Done, NotUsed }
@@ -2825,9 +2825,11 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
       f: function.Function2[? >: R, ? >: Out, ? <: T],
       close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.Source[T, Mat] =
     new Source(
-      delegate.mapWithResource(() => create.create())(
+      ResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => optionalToScala(close.apply(resource))))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.

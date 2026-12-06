@@ -44,6 +44,17 @@ import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterial
 import pekko.testkit.{ EventFilter, TestDuration }
 import pekko.util.ByteString
 
+// Keep the named mappers separate from the creator and closer in MaterializerStateSpec.
+private[stream] object ResourceMapperFixtures {
+  object ScalaMapper extends Function2[Int, Int, Int] {
+    override def apply(resource: Int, element: Int): Int = resource + element
+  }
+
+  object JavaMapper extends pekko.japi.function.Function2[Int, Int, Int] {
+    override def apply(resource: Int, element: Int): Int = resource + element
+  }
+}
+
 class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
 
   private val fs = Jimfs.newFileSystem("MapWithResourceSpec", Configuration.unix())
