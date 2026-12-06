@@ -46,6 +46,7 @@ import pekko.stream.impl.{
 }
 import pekko.stream.scaladsl.{
   DelayStrategy,
+  FlowOps,
   Source,
   StatefulMapConcatAccumulator,
   StatefulMapConcatAccumulatorFactory
@@ -2438,6 +2439,25 @@ private[pekko] object TakeWithin {
     }
 
   override def toString: String = "RecoverWith"
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[stream] object ResourceMapper {
+  def apply[In, Mat, R, T](flow: FlowOps[In, Mat])(
+      create: () => R,
+      f: (R, In) => T,
+      close: R => Option[T],
+      locationHint: AnyRef): flow.Repr[T] =
+    flow
+      .via(new StatefulMap[R, In, T](
+        create,
+        (resource, in) => (resource, f(resource, in)),
+        resource => close(resource),
+        locationHint))
+      // Preserve the location of an atomic flow without moving the dispatcher default to the stage itself.
+      .addAttributes(DefaultAttributes.mapWithResource)
 }
 
 /**

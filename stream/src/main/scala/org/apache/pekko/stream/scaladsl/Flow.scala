@@ -434,20 +434,6 @@ object Flow {
   private val identity: Flow[Any, Any, NotUsed] =
     new Flow[Any, Any, NotUsed](identityTraversalBuilder, GraphStages.identity.shape)
 
-  private[stream] def viaResourceMapper[In, Mat, R, T](flow: FlowOps[In, Mat])(
-      create: () => R,
-      f: (R, In) => T,
-      close: R => Option[T],
-      locationHint: AnyRef): flow.Repr[T] =
-    flow
-      .via(new StatefulMap[R, In, T](
-        create,
-        (resource, in) => (resource, f(resource, in)),
-        resource => close(resource),
-        locationHint))
-      // Preserve the location of an atomic flow without moving the dispatcher default to the stage itself.
-      .addAttributes(DefaultAttributes.mapWithResource)
-
   /**
    * Creates a Flow from a Reactive Streams [[org.reactivestreams.Processor]]
    */
@@ -1239,7 +1225,7 @@ trait FlowOps[+Out, +Mat] {
    * @since 1.1.0
    */
   def mapWithResource[R, T](create: () => R)(f: (R, Out) => T, close: R => Option[T]): Repr[T] =
-    Flow.viaResourceMapper[Out, Mat, R, T](this)(create, f, close, f)
+    ResourceMapper[Out, Mat, R, T](this)(create, f, close, f)
 
   /**
    * Transform each stream element with the help of an `AutoCloseable` resource and close it when the stream finishes or fails.

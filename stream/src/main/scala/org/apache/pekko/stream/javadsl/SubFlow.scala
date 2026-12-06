@@ -31,7 +31,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 object SubFlow {
@@ -301,7 +301,7 @@ final class SubFlow[In, Out, Mat](
       f: function.Function2[? >: R, ? >: Out, ? <: T],
       close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.SubFlow[In, T, Mat] =
     new SubFlow(
-      scaladsl.Flow.viaResourceMapper[Out, Mat, R, T](delegate)(
+      ResourceMapper[Out, Mat, R, T](delegate)(
         () => create.create(),
         (resource, out) => f(resource, out),
         resource => optionalToScala(close.apply(resource)),
