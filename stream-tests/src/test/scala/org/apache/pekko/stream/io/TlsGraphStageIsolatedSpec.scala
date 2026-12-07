@@ -938,6 +938,25 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       harness.engine.applicationWraps shouldBe 0
     }
 
+    "leave a queued session change unstarted once cancellation closes outbound" in {
+      val harness = newHarness(requestHandshakeAfterApplication = true)
+      finishInitialHandshake(harness)
+      // The provider needs peer input after the write; another session is not ready to start.
+      val payload = ByteString("a" * (TlsGraphStage.MaxBatchedApplicationBytes + 1))
+      harness.cipherOut.request(2)
+      harness.plainIn.sendNext(SendBytes(payload))
+      harness.cipherOut.expectNext(ApplicationCiphertext)
+      harness.plainIn.expectRequest()
+      harness.plainIn.sendNext(NegotiateNewSession)
+      harness.plainIn.expectRequest()
+
+      harness.plainOut.cancel()
+      harness.plainIn.expectCancellation()
+      harness.cipherIn.expectCancellation()
+      harness.cipherOut.expectComplete()
+      harness.engine.handshakesStarted shouldBe 1
+    }
+
     "drain only the current session before a queued renegotiation on output cancellation" in {
       val harness = newHarness()
       finishInitialHandshake(harness)

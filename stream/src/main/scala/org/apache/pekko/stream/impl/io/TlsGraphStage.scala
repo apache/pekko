@@ -370,7 +370,7 @@ import pekko.util.ByteString
             engine.closeOutbound()
             lastHandshakeStatus = engine.getHandshakeStatus
             nextPhase(FlushingOutboundPhase)
-            true
+            false
           }
         } else if (inboundHalfClosedMode && mustCloseOutboundOnCancel) {
           // Cancellation must not wait for a new handshake in order to drain application data.
