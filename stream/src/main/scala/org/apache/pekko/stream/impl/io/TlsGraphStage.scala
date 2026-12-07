@@ -145,15 +145,13 @@ import pekko.util.ByteString
         minimumTransportOutBufferSize = packetSize
         applicationRecordSize = applicationSize
         if (packetSize > pooledBufferSize && packetSize <= Int.MaxValue / 3) {
-          // Share one heap allocation without allowing the three buffers to overwrite each other.
-          val transportBuffers = ByteBuffer.allocate(packetSize * 3)
+          // Keep the shared-allocation cutoff, but reserve space only for the two active buffers.
+          val transportBuffers = ByteBuffer.allocate(packetSize * 2)
           transportOutBuffer = transportBuffers.slice(0, packetSize)
           transportInBuffer = transportBuffers.slice(packetSize, packetSize)
-          transportUnreadBuffer = transportBuffers.slice(packetSize * 2, packetSize)
         } else {
           transportOutBuffer = acquireTransportBuffer(packetSize)
           transportInBuffer = acquireTransportBuffer(packetSize)
-          transportUnreadBuffer = acquireTransportBuffer(packetSize)
         }
         updateApplicationBufferSizes()
         userInBuffer = ByteBuffer.allocate(applicationSize)
@@ -161,7 +159,6 @@ import pekko.util.ByteString
 
         TlsEngineHelpers.emptyReadBuffer(userInBuffer)
         TlsEngineHelpers.emptyReadBuffer(transportInBuffer)
-        TlsEngineHelpers.emptyReadBuffer(transportUnreadBuffer)
       }
 
       private def applicationBufferSize(applicationSize: Int, packetSize: Int): Int = {
@@ -608,7 +605,8 @@ import pekko.util.ByteString
         // Session requirements can increase while an incoming record is being inspected.
         val packetSize = math.max(1, session.getPacketBufferSize)
         transportInBuffer = ensureReadBufferCapacity(transportInBuffer, packetSize)
-        transportUnreadBuffer = ensureReadBufferCapacity(transportUnreadBuffer, packetSize)
+        if (transportUnreadBuffer ne null)
+          transportUnreadBuffer = ensureReadBufferCapacity(transportUnreadBuffer, packetSize)
         transportPacketSize = math.max(transportPacketSize, packetSize)
         minimumTransportOutBufferSize = math.max(minimumTransportOutBufferSize, transportPacketSize)
         ensureTransportOutBufferCapacity(transportPacketSize)
@@ -1222,7 +1220,7 @@ import pekko.util.ByteString
         }
 
         private def drainUnreadBufferInto(buffer: ByteBuffer): Unit =
-          if (transportUnreadBuffer.hasRemaining) {
+          if (unreadBufferHasRemaining) {
             val unreadLimit = transportUnreadBuffer.limit()
             if (transportUnreadBuffer.remaining > buffer.remaining)
               transportUnreadBuffer.limit(transportUnreadBuffer.position() + buffer.remaining)
@@ -1236,7 +1234,9 @@ import pekko.util.ByteString
 
         def putBackUnreadBuffer(buffer: ByteBuffer): Unit = {
           if (buffer.hasRemaining) {
-            TlsEngineHelpers.prepareForAppend(transportUnreadBuffer)
+            // A newly acquired buffer is already in write mode.
+            if (transportUnreadBuffer eq null) transportUnreadBuffer = acquireTransportBuffer(buffer.capacity())
+            else TlsEngineHelpers.prepareForAppend(transportUnreadBuffer)
             if (buffer.remaining > transportUnreadBuffer.remaining)
               throw new IllegalStateException(
                 s"TLS unread transport data requires ${buffer.remaining} bytes but only " +

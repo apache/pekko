@@ -396,6 +396,8 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var outputArray: Array[Byte] = _
     @volatile var underflowUnwraps = 0
     @volatile var overflowUnwraps = 0
+    @volatile var handshakeRecordSize = Int.MaxValue
+    @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
     private var reportedPacketSize = 8192
     private var reportedApplicationSize = 4096
@@ -496,8 +498,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         }
       }
       consecutiveBufferRetries = 0
-      val consumed = src.remaining()
-      src.position(src.limit())
+      val consumed = if (handshakePending) math.min(src.remaining(), handshakeRecordSize) else src.remaining()
+      if (!handshakePending && handshakeRecordSize != Int.MaxValue)
+        replayedInput = ByteString(src.asReadOnlyBuffer())
+      src.position(src.position() + consumed)
       unwrapCount += 1
 
       if (handshakePending) {
@@ -1193,20 +1197,73 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
   }
 }
 
+class TlsGraphStageUnreadBufferSpec
+    extends TlsGraphStageBufferTestBase(
+      ConfigFactory.parseString("pekko.io.tcp.direct-buffer-size = 128 KiB")
+        .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
+
+  "TlsGraphStage unread transport buffer" must {
+    "leave the third pooled buffer available when the handshake leaves no unread bytes" in {
+      assertUnreadBufferOwnership(replay = false)
+    }
+
+    "preserve the remaining record after FINISHED and return the lazily borrowed buffer" in {
+      assertUnreadBufferOwnership(replay = true)
+    }
+
+    def assertUnreadBufferOwnership(replay: Boolean): Unit = {
+      val pool = pekko.io.Tcp(system).bufferPool
+      val seeded = Vector.fill(3)(pool.acquire())
+      seeded.foreach(pool.release)
+
+      val thirdAvailable = assertAllStagesStopped {
+        val harness = newHarness(requestWrapOnSubsequentUnwrap = false, sessionProtocol = "TLSv1.2")
+        if (replay) {
+          // The scripted provider consumes one modeled record at FINISHED. The next has one application byte.
+          val following = TlsRecord.dropRight(1) ++ ByteString(1.toByte, 'x'.toByte)
+          harness.engine.handshakeRecordSize = TlsRecord.size
+          harness.plainOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord ++ following)
+          harness.cipherIn.expectRequest()
+          awaitAssert(harness.engine.unwrapCount shouldBe 2)
+          harness.engine.replayedInput shouldBe following
+        } else finishInitialHandshake(harness)
+
+        // The pool hands out the seeded buffers in reverse order. The first two remain in use by the stage.
+        val available = pool.acquire()
+        val unused =
+          try available eq seeded.head
+          finally pool.release(available)
+
+        harness.cipherIn.sendComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        unused
+      }
+      thirdAvailable shouldBe !replay
+
+      val returned = Vector.fill(3)(pool.acquire())
+      try seeded.forall(buffer => returned.exists(_ eq buffer)) shouldBe true
+      finally returned.foreach(pool.release)
+    }
+  }
+}
+
 class TlsGraphStageHeapBufferSpec
     extends TlsGraphStageBufferTestBase(
       ConfigFactory.parseString("pekko.io.tcp.direct-buffer-size = 4096")
         .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
 
   "TlsGraphStage heap buffers" must {
-    "share one allocation between the three initial transport buffers" in {
+    "share one allocation between the two initial transport buffers" in {
       val harness = newHarness(negotiatedPacketSize = 32768)
       finishInitialHandshake(harness)
       harness.plainIn.sendNext(SendBytes(ByteString.fromArray(Array.fill[Byte](2048)(1))))
       harness.cipherOut.request(1)
       harness.cipherOut.expectNext(ApplicationCiphertext)
 
-      harness.engine.inputArray.length shouldBe 8192 * 3
+      harness.engine.inputArray.length shouldBe 8192 * 2
       (harness.engine.inputArray eq harness.engine.outputArray) shouldBe true
       harness.cipherIn.sendComplete()
       harness.cipherOut.expectComplete()
