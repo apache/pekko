@@ -44,7 +44,8 @@ class TlsEngineSelectionSpec extends PekkoSpec {
       configValue: Option[String],
       property: Option[String],
       expected: String,
-      environmentOverride: Option[(String, Boolean)] = None): Unit = {
+      environmentOverride: Option[(String, Boolean)] = None,
+      checkGracefulShutdown: Boolean = false): Unit = {
     val config = Files.createTempFile("pekko-tls-selection", ".conf")
     val output = Files.createTempFile("pekko-tls-selection", ".log")
     try {
@@ -57,7 +58,8 @@ class TlsEngineSelectionSpec extends PekkoSpec {
         s"-Dconfig.file=$config") ++
         property.map(value => s"-Dpekko.stream.materializer.tls.engine=$value") ++
         environmentOverride.map { case (_, enabled) => s"-Dconfig.override_with_env_vars=$enabled" } ++
-        Seq("org.apache.pekko.stream.scaladsl.TlsEngineSelectionProbe", expected)
+        Seq("org.apache.pekko.stream.scaladsl.TlsEngineSelectionProbe", expected) ++
+        (if (checkGracefulShutdown) Seq("graceful-shutdown") else Nil)
       val builder = new ProcessBuilder(command.asJava).redirectErrorStream(true).redirectOutput(output.toFile)
       builder.environment().remove("CONFIG_FORCE_pekko_stream_materializer_tls_engine")
       environmentOverride.foreach { case (value, _) =>
@@ -110,6 +112,10 @@ class TlsEngineSelectionSpec extends PekkoSpec {
       }
     }
 
+    "complete after a graceful peer close through both public factories" in {
+      checkInFreshJvm(Some("graph-stage"), None, "graph-stage", checkGracefulShutdown = true)
+    }
+
     "honor an enabled environment override" in {
       checkInFreshJvm(Some("graph-stage"), None, "legacy-actor", Some("legacy-actor" -> true))
     }
@@ -144,6 +150,7 @@ object TlsEngineSelectionProbe {
 
   def main(args: Array[String]): Unit = {
     val expected = args(0)
+    val checkGracefulShutdown = args.lift(1).contains("graceful-shutdown")
     val unusedEngine: () => SSLEngine = () => throw new AssertionError("The engine factory must be lazy")
     if (expected == "invalid") {
       try {
@@ -198,12 +205,40 @@ object TlsEngineSelectionProbe {
               .runWith(Sink.head)
             require(Await.result(result, 15.seconds) == payload)
           }
-          roundTrip(
+          def gracefulRoundTrip(client: TlsBidi, server: TlsBidi): Unit = {
+            val request = ByteString("q")
+            val response = ByteString("r")
+            val handle = Flow[SslTlsInbound].map[SslTlsOutbound] {
+              case SessionBytes(session, bytes) =>
+                require(session.getProtocol == protocol)
+                require(bytes == request)
+                SendBytes(response)
+              case SessionTruncated => throw new AssertionError(s"$protocol request was truncated")
+            }.take(1)
+
+            val result = Source.single[SslTlsOutbound](SendBytes(request))
+              .via(client.atop(server.reversed).join(handle))
+              .runWith(Sink.seq)
+            val received = Await.result(result, 15.seconds).foldLeft(ByteString.empty) {
+              case (acc, SessionBytes(session, bytes)) =>
+                require(session.getProtocol == protocol)
+                acc ++ bytes
+              case (_, SessionTruncated) => throw new AssertionError(s"$protocol response was truncated")
+            }
+            require(received == response)
+          }
+
+          def run(client: TlsBidi, server: TlsBidi): Unit =
+            if (checkGracefulShutdown) gracefulRoundTrip(client, server)
+            else roundTrip(client, server)
+          // The server must flush the response before it closes. Ignore the read-side cancellation from take(1).
+          val serverClosing = if (checkGracefulShutdown) IgnoreCancel else IgnoreComplete
+          run(
             TLS(() => engine(true), (_: SSLSession) => Success(()), IgnoreComplete),
-            javadsl.TLS.create(() => engine(false), (_: SSLSession) => (), IgnoreComplete).asScala)
-          roundTrip(
+            javadsl.TLS.create(() => engine(false), (_: SSLSession) => (), serverClosing).asScala)
+          run(
             javadsl.TLS.create(() => engine(true), IgnoreComplete).asScala,
-            TLS(() => engine(false), IgnoreComplete))
+            TLS(() => engine(false), serverClosing))
         }
       } finally {
         system.terminate()
