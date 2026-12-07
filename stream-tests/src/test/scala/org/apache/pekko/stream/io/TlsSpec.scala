@@ -193,6 +193,23 @@ class TlsGraphStageWithoutTcpSpec
   }
 }
 
+class TlsEngineProgressBudgetSpec extends AnyWordSpec with Matchers {
+  "TLS engine progress budget" must {
+    "allow the documented budget of empty steps and fail on the next step" in {
+      val budget = TlsGraphStage.MaxInlineEngineProgressAttempts
+      val lastAllowed = (1 to budget).foldLeft(0) { (count, step) =>
+        val next = TlsGraphStage.nextEmptyEngineStep(count)
+        next shouldBe step
+        next
+      }
+      val failure = intercept[IllegalStateException] {
+        TlsGraphStage.nextEmptyEngineStep(lastAllowed)
+      }
+      failure.getMessage shouldBe "SSLEngine repeatedly completed operations without moving bytes"
+    }
+  }
+}
+
 class TlsTransportOutputBufferSpec extends AnyWordSpec with Matchers {
   "TLS transport output expansion" must {
     "use the provider estimate when it exceeds geometric growth" in {

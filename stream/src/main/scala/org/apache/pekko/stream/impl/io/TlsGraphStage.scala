@@ -674,11 +674,8 @@ import pekko.util.ByteString
         result
       }
 
-      private def countEngineStepWithoutProgress(): Unit = {
-        consecutiveEmptyEngineSteps += 1
-        if (consecutiveEmptyEngineSteps > MaxInlineEngineProgressAttempts)
-          throw new IllegalStateException("SSLEngine repeatedly completed operations without moving bytes")
-      }
+      private def countEngineStepWithoutProgress(): Unit =
+        consecutiveEmptyEngineSteps = nextEmptyEngineStep(consecutiveEmptyEngineSteps)
 
       private def updateHandshakeStatus(resultStatus: HandshakeStatus): Unit = {
         // FINISHED is a one-shot result of wrap/unwrap, never a state returned by the engine.
@@ -1405,6 +1402,13 @@ import pekko.util.ByteString
   private[pekko] final val MaxApplicationRecordsPerEngineCall = 4
   private[pekko] final val MaxBatchedApplicationBytes = 1024
   private[pekko] final val DeferredTransportFlushLimit = 16
+
+  @inline private[stream] def nextEmptyEngineStep(consecutiveEmptySteps: Int): Int = {
+    if (consecutiveEmptySteps >= MaxInlineEngineProgressAttempts)
+      throw new IllegalStateException("SSLEngine repeatedly completed operations without moving bytes")
+    consecutiveEmptySteps + 1
+  }
+
   // Retain these internal constants for binary compatibility; materialized stages use their effective InputBuffer.
   private[pekko] final val InputBufferInitialSize = 16
   private[pekko] final val InputBufferMaxSize = 64
