@@ -356,7 +356,8 @@ import pekko.util.ByteString
         if (transportOutBuffer.position() > 0) flushToTransport()
         if (engine.isOutboundDone || transportOutput.isClosed) nextPhase(CompletedPhase)
         else {
-          // A TLS 1.3 peer closes only its write side. We are now closing ours, after any drain.
+          // TLS 1.3 (RFC 9846 Section 6.1): a peer's close_notify closes only its write side.
+          // When our close policy closes our write side, send our own close_notify after any required drain.
           engine.closeOutbound()
           lastHandshakeStatus = engine.getHandshakeStatus
           inlineHandshakeReentries = 0
@@ -385,6 +386,8 @@ import pekko.util.ByteString
         if (transportInput.isDepleted && transportInput.isEmpty && !drainBeforeInboundClose) {
           if (engine.isInboundDone) finishPeerClose()
           else {
+            // TLS 1.3 (RFC 9846 Section 6.1): transport EOF without close_notify cannot establish
+            // that all TLS data arrived. Report truncation when the engine rejects the inbound close.
             try engine.closeInbound()
             catch {
               case _: SSLException => userOutput.enqueue(SessionTruncated)
