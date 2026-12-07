@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.io
 
+import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -25,13 +26,16 @@ import scala.concurrent.duration._
 import scala.concurrent.{ Future, Promise }
 import scala.util.{ Failure, Random, Success }
 
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.wordspec.AnyWordSpec
+
 import org.apache.pekko
 import pekko.io.{ Tcp => IoTcp, TcpBufferPool }
 import pekko.pattern.{ after => later }
 import pekko.stream.TLSProtocol._
 import pekko.stream._
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
-import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
+import pekko.stream.impl.io.{ TlsGraphStage, TlsModule, TlsUtils }
 import pekko.stream.scaladsl._
 import pekko.stream.stage._
 import pekko.stream.testkit._
@@ -185,6 +189,46 @@ class TlsGraphStageWithoutTcpSpec
       }
       (IoTcp(system).bufferPool should be).theSameInstanceAs(pool)
       system.hasExtension(IoTcp) shouldBe true
+    }
+  }
+}
+
+class TlsTransportOutputBufferSpec extends AnyWordSpec with Matchers {
+  "TLS transport output expansion" must {
+    "use the provider estimate when it exceeds geometric growth" in {
+      val old = ByteBuffer.allocateDirect(8)
+      val capacity = TlsUtils.nextTransportOutputCapacity(old.capacity(), 24)
+      val expanded = TlsUtils.expandWriteBuffer(old, capacity, ByteBuffer.allocate)
+      expanded.capacity() shouldBe 24
+      expanded.position() shouldBe 0
+      expanded.limit() shouldBe 24
+    }
+
+    for (direct <- Seq(false, true)) {
+      val kind = if (direct) "direct" else "heap"
+      s"retain geometric growth and carry over only already written bytes from a $kind buffer" in {
+        val old = if (direct) ByteBuffer.allocateDirect(8) else ByteBuffer.allocate(8)
+        old.put(Array[Byte](1, 2, 3))
+        val capacity = TlsUtils.nextTransportOutputCapacity(old.capacity(), 9)
+        val expanded = TlsUtils.expandWriteBuffer(old, capacity, ByteBuffer.allocate)
+        expanded.capacity() shouldBe 16
+        expanded.isDirect shouldBe false
+        expanded.position() shouldBe 3
+        expanded.put(Array[Byte](4, 5))
+        expanded.flip()
+        val bytes = new Array[Byte](expanded.remaining())
+        expanded.get(bytes)
+        bytes.toList shouldBe List[Byte](1, 2, 3, 4, 5)
+      }
+    }
+
+    "reject capacity arithmetic overflow before allocating" in {
+      val ex = intercept[IllegalStateException] {
+        TlsUtils.nextTransportOutputCapacity(
+          Int.MaxValue / 2 + 1,
+          fail("the provider estimate isn't needed when capacity cannot be doubled"))
+      }
+      ex.getMessage should include("Cannot grow TLS transport output buffer")
     }
   }
 }

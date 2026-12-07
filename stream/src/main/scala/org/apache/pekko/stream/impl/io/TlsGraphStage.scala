@@ -800,11 +800,8 @@ import pekko.util.ByteString
       }
 
       private def growTransportOutBuffer(): Unit = {
-        val oldCapacity = transportOutBuffer.capacity()
-        if (oldCapacity > Int.MaxValue / 2)
-          throw new IllegalStateException(s"Cannot grow TLS transport output buffer beyond $oldCapacity bytes")
-
-        minimumTransportOutBufferSize = oldCapacity * 2
+        minimumTransportOutBufferSize =
+          TlsUtils.nextTransportOutputCapacity(transportOutBuffer.capacity(), engine.getSession.getPacketBufferSize)
         ensureTransportOutBufferCapacity(minimumTransportOutBufferSize)
         updateApplicationBufferSizes()
       }
@@ -822,10 +819,7 @@ import pekko.util.ByteString
       private def ensureTransportOutBufferCapacity(requiredCapacity: Int): Unit =
         if (transportOutBuffer.capacity() < requiredCapacity) {
           val oldBuffer = transportOutBuffer
-          val bigger = acquireTransportBuffer(requiredCapacity)
-          oldBuffer.flip()
-          bigger.put(oldBuffer)
-          transportOutBuffer = bigger
+          transportOutBuffer = TlsUtils.expandWriteBuffer(oldBuffer, requiredCapacity, acquireTransportBuffer)
           releaseTransportBuffer(oldBuffer)
         }
 

@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.impl.io
 
+import java.nio.ByteBuffer
 import javax.net.ssl.{ SSLEngine, SSLParameters }
 
 import org.apache.pekko
@@ -24,6 +25,21 @@ import pekko.stream.TLSProtocol.NegotiateNewSession
  * INTERNAL API
  */
 @InternalApi private[pekko] object TlsUtils {
+  def nextTransportOutputCapacity(oldCapacity: Int, packetSize: => Int): Int = {
+    if (oldCapacity > Int.MaxValue / 2)
+      throw new IllegalStateException(s"Cannot grow TLS transport output buffer beyond $oldCapacity bytes")
+
+    // Use larger JSSE estimates without losing geometric growth when an estimate only increases a little.
+    math.max(oldCapacity * 2, packetSize)
+  }
+
+  def expandWriteBuffer(oldBuffer: ByteBuffer, capacity: Int, allocate: Int => ByteBuffer): ByteBuffer = {
+    val bigger = allocate(capacity)
+    oldBuffer.flip()
+    bigger.put(oldBuffer)
+    bigger
+  }
+
   def applySessionParameters(engine: SSLEngine, sessionParameters: NegotiateNewSession): Unit = {
     sessionParameters.enabledCipherSuites.foreach(cs => engine.setEnabledCipherSuites(cs.toArray))
     sessionParameters.enabledProtocols.foreach(p => engine.setEnabledProtocols(p.toArray))
