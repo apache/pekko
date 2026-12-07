@@ -18,6 +18,7 @@
 package org.apache.pekko.stream.io
 
 import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ThreadFactory
 import javax.net.ssl.SSLEngineResult.HandshakeStatus.{ FINISHED, NEED_UNWRAP, NEED_WRAP, NOT_HANDSHAKING }
 import javax.net.ssl.SSLEngineResult.Status.{ BUFFER_OVERFLOW, BUFFER_UNDERFLOW, CLOSED, OK }
@@ -259,7 +260,9 @@ class TlsGraphStageSmallBufferSpec
       s"round-trip $protocol records larger than the TCP pool buffers" in {
         assertAllStagesStopped {
           val context = TlsSpec.initSslContext(protocol)
-          def tls(client: Boolean) =
+          val clientSessions = new CopyOnWriteArrayList[SSLSession]
+          val serverSessions = new CopyOnWriteArrayList[SSLSession]
+          def tls(client: Boolean, verified: CopyOnWriteArrayList[SSLSession]) =
             BidiFlow.fromGraph(new TlsGraphStage(
               () => {
                 val engine = context.createSSLEngine()
@@ -267,19 +270,32 @@ class TlsGraphStageSmallBufferSpec
                 engine.setEnabledProtocols(Array(protocol))
                 engine
               },
-              _ => Success(()),
+              session => {
+                verified.add(session)
+                Success(())
+              },
               IgnoreComplete)).withAttributes(TlsGraphStage.StreamTlsAttributes)
 
           val payload = ByteString.fromArray(Array.tabulate[Byte](32768)(_.toByte))
-          val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+          val echo = Flow[SslTlsInbound].collect { case SessionBytes(session, bytes) =>
+            serverSessions.stream().anyMatch(_ eq session) shouldBe true
+            SendBytes(bytes)
+          }
           val received = Source.single[SslTlsOutbound](SendBytes(payload))
-            .via(tls(client = true).atop(tls(client = false).reversed).join(echo))
-            .collect { case SessionBytes(_, bytes) => bytes }
+            .via(tls(client = true, clientSessions).atop(tls(client = false, serverSessions).reversed).join(echo))
+            .collect { case SessionBytes(session, bytes) =>
+              clientSessions.stream().anyMatch(_ eq session) shouldBe true
+              bytes
+            }
             .scan(ByteString.empty)(_ ++ _)
             .filter(_.size >= payload.size)
             .runWith(Sink.head)
 
           Await.result(received, remainingOrDefault) shouldBe payload
+          if (protocol == "TLSv1.2") {
+            clientSessions.size() shouldBe 1
+            serverSessions.size() shouldBe 1
+          }
         }
 
         // TLS fallback buffers must not enter the shared, fixed-size TCP pool.

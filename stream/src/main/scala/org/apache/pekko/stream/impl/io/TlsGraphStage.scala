@@ -70,6 +70,7 @@ import pekko.util.ByteString
       private var currentSession: SSLSession = _
       private var lastHandshakeStatus: HandshakeStatus = NOT_HANDSHAKING
       private var inlineHandshakeReentries = 0
+      private var consecutiveEmptyEngineSteps = 0
       private var phase: Byte = BidirectionalPhase.toByte
       private var deferredTransportFlushes = 0
       private var stateBits = 0
@@ -186,6 +187,7 @@ import pekko.util.ByteString
         }
 
       private def pump(): Unit = {
+        consecutiveEmptyEngineSteps = 0
         try {
           while (phaseExecutable)
             runPhase()
@@ -485,16 +487,17 @@ import pekko.util.ByteString
 
       private def doWrap(): Unit = {
         val result = wrapIntoTransportBuffer()
-        lastHandshakeStatus = result.getHandshakeStatus
+        val resultHandshakeStatus = result.getHandshakeStatus
 
-        if (lastHandshakeStatus == FINISHED && !handshakeFinished()) {
+        if (resultHandshakeStatus == FINISHED && !handshakeFinished()) {
           // stop processing after failed session verification
         } else {
-          runDelegatedTasks()
+          updateHandshakeStatus(resultHandshakeStatus)
 
           result.getStatus match {
             case OK =>
-              if (transportOutBuffer.position() == 0 && lastHandshakeStatus == NEED_WRAP)
+              if (transportOutBuffer.position() == 0 && resultHandshakeStatus == NEED_WRAP &&
+                lastHandshakeStatus == NEED_WRAP)
                 throw new IllegalStateException("SSLEngine trying to loop NEED_WRAP without producing output")
 
               flushToTransportIfNeeded(result)
@@ -515,12 +518,12 @@ import pekko.util.ByteString
       }
 
       private def wrapIntoTransportBuffer(): SSLEngineResult = {
-        var result = engine.wrap(userInBuffer, transportOutBuffer)
+        var result = checkEngineProgress(engine.wrap(userInBuffer, transportOutBuffer))
 
         while (canContinueWrapping(result)) {
           val userPosition = userInBuffer.position()
           val transportPosition = transportOutBuffer.position()
-          result = engine.wrap(userInBuffer, transportOutBuffer)
+          result = checkEngineProgress(engine.wrap(userInBuffer, transportOutBuffer))
           if (userInBuffer.position() == userPosition && transportOutBuffer.position() == transportPosition)
             return result
         }
@@ -541,16 +544,24 @@ import pekko.util.ByteString
           growUserOutBuffer()
 
         val oldInPosition = transportInBuffer.position()
-        val emptyUserOutBuffer = userOutBuffer.position() == 0
-        val result = engine.unwrap(transportInBuffer, userOutBuffer)
+        val previousUserBytes = userOutBuffer.position()
+        val result = checkEngineProgress(engine.unwrap(transportInBuffer, userOutBuffer))
         if (ignoreOutput) userOutBuffer.clear()
-        lastHandshakeStatus = result.getHandshakeStatus
-        runDelegatedTasks()
+        val resultHandshakeStatus = result.getHandshakeStatus
+        updateHandshakeStatus(resultHandshakeStatus)
 
         result.getStatus match {
+          case OK if resultHandshakeStatus == FINISHED =>
+            if (!ignoreOutput && sessionEstablished && previousUserBytes > 0)
+              flushPreviousSessionBytes(previousUserBytes)
+            if (handshakeFinished())
+              transportInput.putBackUnreadBuffer(transportInBuffer)
+
           case OK =>
-            result.getHandshakeStatus match {
+            lastHandshakeStatus match {
               case NEED_WRAP =>
+                // Do not let a handshake write delay plaintext that belongs to the current session.
+                if (sessionEstablished && userOutBuffer.position() > 0) flushToUser()
                 inlineHandshakeReentries += 1
                 if (inlineHandshakeReentries > MaxInlineEngineProgressAttempts)
                   throw new IllegalStateException(
@@ -560,13 +571,8 @@ import pekko.util.ByteString
 
                 transportInput.putBackUnreadBuffer(transportInBuffer)
 
-              case FINISHED =>
-                flushToUser()
-                if (handshakeFinished())
-                  transportInput.putBackUnreadBuffer(transportInBuffer)
-
               case NEED_UNWRAP
-                  if transportInBuffer.hasRemaining &&
+                  if resultHandshakeStatus == NEED_UNWRAP && transportInBuffer.hasRemaining &&
                   userOutBuffer.position() == 0 &&
                   transportInBuffer.position() == oldInPosition =>
                 throw new IllegalStateException("SSLEngine trying to loop NEED_UNWRAP without producing output")
@@ -588,7 +594,7 @@ import pekko.util.ByteString
 
           case BUFFER_OVERFLOW =>
             flushToUser()
-            if (emptyUserOutBuffer) ensureInboundBufferSizes()
+            if (previousUserBytes == 0) ensureInboundBufferSizes()
             transportInput.putBackUnreadBuffer(transportInBuffer)
 
           case null =>
@@ -623,9 +629,38 @@ import pekko.util.ByteString
           expanded
         }
 
-      private def runDelegatedTasks(): Unit =
-        if (TlsEngineHelpers.runDelegatedTasks(engine) > 0 || lastHandshakeStatus == NEED_TASK)
-          lastHandshakeStatus = engine.getHandshakeStatus
+      @inline
+      private def checkEngineProgress(result: SSLEngineResult): SSLEngineResult = {
+        // A delegated operation can change the engine state without moving bytes. Allow that transition,
+        // but do not treat repeated empty OK results as unbounded progress within a single pump.
+        if (result.bytesConsumed() != 0 || result.bytesProduced() != 0) {
+          if (consecutiveEmptyEngineSteps != 0) consecutiveEmptyEngineSteps = 0
+        } else if (result.getStatus == OK) {
+          consecutiveEmptyEngineSteps += 1
+          if (consecutiveEmptyEngineSteps > MaxInlineEngineProgressAttempts)
+            throw new IllegalStateException("SSLEngine repeatedly completed operations without moving bytes")
+        }
+        result
+      }
+
+      private def updateHandshakeStatus(resultStatus: HandshakeStatus): Unit = {
+        // FINISHED is a one-shot result of wrap/unwrap, never a state returned by the engine.
+        val ranTasks = TlsEngineHelpers.runDelegatedTasks(engine) > 0
+        lastHandshakeStatus =
+          if (ranTasks || resultStatus == NEED_TASK || resultStatus == FINISHED) engine.getHandshakeStatus
+          else resultStatus
+      }
+
+      private def flushPreviousSessionBytes(previousBytes: Int): Unit = {
+        // Only the prefix was produced before the completing unwrap. Leave its suffix for verification.
+        val end = userOutBuffer.position()
+        userOutBuffer.position(previousBytes)
+        flushToUser()
+        if (end > previousBytes) {
+          userOutBuffer.position(previousBytes).limit(end)
+          userOutBuffer.compact()
+        }
+      }
 
       private def handshakeFinished(): Boolean = {
         val session = engine.getSession
