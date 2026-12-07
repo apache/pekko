@@ -39,6 +39,7 @@ import pekko.stream._
 import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.stream.scaladsl.GraphDSL.Implicits._
 import pekko.stream.scaladsl._
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
@@ -147,6 +148,55 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       val pub = TestPublisher.probe()
       pub.subscribe(sub)
       pub.expectSubscription().expectCancellation()
+    }
+
+    "fail a coupled transport before cancelling its input on a local application failure" in {
+      assertAllStagesStopped {
+        val ex = new RuntimeException("local application failed")
+        val transportPulled = Promise[Unit]()
+        val firstTransportSignal = Promise[Either[Throwable, Throwable]]()
+        val transport = new GraphStage[FlowShape[ByteString, ByteString]] {
+          private val fromTls = Inlet[ByteString]("transport.fromTls")
+          private val toTls = Outlet[ByteString]("transport.toTls")
+
+          override val shape: FlowShape[ByteString, ByteString] = FlowShape(fromTls, toTls)
+
+          override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+            setHandler(fromTls,
+              new InHandler {
+                override def onPush(): Unit = ()
+                override def onUpstreamFailure(failure: Throwable): Unit = {
+                  firstTransportSignal.trySuccess(Right(failure))
+                  super.onUpstreamFailure(failure)
+                }
+              })
+            setHandler(toTls,
+              new OutHandler {
+                override def onPull(): Unit = {
+                  transportPulled.success(())
+                }
+                override def onDownstreamFinish(cause: Throwable): Unit = {
+                  firstTransportSignal.trySuccess(Left(cause))
+                  super.onDownstreamFinish(cause)
+                }
+              })
+          }
+        }
+        // Fuse the transport with TLS to observe actual port delivery order without a scheduling race.
+        val client = stageFlow(initSslContext("TLSv1.2"), TLS12Ciphers, clientMode = true, EagerClose,
+          asyncBoundary = false)
+        val (application, completion) = TestSource[SslTlsOutbound]()
+          .via(client.join(transport))
+          .toMat(Sink.ignore)(Keep.both)
+          // This check exercises the production FIFO interpreter, not randomized event order.
+          .withAttributes(ActorAttributes.fuzzingMode(false))
+          .run()
+
+        Await.result(transportPulled.future, remainingOrDefault)
+        application.sendError(ex)
+        Await.result(firstTransportSignal.future, remainingOrDefault) shouldBe Right(ex)
+        the[RuntimeException] thrownBy Await.result(completion, remainingOrDefault) should be(ex)
+      }
     }
 
     "reliably cancel subscriptions when plainIn (UserIn) fails early" in {

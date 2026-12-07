@@ -792,12 +792,17 @@ import pekko.util.ByteString
 
       private def failTls(ex: Throwable, closeTransport: Boolean): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
-          userInput.cancel()
-          transportInput.cancel()
           if (closeTransport) {
             stateBits |= StageClosedFlag
-            failStage(ex)
-          } else {
+            // failStage cancels the inlets first. Signal both failures before a coupled
+            // transport can react to cancellation by closing the other direction.
+            fail(cipherOut, ex)
+            fail(plainOut, ex)
+          }
+          userInput.cancel()
+          transportInput.cancel()
+          if (closeTransport) failStage(ex)
+          else {
             writeFailureAlert()
             userOutput.failOutput(ex)
           }
