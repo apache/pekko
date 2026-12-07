@@ -426,11 +426,7 @@ import pekko.util.ByteString
               phase == beforeUnwrap
             } catch {
               case ex: SSLException =>
-                failTls(ex, closeTransport = false)
-                refreshHandshakeStatus()
-                try engine.closeInbound()
-                catch { case _: SSLException => () }
-                completeOrFlush()
+                failTlsFromEngine(ex)
                 false
             }
           else true
@@ -455,9 +451,7 @@ import pekko.util.ByteString
             try doWrap()
             catch {
               case ex: SSLException =>
-                failTls(ex, closeTransport = false)
-                refreshHandshakeStatus()
-                completeOrFlush()
+                failTlsFromEngine(ex)
             }
         }
 
@@ -789,48 +783,49 @@ import pekko.util.ByteString
           releaseTransportBuffer(oldBuffer)
         }
 
-      private def failTls(ex: Throwable): Unit = failTls(ex, closeTransport = true)
-
-      private def failTls(ex: Throwable, closeTransport: Boolean): Unit =
+      private def failTls(ex: Throwable): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
-          if (closeTransport) {
-            stateBits |= StageClosedFlag
-            // failStage cancels the inlets first. Signal both failures before a coupled
-            // transport can react to cancellation by closing the other direction.
-            fail(cipherOut, ex)
-            fail(plainOut, ex)
-          }
+          stateBits |= StageClosedFlag
+          // failStage cancels the inlets first. Signal the failures before cancelling a coupled transport.
+          fail(cipherOut, ex)
+          fail(plainOut, ex)
           userInput.cancel()
           transportInput.cancel()
-          if (closeTransport) failStage(ex)
-          else {
-            writeFailureAlert()
-            userOutput.failOutput(ex)
-          }
+          failStage(ex)
         }
 
       private val EmptyApplicationBuffer = ByteBuffer.allocate(0)
 
-      private def writeFailureAlert(): Unit =
-        if ((engine ne null) && !transportOutput.isCancelled)
-          try {
-            if (!engine.isOutboundDone)
-              engine.closeOutbound()
-            val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
-            lastHandshakeStatus = result.getHandshakeStatus
-            flushToTransport()
-            EmptyApplicationBuffer.clear()
-          } catch {
-            case NonFatal(_) => EmptyApplicationBuffer.clear()
-          }
+      private def failTlsFromEngine(ex: SSLException): Unit =
+        if ((stateBits & StageClosedFlag) == 0) {
+          // RFC 9846 Section 6.2: an error alert is best effort; do not drain application data.
+          stateBits = (stateBits | StageClosedFlag) & ~TransportFlushPendingFlag
+          nextPhase(CompletedPhase)
+          cancelTimer(InitialOutputFlushTimer)
+          cancelTimer(TransportFlushTimer)
+          userOutput.failOutput(ex)
+          tryWriteFailureAlert()
+          // Complete after any immediate alert handoff, without waiting for a pending stage-owned write.
+          complete(cipherOut)
+          userInput.cancel()
+          transportInput.cancel()
+          completeStage()
+        }
 
-      private def refreshHandshakeStatus(): Unit =
-        if (engine ne null)
+      private def tryWriteFailureAlert(): Unit =
+        if (transportOutput.isDemandAvailable && transportOutBuffer.position() == 0)
           try {
-            lastHandshakeStatus = engine.getHandshakeStatus
+            // The engine may already have an alert. Do not generate a normal close_notify or wait for credit.
+            if (!engine.isOutboundDone && engine.getHandshakeStatus == NEED_WRAP) {
+              val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
+              if (result.getStatus == CLOSED && engine.isOutboundDone && transportOutBuffer.position() > 0) {
+                transportOutBuffer.flip()
+                push(cipherOut, ByteString(transportOutBuffer))
+              }
+            }
           } catch {
-            case NonFatal(_) => ()
-          }
+            case NonFatal(_) => () // Keep the original application failure.
+          } finally transportOutBuffer.clear()
 
       // Do not closeInbound here: a missing
       // close_notify can invalidate the SSLSession. Record the signal separately so an already
