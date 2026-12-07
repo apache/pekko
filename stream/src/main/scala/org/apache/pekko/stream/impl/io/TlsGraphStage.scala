@@ -614,11 +614,23 @@ import pekko.util.ByteString
 
           case BUFFER_UNDERFLOW =>
             flushToUser()
-            if (transportInBuffer.remaining() == transportInBuffer.capacity()) ensureInboundBufferSizes()
+            if (transportInBuffer.remaining() == transportInBuffer.capacity()) {
+              ensureInboundBufferSizes()
+              // If there is no space left for queued data, retrying cannot append input.
+              // Otherwise the stage can wait for the inlet, or settle ordinary EOF.
+              if (transportInBuffer.remaining() == transportInBuffer.capacity() && transportInput.isPending)
+                countEngineStepWithoutProgress()
+            }
 
           case BUFFER_OVERFLOW =>
             flushToUser()
-            if (previousUserBytes == 0) ensureInboundBufferSizes()
+            if (previousUserBytes == 0) {
+              val oldCapacity = userOutBuffer.capacity()
+              ensureInboundBufferSizes()
+              // If the output was empty, flushing alone didn't make room for the next unwrap.
+              if (userOutBuffer.capacity() == oldCapacity && result.bytesConsumed() == 0 && result.bytesProduced() == 0)
+                countEngineStepWithoutProgress()
+            }
             transportInput.putBackUnreadBuffer(transportInBuffer)
 
           case null =>
@@ -661,11 +673,15 @@ import pekko.util.ByteString
         if (result.bytesConsumed() != 0 || result.bytesProduced() != 0) {
           if (consecutiveEmptyEngineSteps != 0) consecutiveEmptyEngineSteps = 0
         } else if (result.getStatus == OK) {
-          consecutiveEmptyEngineSteps += 1
-          if (consecutiveEmptyEngineSteps > MaxInlineEngineProgressAttempts)
-            throw new IllegalStateException("SSLEngine repeatedly completed operations without moving bytes")
+          countEngineStepWithoutProgress()
         }
         result
+      }
+
+      private def countEngineStepWithoutProgress(): Unit = {
+        consecutiveEmptyEngineSteps += 1
+        if (consecutiveEmptyEngineSteps > MaxInlineEngineProgressAttempts)
+          throw new IllegalStateException("SSLEngine repeatedly completed operations without moving bytes")
       }
 
       private def updateHandshakeStatus(resultStatus: HandshakeStatus): Unit = {
