@@ -246,11 +246,11 @@ import pekko.util.ByteString
             if (continue) doOutbound(isInboundClosed = false)
 
           case FlushingOutboundPhase =>
-            try {
-              doWrap()
-              if (phase == FlushingOutboundPhase && inboundEofWithoutClose && !engineNeedsWrapReady)
-                finishAfterInboundEof()
-            } catch { case _: SSLException => nextPhase(CompletedPhase) }
+            // Do not turn a provider failure into successful completion while closing.
+            // The pump reports the original failure without attempting another wrap.
+            doWrap()
+            if (phase == FlushingOutboundPhase && inboundEofWithoutClose && !engineNeedsWrapReady)
+              finishAfterInboundEof()
 
           case PeerClosePhase =>
             flushPeerClose()
@@ -260,16 +260,12 @@ import pekko.util.ByteString
             else {
               transportInput.chopInto(transportInBuffer)
               if (TlsEngineHelpers.hasCompleteTlsRecord(transportInBuffer))
-                try doUnwrap(ignoreOutput = true)
-                catch { case _: SSLException => nextPhase(CompletedPhase) }
+                doUnwrap(ignoreOutput = true)
             }
 
           case OutboundClosedPhase =>
             val continue = doInbound(isOutboundClosed = true, inboundHalfClosedMode = false)
-            if (continue && outboundHalfClosedReady) {
-              try doWrap()
-              catch { case _: SSLException => nextPhase(CompletedPhase) }
-            }
+            if (continue && outboundHalfClosedReady) doWrap()
 
           case InboundClosedPhase =>
             val continue = doInbound(isOutboundClosed = false, inboundHalfClosedMode = true)
