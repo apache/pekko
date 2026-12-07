@@ -681,6 +681,57 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
         }
       }
 
+      if (protocol == "TLSv1.2") {
+        "verify the session before delivering application data on a resumed connection" in {
+          val clientContext = initSslContext(protocol)
+          val serverContext = initSslContext(protocol)
+
+          def exchange(payload: ByteString, port: Int, allowNewSession: Boolean): ByteString = {
+            val verified = Promise[ByteString]()
+            val client = tlsBidi(
+              () => {
+                val engine = createSSLEngine2(
+                  clientContext,
+                  Client,
+                  hostnameVerification = true,
+                  hostInfo = Some(("pekko-remote", port)))
+                engine.setEnableSessionCreation(allowNewSession)
+                engine
+              },
+              verifySession = session => {
+                verified.trySuccess(ByteString(session.getId))
+                Success(())
+              },
+              closing = IgnoreComplete)
+            val server = tlsBidi(() => createSSLEngine(serverContext, Server), closing = IgnoreCancel)
+            val echo = Flow[SslTlsInbound].map {
+              case SessionBytes(_, bytes) => SendBytes(bytes)
+              case SessionTruncated       => fail("unexpected truncated request")
+            }.take(1)
+
+            val result = Source.single(SendBytes(payload))
+              .via(client.atop(server.reversed).join(echo))
+              .map {
+                case SessionBytes(session, bytes) =>
+                  val id = ByteString(session.getId)
+                  verified.future.value shouldBe Some(Success(id))
+                  (bytes, id)
+                case SessionTruncated => fail("unexpected truncated response")
+              }
+              .runWith(Sink.seq)
+            val replies = Await.result(result, 8.seconds.dilated)
+            replies.map(_._1) shouldBe Seq(payload)
+            replies.head._2
+          }
+
+          val initial = exchange(ByteString("A"), port = 8443, allowNewSession = true)
+          initial should not be empty
+          // This TLS 1.2 connection can succeed only by resuming the cached session.
+          exchange(ByteString("B"), port = 8443, allowNewSession = false) shouldBe initial
+          exchange(ByteString("C"), port = 8444, allowNewSession = true) should not be initial
+        }
+      }
+
       "verify hostname" in {
         def run(hostName: String): Future[pekko.Done] = {
           val rhs = Flow[SslTlsInbound].map {
