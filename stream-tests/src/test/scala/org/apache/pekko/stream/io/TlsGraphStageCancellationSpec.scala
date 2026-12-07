@@ -274,7 +274,10 @@ class TlsGraphStageCancellationSpec extends StreamSpec(TlsSpec.configOverrides) 
    * server's plaintext output and then sends the client's close_notify. Returns the response and the
    * plaintext the client received before the server completed its ciphertext output.
    */
-  private def halfCloseDuringDrain(protocol: String, closing: TLSClosing): (ByteString, ByteString) = {
+  private def halfCloseDuringDrain(
+      protocol: String,
+      closing: TLSClosing,
+      finishCipherIn: Boolean = false): (ByteString, ByteString) = {
     val context = TlsSpec.initSslContext(protocol)
     val drainStarted = TestProbe()
     val transportBufferSize = system.settings.config.getBytes("pekko.io.tcp.direct-buffer-size").toInt
@@ -304,11 +307,41 @@ class TlsGraphStageCancellationSpec extends StreamSpec(TlsSpec.configOverrides) 
       drainStarted.expectMsg("drain started")
 
       client.closeOutbound()
+      if (finishCipherIn) cipherIn.sendComplete()
       val received = client.readUntilComplete()
       // The server answered close_notify with its own and stopped.
       client.engine.isInboundDone shouldBe true
-      cipherIn.expectCancellation()
+      if (!finishCipherIn) cipherIn.expectCancellation()
       (response, received)
+    }
+  }
+
+  "TlsGraphStage peer shutdown" must {
+    "send its own close_notify on a normal TLS 1.3 write-side close" in {
+      val context = TlsSpec.initSslContext("TLSv1.3")
+      val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+      val (cipherIn, cipherOut) = TestSource[ByteString]()
+        .via(tls(context, client = false).reversed.join(echo))
+        .toMat(TestSink[ByteString]())(Keep.both)
+        .run()
+      val client = new RawTlsClient(context, cipherIn, cipherOut)
+
+      within(10.seconds) {
+        client.request(16)
+        client.handshake()
+        client.send(ByteBuffer.wrap("ready".getBytes(StandardCharsets.US_ASCII)))
+        client.readPlaintext(5) shouldBe ByteString("ready")
+
+        client.closeOutbound()
+        client.readUntilComplete() shouldBe ByteString.empty
+        client.engine.isInboundDone shouldBe true
+        cipherIn.expectCancellation()
+      }
+    }
+
+    "flush the accepted response and close_notify after clean TLS 1.3 transport EOF" in {
+      val (response, received) = halfCloseDuringDrain("TLSv1.3", EagerClose, finishCipherIn = true)
+      received shouldBe response
     }
   }
 

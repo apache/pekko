@@ -204,6 +204,7 @@ import pekko.util.ByteString
         (phase.toInt: @switch) match {
           case BidirectionalPhase    => bidirectionalReady && !bidirectionalCompleted
           case FlushingOutboundPhase => outboundHalfClosedReady && !outboundHalfClosedCompleted
+          case PeerClosePhase        => transportOutput.isDemandAvailable && !outboundHalfClosedCompleted
           case AwaitingClosePhase    => awaitingCloseReady && !awaitingCloseCompleted
           case OutboundClosedPhase   => (outboundHalfClosedReady || inboundReady) && !outboundClosedCompleted
           case InboundClosedPhase    =>
@@ -222,6 +223,7 @@ import pekko.util.ByteString
         (phase.toInt: @switch) match {
           case BidirectionalPhase    => bidirectionalCompleted
           case FlushingOutboundPhase => outboundHalfClosedCompleted
+          case PeerClosePhase        => outboundHalfClosedCompleted
           case AwaitingClosePhase    => awaitingCloseCompleted
           case OutboundClosedPhase   => outboundClosedCompleted
           case InboundClosedPhase    => inboundClosedCompleted
@@ -247,6 +249,9 @@ import pekko.util.ByteString
           case FlushingOutboundPhase =>
             try doWrap()
             catch { case _: SSLException => nextPhase(CompletedPhase) }
+
+          case PeerClosePhase =>
+            flushPeerClose()
 
           case AwaitingClosePhase =>
             transportInput.chopInto(transportInBuffer)
@@ -348,14 +353,46 @@ import pekko.util.ByteString
         else nextPhase(FlushingOutboundPhase)
       }
 
+      private def finishPeerClose(): Unit = {
+        if (transportOutBuffer.position() > 0) flushToTransport()
+        if (engine.isOutboundDone || transportOutput.isClosed) nextPhase(CompletedPhase)
+        else {
+          // A TLS 1.3 peer closes only its write side. We are now closing ours, after any drain.
+          engine.closeOutbound()
+          lastHandshakeStatus = engine.getHandshakeStatus
+          inlineHandshakeReentries = 0
+          nextPhase(PeerClosePhase)
+        }
+      }
+
+      private def flushPeerClose(): Unit = {
+        val before = lastHandshakeStatus
+        val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
+        val ranTasks = result.getHandshakeStatus == NEED_TASK && TlsEngineHelpers.runDelegatedTasks(engine) > 0
+        lastHandshakeStatus = engine.getHandshakeStatus
+        if (transportOutBuffer.position() > 0) {
+          inlineHandshakeReentries = 0
+          flushToTransport()
+        } else if (result.getStatus == BUFFER_OVERFLOW) growTransportOutBuffer()
+        else if (!engine.isOutboundDone) {
+          inlineHandshakeReentries += 1
+          if ((!ranTasks && before == lastHandshakeStatus) ||
+            inlineHandshakeReentries > MaxInlineEngineProgressAttempts)
+            throw new IllegalStateException("SSLEngine made no progress closing its write side")
+        }
+      }
+
       private def doInbound(isOutboundClosed: Boolean, inboundHalfClosedMode: Boolean): Boolean =
         if (transportInput.isDepleted && transportInput.isEmpty && !drainBeforeInboundClose) {
-          try engine.closeInbound()
-          catch {
-            case _: SSLException => userOutput.enqueue(SessionTruncated)
+          if (engine.isInboundDone) finishPeerClose()
+          else {
+            try engine.closeInbound()
+            catch {
+              case _: SSLException => userOutput.enqueue(SessionTruncated)
+            }
+            lastHandshakeStatus = engine.getHandshakeStatus
+            completeOrFlush()
           }
-          lastHandshakeStatus = engine.getHandshakeStatus
-          completeOrFlush()
           false
         } else if (!inboundHalfClosedMode && userOutput.isCancelled) {
           if (!isOutboundClosed && closing.ignoreCancel) {
@@ -382,8 +419,9 @@ import pekko.util.ByteString
           transportInput.chopInto(transportInBuffer)
           if (TlsEngineHelpers.hasCompleteTlsRecord(transportInBuffer))
             try {
+              val beforeUnwrap = phase
               doUnwrap(ignoreOutput = inboundHalfClosedMode || userOutput.isCancelled)
-              true
+              phase == beforeUnwrap
             } catch {
               case ex: SSLException =>
                 failTls(ex, closeTransport = false)
@@ -542,7 +580,7 @@ import pekko.util.ByteString
             flushToUser()
             // A TLS 1.3 close_notify only closes the inbound direction, so keep draining accepted plaintext.
             if (phase.toInt != InboundClosedPhase || engine.isOutboundDone || !drainingAcceptedUserInput)
-              completeOrFlush()
+              finishPeerClose()
 
           case BUFFER_UNDERFLOW =>
             flushToUser()
@@ -1303,4 +1341,5 @@ import pekko.util.ByteString
   private[pekko] final val InboundClosedPhase = 5
   private[pekko] final val CompletedPhase = 6
   private[pekko] final val TransportOutputCancelledPhase = 7
+  private final val PeerClosePhase = 8
 }
