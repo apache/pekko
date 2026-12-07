@@ -30,7 +30,7 @@ import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.io.{ BufferPool, Tcp }
+import pekko.io.{ BufferPool, TcpBufferPool }
 import pekko.stream.TLSProtocol._
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
@@ -109,9 +109,9 @@ import pekko.util.ByteString
 
       override def preStart(): Unit =
         try {
-          val tcp = Tcp(materializer.system)
-          bufferPool = tcp.bufferPool
-          pooledBufferSize = tcp.Settings.DirectBufferSize
+          val transportPool = TcpBufferPool(materializer.system)
+          bufferPool = transportPool.bufferPool
+          pooledBufferSize = transportPool.bufferSize
 
           engine = createSSLEngine()
           currentSession = engine.getSession

@@ -26,6 +26,7 @@ import scala.concurrent.{ Future, Promise }
 import scala.util.{ Failure, Random, Success }
 
 import org.apache.pekko
+import pekko.io.{ Tcp => IoTcp, TcpBufferPool }
 import pekko.pattern.{ after => later }
 import pekko.stream.TLSProtocol._
 import pekko.stream._
@@ -34,6 +35,8 @@ import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.stream.scaladsl._
 import pekko.stream.stage._
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
+import pekko.testkit.PekkoSpec
 import pekko.testkit.TestDuration
 import pekko.testkit.WithLogCapturing
 import pekko.util.ByteString
@@ -119,6 +122,72 @@ object TlsSpec {
 
 class TlsSpec extends AbstractTlsSpec(useLegacyActor = true)
 class TlsGraphStageSpec extends AbstractTlsSpec(useLegacyActor = false)
+
+class TlsGraphStageWithoutTcpSpec
+    extends PekkoSpec("""
+      pekko.io.tcp.direct-buffer-size = 32 KiB
+      pekko.io.tcp.direct-buffer-pool-limit = 1
+      """) {
+
+  "In-memory TLS" must {
+    "use the configured shared pool without starting the TCP extension" in {
+      system.hasExtension(IoTcp) shouldBe false
+      system.hasExtension(TcpBufferPool) shouldBe false
+      implicit val materializer: Materializer = SystemMaterializer(system).materializer
+
+      val context = TlsSpec.initSslContext("TLSv1.2")
+      def stage(client: Boolean, closing: TLSClosing) =
+        BidiFlow.fromGraph(new TlsGraphStage(
+          () => {
+            val engine = context.createSSLEngine()
+            engine.setUseClientMode(client)
+            engine.setEnabledProtocols(Array("TLSv1.2"))
+            engine
+          },
+          _ => Success(()),
+          closing))
+
+      val client = stage(client = true, closing = IgnoreComplete)
+      val server = stage(client = false, closing = IgnoreCancel)
+      val payload = ByteString("Q")
+      val echo = Flow[SslTlsInbound].map {
+        case SessionBytes(_, bytes) => SendBytes(bytes)
+        case SessionTruncated       => fail("unexpected truncated request")
+      }.take(1)
+      val replies = assertAllStagesStopped {
+        val result = Source.single(SendBytes(payload)).via(client.atop(server.reversed).join(echo)).runWith(Sink.seq)
+        Await.result(result, 8.seconds.dilated)
+      }
+      replies.map {
+        case SessionBytes(_, bytes) => bytes
+        case SessionTruncated       => fail("unexpected truncated response")
+      } shouldBe Seq(payload)
+
+      system.hasExtension(IoTcp) shouldBe false
+      system.hasExtension(TcpBufferPool) shouldBe true
+      val shared = TcpBufferPool(system)
+      shared.bufferSize shouldBe (32 * 1024)
+      val pool = shared.bufferPool
+      val first = pool.acquire()
+      val second = pool.acquire()
+      first.capacity() shouldBe (32 * 1024)
+      second.capacity() shouldBe (32 * 1024)
+      pool.release(first)
+      pool.release(second)
+      val reused = pool.acquire()
+      val fresh = pool.acquire()
+      try {
+        (reused should be).theSameInstanceAs(first)
+        fresh should not be theSameInstanceAs(second)
+      } finally {
+        pool.release(reused)
+        pool.release(fresh)
+      }
+      (IoTcp(system).bufferPool should be).theSameInstanceAs(pool)
+      system.hasExtension(IoTcp) shouldBe true
+    }
+  }
+}
 
 abstract class AbstractTlsSpec(useLegacyActor: Boolean)
     extends StreamSpec(TlsSpec.configOverrides)
