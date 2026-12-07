@@ -18,6 +18,7 @@ import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.util.concurrent.TimeoutException
 import javax.net.ssl._
+import javax.security.auth.x500.X500Principal
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -642,6 +643,41 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
           events.collect { case SessionBytes(_, bytes) => bytes }.foldLeft(ByteString.empty)(_ ++ _) shouldBe payload
           events.count(_ == SessionTruncated) shouldBe 1
           events.lastOption shouldBe Some(SessionTruncated)
+        }
+      }
+
+      for (clientAuth <- Seq(false, true)) {
+        s"expose the peer identity on application bytes when client authentication is $clientAuth" in {
+          val server = tlsBidi(() => {
+              val engine = createSSLEngine(sslContext, Server)
+              engine.setNeedClientAuth(clientAuth)
+              engine
+            }, closing = IgnoreCancel)
+          val request = ByteString("Q")
+          val response = ByteString("A")
+          val respond = Flow[SslTlsInbound]
+            .collect { case bytes: SessionBytes => bytes }
+            .take(1)
+            .alsoToMat(Sink.head[SessionBytes])(Keep.right)
+            .map(_ => SendBytes(response))
+
+          val (received, replies) = Source.single(SendBytes(request))
+            .viaMat(clientTls(IgnoreComplete).atop(server.reversed).joinMat(respond)(Keep.right))(Keep.right)
+            .toMat(Sink.seq)(Keep.both)
+            .run()
+          val incoming = Await.result(received, 8.seconds.dilated)
+          val events = Await.result(replies, 8.seconds.dilated)
+          val identity = new X500Principal("CN=pekko-remote, O=Apache, ST=Delaware, C=US")
+          incoming.bytes shouldBe request
+          incoming.session.getProtocol shouldBe protocol
+          if (clientAuth)
+            incoming.session.getPeerPrincipal shouldBe identity
+          else
+            intercept[SSLPeerUnverifiedException](incoming.session.getPeerPrincipal)
+          events.map {
+            case SessionBytes(session, bytes) => (session.getPeerPrincipal, bytes)
+            case SessionTruncated             => fail("unexpected truncated response")
+          } shouldBe Seq((identity, response))
         }
       }
 
