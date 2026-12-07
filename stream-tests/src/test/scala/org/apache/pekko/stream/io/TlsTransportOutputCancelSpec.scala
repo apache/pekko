@@ -102,6 +102,8 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
 
     def cancelCipherOut(): Unit = cipherOut.cancel()
 
+    def finishCipherIn(): Unit = cipherIn.sendComplete()
+
     def assertNoCiphertextDemand(): Unit = outstandingDemand shouldBe 0L
 
     def expectHandshakeOutput(): Unit = {
@@ -253,6 +255,39 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
   private def expectSessionBytes(inbound: SslTlsInbound, text: String): Unit = inbound match {
     case SessionBytes(_, bytes) => bytes shouldBe ByteString(text, StandardCharsets.US_ASCII)
     case other                  => fail(s"expected SessionBytes($text) but got $other")
+  }
+
+  "A TLS graph stage with an orderly peer close" must {
+    for (protocol <- Protocols) {
+      s"deliver pending peer data on later demand and complete without truncation ($protocol)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(protocol, useLegacyActor = false, closing = EagerClose)
+          establishIdleSession(harness) // consumes the application's only request
+
+          harness.peer.sendText("first")
+          harness.peer.sendText("last")
+          harness.peer.sendCloseNotify()
+          harness.peer.finishCipherIn()
+
+          // Only the ordered bytes matter, not where the provider or the stage splits them.
+          val expected = ByteString("firstlast")
+          var received = ByteString.empty
+          while (received.size < expected.size) {
+            harness.plainOut.request(1)
+            harness.plainOut.expectNext() match {
+              case SessionBytes(_, bytes) => received ++= bytes
+              case SessionTruncated       => fail("unexpected truncation after an orderly peer close")
+            }
+          }
+          received shouldBe expected
+
+          harness.plainIn.sendComplete()
+          harness.plainOut.request(1)
+          harness.plainOut.expectComplete()
+          harness.peer.receiveCloseNotify()
+        }
+      }
+    }
   }
 
   "A TLS stage whose transport output is cancelled" must {
