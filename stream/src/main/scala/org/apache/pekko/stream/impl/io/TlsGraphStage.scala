@@ -246,17 +246,23 @@ import pekko.util.ByteString
             if (continue) doOutbound(isInboundClosed = false)
 
           case FlushingOutboundPhase =>
-            try doWrap()
-            catch { case _: SSLException => nextPhase(CompletedPhase) }
+            try {
+              doWrap()
+              if (phase == FlushingOutboundPhase && inboundEofWithoutClose && !engineNeedsWrapReady)
+                finishAfterInboundEof()
+            } catch { case _: SSLException => nextPhase(CompletedPhase) }
 
           case PeerClosePhase =>
             flushPeerClose()
 
           case AwaitingClosePhase =>
-            transportInput.chopInto(transportInBuffer)
-            if (TlsEngineHelpers.hasCompleteTlsRecord(transportInBuffer))
-              try doUnwrap(ignoreOutput = true)
-              catch { case _: SSLException => nextPhase(CompletedPhase) }
+            if (transportInput.isDepleted) settleInboundEof()
+            else {
+              transportInput.chopInto(transportInBuffer)
+              if (TlsEngineHelpers.hasCompleteTlsRecord(transportInBuffer))
+                try doUnwrap(ignoreOutput = true)
+                catch { case _: SSLException => nextPhase(CompletedPhase) }
+            }
 
           case OutboundClosedPhase =>
             val continue = doInbound(isOutboundClosed = true, inboundHalfClosedMode = false)
@@ -305,7 +311,7 @@ import pekko.util.ByteString
 
       private def inboundReady: Boolean =
         (transportInput.isReady && userOutput.isDemandAvailable && !inboundBlockedOnWrap) ||
-        userOutput.isCancelled
+        userOutput.isCancelled || inboundEofReady
 
       // While the engine needs to wrap, unwrap returns the record unread, so wait for ciphertext demand.
       private def inboundBlockedOnWrap: Boolean =
@@ -321,7 +327,12 @@ import pekko.util.ByteString
         engineNeedsWrapCompleted || transportOutput.isClosed
 
       private def inboundHalfClosedReady: Boolean =
-        transportInput.isReady && !engine.isInboundDone && !drainBeforeInboundClose && !inboundBlockedOnWrap
+        (transportInput.isReady && !engine.isInboundDone && !drainBeforeInboundClose && !inboundBlockedOnWrap) ||
+        inboundEofReady
+
+      // An exhausted inlet needs no unwrap or ciphertext demand to settle its read side.
+      private def inboundEofReady: Boolean =
+        transportInput.isDepleted && !drainBeforeInboundClose
 
       private def inboundHalfClosedCompleted: Boolean =
         transportInput.isCompleted || engine.isInboundDone
@@ -333,31 +344,40 @@ import pekko.util.ByteString
         (outboundCompleted && inboundHalfClosedCompleted)
 
       private def awaitingCloseReady: Boolean =
-        transportInput.isPending && !engine.isInboundDone
+        (transportInput.isPending || transportInput.isDepleted) && !engine.isInboundDone
 
       private def awaitingCloseCompleted: Boolean =
-        transportInput.isDepleted || transportInput.isCancelled || engine.isInboundDone
+        transportInput.isCancelled || engine.isInboundDone
 
       private def pullInputs(): Unit = {
         userInput.pullIfNeeded(!userInBufferHasRemaining)
         transportInput.pullIfNeeded(transportInput.isEmpty)
       }
 
+      private def inboundEofWithoutClose: Boolean =
+        (stateBits & InboundEofWithoutCloseFlag) != 0
+
       private def completeOrFlush(): Unit = {
         if (transportOutBuffer.position() > 0)
           flushToTransport()
 
-        if (engine.isOutboundDone || (engine.isInboundDone && !engineNeedsWrapReady))
+        // Once the peer transport has ended, there is no more input to drive the engine.
+        if (engine.isOutboundDone || (!engineNeedsWrapReady && (inboundEofWithoutClose || engine.isInboundDone)))
           nextPhase(CompletedPhase)
         else nextPhase(FlushingOutboundPhase)
       }
 
-      private def finishPeerClose(): Unit = {
+      private def finishAfterInboundEof(): Unit =
+        if (sessionEstablished && !engineNeedsWrapReady)
+          finishLocalWriteClose()
+        else completeOrFlush()
+
+      private def finishLocalWriteClose(): Unit = {
         if (transportOutBuffer.position() > 0) flushToTransport()
         if (engine.isOutboundDone || transportOutput.isClosed) nextPhase(CompletedPhase)
         else {
-          // TLS 1.3 (RFC 9846 Section 6.1): a peer's close_notify closes only its write side.
-          // When our close policy closes our write side, send our own close_notify after any required drain.
+          // TLS 1.3 (RFC 9846 Section 6.1): closing our write side requires our own close_notify.
+          // It does not require sending it immediately after the peer closes its write side.
           engine.closeOutbound()
           lastHandshakeStatus = engine.getHandshakeStatus
           inlineHandshakeReentries = 0
@@ -382,19 +402,29 @@ import pekko.util.ByteString
         }
       }
 
-      private def doInbound(isOutboundClosed: Boolean, inboundHalfClosedMode: Boolean): Boolean =
-        if (transportInput.isDepleted && transportInput.isEmpty && !drainBeforeInboundClose) {
-          if (engine.isInboundDone) finishPeerClose()
-          else {
-            // TLS 1.3 (RFC 9846 Section 6.1): transport EOF without close_notify cannot establish
-            // that all TLS data arrived. Report truncation when the engine rejects the inbound close.
-            try engine.closeInbound()
-            catch {
-              case _: SSLException => userOutput.enqueue(SessionTruncated)
-            }
-            lastHandshakeStatus = engine.getHandshakeStatus
-            completeOrFlush()
+      private def settleInboundEof(): Unit =
+        if (inboundEofWithoutClose) finishAfterInboundEof()
+        else if (engine.isInboundDone) finishLocalWriteClose()
+        else {
+          // TLS 1.3 (RFC 9846 Section 6.1): transport EOF without close_notify cannot establish
+          // that all TLS data arrived. Report truncation when the engine rejects the inbound close.
+          stateBits |= InboundEofWithoutCloseFlag
+          // Decrypted data from a not-yet-verified first handshake is not deliverable.
+          if (!sessionEstablished) userOutBuffer.clear()
+          try engine.closeInbound()
+          catch {
+            case _: SSLException =>
+              inboundTruncationPending = true
+              enqueuePendingTruncation()
           }
+          updateHandshakeStatus(engine.getHandshakeStatus)
+          // A rejected read close does not imply that the write side has closed or sent an error alert.
+          finishAfterInboundEof()
+        }
+
+      private def doInbound(isOutboundClosed: Boolean, inboundHalfClosedMode: Boolean): Boolean =
+        if (inboundEofReady) {
+          settleInboundEof()
           false
         } else if (!inboundHalfClosedMode && userOutput.isCancelled) {
           if (!isOutboundClosed && closing.ignoreCancel) {
@@ -498,7 +528,7 @@ import pekko.util.ByteString
 
             case CLOSED =>
               flushToTransport()
-              if (engine.isInboundDone) nextPhase(CompletedPhase)
+              if (engine.isInboundDone || inboundEofWithoutClose) nextPhase(CompletedPhase)
               else nextPhase(AwaitingClosePhase)
 
             case BUFFER_OVERFLOW =>
@@ -580,7 +610,7 @@ import pekko.util.ByteString
             flushToUser()
             // A TLS 1.3 close_notify only closes the inbound direction, so keep draining accepted plaintext.
             if (phase.toInt != InboundClosedPhase || engine.isOutboundDone || !drainingAcceptedUserInput)
-              finishPeerClose()
+              finishLocalWriteClose()
 
           case BUFFER_UNDERFLOW =>
             flushToUser()
@@ -831,15 +861,19 @@ import pekko.util.ByteString
       // close_notify can invalidate the SSLSession. Record the signal separately so an already
       // pending plaintext element is delivered first, including during renegotiation.
       private def signalInboundTruncation(): Unit =
-        if (TlsEngineHelpers.shouldReportInboundTruncation(
+        if (!inboundEofWithoutClose &&
+          TlsEngineHelpers.shouldReportInboundTruncation(
             sessionEstablished, engine.isInboundDone, userOutput.isClosed))
           inboundTruncationPending = true
 
-      private def completeUserOutput(): Unit = {
+      private def enqueuePendingTruncation(): Unit =
         if (inboundTruncationPending && (userOutput.isClosed || !userOutput.hasPending)) {
           inboundTruncationPending = false
           userOutput.enqueue(SessionTruncated)
         }
+
+      private def completeUserOutput(): Unit = {
+        enqueuePendingTruncation()
         if (!inboundTruncationPending) userOutput.completeOutput()
       }
 
@@ -1278,7 +1312,7 @@ import pekko.util.ByteString
               scheduleOnce(InitialOutputFlushTimer, Duration.Zero)
           } else {
             pushPending()
-            if ((stateBits & StageCompletionPendingFlag) != 0) completeUserOutput()
+            updateUserOutput()
             completeStageIfReady()
             runPump()
           }
@@ -1298,9 +1332,18 @@ import pekko.util.ByteString
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
           onCancel()
-          if ((stateBits & StageCompletionPendingFlag) != 0) completeUserOutput()
+          updateUserOutput()
           completeStageIfReady()
           runPump()
+        }
+
+        private def updateUserOutput(): Unit = {
+          val pendingFlags = stateBits & (StageCompletionPendingFlag | InboundEofWithoutCloseFlag)
+          if (pendingFlags != 0) {
+            if ((pendingFlags & StageCompletionPendingFlag) != 0) completeUserOutput()
+            // An abrupt inbound EOF must be visible independently of ciphertext demand.
+            else if (cancelledFlag == UserOutputCancelledFlag) enqueuePendingTruncation()
+          }
         }
 
         def enqueue(elem: T): Unit =
@@ -1385,6 +1428,7 @@ import pekko.util.ByteString
   private[pekko] final val StageCompletionPendingFlag = 1 << 16
   private[pekko] final val UserInputBatchPendingFlag = 1 << 17
   private[pekko] final val InitialPumpDeferringOutputFlag = 1 << 18
+  private final val InboundEofWithoutCloseFlag = 1 << 19
 
   private[pekko] final val BidirectionalPhase = 1
   private[pekko] final val FlushingOutboundPhase = 2

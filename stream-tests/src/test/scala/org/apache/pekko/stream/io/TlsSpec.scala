@@ -612,6 +612,39 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
         Await.result(f, 8.second.dilated).utf8String should be(scenario.output.utf8String)
       }
 
+      if (!useLegacyActor) {
+        "report one truncation after receiving a response when the local transport ends" in {
+          val disconnect = KillSwitches.shared("local-transport-eof")
+          val payload = ByteString("complete response")
+          val transport = BidiFlow.fromFlows(Flow[ByteString], disconnect.flow[ByteString])
+          val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+          val loopback = clientTls(IgnoreComplete).atop(transport).atop(serverTls(IgnoreComplete).reversed).join(echo)
+
+          val output = Source.single[SslTlsOutbound](SendBytes(payload))
+            .via(loopback)
+            .statefulMapConcat { () =>
+              var receivedSize = 0
+              event => {
+                event match {
+                  case SessionBytes(_, bytes) =>
+                    receivedSize += bytes.size
+                    if (receivedSize >= payload.size) disconnect.shutdown()
+                  case _ =>
+                }
+                event :: Nil
+              }
+            }
+            .runWith(Sink.seq)
+
+          val events =
+            try Await.result(output, 8.seconds.dilated)
+            finally disconnect.shutdown()
+          events.collect { case SessionBytes(_, bytes) => bytes }.foldLeft(ByteString.empty)(_ ++ _) shouldBe payload
+          events.count(_ == SessionTruncated) shouldBe 1
+          events.lastOption shouldBe Some(SessionTruncated)
+        }
+      }
+
       "verify hostname" in {
         def run(hostName: String): Future[pekko.Done] = {
           val rhs = Flow[SslTlsInbound].map {
