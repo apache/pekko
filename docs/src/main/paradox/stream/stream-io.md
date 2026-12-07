@@ -166,6 +166,13 @@ configuration rather than an individual `ActorSystem` configuration. A non-blank
 whitespace-only system property is ignored, allowing application configuration (including enabled
 `CONFIG_FORCE` environment overrides) to select the engine.
 
+The graph-stage engine uses the effective `Attributes.InputBuffer` maximum for its pending plaintext
+queue. With no stream override it uses `pekko.stream.materializer.max-input-buffer-size` (16 by
+default), rather than a fixed 64. This is an element count, not a limit on message or TLS record size.
+The maximum must be a positive power of two at the asynchronous TLS boundary. Use
+`addAttributes` to set a per-stream buffer while retaining the default stage name; `withAttributes`
+replaces the TLS flow's outer attributes.
+
 When using `pekko.stream.materializer.tls.engine = graph-stage`, TLS packet buffers are sized to
 the requirements of the `SSLEngine`. The `pekko.io.tcp.direct-buffer-size` setting controls the
 size of reusable TCP buffers; it does not limit the TLS record size. If a TLS buffer needs more

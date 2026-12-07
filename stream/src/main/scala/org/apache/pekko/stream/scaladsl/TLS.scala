@@ -143,9 +143,11 @@ object TLS {
           TlsModule(Attributes.none, () => createSSLEngine(), session => verifySession(session), closing))
 
       case GraphStageEngine =>
+        val stage = new TlsGraphStage(createSSLEngine, verifySession, closing)
+        // Keep the ordering requirement inside the island even when callers replace the flow's attributes.
         scaladsl.BidiFlow
-          .fromGraph(new TlsGraphStage(createSSLEngine, verifySession, closing))
-          .withAttributes(TlsGraphStage.StreamTlsAttributes)
+          .fromGraph(stage.withAttributes(TlsGraphStage.InputOrdering))
+          .withAttributes(stage.initialAttributes and Attributes.asyncBoundary)
     }
 
   /**

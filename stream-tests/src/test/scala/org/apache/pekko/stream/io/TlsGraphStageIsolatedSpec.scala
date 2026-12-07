@@ -532,21 +532,27 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
       sessionVerified.trySuccess(())
       Success(())
     }
+    val probeBuffer = Attributes.inputBuffer(1, 1)
+    def probeInput[T]() = {
+      val source = TestSource[T]()
+      // A request from the probe acknowledges one element entering the fused graph. Do not also
+      // limit the TLS stage's retained plaintext to one: these tests exercise a pending batch.
+      if (useLegacyActor) source else source.via(Flow[T].map(identity).withAttributes(probeBuffer))
+    }
     val tlsFlow =
       if (useLegacyActor)
-        BidiFlow.fromGraph(TlsModule(Attributes.none, () => engine, verifySession, closing))
+        BidiFlow.fromGraph(TlsModule(probeBuffer, () => engine, verifySession, closing))
       else
         BidiFlow.fromGraph(new TlsGraphStage(() => engine, verifySession, closing))
     val probes =
       RunnableGraph
         .fromGraph(
           GraphDSL.createGraph(
-            TestSource[SslTlsOutbound](),
-            TestSource[ByteString](),
+            probeInput[SslTlsOutbound](),
+            probeInput[ByteString](),
             TestSink[ByteString](),
             TestSink[SslTlsInbound]())(Tuple4.apply) { implicit b => (plainIn, cipherIn, cipherOut, plainOut) =>
-            val tls = b.add(
-              tlsFlow.withAttributes(Attributes.inputBuffer(1, 1).and(extraAttributes)))
+            val tls = b.add(tlsFlow.addAttributes(extraAttributes))
             plainIn                                          ~> tls.in1
             tls.out1                                         ~> cipherOut
             cipherIn                                         ~> tls.in2

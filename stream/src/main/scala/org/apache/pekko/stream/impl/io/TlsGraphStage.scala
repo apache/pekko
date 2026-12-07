@@ -914,7 +914,9 @@ import pekko.util.ByteString
         }
 
       private final class UserInputSlot(inlet: Inlet[SslTlsOutbound]) extends InHandler {
-        private val pendingQueue = new Array[AnyRef](UserInputQueueSize)
+        private val capacity = inheritedAttributes.mandatoryAttribute[Attributes.InputBuffer].max
+        require(capacity > 0, "TLS input buffer size must be positive")
+        private val pendingQueue = new Array[AnyRef](capacity)
         private var pendingHead = 0
         private var pendingCount = 0
         private var bytes: ByteString = ByteString.empty
@@ -934,7 +936,7 @@ import pekko.util.ByteString
           enqueue(elem)
           pullIfNeeded(bytesDrained = true)
 
-          if (shouldDefer(elem) && pendingCount < UserInputQueueSize) {
+          if (shouldDefer(elem) && pendingCount < capacity) {
             stateBits |= UserInputBatchPendingFlag
             if (!isTimerActive(UserInputBatchTimer))
               scheduleOnce(UserInputBatchTimer, Duration.Zero)
@@ -974,11 +976,17 @@ import pekko.util.ByteString
               cancelTimer(UserInputBatchTimer)
           }
 
+        // A fused stage can be given a non-power-of-two capacity. Subtract before adding to avoid overflow.
+        private def pendingIndex(offset: Int): Int = {
+          val toEnd = capacity - pendingHead
+          if (offset < toEnd) pendingHead + offset else offset - toEnd
+        }
+
         private def enqueue(elem: SslTlsOutbound): Unit = {
-          if (pendingCount >= UserInputQueueSize)
+          if (pendingCount >= capacity)
             throw new IllegalStateException("TLS user input queue is full")
 
-          pendingQueue((pendingHead + pendingCount) & UserInputQueueMask) = elem.asInstanceOf[AnyRef]
+          pendingQueue(pendingIndex(pendingCount)) = elem.asInstanceOf[AnyRef]
           pendingCount += 1
           stateBits |= UserInputHasPendingFlag
         }
@@ -989,7 +997,7 @@ import pekko.util.ByteString
         private def dequeue(): SslTlsOutbound = {
           val elem = pendingQueue(pendingHead).asInstanceOf[SslTlsOutbound]
           pendingQueue(pendingHead) = null
-          pendingHead = (pendingHead + 1) & UserInputQueueMask
+          pendingHead = pendingIndex(1)
           pendingCount -= 1
           if (pendingCount == 0) {
             pendingHead = 0
@@ -1001,7 +1009,7 @@ import pekko.util.ByteString
         def pullIfNeeded(bytesDrained: Boolean): Unit =
           if (bytesDrained &&
             bytesRemaining == 0 &&
-            pendingCount < UserInputQueueSize &&
+            pendingCount < capacity &&
             (stateBits & UserInputFinishedFlag) == 0 &&
             (stateBits & UserInputCancelledFlag) == 0 &&
             !hasBeenPulled(inlet))
@@ -1023,11 +1031,11 @@ import pekko.util.ByteString
           // or send the data following it in the old session while closing.
           var retained = 0
           while (retained < pendingCount &&
-            pendingQueue((pendingHead + retained) & UserInputQueueMask).isInstanceOf[SendBytes])
+            pendingQueue(pendingIndex(retained)).isInstanceOf[SendBytes])
             retained += 1
           var index = retained
           while (index < pendingCount) {
-            pendingQueue((pendingHead + index) & UserInputQueueMask) = null
+            pendingQueue(pendingIndex(index)) = null
             index += 1
           }
           pendingCount = retained
@@ -1050,7 +1058,7 @@ import pekko.util.ByteString
         private def clearPending(): Unit = {
           var i = 0
           while (i < pendingCount) {
-            pendingQueue((pendingHead + i) & UserInputQueueMask) = null
+            pendingQueue(pendingIndex(i)) = null
             i += 1
           }
           pendingHead = 0
@@ -1340,14 +1348,15 @@ import pekko.util.ByteString
   private[pekko] final val MaxApplicationRecordsPerEngineCall = 4
   private[pekko] final val MaxBatchedApplicationBytes = 1024
   private[pekko] final val DeferredTransportFlushLimit = 16
+  // Retain these internal constants for binary compatibility; materialized stages use their effective InputBuffer.
   private[pekko] final val InputBufferInitialSize = 16
   private[pekko] final val InputBufferMaxSize = 64
   private[pekko] final val UserInputQueueSize = InputBufferMaxSize
   private[pekko] final val UserInputQueueMask = UserInputQueueSize - 1
-  private[pekko] val StreamTlsAttributes: Attributes =
-    Attributes.asyncBoundary and Attributes.inputBuffer(InputBufferInitialSize, InputBufferMaxSize) and
-    // Send plaintext messages before a subsequent plaintext-output cancellation from the same handler.
-    Attributes(ActorGraphInterpreter.UnbatchedInput)
+
+  // Send plaintext messages before a subsequent plaintext-output cancellation from the same handler.
+  private[stream] val InputOrdering: Attributes = Attributes(ActorGraphInterpreter.UnbatchedInput)
+  private[pekko] val StreamTlsAttributes: Attributes = Attributes.asyncBoundary and InputOrdering
 
   private[pekko] final val PlainDataAllowedFlag = 1 << 0
   private[pekko] final val StageClosedFlag = 1 << 1

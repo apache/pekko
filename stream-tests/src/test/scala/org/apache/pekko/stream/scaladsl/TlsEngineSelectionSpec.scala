@@ -161,7 +161,12 @@ object TlsEngineSelectionProbe {
         javadsl.TLS.create(() => unusedEngine(), IgnoreComplete).asScala,
         javadsl.TLS.create(() => unusedEngine(), (_: SSLSession) => (), IgnoreComplete).asScala)
       shapes.foreach { graph =>
-        require(graph.getAttributes.contains(Attributes.AsyncBoundary) == (expected == "graph-stage"))
+        val attributes = graph.getAttributes
+        require(attributes.contains(Attributes.AsyncBoundary) == (expected == "graph-stage"))
+        if (expected == "graph-stage") {
+          require(attributes.nameLifted.contains("TlsGraphStage"))
+          require(attributes.get[Attributes.InputBuffer].isEmpty)
+        }
         val port = graph.shape.in1.s
         require(if (expected == "graph-stage") port == "TlsGraphStage.plainIn" else port.endsWith(".transportIn"))
       }
