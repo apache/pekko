@@ -14,7 +14,7 @@
 package org.apache.pekko.stream.impl.io
 
 import java.nio.ByteBuffer
-import javax.net.ssl.{ SSLEngine, SSLParameters }
+import javax.net.ssl.{ SSLEngine, SSLParameters, SSLSession }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
@@ -31,6 +31,21 @@ import pekko.stream.TLSProtocol.NegotiateNewSession
 
     // Use larger JSSE estimates without losing geometric growth when an estimate only increases a little.
     math.max(oldCapacity * 2, packetSize)
+  }
+
+  private[stream] def inboundHandshakeCapacity(currentCapacity: Int, getHandshakeSession: => SSLSession)(
+      onUnsupported: => Unit)(estimate: SSLSession => Int): Int = {
+    // SSLEngine.getHandshakeSession is optional. A provisional session supplies sizing only;
+    // the stage still attributes plaintext to the verified session.
+    val session =
+      try getHandshakeSession
+      catch {
+        case _: UnsupportedOperationException =>
+          onUnsupported
+          null
+      }
+    if (session eq null) currentCapacity
+    else math.max(currentCapacity, estimate(session))
   }
 
   def expandWriteBuffer(oldBuffer: ByteBuffer, capacity: Int, allocate: Int => ByteBuffer): ByteBuffer = {

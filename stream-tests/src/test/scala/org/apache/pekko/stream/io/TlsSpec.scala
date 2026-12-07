@@ -193,6 +193,37 @@ class TlsGraphStageWithoutTcpSpec
   }
 }
 
+class TlsInboundHandshakeCapacitySpec extends AnyWordSpec with Matchers {
+  "TLS inbound handshake capacity" must {
+    "use a larger provider estimate without shrinking a sufficient buffer" in {
+      val session = TlsSpec.initSslContext("TLSv1.3").createSSLEngine().getSession
+      val packetSize = session.getPacketBufferSize
+      val applicationSize = session.getApplicationBufferSize
+
+      TlsUtils.inboundHandshakeCapacity(1, session)(fail("the lookup is supported"))(_.getPacketBufferSize) shouldBe
+      packetSize
+      TlsUtils.inboundHandshakeCapacity(1, session)(fail("the lookup is supported"))(
+        _.getApplicationBufferSize) shouldBe applicationSize
+      TlsUtils.inboundHandshakeCapacity(packetSize + 1, session)(fail("the lookup is supported"))(
+        _.getPacketBufferSize) shouldBe (packetSize + 1)
+      TlsUtils.inboundHandshakeCapacity(applicationSize, session)(fail("the lookup is supported"))(
+        _.getApplicationBufferSize) shouldBe applicationSize
+    }
+
+    "keep the current capacity when the optional lookup is absent or unsupported" in {
+      def unexpectedEstimate(session: SSLSession): Int = fail(s"unexpected size lookup: $session")
+
+      TlsUtils.inboundHandshakeCapacity(64, null)(fail("a missing session is not an unsupported lookup"))(
+        unexpectedEstimate) shouldBe 64
+      var unsupported = false
+      TlsUtils.inboundHandshakeCapacity(96, throw new UnsupportedOperationException) {
+        unsupported = true
+      }(unexpectedEstimate) shouldBe 96
+      unsupported shouldBe true
+    }
+  }
+}
+
 class TlsEngineProgressBudgetSpec extends AnyWordSpec with Matchers {
   "TLS engine progress budget" must {
     "allow the documented budget of empty steps and fail on the next step" in {

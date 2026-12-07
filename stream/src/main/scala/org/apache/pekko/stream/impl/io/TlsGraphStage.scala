@@ -612,10 +612,19 @@ import pekko.util.ByteString
             flushToUser()
             if (transportInBuffer.remaining() == transportInBuffer.capacity()) {
               ensureInboundBufferSizes()
-              // If there is no space left for queued data, retrying cannot append input.
-              // Otherwise the stage can wait for the inlet, or settle ordinary EOF.
-              if (transportInBuffer.remaining() == transportInBuffer.capacity() && transportInput.isPending)
-                countEngineStepWithoutProgress()
+              // If the ordinary session estimate still leaves no room for queued data, a provider
+              // may already expose its next estimate on the unfinished handshake session.
+              if (transportInBuffer.remaining() == transportInBuffer.capacity() && transportInput.isPending) {
+                val capacity = transportInBuffer.capacity()
+                val required =
+                  inboundHandshakeCapacity(capacity)(_.getPacketBufferSize)
+                if (required > capacity) {
+                  transportInBuffer = ensureReadBufferCapacity(transportInBuffer, required)
+                  if (transportUnreadBuffer ne null)
+                    transportUnreadBuffer =
+                      ensureReadBufferCapacity(transportUnreadBuffer, transportInBuffer.capacity())
+                } else countEngineStepWithoutProgress()
+              }
             }
 
           case BUFFER_OVERFLOW =>
@@ -624,8 +633,12 @@ import pekko.util.ByteString
               val oldCapacity = userOutBuffer.capacity()
               ensureInboundBufferSizes()
               // If the output was empty, flushing alone didn't make room for the next unwrap.
-              if (userOutBuffer.capacity() == oldCapacity && result.bytesConsumed() == 0 && result.bytesProduced() == 0)
-                countEngineStepWithoutProgress()
+              if (userOutBuffer.capacity() == oldCapacity && result.bytesConsumed() == 0 && result.bytesProduced() == 0) {
+                val required =
+                  inboundHandshakeCapacity(oldCapacity)(_.getApplicationBufferSize)
+                if (required > oldCapacity) growUserOutBuffer(required)
+                else countEngineStepWithoutProgress()
+              }
             }
             transportInput.putBackUnreadBuffer(transportInBuffer)
 
@@ -635,6 +648,13 @@ import pekko.util.ByteString
       }
 
       private def ensureInboundBufferSizes(): Unit = ensureInboundBufferSizes(engine.getSession)
+
+      private def inboundHandshakeCapacity(currentCapacity: Int)(estimate: SSLSession => Int): Int =
+        if ((stateBits & HandshakeSessionUnsupportedFlag) != 0) currentCapacity
+        else
+          TlsUtils.inboundHandshakeCapacity(currentCapacity, engine.getHandshakeSession) {
+            stateBits |= HandshakeSessionUnsupportedFlag
+          }(estimate)
 
       private def ensureInboundBufferSizes(session: SSLSession): Unit = {
         // Session requirements can increase while an incoming record is being inspected.
@@ -916,8 +936,10 @@ import pekko.util.ByteString
         expanded
       }
 
-      private def growUserOutBuffer(): Unit = {
-        val expanded = ByteBuffer.allocate(maxUserOutBufferSize)
+      private def growUserOutBuffer(): Unit = growUserOutBuffer(maxUserOutBufferSize)
+
+      private def growUserOutBuffer(requiredCapacity: Int): Unit = {
+        val expanded = ByteBuffer.allocate(requiredCapacity)
         userOutBuffer.flip()
         expanded.put(userOutBuffer)
         userOutBuffer = expanded
@@ -1439,6 +1461,7 @@ import pekko.util.ByteString
   private[pekko] final val UserInputBatchPendingFlag = 1 << 17
   private[pekko] final val InitialPumpDeferringOutputFlag = 1 << 18
   private final val InboundEofWithoutCloseFlag = 1 << 19
+  private final val HandshakeSessionUnsupportedFlag = 1 << 20
 
   private[pekko] final val BidirectionalPhase = 1
   private[pekko] final val FlushingOutboundPhase = 2
