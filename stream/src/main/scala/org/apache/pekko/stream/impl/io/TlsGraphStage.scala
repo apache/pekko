@@ -126,6 +126,7 @@ import pekko.util.ByteString
       override protected def onTimer(timerKey: Any): Unit =
         if (timerKey == InitialOutputFlushTimer && (stateBits & StageClosedFlag) == 0) {
           transportOutput.pushPending()
+          completeStageIfReady()
           runPump()
         } else if (timerKey == TransportFlushTimer && (stateBits & TransportFlushPendingFlag) != 0) {
           stateBits &= ~TransportFlushPendingFlag
@@ -1225,12 +1226,14 @@ import pekko.util.ByteString
 
         def onCancel(): Unit = {
           stateBits |= cancelledFlag
+          // A cancellation that initiates closure need not be preceded by demand or input.
+          if (cancelledFlag == TransportOutputCancelledFlag || !closing.ignoreCancel)
+            stateBits |= InitialPumpEnabledFlag
           val hadPending = pending != null
           pending = null.asInstanceOf[T]
           if (cancelledFlag == TransportOutputCancelledFlag &&
             (stateBits & (StageClosedFlag | StageCompletionPendingFlag)) == 0) {
             userInput.cancel()
-            stateBits |= InitialPumpEnabledFlag
             // Wait for the peer only if close_notify was pushed, not discarded from pending on cancellation.
             if (phase != AwaitingClosePhase || hadPending || userOutput.isClosed)
               nextPhase(TransportOutputCancelledPhase)

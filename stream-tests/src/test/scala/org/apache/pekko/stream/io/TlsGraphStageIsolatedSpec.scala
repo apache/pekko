@@ -567,6 +567,18 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
   "TlsGraphStage deferred close handling" must {
 
     for (closing <- Seq(IgnoreComplete, EagerClose)) {
+      s"close on initial plaintext output cancellation without transport demand with $closing" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = closing)
+          harness.plainOut.cancel()
+
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+          harness.cipherOut.expectComplete()
+          harness.engine.isOutboundDone shouldBe true
+        }
+      }
+
       s"flush accepted plaintext on output cancellation with $closing before the batch timer fires" in {
         val harness = newHarness(closing = closing)
         finishInitialHandshake(harness)
@@ -736,6 +748,21 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       harness.plainOut.expectNext(SessionTruncated)
       harness.plainOut.expectComplete()
       harness.engine.closeInboundCalls shouldBe 0
+    }
+
+    "deliver a deferred initial close before completing the transport output" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closeOnInitialWrap = true)
+        harness.cipherOut.request(1)
+        awaitAssert(harness.engine.isOutboundDone shouldBe true)
+        harness.cipherIn.sendComplete()
+        harness.plainIn.expectCancellation()
+        harness.plainOut.expectComplete()
+
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+      }
     }
 
     "complete when transport output cancels before a deferred initial close is pushed" in {
