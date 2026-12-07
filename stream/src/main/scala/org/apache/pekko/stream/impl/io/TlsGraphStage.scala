@@ -447,15 +447,15 @@ import pekko.util.ByteString
         } else if (transportOutput.isCancelled) {
           nextPhase(CompletedPhase)
         } else if (outboundReady) {
-          if (userHasDataReady && !userInBufferHasRemaining)
-            userInput.chopInto(userInBuffer)
-          try doWrap()
-          catch {
-            case ex: SSLException =>
-              failTls(ex, closeTransport = false)
-              refreshHandshakeStatus()
-              completeOrFlush()
-          }
+          val readyToWrap = !userHasDataReady || userInBufferHasRemaining || userInput.chopInto(userInBuffer)
+          if (readyToWrap)
+            try doWrap()
+            catch {
+              case ex: SSLException =>
+                failTls(ex, closeTransport = false)
+                refreshHandshakeStatus()
+                completeOrFlush()
+            }
         }
 
       private def mustCloseOutboundOnCancel: Boolean =
@@ -1081,10 +1081,12 @@ import pekko.util.ByteString
           bytesRemaining = 0
         }
 
-        def chopInto(buffer: ByteBuffer): Unit = {
+        // Returns whether the current transport demand is still available for wrapping.
+        def chopInto(buffer: ByteBuffer): Boolean = {
           var target = buffer
           TlsEngineHelpers.prepareForAppend(target)
 
+          var readyToWrap = true
           var continue = true
           while (continue && target.hasRemaining && (bytesRemaining > 0 || pendingCount != 0)) {
             if (bytesRemaining == 0 && pendingCount != 0) {
@@ -1103,6 +1105,8 @@ import pekko.util.ByteString
                   if (target.position() == 0) {
                     dequeue()
                     setNewSessionParameters(n)
+                    // Starting a new session may flush bytes from the previous one.
+                    readyToWrap = transportOutput.isDemandAvailable
                   }
                   continue = false
 
@@ -1126,6 +1130,7 @@ import pekko.util.ByteString
           }
 
           target.flip()
+          readyToWrap
         }
       }
 
