@@ -383,6 +383,11 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     private var inboundDone = false
     @volatile private var outboundDone = false
     private var handshakePending = true
+    private var outboundClosePending = false
+
+    @volatile var wrapOnCloseOutbound = false
+    @volatile var closeWrapFailure: SSLException = _
+    @volatile var wrapCalls = 0
 
     @volatile var applicationWraps = 0
     @volatile var applicationBytes = 0
@@ -426,6 +431,8 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         offset: Int,
         length: Int,
         dst: ByteBuffer): SSLEngineResult = {
+      wrapCalls += 1
+      if (outboundClosePending && (closeWrapFailure ne null)) throw closeWrapFailure
       largestOutputCapacity = math.max(largestOutputCapacity, dst.capacity())
       if (dst.hasArray) outputArray = dst.array()
       if (dst.remaining() < requiredOutputSpace) {
@@ -455,9 +462,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         index += 1
       }
 
-      val closeWrap = wrapOnCloseInbound && inboundDone && handshakeStatus == NEED_WRAP
+      val closeWrap = outboundClosePending || (wrapOnCloseInbound && inboundDone && handshakeStatus == NEED_WRAP)
       val produced =
         if (closeWrap) {
+          outboundClosePending = false
           dst.put(CloseCiphertext.head)
           outboundDone = true
           1
@@ -528,8 +536,13 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     }
 
     override def closeOutbound(): Unit = {
-      outboundDone = true
-      handshakeStatus = NOT_HANDSHAKING
+      if (wrapOnCloseOutbound && !outboundDone) {
+        outboundClosePending = true
+        handshakeStatus = NEED_WRAP
+      } else {
+        outboundDone = true
+        handshakeStatus = NOT_HANDSHAKING
+      }
     }
 
     override def isInboundDone: Boolean = inboundDone
@@ -727,6 +740,59 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.cipherOut.expectComplete()
         harness.cipherIn.expectCancellation()
         harness.engine.applicationBytes shouldBe payload.size
+      }
+    }
+
+    "propagate the original closing failure when flushing after plaintext output cancellation" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local close wrap failed")
+        harness.engine.wrapOnCloseOutbound = true
+        harness.engine.closeWrapFailure = failure
+
+        harness.plainOut.cancel()
+        harness.cipherOut.request(1)
+
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.wrapCalls shouldBe 1
+      }
+    }
+
+    "propagate the original closing failure when wrapping after plaintext input completion" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local close wrap failed")
+        harness.engine.wrapOnCloseOutbound = true
+        harness.engine.closeWrapFailure = failure
+
+        harness.plainIn.sendComplete()
+        harness.cipherOut.request(1)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.wrapCalls shouldBe 1
+      }
+    }
+
+    "propagate the original closing failure while waiting for the peer after sending our close" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        harness.engine.wrapOnCloseOutbound = true
+        harness.plainIn.sendComplete()
+        harness.cipherOut.request(2)
+        harness.cipherOut.expectNext(CloseCiphertext)
+
+        val failure = new SSLException("local close unwrap failed")
+        harness.engine.unwrapFailure = failure
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.failedUnwraps shouldBe 1
+        harness.engine.wrapCalls shouldBe 1 // only the successful close wrap above
       }
     }
 
