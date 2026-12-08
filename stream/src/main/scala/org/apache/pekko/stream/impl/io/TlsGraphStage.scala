@@ -75,9 +75,6 @@ import pekko.util.ByteString
       private var phase: Byte = BidirectionalPhase.toByte
       private var deferredTransportFlushes = 0
       private var stateBits = 0
-      private var sessionEstablished = false
-      private var outboundCloseStarted = false
-      private var inboundTruncationPending = false
       private var terminalAlertCause: SSLException = _
 
       private var transportOutBuffer: ByteBuffer = _
@@ -375,6 +372,15 @@ import pekko.util.ByteString
           transportInput.pullIfNeeded(transportInput.isEmpty)
       }
 
+      private def sessionEstablished: Boolean =
+        (stateBits & SessionEstablishedFlag) != 0
+
+      private def outboundCloseStarted: Boolean =
+        (stateBits & OutboundCloseStartedFlag) != 0
+
+      private def inboundTruncationPending: Boolean =
+        (stateBits & InboundTruncationPendingFlag) != 0
+
       private def inboundEofWithoutClose: Boolean =
         (stateBits & InboundEofWithoutCloseFlag) != 0
 
@@ -388,7 +394,7 @@ import pekko.util.ByteString
       }
 
       private def closeEngineOutbound(): Unit = {
-        outboundCloseStarted = true
+        stateBits |= OutboundCloseStartedFlag
         engine.closeOutbound()
         lastHandshakeStatus = engine.getHandshakeStatus
       }
@@ -434,7 +440,7 @@ import pekko.util.ByteString
           try engine.closeInbound()
           catch {
             case _: SSLException =>
-              inboundTruncationPending = true
+              stateBits |= InboundTruncationPendingFlag
               enqueuePendingTruncation()
           }
           finishAfterInboundEof()
@@ -745,7 +751,7 @@ import pekko.util.ByteString
         verifySession(session) match {
           case Success(()) =>
             currentSession = session
-            sessionEstablished = true
+            stateBits |= SessionEstablishedFlag
             stateBits |= PlainDataAllowedFlag
             transportPacketSize = math.max(1, session.getPacketBufferSize)
             applicationRecordSize = math.max(1, session.getApplicationBufferSize)
@@ -980,11 +986,11 @@ import pekko.util.ByteString
         if (!inboundEofWithoutClose &&
           TlsEngineHelpers.shouldReportInboundTruncation(
             sessionEstablished, engine.isInboundDone, userOutput.isClosed))
-          inboundTruncationPending = true
+          stateBits |= InboundTruncationPendingFlag
 
       private def enqueuePendingTruncation(): Unit =
         if (inboundTruncationPending && (userOutput.isClosed || !userOutput.hasPending)) {
-          inboundTruncationPending = false
+          stateBits &= ~InboundTruncationPendingFlag
           userOutput.enqueue(SessionTruncated)
         }
 
@@ -1579,6 +1585,9 @@ import pekko.util.ByteString
   private[pekko] final val InitialPumpDeferringOutputFlag = 1 << 18
   private final val InboundEofWithoutCloseFlag = 1 << 19
   private final val HandshakeSessionUnsupportedFlag = 1 << 20
+  private final val SessionEstablishedFlag = 1 << 21
+  private final val OutboundCloseStartedFlag = 1 << 22
+  private final val InboundTruncationPendingFlag = 1 << 23
 
   private[pekko] final val BidirectionalPhase = 1
   private[pekko] final val FlushingOutboundPhase = 2
