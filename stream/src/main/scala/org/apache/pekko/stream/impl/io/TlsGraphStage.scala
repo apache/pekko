@@ -39,7 +39,7 @@ import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.fusing.ActorGraphInterpreter
 import pekko.stream.stage.{ GraphStage, InHandler, OutHandler, TimerGraphStageLogic }
 import pekko.util.ByteString
-import pekko.util.Helpers.ConfigOps
+import pekko.util.Helpers.{ ConfigOps, toRootLowerCase }
 
 import com.typesafe.config.ConfigException
 
@@ -1540,13 +1540,16 @@ import com.typesafe.config.ConfigException
       val config = system.settings.config
       // Parse once per ActorSystem, and only when materializing the GraphStage engine.
       val delay =
-        if (!config.hasPath(DelayKey) || config.getString(DelayKey) == "off") Duration.Zero
-        else {
-          val configured = config.getNanosDuration(DelayKey)
-          if (configured.length <= 0L)
-            throw new ConfigException.BadValue(DelayKey, "must be off or a positive finite duration")
-          configured
-        }
+        if (!config.hasPath(DelayKey)) Duration.Zero
+        else
+          toRootLowerCase(config.getString(DelayKey).trim) match {
+            case "off" | "false" => Duration.Zero
+            case _               =>
+              val configured = config.getNanosDuration(DelayKey)
+              if (configured.length <= 0L)
+                throw new ConfigException.BadValue(DelayKey, "must be off, false, or a positive finite duration")
+              configured
+          }
       new IdleTransportBufferSettings(delay)
     }
   }

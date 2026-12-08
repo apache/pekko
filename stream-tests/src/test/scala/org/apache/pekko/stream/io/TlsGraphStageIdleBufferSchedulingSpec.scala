@@ -183,6 +183,13 @@ class TlsGraphStageIdleBufferConfigSpec extends AnyWordSpec with Matchers {
       observedDelays(system) shouldBe empty
     }
 
+    for (disabled <- Seq("false", "OFF", "\" off \"", "\" FaLsE \"")) {
+      s"disable idle buffer return for $disabled" in withSystem(s"$ConfigKey = $disabled") { system =>
+        exchange(system)
+        observedDelays(system) shouldBe empty
+      }
+    }
+
     "use a positive duration from the materializing ActorSystem" in
     withSystem(s"$ConfigKey = $ConfiguredIdleDelay") { system =>
       exchange(system)
