@@ -3174,7 +3174,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def concatLazyMat[M, M2](
       that: Graph[? <: SourceShape[? <: Out], M],
       matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.concatMat(sourceGraph(that))(combinerToScala(matF)))
+    new Flow(delegate.concatLazyMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
@@ -3221,7 +3221,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def prependLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.prepend(sourceGraph(that)))
+    new Flow(delegate.prependLazy(sourceGraph(that)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements

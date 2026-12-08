@@ -64,7 +64,7 @@ abstract class AbstractFlowConcatSpec extends BaseTwoStreamsSetup {
       val subSink = Sink.asPublisher[Any](false)
 
       val (_, res) =
-        (if (eager) f1.concatLazy(s2) else f1.concat(s2)).runWith(s1, subSink)
+        (if (eager) f1.concat(s2) else f1.concatLazy(s2)).runWith(s1, subSink)
 
       res.subscribe(subs)
       val sub = subs.expectSubscription()
