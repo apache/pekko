@@ -408,6 +408,9 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var overflowUnwraps = 0
     @volatile var overflowNextUnwrap = false
     @volatile var handshakeRecordSize = Int.MaxValue
+    @volatile var closeOnNextUnwrap = false
+    @volatile var lastTransportInput: ByteBuffer = _
+    @volatile var lastTransportOutput: ByteBuffer = _
     @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
     private var reportedPacketSize = 8192
@@ -447,6 +450,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         length: Int,
         dst: ByteBuffer): SSLEngineResult = {
       wrapCalls += 1
+      lastTransportOutput = dst
       if (nextWrapFailure ne null) {
         val failure = nextWrapFailure
         nextWrapFailure = null
@@ -515,6 +519,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         dsts: Array[ByteBuffer],
         offset: Int,
         length: Int): SSLEngineResult = {
+      lastTransportInput = src
       if (unwrapFailure ne null) {
         failedUnwraps += 1
         throwLocalFailure(unwrapFailure)
@@ -550,6 +555,11 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         handshakePending = false
         handshakeStatus = NOT_HANDSHAKING
         new SSLEngineResult(OK, FINISHED, consumed, 0)
+      } else if (closeOnNextUnwrap) {
+        closeOnNextUnwrap = false
+        inboundDone = true
+        handshakeStatus = NOT_HANDSHAKING
+        new SSLEngineResult(CLOSED, NOT_HANDSHAKING, consumed, 0)
       } else if (negotiatedPacketSize > 0) {
         val produced = math.max(1, negotiatedApplicationSize)
         dsts(offset).put(Array.fill[Byte](produced)(0x41.toByte))
@@ -631,7 +641,8 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
       sessionProtocol: String = null,
       wrapHandshakeOnNeedWrap: Boolean = false,
       useLegacyActor: Boolean = false,
-      closeOnInitialWrap: Boolean = false): DeferredCloseHarness = {
+      closeOnInitialWrap: Boolean = false,
+      plainOutputTap: Option[Flow[SslTlsInbound, SslTlsInbound, NotUsed]] = None): DeferredCloseHarness = {
     val engine =
       new ScriptedSSLEngine(TlsSpec.initSslContext("TLSv1.2").createSSLEngine(), wrapOnCloseInbound,
         requestHandshakeAfterApplication, requestWrapOnSubsequentUnwrap,
@@ -663,13 +674,15 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
             TestSink[ByteString](),
             TestSink[SslTlsInbound]())(Tuple4.apply) { implicit b => (plainIn, cipherIn, cipherOut, plainOut) =>
             val tls = b.add(tlsFlow.addAttributes(extraAttributes))
-            plainIn                                          ~> tls.in1
-            tls.out1                                         ~> cipherOut
-            cipherIn                                         ~> tls.in2
-            if (extraAttributes == Attributes.none) tls.out2 ~> plainOut
-            else {
-              // Keep the subscriber boundary's cancellation independent of the TLS stage's attributes.
-              tls.out2 ~> Flow[SslTlsInbound].map(identity) ~> plainOut
+            plainIn  ~> tls.in1
+            tls.out1 ~> cipherOut
+            cipherIn ~> tls.in2
+            plainOutputTap match {
+              case Some(tap)                                  => tls.out2 ~> tap ~> plainOut
+              case None if extraAttributes == Attributes.none => tls.out2 ~> plainOut
+              case None                                       =>
+                // Keep the subscriber boundary's cancellation independent of the TLS stage's attributes.
+                tls.out2 ~> Flow[SslTlsInbound].map(identity) ~> plainOut
             }
             ClosedShape
           })
