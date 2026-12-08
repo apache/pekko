@@ -89,6 +89,14 @@ import pekko.io.BufferPool
     heapWrapOutput = useHeapWrapOutput
   }
 
+  // A provider's application size is an estimate, not necessarily the plaintext it consumes
+  // per record. Leave one packet of wrap headroom for the tail of a full application batch.
+  private def preferredOutputCapacity(packetSize: Int): Int =
+    if (heapWrapOutput) {
+      val batchWithHeadroom = packetSize.toLong * (TlsGraphStage.MaxApplicationRecordsPerEngineCall + 1)
+      math.max(packetSize, math.min(pooledBufferSize.toLong, batchWithHeadroom).toInt)
+    } else packetSize
+
   def allocate(packetSize: Int): Unit = {
     if (packetSize > pooledBufferSize && packetSize <= Int.MaxValue / 3) {
       // Keep the shared-allocation cutoff, but reserve space only for the two active buffers.
@@ -96,7 +104,7 @@ import pekko.io.BufferPool
       outputBuffer = transportBuffers.slice(0, packetSize)
       inputBuffer = transportBuffers.slice(packetSize, packetSize)
     } else {
-      outputBuffer = acquireOutput(packetSize)
+      outputBuffer = acquireOutput(preferredOutputCapacity(packetSize))
       inputBuffer = acquire(packetSize)
     }
     TlsEngineHelpers.emptyReadBuffer(inputBuffer)
@@ -109,6 +117,12 @@ import pekko.io.BufferPool
     if (unreadBuffer ne null)
       unreadBuffer = ensureReadBufferCapacity(unreadBuffer, requiredCapacity)
 
+  def ensureOutputForPacket(packetSize: Int): Int = {
+    val requiredCapacity = preferredOutputCapacity(packetSize)
+    ensureOutputCapacity(requiredCapacity)
+    requiredCapacity
+  }
+
   def ensureOutputCapacity(requiredCapacity: Int): Unit =
     if (outputBuffer.capacity() < requiredCapacity) {
       val old = outputBuffer
@@ -116,8 +130,22 @@ import pekko.io.BufferPool
       release(old)
     }
 
+  def growTerminalOutput(packetSize: => Int, limit: Int): Boolean = {
+    val capacity = outputBuffer.capacity()
+    // There is only one terminal retry. Starting with a smaller heap buffer must not reduce
+    // the space it can provide compared with the pool-sized destination.
+    val previousCapacity =
+      if (heapWrapOutput) math.max(capacity, math.min(pooledBufferSize, limit)) else capacity
+    val next = math.min(limit, TlsUtils.nextTransportOutputCapacity(previousCapacity, packetSize))
+    if (next <= capacity) false
+    else {
+      ensureOutputCapacity(next)
+      true
+    }
+  }
+
   def shrinkOutputIfNeeded(minimumCapacity: Int): Boolean = {
-    val requiredCapacity = math.max(pooledBufferSize, minimumCapacity)
+    val requiredCapacity = if (heapWrapOutput) minimumCapacity else math.max(pooledBufferSize, minimumCapacity)
     if (outputBuffer.position() == 0 && outputBuffer.capacity() > requiredCapacity) {
       val old = outputBuffer
       outputBuffer = acquireOutput(requiredCapacity)
@@ -187,8 +215,7 @@ import pekko.io.BufferPool
     }
 
   private def acquireOutput(requiredCapacity: Int): ByteBuffer =
-    // The TCP pool supplies whole fixed-size buffers. Keep the same capacity in heap mode.
-    if (heapWrapOutput) ByteBuffer.allocate(math.max(pooledBufferSize, requiredCapacity))
+    if (heapWrapOutput) ByteBuffer.allocate(requiredCapacity)
     else acquire(requiredCapacity)
 
   private def acquire(requiredCapacity: Int): ByteBuffer =

@@ -181,7 +181,7 @@ allocation between its initial transport input and output buffers. It allocates 
 ciphertext only when it first needs to save bytes for a later unwrap. Packet buffers grow if session
 requirements increase, preserving pending ciphertext. After a handshake reduces the required output
 capacity, the stage shrinks its output buffer once pending ciphertext has been sent, returning to a
-pooled buffer when it fits. A capacity required by an empty-buffer overflow is retained until the next
+pooled buffer when the allocation strategy uses one and it fits. A capacity required by an empty-buffer overflow is retained until the next
 handshake to avoid repeated allocation. Heap fallback buffers are never returned to the shared TCP pool.
 Small transport buffers can restrict plaintext
 batches to one TLS record per engine call; batch limits are recalculated from the actual output
@@ -202,10 +202,10 @@ stage keeps its buffers and continues to process TLS.
 When idle return is off, the graph-stage engine uses a heap destination for `SSLEngine.wrap` with
 a recognized SunJSSE engine. Other engines, including wrappers, keep the usual pooled-direct
 strategy, with the existing heap fallback for buffers larger than the pool's buffer size. This
-choice is made once from the actual engine instance and leaves input placement, buffer sizing
-and the immutable output copy unchanged.
-The output buffer remains associated with the connection; heap placement moves that storage
-out of the direct pool rather than removing it.
+choice is made once from the actual engine instance. The heap destination is sized for the
+stage's wrap batch, with room for one extra packet for its final partial record. It does not
+round up to the full TCP pool buffer size when the batch needs less space. The output buffer
+remains associated with the connection. Input placement and the immutable output copy are unchanged.
 
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
 

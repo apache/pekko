@@ -20,6 +20,7 @@ package org.apache.pekko.stream.io
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLEngineResult.HandshakeStatus.{ FINISHED, NEED_UNWRAP, NEED_WRAP, NOT_HANDSHAKING }
 import javax.net.ssl.SSLEngineResult.Status.{ BUFFER_OVERFLOW, BUFFER_UNDERFLOW, CLOSED, OK }
 import javax.net.ssl._
@@ -248,6 +249,37 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       val payload = ByteString(Array.tabulate[Byte](payloadSize)(i => (i % 251).toByte))
 
       roundTrip(initSslContext("TLSv1.2"), List(payload), timeout = 30.seconds) shouldEqual payload
+    }
+
+    "wrap the tail of a large SunJSSE write in the same ciphertext element" in {
+      val ctx = initSslContext("TLSv1.2")
+      val implementation = ctx.createSSLEngine().getClass
+      assume(
+        implementation.getName == "sun.security.ssl.SSLEngineImpl" &&
+        (implementation.getModule eq classOf[SSLEngine].getModule), "requires the platform SunJSSE engine")
+      assertAllStagesStopped {
+        val payload = ByteString.fromArray(Array.tabulate[Byte](64 * 1024 + 1)(_.toByte))
+        val applicationChunks = new AtomicInteger
+        val wire = BidiFlow.fromFlows(
+          Flow[ByteString].map { ciphertext =>
+            // In TLS 1.2 application data has a distinct outer content type. Count stream
+            // elements, not records: a single write may still span several TLS records.
+            if (ciphertext.head == 23.toByte) applicationChunks.incrementAndGet()
+            ciphertext
+          },
+          Flow[ByteString])
+        val client = stageFlow(ctx, TLS12Ciphers, clientMode = true, IgnoreComplete)
+        val server = stageFlow(ctx, TLS12Ciphers, clientMode = false, IgnoreComplete)
+        val response = Source.single[SslTlsOutbound](SendBytes(payload))
+          .via(client.atop(wire).atop(server.reversed).join(echoApplicationFlow))
+          .collect { case SessionBytes(_, bytes) => bytes }
+          .scan(ByteString.empty)(_ ++ _)
+          .filter(_.size >= payload.size)
+          .runWith(Sink.head)
+
+        Await.result(response, remainingOrDefault) shouldBe payload
+        applicationChunks.get() shouldBe 1
+      }
     }
 
     "complete without payload when both sides are EagerClose" in {

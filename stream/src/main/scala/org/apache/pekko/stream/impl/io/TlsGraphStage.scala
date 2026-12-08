@@ -161,9 +161,9 @@ import com.typesafe.config.ConfigException
         val packetSize = math.max(1, session.getPacketBufferSize)
         val applicationSize = math.max(1, session.getApplicationBufferSize)
         transportPacketSize = packetSize
-        minimumTransportOutBufferSize = packetSize
         applicationRecordSize = applicationSize
         transportBuffers.allocate(packetSize)
+        minimumTransportOutBufferSize = transportOutBuffer.capacity()
         updateApplicationBufferSizes()
         // Handshake and control-only sessions do not need an application write buffer.
         initialUserInBufferSize = applicationSize
@@ -709,8 +709,8 @@ import com.typesafe.config.ConfigException
         transportBuffers.ensureInputCapacity(packetSize)
         transportBuffers.ensureUnreadCapacity(packetSize)
         transportPacketSize = math.max(transportPacketSize, packetSize)
-        minimumTransportOutBufferSize = math.max(minimumTransportOutBufferSize, transportPacketSize)
-        transportBuffers.ensureOutputCapacity(transportPacketSize)
+        val outputCapacity = transportBuffers.ensureOutputForPacket(transportPacketSize)
+        minimumTransportOutBufferSize = math.max(minimumTransportOutBufferSize, outputCapacity)
 
         val applicationSize = math.max(1, session.getApplicationBufferSize)
         applicationRecordSize = math.max(applicationRecordSize, applicationSize)
@@ -954,14 +954,10 @@ import com.typesafe.config.ConfigException
                   true
                 } else if (attemptsLeft <= 1 || transportOutBuffer.position() != 0) false
                 else if (result.getStatus == BUFFER_OVERFLOW && canGrow) {
-                  val capacity = transportOutBuffer.capacity()
-                  val next = math.min(MaxTerminalOutputCapacity,
-                    TlsUtils.nextTransportOutputCapacity(capacity, engine.getSession.getPacketBufferSize))
-                  if (next <= capacity) false
-                  else {
-                    transportBuffers.ensureOutputCapacity(next)
+                  if (transportBuffers.growTerminalOutput(engine.getSession.getPacketBufferSize,
+                      MaxTerminalOutputCapacity))
                     wrapTerminal(attemptsLeft - 1, canGrow = false)
-                  }
+                  else false
                 } else if (ranTasks && !engine.isOutboundDone && engine.getHandshakeStatus == NEED_WRAP)
                   wrapTerminal(attemptsLeft - 1, canGrow)
                 else false
