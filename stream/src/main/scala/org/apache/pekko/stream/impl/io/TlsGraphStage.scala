@@ -24,11 +24,12 @@ import javax.net.ssl.SSLEngineResult.Status._
 import javax.net.ssl._
 
 import scala.annotation.{ switch, tailrec }
-import scala.concurrent.duration.{ Duration, DurationInt }
+import scala.concurrent.duration.{ Duration, DurationInt, FiniteDuration }
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
+import pekko.actor.{ ExtendedActorSystem, Extension, ExtensionId }
 import pekko.annotation.InternalApi
 import pekko.io.TcpBufferPool
 import pekko.stream.TLSProtocol._
@@ -38,6 +39,9 @@ import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.fusing.ActorGraphInterpreter
 import pekko.stream.stage.{ GraphStage, InHandler, OutHandler, TimerGraphStageLogic }
 import pekko.util.ByteString
+import pekko.util.Helpers.ConfigOps
+
+import com.typesafe.config.ConfigException
 
 /**
  * INTERNAL API.
@@ -76,6 +80,7 @@ import pekko.util.ByteString
       private var deferredTransportFlushes = 0
       private var stateBits = 0
       private var terminalAlertCause: SSLException = _
+      private var idleTransportBufferDelay = Duration.Zero
 
       private val transportBuffers = new TlsBufferManager
       private var userOutBuffer: ByteBuffer = _
@@ -108,6 +113,10 @@ import pekko.util.ByteString
 
       override def preStart(): Unit =
         try {
+          idleTransportBufferDelay =
+            inheritedAttributes.get[IdleTransportBufferReturn]
+              .fold(IdleTransportBufferSettings(materializer.system).delay)(_.delay)
+
           val transportPool = TcpBufferPool(materializer.system)
           transportBuffers.setPool(transportPool.bufferPool, transportPool.bufferSize)
 
@@ -137,6 +146,9 @@ import pekko.util.ByteString
         } else if (timerKey == UserInputBatchTimer && (stateBits & UserInputBatchPendingFlag) != 0) {
           stateBits &= ~UserInputBatchPendingFlag
           runPump()
+        } else if (timerKey == IdleTransportBufferReturnTimer && canReturnIdleTransportBuffers) {
+          if ((stateBits & TransportBufferReturnDirtyFlag) != 0) scheduleIdleTransportBufferCheck()
+          else transportBuffers.returnIdlePair()
         }
 
       private def allocateBuffers(session: SSLSession): Unit = {
@@ -172,14 +184,27 @@ import pekko.util.ByteString
           if ((stateBits & (StageClosedFlag | StageCompletionPendingFlag)) == 0) {
             pullInputs()
             schedulePendingTransportFlush()
+            if (idleTransportBufferDelay.length > 0 &&
+              transportBuffers.hasPrimaryPair &&
+              !isTimerActive(IdleTransportBufferReturnTimer) &&
+              canReturnIdleTransportBuffers)
+              scheduleIdleTransportBufferCheck()
           }
         }
 
       private def pump(): Unit = {
         consecutiveEmptyEngineSteps = 0
         try {
-          while (phaseExecutable)
+          var executable = phaseExecutable
+          if (executable && idleTransportBufferDelay.length > 0) {
+            stateBits |= TransportBufferReturnDirtyFlag
+            if (!transportBuffers.hasPrimaryPair && phase != TransportOutputCancelledPhase)
+              transportBuffers.reacquireIdlePair()
+          }
+          while (executable) {
             runPhase()
+            executable = phaseExecutable
+          }
         } catch {
           case NonFatal(ex) => failTls(ex)
         }
@@ -192,6 +217,7 @@ import pekko.util.ByteString
 
       private def nextPhase(next: Int): Unit = {
         phase = next.toByte
+        if (next != BidirectionalPhase) cancelIdleTransportBufferCheck()
         if (next == PeerClosePhase || next == FlushingOutboundPhase) {
           // These phases write only TLS protocol output, not application messages.
           userInput.stopForProtocolClose()
@@ -235,8 +261,11 @@ import pekko.util.ByteString
         (phase.toInt: @switch) match {
           case TransportOutputCancelledPhase =>
             // Depletion is also ready, but cancellation must not run doInbound's closeInbound path.
-            if (inboundReady && !userOutput.isClosed && !transportInput.isDepleted)
+            if (inboundReady && !userOutput.isClosed && !transportInput.isDepleted) {
+              // Settling truncation alone does not need a new transport buffer loan.
+              if (!transportBuffers.hasPrimaryPair) transportBuffers.reacquireIdlePair()
               doInbound(isOutboundClosed = true, inboundHalfClosedMode = false)
+            }
             signalInboundTruncation()
             nextPhase(CompletedPhase)
 
@@ -840,6 +869,7 @@ import pekko.util.ByteString
 
       private def stopFailureTimers(): Unit = {
         stateBits &= ~(TransportFlushPendingFlag | UserInputBatchPendingFlag)
+        cancelIdleTransportBufferCheck()
         cancelTimer(InitialOutputFlushTimer)
         cancelTimer(TransportFlushTimer)
         cancelTimer(UserInputBatchTimer)
@@ -959,6 +989,7 @@ import pekko.util.ByteString
 
       private def pumpFinished(): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
+          cancelIdleTransportBufferCheck()
           userInput.cancel()
           transportInput.cancel()
           transportOutput.completeOutput()
@@ -983,6 +1014,37 @@ import pekko.util.ByteString
         userInBuffer = null
         super.postStop()
       }
+
+      private def canReturnIdleTransportBuffers: Boolean =
+        phase == BidirectionalPhase &&
+        lastHandshakeStatus == NOT_HANDSHAKING &&
+        (stateBits & (IdleTransportBufferExclusions | IdleTransportBufferRequired)) == IdleTransportBufferRequired &&
+        (terminalAlertCause eq null) &&
+        transportBuffers.canReturnIdlePair &&
+        !transportInput.isPending &&
+        !userInBufferHasRemaining &&
+        userInput.isEmpty &&
+        userOutBuffer.position() == 0 &&
+        !userOutput.isClosed &&
+        !userOutput.hasPending &&
+        !transportOutput.isClosed &&
+        !transportOutput.hasPending &&
+        !isTimerActive(InitialOutputFlushTimer)
+
+      private def scheduleIdleTransportBufferCheck(): Unit = {
+        // A busy pump marks work instead of cancelling and re-arming per record. A clean
+        // interval still gives the stage at least one full delay without pump work.
+        stateBits &= ~TransportBufferReturnDirtyFlag
+        // Both buffers are still held here. A scheduler that rejects this optional delay must
+        // not fail an established TLS connection or force another scheduling attempt on each pump.
+        try scheduleOnce(IdleTransportBufferReturnTimer, idleTransportBufferDelay)
+        catch {
+          case _: IllegalArgumentException => idleTransportBufferDelay = Duration.Zero
+        }
+      }
+
+      private def cancelIdleTransportBufferCheck(): Unit =
+        if (idleTransportBufferDelay.length > 0) cancelTimer(IdleTransportBufferReturnTimer)
 
       private def userInBufferHasRemaining: Boolean = (userInBuffer ne null) && userInBuffer.hasRemaining
 
@@ -1444,6 +1506,33 @@ import pekko.util.ByteString
   private[pekko] final val UserInputBatchTimer = "TlsGraphStageUserInputBatch"
   private[pekko] final val InitialOutputFlushTimer = "TlsGraphStageInitialOutputFlush"
   private val TerminalAlertTimer = "TlsGraphStageTerminalAlert"
+  private val IdleTransportBufferReturnTimer = "TlsGraphStageIdleTransportBufferReturn"
+
+  // An internal per-stage override for controlled experiments and tests. Normal use reads ActorSystem settings.
+  private[stream] final case class IdleTransportBufferReturn(delay: FiniteDuration) extends Attributes.Attribute {
+    require(delay.length > 0L, "idle transport buffer delay must be positive")
+  }
+
+  private final class IdleTransportBufferSettings(val delay: FiniteDuration) extends Extension
+
+  private object IdleTransportBufferSettings extends ExtensionId[IdleTransportBufferSettings] {
+    private val DelayKey = "pekko.stream.materializer.tls.idle-transport-buffer-return"
+
+    override def createExtension(system: ExtendedActorSystem): IdleTransportBufferSettings = {
+      val config = system.settings.config
+      // Parse once per ActorSystem, and only when materializing the GraphStage engine.
+      val delay =
+        if (!config.hasPath(DelayKey) || config.getString(DelayKey) == "off") Duration.Zero
+        else {
+          val configured = config.getNanosDuration(DelayKey)
+          if (configured.length <= 0L)
+            throw new ConfigException.BadValue(DelayKey, "must be off or a positive finite duration")
+          configured
+        }
+      new IdleTransportBufferSettings(delay)
+    }
+  }
+
   // Allow one growth from the default 128 KiB TCP pool, on the failure path only.
   private val MaxTerminalOutputCapacity = 256 * 1024
   private[pekko] final val MaxInlineEngineProgressAttempts = 1 << 10
@@ -1491,6 +1580,14 @@ import pekko.util.ByteString
   private final val SessionEstablishedFlag = 1 << 21
   private final val OutboundCloseStartedFlag = 1 << 22
   private final val InboundTruncationPendingFlag = 1 << 23
+  private final val TransportBufferReturnDirtyFlag = 1 << 24
+
+  private final val IdleTransportBufferRequired = PlainDataAllowedFlag | SessionEstablishedFlag
+  // Deferred transport flush accesses the write buffer outside the pump.
+  private final val IdleTransportBufferExclusions =
+    StageClosedFlag | StageCompletionPendingFlag | TransportFlushPendingFlag | UserInputBatchPendingFlag |
+    UserInputFinishedFlag | UserInputCancelledFlag | TransportInputFinishedFlag | TransportInputCancelledFlag |
+    InboundEofWithoutCloseFlag | OutboundCloseStartedFlag | InboundTruncationPendingFlag
 
   private[pekko] final val BidirectionalPhase = 1
   private[pekko] final val FlushingOutboundPhase = 2

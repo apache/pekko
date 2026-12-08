@@ -41,6 +41,45 @@ import pekko.io.BufferPool
   def output: ByteBuffer = outputBuffer
   def hasUnread: Boolean = (unreadBuffer ne null) && unreadBuffer.hasRemaining
 
+  // After initialization, the pump either holds both primary buffers or neither.
+  def hasPrimaryPair: Boolean = inputBuffer ne null
+
+  def canReturnIdlePair: Boolean =
+    isPooled(inputBuffer) && isPooled(outputBuffer) &&
+    !inputBuffer.hasRemaining && outputBuffer.position() == 0 && (unreadBuffer eq null)
+
+  def returnIdlePair(): Unit = {
+    require(canReturnIdlePair, "TLS can only return an empty pooled transport pair")
+    val in = inputBuffer
+    val out = outputBuffer
+    inputBuffer = null
+    outputBuffer = null
+    try release(in)
+    finally release(out)
+  }
+
+  def reacquireIdlePair(): Unit = {
+    require((inputBuffer eq null) && (outputBuffer eq null) && (unreadBuffer eq null),
+      "TLS transport pair must be returned before reacquiring it")
+    // Restore the previous capacities and input/read, output/write modes. The stage's
+    // negotiated size estimates and its application buffer sizes do not change.
+    val out = acquire(pooledBufferSize)
+    var in: ByteBuffer = null
+    var adopted = false
+    try {
+      in = acquire(pooledBufferSize)
+      TlsEngineHelpers.emptyReadBuffer(in)
+      inputBuffer = in
+      outputBuffer = out
+      adopted = true
+    } finally {
+      if (!adopted) {
+        try release(in)
+        finally release(out)
+      }
+    }
+  }
+
   def setPool(pool: BufferPool, size: Int): Unit = {
     bufferPool = pool
     pooledBufferSize = size
@@ -153,9 +192,12 @@ import pekko.io.BufferPool
       }
     } else ByteBuffer.allocate(requiredCapacity)
 
+  private def isPooled(buffer: ByteBuffer): Boolean =
+    (buffer ne null) && buffer.isDirect && buffer.capacity() == pooledBufferSize
+
   private def release(buffer: ByteBuffer): Unit =
     // Stage-owned heap buffers and buffers with another size must not enter the fixed-size TCP pool.
-    if ((buffer ne null) && buffer.isDirect && buffer.capacity() == pooledBufferSize) {
+    if (isPooled(buffer)) {
       buffer.clear()
       bufferPool.release(buffer)
     }

@@ -187,6 +187,16 @@ Small transport buffers can restrict plaintext
 batches to one TLS record per engine call; batch limits are recalculated from the actual output
 capacity as it grows. Measure allocation and throughput for your workload before tuning this setting.
 
+For many mostly idle connections, the graph-stage engine can return its empty pair of pooled direct
+transport buffers to the shared TCP pool after an idle interval. This is off by default. To opt in,
+set `pekko.stream.materializer.tls.idle-transport-buffer-return = 1 second` (or another positive
+finite duration) in the materializing `ActorSystem`'s configuration. Both primary transport buffers
+must be pooled direct buffers. Enabling heap transport output therefore leaves nothing for this
+setting to return. The legacy engine and application buffers are unaffected.
+
+The TCP pool may keep returned buffers for reuse. If the pool is depleted when traffic resumes,
+the stage has to allocate new buffers, so check first-message latency for your workload.
+
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
 
 Scala
