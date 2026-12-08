@@ -52,11 +52,12 @@ import com.typesafe.config.{ ConfigException, ConfigFactory }
  * accepted by the operator may be discarded. When cancellation closes the
  * connection, the `legacy-actor` engine also discards accepted plaintext. The
  * `graph-stage` engine stops accepting plaintext and attempts to send data already
- * accepted for the established session, subject to transport availability. This
- * drain includes up to 64 queued messages plus any plaintext already buffered for
- * wrapping; message sizes are unbounded, so cancellation can delay termination
- * until that data is sent. Data queued after a renegotiation request is discarded,
- * and draining stops if a new handshake is required. A TLS 1.3 post-handshake
+ * accepted for the established session, subject to transport availability. The
+ * effective `Attributes.InputBuffer` maximum limits how many messages can be queued;
+ * the drain also includes any plaintext already buffered for wrapping. Message sizes
+ * are unbounded, so cancellation can delay termination until that data is sent.
+ * Data queued after a renegotiation request is discarded, and draining stops if
+ * a new handshake is required. A TLS 1.3 post-handshake
  * message such as a KeyUpdate is not a new handshake and does not stop the drain;
  * in TLS 1.2 any further handshake stops it. The drain continues after a
  * TLS 1.3 peer sends `close_notify`, but a TLS 1.2 `close_notify` ends it. The engine
