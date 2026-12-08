@@ -49,7 +49,8 @@ class TlsGraphStageIdleBufferOwnershipSpec
 
   private def start(
       park: Boolean = true,
-      applicationPacketSize: Int = 0): (DeferredCloseHarness, () => Unit) = {
+      applicationPacketSize: Int = 0,
+      extraAttributes: Attributes = Attributes.none): (DeferredCloseHarness, () => Unit) = {
     val barrier = Promise[AsyncCallback[Unit]]()
     val tap = Flow.fromGraph(new GraphStage[FlowShape[SslTlsInbound, SslTlsInbound]] {
       val in = Inlet[SslTlsInbound]("idleBufferBarrier.in")
@@ -70,7 +71,7 @@ class TlsGraphStageIdleBufferOwnershipSpec
       closing = EagerClose,
       requestWrapOnSubsequentUnwrap = false,
       sessionProtocol = "TLSv1.2",
-      extraAttributes = attributes,
+      extraAttributes = attributes and extraAttributes,
       negotiatedPacketSize = applicationPacketSize,
       plainOutputTap = Some(tap))
     val callback = Await.result(barrier.future, remainingOrDefault)
@@ -163,6 +164,58 @@ class TlsGraphStageIdleBufferOwnershipSpec
       }
     }
 
+    "drop an empty application write buffer only while idle and restore its grown capacity on the next write" in {
+      withSeededPool { seeded =>
+        val (harness, awaitTurn) = start(extraAttributes = Attributes.inputBuffer(1, 1))
+        val large = ByteString("b" * 12288)
+        harness.cipherOut.request(3)
+        harness.plainIn.sendNext(SendBytes(large))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val grown = harness.engine.lastWrapSource
+        awaitTurn()
+
+        scheduler.timePasses(returnDelay)
+        awaitTurn()
+        expectSeedCount(seeded, 0)
+        harness.plainIn.sendNext(SendBytes(payload))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val busy = harness.engine.lastWrapSource
+        awaitTurn()
+
+        def awaitIdleReturn(): Unit = {
+          scheduler.timePasses(returnDelay)
+          awaitTurn()
+          scheduler.timePasses(returnDelay)
+          awaitTurn()
+          expectSeedCount(seeded, 2)
+        }
+
+        awaitIdleReturn()
+        harness.cipherIn.sendNext(applicationRecord)
+        harness.cipherIn.expectRequest()
+        val wraps = harness.engine.wrapCalls
+        harness.plainIn.sendNext(SendBytes(ByteString.empty))
+        awaitAssert(harness.engine.wrapCalls should be > wraps)
+        val empty = harness.engine.lastWrapSource
+        awaitTurn()
+        // A read and an empty write may wake the transport pair, but a second idle return
+        // must not replace the remembered application capacity with the empty buffer's zero.
+        awaitIdleReturn()
+
+        harness.plainIn.sendNext(SendBytes(payload))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val resumed = harness.engine.lastWrapSource
+        close(harness)
+
+        grown.capacity() shouldBe large.size
+        (busy eq grown) shouldBe true
+        empty.capacity() shouldBe 0
+        (resumed ne grown) shouldBe true
+        resumed.capacity() shouldBe large.size
+        harness.engine.applicationBytes shouldBe large.size + 2 * payload.size
+      }
+    }
+
     "retain a partial record across the idle check and reacquire for closing after it is drained" in {
       withSeededPool { seeded =>
         val (harness, awaitTurn) = start()
@@ -222,10 +275,18 @@ class TlsGraphStageIdleBufferOwnershipSpec
     "retain the pair unless idle return is opted in" in {
       withSeededPool { seeded =>
         val (harness, awaitTurn) = start(park = false)
+        harness.cipherOut.request(2)
+        harness.plainIn.sendNext(SendBytes(payload))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val beforeIdle = harness.engine.lastWrapSource
         scheduler.timePasses(returnDelay * 2)
         awaitTurn()
         expectSeedCount(seeded, 0)
+        harness.plainIn.sendNext(SendBytes(payload))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val resumed = harness.engine.lastWrapSource
         close(harness)
+        (resumed eq beforeIdle) shouldBe true
       }
     }
   }

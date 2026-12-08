@@ -88,7 +88,7 @@ import com.typesafe.config.ConfigException
       private var transportPacketSize = 0
       private var minimumTransportOutBufferSize = 0
       private var applicationRecordSize = 0
-      private var initialUserInBufferSize = 0
+      private var deferredUserInBufferSize = 0
       private var maxUserInBufferSize = 0
       private var maxUserOutBufferSize = 0
 
@@ -154,7 +154,14 @@ import com.typesafe.config.ConfigException
           runPump()
         } else if (timerKey == IdleTransportBufferReturnTimer && canReturnIdleTransportBuffers) {
           if ((stateBits & TransportBufferReturnDirtyFlag) != 0) scheduleIdleTransportBufferCheck()
-          else transportBuffers.returnIdlePair()
+          else {
+            transportBuffers.returnIdlePair()
+            // The idle check also excludes pending plaintext. Remember the working size, not its backing array.
+            if (userInBuffer ne EmptyApplicationBuffer) {
+              deferredUserInBufferSize = userInBuffer.capacity()
+              userInBuffer = EmptyApplicationBuffer
+            }
+          }
         }
 
       private def allocateBuffers(session: SSLSession): Unit = {
@@ -166,7 +173,7 @@ import com.typesafe.config.ConfigException
         minimumTransportOutBufferSize = transportOutBuffer.capacity()
         updateApplicationBufferSizes()
         // Handshake and control-only sessions do not need an application write buffer.
-        initialUserInBufferSize = applicationSize
+        deferredUserInBufferSize = applicationSize
         userInBuffer = EmptyApplicationBuffer
         userOutBuffer = ByteBuffer.allocate(applicationSize)
       }
@@ -1051,12 +1058,11 @@ import com.typesafe.config.ConfigException
       private def userInBufferHasRemaining: Boolean = (userInBuffer ne null) && userInBuffer.hasRemaining
 
       private def growUserInBuffer(availableBytes: Int): ByteBuffer = {
-        // Preserve the initial scratch size when it would have fit the first write, even if
-        // the negotiated application size has changed since materialization.
+        // Preserve the initial or pre-idle capacity if the write would have fit without deferring allocation.
         val capacity =
           if ((userInBuffer eq EmptyApplicationBuffer) &&
-            (availableBytes <= initialUserInBufferSize || initialUserInBufferSize >= maxUserInBufferSize))
-            initialUserInBufferSize
+            (availableBytes <= deferredUserInBufferSize || deferredUserInBufferSize >= maxUserInBufferSize))
+            deferredUserInBufferSize
           else {
             val requested = math.min(maxUserInBufferSize, math.max(applicationRecordSize, availableBytes))
             val records = (requested + applicationRecordSize - 1) / applicationRecordSize

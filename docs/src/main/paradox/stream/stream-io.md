@@ -191,8 +191,11 @@ For many mostly idle connections, the graph-stage engine can return its empty pa
 transport buffers to the shared TCP pool after an idle interval. This is off by default. To opt in,
 set `pekko.stream.materializer.tls.idle-transport-buffer-return = 1 second` (or another positive
 finite duration) in the materializing `ActorSystem`'s configuration. This keeps pooled-direct output
-when possible because idle return requires two pooled direct buffers. The legacy engine and
-application buffers are unaffected.
+when possible because idle return requires two pooled direct buffers. When it returns the pair,
+the stage also drops its reference to the empty heap buffer used for outgoing plaintext, making
+the backing array eligible for garbage collection. A later nonempty write allocates it again;
+reads alone do not. Busy connections keep their write buffer between messages. The incoming
+plaintext buffer and the legacy engine are unaffected.
 
 The TCP pool may keep returned buffers for reuse. If the pool is depleted when traffic resumes,
 the stage has to allocate new buffers, so check first-message latency for your workload. If the
