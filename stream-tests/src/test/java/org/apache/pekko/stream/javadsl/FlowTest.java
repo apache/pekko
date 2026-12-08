@@ -813,6 +813,38 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void flowPrependLazyMatMustNotPullTheOriginalInputBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var prefix = Source.repeat(1).mapMaterializedValue(ignored -> "prefix");
+    final var flow =
+        Flow.of(Integer.class)
+            .mapMaterializedValue(ignored -> "flow")
+            .prependLazyMat(prefix, Keep.both());
+    final var run =
+        tail.viaMat(flow, Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals(Pair.create("flow", "prefix"), run.first().second());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().first());
+  }
+
+  @Test
+  public void sourcePrependLazyMatMustNotPullTheOriginalInputBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var prefix = Source.repeat(1).mapMaterializedValue(ignored -> "prefix");
+    final var run =
+        tail.prependLazyMat(prefix, Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals("prefix", run.first().second());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().first());
+  }
+
+  @Test
   public void subFlowPrependLazyMustNotMaterializeTheLazyTailDuringThePrefix() {
     // SubFlow does not expose the materialized values of individual substreams.
     final var tailMat = new CompletableFuture<CompletionStage<NotUsed>>();

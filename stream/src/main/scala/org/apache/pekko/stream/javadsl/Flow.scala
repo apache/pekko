@@ -3228,10 +3228,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that this Flow will be materialized together with the [[Source]] and just kept
-   * from producing elements by asserting back-pressure until its time comes.
+   * Both inputs are materialized together. This operator eagerly requests one element
+   * from each input and buffers it until downstream needs it.
    *
-   * When needing a prepend operator that is not detached use [[#prependLazyMat]]
+   * For a prepend operator that does not prefetch, use [[#prependLazyMat]].
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3248,11 +3248,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that the [[Source]] is materialized together with this Flow.
-   *
-   * This flow will then be kept from producing elements by asserting back-pressure until its time comes.
-   *
-   * When needing a prepend operator that is detached use [[#prependMat]]
+   * Both inputs are materialized together, but this operator does not pull this Flow
+   * until the prepended [[Source]] completes. Use [[#prependMat]] to prefetch from both inputs.
    *
    * @see [[#prependLazy]].
    *
