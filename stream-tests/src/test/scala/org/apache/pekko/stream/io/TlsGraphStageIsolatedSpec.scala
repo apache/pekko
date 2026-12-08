@@ -387,7 +387,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
     @volatile var wrapOnCloseOutbound = false
     @volatile var closeWrapFailure: SSLException = _
-    @volatile var initialWrapFailure: SSLException = _
+    @volatile var nextWrapFailure: SSLException = _
     @volatile var wrapCalls = 0
 
     @volatile var applicationWraps = 0
@@ -406,6 +406,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var outputArray: Array[Byte] = _
     @volatile var underflowUnwraps = 0
     @volatile var overflowUnwraps = 0
+    @volatile var overflowNextUnwrap = false
     @volatile var handshakeRecordSize = Int.MaxValue
     @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
@@ -413,6 +414,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     private var reportedApplicationSize = 4096
     private var consecutiveBufferRetries = 0
     @volatile var sessionQueries = 0
+    @volatile var handshakeSessionReads = 0
     private lazy val reportedSession = java.lang.reflect.Proxy.newProxyInstance(
       classOf[SSLSession].getClassLoader,
       Array[Class[?]](classOf[SSLSession]),
@@ -431,12 +433,25 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
     override def getHandshakeStatus: SSLEngineResult.HandshakeStatus = handshakeStatus
 
+    private def throwLocalFailure(failure: SSLException): Nothing = {
+      if (wrapOnLocalFailure) {
+        outboundClosePending = true
+        handshakeStatus = NEED_WRAP
+      }
+      throw failure
+    }
+
     override def wrap(
         srcs: Array[ByteBuffer],
         offset: Int,
         length: Int,
         dst: ByteBuffer): SSLEngineResult = {
       wrapCalls += 1
+      if (nextWrapFailure ne null) {
+        val failure = nextWrapFailure
+        nextWrapFailure = null
+        throwLocalFailure(failure)
+      }
       if (outboundClosePending && (closeWrapFailure ne null)) throw closeWrapFailure
       if (outboundClosePending && taskBeforeTerminalWrap) {
         taskBeforeTerminalWrap = false
@@ -454,11 +469,6 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         return new SSLEngineResult(BUFFER_OVERFLOW, handshakeStatus, 0, 0)
       }
       if (closeOnInitialWrap && handshakePending) {
-        if (initialWrapFailure ne null) {
-          val failure = initialWrapFailure
-          initialWrapFailure = null
-          throw failure
-        }
         handshakePending = false
         outboundDone = true
         handshakeStatus = NOT_HANDSHAKING
@@ -507,11 +517,12 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         length: Int): SSLEngineResult = {
       if (unwrapFailure ne null) {
         failedUnwraps += 1
-        if (wrapOnLocalFailure) {
-          outboundClosePending = true
-          handshakeStatus = NEED_WRAP
-        }
-        throw unwrapFailure
+        throwLocalFailure(unwrapFailure)
+      }
+      if (overflowNextUnwrap) {
+        overflowNextUnwrap = false
+        overflowUnwraps += 1
+        return new SSLEngineResult(BUFFER_OVERFLOW, handshakeStatus, 0, 0)
       }
       if (src.hasArray) inputArray = src.array()
       if (!handshakePending && negotiatedPacketSize > 0) {
@@ -579,6 +590,11 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
       sessionQueries += 1
       if (negotiatedPacketSize > 0 || (sessionProtocol ne null)) reportedSession else delegate.getSession
     }
+    override def getHandshakeSession: SSLSession =
+      if (handshakePending && (sessionProtocol ne null)) {
+        handshakeSessionReads += 1
+        reportedSession
+      } else super.getHandshakeSession
     override def getSupportedCipherSuites: Array[String] = delegate.getSupportedCipherSuites
     override def getEnabledCipherSuites: Array[String] = delegate.getEnabledCipherSuites
     override def setEnabledCipherSuites(suites: Array[String]): Unit = delegate.setEnabledCipherSuites(suites)
@@ -817,11 +833,37 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
+    "handle a post-handshake wrap failure after IgnoreComplete leaves the TLS write side open" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = IgnoreComplete, sessionProtocol = "TLSv1.3")
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(2)
+        harness.plainIn.sendNext(SendBytes(ByteString("a")))
+        harness.plainIn.expectRequest()
+        harness.plainIn.sendComplete()
+        // No batch timer is advanced. Receiving the small write acknowledges that plaintext completion flushed it.
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        harness.engine.isOutboundDone shouldBe false
+
+        val failure = new SSLException("local post-handshake wrap failed")
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.nextWrapFailure = failure
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.sendComplete()
+        // One application wrap, the failed post-handshake wrap, and the provider's terminal output.
+        harness.engine.wrapCalls shouldBe 3
+      }
+    }
+
     "honor existing ciphertext demand after a local failure during the initial wrap" in {
       assertAllStagesStopped {
         val harness = newHarness(closeOnInitialWrap = true)
         val failure = new SSLException("local provider could not start")
-        harness.engine.initialWrapFailure = failure
+        harness.engine.nextWrapFailure = failure
 
         harness.cipherOut.request(1)
         (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
@@ -1494,6 +1536,29 @@ class TlsGraphStageBufferGrowthSpec
         .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
 
   "TlsGraphStage buffer growth" must {
+    for (duringHandshake <- Seq(false, true)) {
+      val phase = if (duringHandshake) "during the handshake" else "after the handshake"
+      s"fail both outputs on empty-buffer overflow when the size estimate is unchanged $phase" in {
+        assertAllStagesStopped {
+          val harness = newHarness(sessionProtocol = "TLSv1.3")
+          if (duringHandshake) harness.plainOut.request(1) else finishInitialHandshake(harness)
+          // The active handshake session reports the same size; after the handshake there is no other estimate.
+          harness.engine.overflowNextUnwrap = true
+          harness.cipherIn.sendNext(TlsRecord)
+
+          val failure = harness.plainOut.expectError()
+          failure shouldBe a[IllegalStateException]
+          failure.getMessage should startWith("SSLEngine needs more plaintext output space")
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          harness.plainIn.expectCancellationWithCause(failure)
+          harness.cipherIn.expectCancellationWithCause(failure)
+          harness.engine.handshakeSessionReads shouldBe (if (duringHandshake) 1 else 0)
+          harness.engine.overflowUnwraps shouldBe 1
+          harness.engine.unwrapCount shouldBe (if (duringHandshake) 0 else 1)
+        }
+      }
+    }
+
     "avoid querying session sizes for an ordinary partial record" in {
       val harness = newHarness(negotiatedPacketSize = 32768)
       finishInitialHandshake(harness)
