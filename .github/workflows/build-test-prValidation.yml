@@ -22,6 +22,7 @@ jobs:
   check-code-style:
     name: Check / Code Style
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
@@ -55,6 +56,7 @@ jobs:
   pull-request-validation:
     name: Check / Tests
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     strategy:
@@ -120,6 +122,7 @@ jobs:
   pekko-classic-remoting-tests:
     name: Pekko Classic Remoting Tests
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     if: github.repository == 'apache/pekko'
     strategy:
       fail-fast: false
@@ -169,6 +172,7 @@ jobs:
   jdk-21-extra-tests:
     name: Java 21 Extra Tests
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     env:
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
