@@ -195,9 +195,18 @@ class TlsGraphStageIdleBufferConfigSpec extends AnyWordSpec with Matchers {
       observedDelays(system) shouldBe Set(ConfiguredIdleDelay, OverrideIdleDelay)
     }
 
+    "not schedule pooled-pair return when the wrap output is on the heap" in
+    withSystem(s"$ConfigKey = $ConfiguredIdleDelay\npekko.stream.materializer.tls.heap-wrap-output = true") { system =>
+      exchange(system)
+      observedDelays(system) shouldBe empty
+    }
+
     "reject a non-positive configured duration for the GraphStage engine" in
     withSystem(s"$ConfigKey = 0 seconds") { system =>
-      intercept[ConfigException.BadValue](exchange(system)).getMessage should include(ConfigKey)
+      implicit val materializer: Materializer = SystemMaterializer(system).materializer
+      // The failure is asynchronous: a queue offer can already be rejected before we observe the stream error.
+      val output = Source.maybe[SslTlsOutbound].via(loopback()).runWith(Sink.head)
+      intercept[ConfigException.BadValue](Await.result(output, deadline)).getMessage should include(ConfigKey)
     }
 
     "not read the GraphStage setting in the legacy TLS engine" in

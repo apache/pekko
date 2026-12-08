@@ -195,7 +195,16 @@ must be pooled direct buffers. Enabling heap transport output therefore leaves n
 setting to return. The legacy engine and application buffers are unaffected.
 
 The TCP pool may keep returned buffers for reuse. If the pool is depleted when traffic resumes,
-the stage has to allocate new buffers, so check first-message latency for your workload.
+the stage has to allocate new buffers, so check first-message latency for your workload. If the
+scheduler rejects a configured interval (for example, because it exceeds its maximum delay), the
+stage keeps its buffers and continues to process TLS.
+
+The graph-stage engine also supports the experimental
+`pekko.stream.materializer.tls.heap-wrap-output = true` setting. This uses a heap buffer for
+`SSLEngine.wrap` output and removes that output buffer from the direct pool. It leaves input
+placement, buffer sizing and the immutable output copy unchanged. The setting defaults to `false`.
+Measure allocation and throughput with your SSL provider before enabling it. A connection using
+heap wrap output cannot also return a pair of pooled direct buffers when idle.
 
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
 

@@ -32,6 +32,7 @@ import pekko.io.BufferPool
  */
 @InternalApi private[io] final class TlsBufferManager {
   private var bufferPool: BufferPool = _
+  private var heapWrapOutput = false
   private var pooledBufferSize = 0
   private var inputBuffer: ByteBuffer = _
   private var outputBuffer: ByteBuffer = _
@@ -80,9 +81,12 @@ import pekko.io.BufferPool
     }
   }
 
-  def setPool(pool: BufferPool, size: Int): Unit = {
+  def setPool(pool: BufferPool, size: Int): Unit = setPool(pool, size, useHeapWrapOutput = false)
+
+  def setPool(pool: BufferPool, size: Int, useHeapWrapOutput: Boolean): Unit = {
     bufferPool = pool
     pooledBufferSize = size
+    heapWrapOutput = useHeapWrapOutput
   }
 
   def allocate(packetSize: Int): Unit = {
@@ -92,7 +96,7 @@ import pekko.io.BufferPool
       outputBuffer = transportBuffers.slice(0, packetSize)
       inputBuffer = transportBuffers.slice(packetSize, packetSize)
     } else {
-      outputBuffer = acquire(packetSize)
+      outputBuffer = acquireOutput(packetSize)
       inputBuffer = acquire(packetSize)
     }
     TlsEngineHelpers.emptyReadBuffer(inputBuffer)
@@ -108,7 +112,7 @@ import pekko.io.BufferPool
   def ensureOutputCapacity(requiredCapacity: Int): Unit =
     if (outputBuffer.capacity() < requiredCapacity) {
       val old = outputBuffer
-      outputBuffer = TlsUtils.expandWriteBuffer(old, requiredCapacity, acquire)
+      outputBuffer = TlsUtils.expandWriteBuffer(old, requiredCapacity, acquireOutput)
       release(old)
     }
 
@@ -116,7 +120,7 @@ import pekko.io.BufferPool
     val requiredCapacity = math.max(pooledBufferSize, minimumCapacity)
     if (outputBuffer.position() == 0 && outputBuffer.capacity() > requiredCapacity) {
       val old = outputBuffer
-      outputBuffer = acquire(requiredCapacity)
+      outputBuffer = acquireOutput(requiredCapacity)
       release(old)
       true
     } else false
@@ -181,6 +185,11 @@ import pekko.io.BufferPool
       release(buffer)
       expanded
     }
+
+  private def acquireOutput(requiredCapacity: Int): ByteBuffer =
+    // The TCP pool supplies whole fixed-size buffers. Keep the same capacity in heap mode.
+    if (heapWrapOutput) ByteBuffer.allocate(math.max(pooledBufferSize, requiredCapacity))
+    else acquire(requiredCapacity)
 
   private def acquire(requiredCapacity: Int): ByteBuffer =
     if (requiredCapacity <= pooledBufferSize) {

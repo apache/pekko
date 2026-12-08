@@ -118,7 +118,10 @@ import com.typesafe.config.ConfigException
               .fold(IdleTransportBufferSettings(materializer.system).delay)(_.delay)
 
           val transportPool = TcpBufferPool(materializer.system)
-          transportBuffers.setPool(transportPool.bufferPool, transportPool.bufferSize)
+          val heapWrapOutput = inheritedAttributes
+            .get[WrapOutputOnHeap]
+            .fold(HeapWrapOutputSettings(materializer.system).enabled)(_.enabled)
+          transportBuffers.setPool(transportPool.bufferPool, transportPool.bufferSize, heapWrapOutput)
 
           engine = createSSLEngine()
           currentSession = engine.getSession
@@ -1555,6 +1558,16 @@ import com.typesafe.config.ConfigException
   // Send plaintext messages before a subsequent plaintext-output cancellation from the same handler.
   private[stream] val InputOrdering: Attributes = Attributes(ActorGraphInterpreter.UnbatchedInput)
   private[pekko] val StreamTlsAttributes: Attributes = Attributes.asyncBoundary and InputOrdering
+
+  // Internal override used by focused tests and benchmarks to select either placement.
+  private[stream] final case class WrapOutputOnHeap(enabled: Boolean) extends Attributes.Attribute
+
+  private final class HeapWrapOutputSettings(val enabled: Boolean) extends Extension
+
+  private object HeapWrapOutputSettings extends ExtensionId[HeapWrapOutputSettings] {
+    override def createExtension(system: ExtendedActorSystem): HeapWrapOutputSettings =
+      new HeapWrapOutputSettings(system.settings.config.getBoolean("pekko.stream.materializer.tls.heap-wrap-output"))
+  }
 
   private[pekko] final val PlainDataAllowedFlag = 1 << 0
   private[pekko] final val StageClosedFlag = 1 << 1
