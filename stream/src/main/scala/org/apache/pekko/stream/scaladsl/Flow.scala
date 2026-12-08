@@ -4412,12 +4412,10 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that this Flow will be materialized together with the [[Source]] and just kept
-   * from producing elements by asserting back-pressure until its time comes.
+   * Both inputs are materialized together. This operator eagerly requests one element
+   * from each input and buffers it until downstream needs it.
    *
-   * If the given [[Source]] gets upstream error - no elements from this [[Flow]] will be pulled.
-   *
-   * When needing a concat operator that is not detached use [[#prependLazyMat]]
+   * For a prepend operator that does not prefetch, use [[#prependLazyMat]].
    *
    * @see [[#prepend]].
    *
@@ -4432,13 +4430,8 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that the [[Source]] is materialized together with this Flow and is "detached" meaning
-   * in effect behave as a one element buffer in front of both the sources, that eagerly demands an element on start
-   * (so it can not be combined with `Source.lazy` to defer materialization of `that`).
-   *
-   * This flow will then be kept from producing elements by asserting back-pressure until its time comes.
-   *
-   * When needing a prepend operator that is not detached use [[#prependLazyMat]]
+   * Both inputs are materialized together, but this operator does not pull this Flow
+   * until the prepended Source completes. Use [[#prependMat]] to prefetch from both inputs.
    *
    * @see [[#prependLazy]].
    *
@@ -4447,7 +4440,7 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    */
   def prependLazyMat[U >: Out, Mat2, Mat3](that: Graph[SourceShape[U], Mat2])(
       matF: (Mat, Mat2) => Mat3): ReprMat[U, Mat3] =
-    viaMat(prependGraph(that, detached = true))(matF)
+    viaMat(prependGraph(that, detached = false))(matF)
 
   /**
    * Provides a secondary source that will be consumed if this stream completes without any

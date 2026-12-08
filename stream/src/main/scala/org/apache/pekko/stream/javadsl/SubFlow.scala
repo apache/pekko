@@ -2293,7 +2293,7 @@ final class SubFlow[In, Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def prependLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): SubFlow[In, Out, Mat] =
-    new SubFlow(delegate.prepend(sourceGraph(that)))
+    new SubFlow(delegate.prependLazy(sourceGraph(that)))
 
   /**
    * Provides a secondary source that will be consumed if this source completes without any

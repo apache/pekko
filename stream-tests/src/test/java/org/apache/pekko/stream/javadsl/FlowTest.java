@@ -786,6 +786,90 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void concatLazyMatMustNotMaterializeTheLazyTailWhenCancelledBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var flow = Flow.of(Integer.class).mapMaterializedValue(ignored -> "flow");
+    final var run =
+        Source.repeat(1)
+            .viaMat(flow.concatLazyMat(tail, Keep.both()), Keep.right())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals("flow", run.first().first());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().second());
+  }
+
+  @Test
+  public void prependLazyMustNotMaterializeTheOriginalLazySourceWhenCancelledDuringThePrefix() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var run =
+        tail.via(Flow.of(Integer.class).prependLazy(Source.repeat(1)))
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first());
+  }
+
+  @Test
+  public void flowPrependLazyMatMustNotPullTheOriginalInputBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var prefix = Source.repeat(1).mapMaterializedValue(ignored -> "prefix");
+    final var flow =
+        Flow.of(Integer.class)
+            .mapMaterializedValue(ignored -> "flow")
+            .prependLazyMat(prefix, Keep.both());
+    final var run =
+        tail.viaMat(flow, Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals(Pair.create("flow", "prefix"), run.first().second());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().first());
+  }
+
+  @Test
+  public void sourcePrependLazyMatMustNotPullTheOriginalInputBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var prefix = Source.repeat(1).mapMaterializedValue(ignored -> "prefix");
+    final var run =
+        tail.prependLazyMat(prefix, Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals("prefix", run.first().second());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().first());
+  }
+
+  @Test
+  public void subFlowPrependLazyMustNotMaterializeTheLazyTailDuringThePrefix() {
+    // SubFlow does not expose the materialized values of individual substreams.
+    final var tailMat = new CompletableFuture<CompletionStage<NotUsed>>();
+    final var tail =
+        Source.lazySource(() -> Source.single(2)).mapMaterializedValue(tailMat::complete);
+    final var flow =
+        Flow.of(Integer.class)
+            .groupBy(1, value -> 0)
+            .via(Flow.fromSinkAndSource(Sink.ignore(), tail))
+            .prependLazy(Source.repeat(1))
+            .mergeSubstreams();
+
+    final var out = Source.single(0).via(flow).runWith(TestSink.create(system), system);
+    out.requestNext(1).cancel();
+    assertNeverMaterialized(tailMat.thenCompose(mat -> mat));
+  }
+
+  private static void assertNeverMaterialized(CompletionStage<?> mat) {
+    final var failure =
+        assertThrows(
+            ExecutionException.class, () -> mat.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertInstanceOf(NeverMaterializedException.class, failure.getCause());
+  }
+
+  @Test
   public void mustBeAbleToUsePrefixAndTail() throws Exception {
     final TestKit probe = new TestKit(system);
     final Iterable<Integer> input = List.of(1, 2, 3, 4, 5, 6);
