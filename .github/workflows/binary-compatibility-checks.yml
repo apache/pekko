@@ -30,6 +30,7 @@ jobs:
   check-binary-compatibility:
     name: Check / Binary Compatibility
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     if: github.repository == 'apache/pekko'
     strategy:
       fail-fast: false
