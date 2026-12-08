@@ -34,6 +34,7 @@ import pekko.io.BufferPool
   private var bufferPool: BufferPool = _
   private var heapWrapOutput = false
   private var pooledBufferSize = 0
+  private var initialHeapOutputFloor = 0
   private var inputBuffer: ByteBuffer = _
   private var outputBuffer: ByteBuffer = _
   private var unreadBuffer: ByteBuffer = _
@@ -94,17 +95,21 @@ import pekko.io.BufferPool
   private def preferredOutputCapacity(packetSize: Int): Int =
     if (heapWrapOutput) {
       val batchWithHeadroom = packetSize.toLong * (TlsGraphStage.MaxApplicationRecordsPerEngineCall + 1)
-      math.max(packetSize, math.min(pooledBufferSize.toLong, batchWithHeadroom).toInt)
+      math.max(initialHeapOutputFloor, math.max(packetSize, math.min(pooledBufferSize.toLong, batchWithHeadroom).toInt))
     } else packetSize
 
   def allocate(packetSize: Int): Unit = {
+    val outputCapacity = preferredOutputCapacity(packetSize)
+    // Application write scratch can retain its initial size when a peer negotiates smaller
+    // records. Keep the initial batching headroom rather than splitting that same write.
+    if (heapWrapOutput) initialHeapOutputFloor = math.min(pooledBufferSize, outputCapacity)
     if (packetSize > pooledBufferSize && packetSize <= Int.MaxValue / 3) {
       // Keep the shared-allocation cutoff, but reserve space only for the two active buffers.
       val transportBuffers = ByteBuffer.allocate(packetSize * 2)
       outputBuffer = transportBuffers.slice(0, packetSize)
       inputBuffer = transportBuffers.slice(packetSize, packetSize)
     } else {
-      outputBuffer = acquireOutput(preferredOutputCapacity(packetSize))
+      outputBuffer = acquireOutput(outputCapacity)
       inputBuffer = acquire(packetSize)
     }
     TlsEngineHelpers.emptyReadBuffer(inputBuffer)

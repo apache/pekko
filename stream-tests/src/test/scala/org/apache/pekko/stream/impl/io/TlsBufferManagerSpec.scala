@@ -37,6 +37,10 @@ class TlsBufferManagerSpec extends AnyWordSpec with Matchers {
       buffers.input.capacity() shouldBe 128 * 1024
       buffers.output.isDirect shouldBe false
       buffers.output.capacity() shouldBe 80 * 1024
+      val initial = buffers.output
+      buffers.ensureOutputForPacket(1024) shouldBe 80 * 1024
+      buffers.shrinkOutputIfNeeded(80 * 1024) shouldBe false
+      (buffers.output eq initial) shouldBe true
     }
 
     "not enlarge the existing batch when the TCP pool has room for fewer records" in

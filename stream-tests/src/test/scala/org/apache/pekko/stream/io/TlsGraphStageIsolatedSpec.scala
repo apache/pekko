@@ -63,11 +63,17 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       ciphers: Set[String],
       clientMode: Boolean,
       closing: TLSClosing,
-      asyncBoundary: Boolean = true): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
+      asyncBoundary: Boolean = true,
+      maximumPacketSize: Int = 0): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
     val stage = new TlsGraphStage(
       () => {
         val engine = ctx.createSSLEngine()
         engine.setUseClientMode(clientMode)
+        if (maximumPacketSize > 0) {
+          val params = engine.getSSLParameters
+          params.setMaximumPacketSize(maximumPacketSize)
+          engine.setSSLParameters(params)
+        }
         if (ciphers.nonEmpty) engine.setEnabledCipherSuites(ciphers.toArray)
         engine
       },
@@ -251,34 +257,40 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       roundTrip(initSslContext("TLSv1.2"), List(payload), timeout = 30.seconds) shouldEqual payload
     }
 
-    "wrap the tail of a large SunJSSE write in the same ciphertext element" in {
-      val ctx = initSslContext("TLSv1.2")
-      val implementation = ctx.createSSLEngine().getClass
-      assume(
-        implementation.getName == "sun.security.ssl.SSLEngineImpl" &&
-        (implementation.getModule eq classOf[SSLEngine].getModule), "requires the platform SunJSSE engine")
-      assertAllStagesStopped {
-        val payload = ByteString.fromArray(Array.tabulate[Byte](64 * 1024 + 1)(_.toByte))
-        val applicationChunks = new AtomicInteger
-        val wire = BidiFlow.fromFlows(
-          Flow[ByteString].map { ciphertext =>
-            // In TLS 1.2 application data has a distinct outer content type. Count stream
-            // elements, not records: a single write may still span several TLS records.
-            if (ciphertext.head == 23.toByte) applicationChunks.incrementAndGet()
-            ciphertext
-          },
-          Flow[ByteString])
-        val client = stageFlow(ctx, TLS12Ciphers, clientMode = true, IgnoreComplete)
-        val server = stageFlow(ctx, TLS12Ciphers, clientMode = false, IgnoreComplete)
-        val response = Source.single[SslTlsOutbound](SendBytes(payload))
-          .via(client.atop(wire).atop(server.reversed).join(echoApplicationFlow))
-          .collect { case SessionBytes(_, bytes) => bytes }
-          .scan(ByteString.empty)(_ ++ _)
-          .filter(_.size >= payload.size)
-          .runWith(Sink.head)
+    for ((description, size, maxPacketSize) <- Seq(
+        ("with a partial fifth record", 64 * 1024 + 1, 0),
+        ("after negotiating 1 KiB packets", 16 * 1024, 1024))) {
+      s"wrap a SunJSSE write $description in one ciphertext element" in {
+        val ctx = initSslContext("TLSv1.2")
+        val implementation = ctx.createSSLEngine().getClass
+        assume(
+          implementation.getName == "sun.security.ssl.SSLEngineImpl" &&
+          (implementation.getModule eq classOf[SSLEngine].getModule), "requires the platform SunJSSE engine")
+        assertAllStagesStopped {
+          val payload = ByteString.fromArray(Array.tabulate[Byte](size)(_.toByte))
+          val applicationChunks = new AtomicInteger
+          val wire = BidiFlow.fromFlows(
+            Flow[ByteString],
+            Flow[ByteString].map { ciphertext =>
+              // In TLS 1.2 application data has a distinct outer content type. Count stream
+              // elements, not records: a single write may still span several TLS records.
+              if (ciphertext.head == 23.toByte) applicationChunks.incrementAndGet()
+              ciphertext
+            })
+          val client = stageFlow(ctx, TLS12Ciphers, clientMode = true, IgnoreComplete)
+          val server =
+            stageFlow(ctx, TLS12Ciphers, clientMode = false, IgnoreComplete, maximumPacketSize = maxPacketSize)
+          val sendPayload = Flow[SslTlsInbound].collect { case SessionBytes(_, _) => SendBytes(payload) }
+          val response = Source.single[SslTlsOutbound](SendBytes(ByteString(1)))
+            .via(client.atop(wire).atop(server.reversed).join(sendPayload))
+            .collect { case SessionBytes(_, bytes) => bytes }
+            .scan(ByteString.empty)(_ ++ _)
+            .filter(_.size >= payload.size)
+            .runWith(Sink.head)
 
-        Await.result(response, remainingOrDefault) shouldBe payload
-        applicationChunks.get() shouldBe 1
+          Await.result(response, remainingOrDefault) shouldBe payload
+          applicationChunks.get() shouldBe 1
+        }
       }
     }
 

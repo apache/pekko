@@ -207,7 +207,8 @@ a recognized SunJSSE engine. Other engines, including wrappers, keep the usual p
 strategy, with the existing heap fallback for buffers larger than the pool's buffer size. This
 choice is made once from the actual engine instance. The heap destination is sized for the
 stage's wrap batch, with room for one extra packet for its final partial record. It does not
-round up to the full TCP pool buffer size when the batch needs less space. The output buffer
+round up to the full TCP pool buffer size when the batch needs less space. If negotiation
+reduces the packet size, it retains its initial batching headroom for application writes. The output buffer
 remains associated with the connection. Input placement and the immutable output copy are unchanged.
 
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
