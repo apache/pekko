@@ -118,12 +118,14 @@ import com.typesafe.config.ConfigException
               .fold(IdleTransportBufferSettings(materializer.system).delay)(_.delay)
 
           val transportPool = TcpBufferPool(materializer.system)
-          val heapWrapOutput = inheritedAttributes
-            .get[WrapOutputOnHeap]
-            .fold(HeapWrapOutputSettings(materializer.system).enabled)(_.enabled)
+          engine = createSSLEngine()
+          // Idle return needs a pair of pooled direct buffers.
+          val heapWrapOutput =
+            idleTransportBufferDelay.length == 0L &&
+            !inheritedAttributes.contains(ForceDirectWrapOutput) &&
+            prefersHeapWrapOutput(engine)
           transportBuffers.setPool(transportPool.bufferPool, transportPool.bufferSize, heapWrapOutput)
 
-          engine = createSSLEngine()
           currentSession = engine.getSession
           allocateBuffers(currentSession)
           engine.beginHandshake()
@@ -1559,14 +1561,16 @@ import com.typesafe.config.ConfigException
   private[stream] val InputOrdering: Attributes = Attributes(ActorGraphInterpreter.UnbatchedInput)
   private[pekko] val StreamTlsAttributes: Attributes = Attributes.asyncBoundary and InputOrdering
 
-  // Internal override used by focused tests and benchmarks to select either placement.
-  private[stream] final case class WrapOutputOnHeap(enabled: Boolean) extends Attributes.Attribute
+  // Only tests and benchmarks can pin the previous pooled-direct placement.
+  private[stream] case object ForceDirectWrapOutput extends Attributes.Attribute
 
-  private final class HeapWrapOutputSettings(val enabled: Boolean) extends Extension
-
-  private object HeapWrapOutputSettings extends ExtensionId[HeapWrapOutputSettings] {
-    override def createExtension(system: ExtendedActorSystem): HeapWrapOutputSettings =
-      new HeapWrapOutputSettings(system.settings.config.getBoolean("pekko.stream.materializer.tls.heap-wrap-output"))
+  // Recognize the actual SunJSSE engine, not its creating context or a wrapper.
+  // The class must belong to the same platform module (java.base) as SSLEngine.
+  // New implementations or unrecognized providers retain the pooled-direct strategy.
+  private def prefersHeapWrapOutput(engine: SSLEngine): Boolean = {
+    val implementation = engine.getClass
+    implementation.getName == "sun.security.ssl.SSLEngineImpl" &&
+    (implementation.getModule eq classOf[SSLEngine].getModule)
   }
 
   private[pekko] final val PlainDataAllowedFlag = 1 << 0

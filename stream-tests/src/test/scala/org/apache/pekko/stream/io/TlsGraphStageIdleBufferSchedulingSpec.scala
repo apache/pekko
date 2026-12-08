@@ -195,12 +195,6 @@ class TlsGraphStageIdleBufferConfigSpec extends AnyWordSpec with Matchers {
       observedDelays(system) shouldBe Set(ConfiguredIdleDelay, OverrideIdleDelay)
     }
 
-    "not schedule pooled-pair return when the wrap output is on the heap" in
-    withSystem(s"$ConfigKey = $ConfiguredIdleDelay\npekko.stream.materializer.tls.heap-wrap-output = true") { system =>
-      exchange(system)
-      observedDelays(system) shouldBe empty
-    }
-
     "reject a non-positive configured duration for the GraphStage engine" in
     withSystem(s"$ConfigKey = 0 seconds") { system =>
       implicit val materializer: Materializer = SystemMaterializer(system).materializer

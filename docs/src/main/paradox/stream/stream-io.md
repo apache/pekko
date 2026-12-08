@@ -190,21 +190,22 @@ capacity as it grows. Measure allocation and throughput for your workload before
 For many mostly idle connections, the graph-stage engine can return its empty pair of pooled direct
 transport buffers to the shared TCP pool after an idle interval. This is off by default. To opt in,
 set `pekko.stream.materializer.tls.idle-transport-buffer-return = 1 second` (or another positive
-finite duration) in the materializing `ActorSystem`'s configuration. Both primary transport buffers
-must be pooled direct buffers. Enabling heap transport output therefore leaves nothing for this
-setting to return. The legacy engine and application buffers are unaffected.
+finite duration) in the materializing `ActorSystem`'s configuration. This keeps pooled-direct output
+when possible because idle return requires two pooled direct buffers. The legacy engine and
+application buffers are unaffected.
 
 The TCP pool may keep returned buffers for reuse. If the pool is depleted when traffic resumes,
 the stage has to allocate new buffers, so check first-message latency for your workload. If the
 scheduler rejects a configured interval (for example, because it exceeds its maximum delay), the
 stage keeps its buffers and continues to process TLS.
 
-The graph-stage engine also supports the experimental
-`pekko.stream.materializer.tls.heap-wrap-output = true` setting. This uses a heap buffer for
-`SSLEngine.wrap` output and removes that output buffer from the direct pool. It leaves input
-placement, buffer sizing and the immutable output copy unchanged. The setting defaults to `false`.
-Measure allocation and throughput with your SSL provider before enabling it. A connection using
-heap wrap output cannot also return a pair of pooled direct buffers when idle.
+When idle return is off, the graph-stage engine uses a heap destination for `SSLEngine.wrap` with
+a recognized SunJSSE engine. Other engines, including wrappers, keep the usual pooled-direct
+strategy, with the existing heap fallback for buffers larger than the pool's buffer size. This
+choice is made once from the actual engine instance and leaves input placement, buffer sizing
+and the immutable output copy unchanged.
+The output buffer remains associated with the connection; heap placement moves that storage
+out of the direct pool rather than removing it.
 
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
 
