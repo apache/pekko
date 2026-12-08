@@ -198,6 +198,13 @@ import pekko.util.ByteString
           case NonFatal(ex) => failTls(ex)
         }
 
+        // An unwrap retry may put bytes back immediately. Return the scratch only after the pump yields.
+        val unread = transportUnreadBuffer
+        if ((unread ne null) && !unread.hasRemaining) {
+          transportUnreadBuffer = null
+          releaseTransportBuffer(unread)
+        }
+
         if (phaseCompleted)
           pumpFinished()
       }
@@ -1390,9 +1397,6 @@ import pekko.util.ByteString
 
             buffer.put(transportUnreadBuffer)
             transportUnreadBuffer.limit(unreadLimit)
-
-            if (!transportUnreadBuffer.hasRemaining)
-              TlsEngineHelpers.emptyReadBuffer(transportUnreadBuffer)
           }
 
         def putBackUnreadBuffer(buffer: ByteBuffer): Unit = {

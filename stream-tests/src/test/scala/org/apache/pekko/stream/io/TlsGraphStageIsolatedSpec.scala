@@ -1490,7 +1490,7 @@ class TlsGraphStageUnreadBufferSpec
       assertUnreadBufferOwnership(replay = false)
     }
 
-    "preserve the remaining record after FINISHED and return the lazily borrowed buffer" in {
+    "return the unread buffer while waiting for the rest of a record after FINISHED" in {
       assertUnreadBufferOwnership(replay = true)
     }
 
@@ -1501,33 +1501,44 @@ class TlsGraphStageUnreadBufferSpec
 
       val thirdAvailable = assertAllStagesStopped {
         val harness = newHarness(requestWrapOnSubsequentUnwrap = false, sessionProtocol = "TLSv1.2")
+        val following = TlsRecord.dropRight(1) ++ ByteString(1.toByte, 'x'.toByte)
         if (replay) {
-          // The scripted provider consumes one modeled record at FINISHED. The next has one application byte.
-          val following = TlsRecord.dropRight(1) ++ ByteString(1.toByte, 'x'.toByte)
+          // FINISHED consumes only the first record. The prefix of the next one must survive pool reuse.
           harness.engine.handshakeRecordSize = TlsRecord.size
           harness.plainOut.request(1)
-          harness.cipherIn.sendNext(TlsRecord ++ following)
+          harness.cipherIn.sendNext(TlsRecord ++ following.take(3))
           harness.cipherIn.expectRequest()
-          awaitAssert(harness.engine.unwrapCount shouldBe 2)
-          harness.engine.replayedInput shouldBe following
+          Await.result(harness.sessionVerified.future, remainingOrDefault)
+          // A later pump has serviced this write, so the pump that received the fragment has returned.
+          harness.cipherOut.request(1)
+          harness.plainIn.sendNext(SendBytes(ByteString.fromArray(Array.fill[Byte](2048)(1))))
+          harness.cipherOut.expectNext(ApplicationCiphertext)
         } else finishInitialHandshake(harness)
 
-        // The pool hands out the seeded buffers in reverse order. The first two remain in use by the stage.
+        // The pool is LIFO. The first two acquired buffers are still owned by the live stage.
         val available = pool.acquire()
-        val unused =
-          try available eq seeded.head
-          finally pool.release(available)
+        val thirdReturned =
+          try {
+            if (replay) {
+              available.putInt(0, 0)
+              harness.cipherIn.sendNext(following.drop(3))
+              awaitAssert(harness.engine.unwrapCount shouldBe 2)
+              harness.engine.replayedInput shouldBe following
+            }
+            available eq seeded.head
+          } finally pool.release(available)
 
         harness.cipherIn.sendComplete()
         harness.cipherOut.expectComplete()
         harness.plainOut.expectComplete()
         harness.plainIn.expectCancellation()
-        unused
+        thirdReturned
       }
-      thirdAvailable shouldBe !replay
+      thirdAvailable shouldBe true
 
-      val returned = Vector.fill(3)(pool.acquire())
-      try seeded.forall(buffer => returned.exists(_ eq buffer)) shouldBe true
+      // A second release in postStop would put the same seeded buffer in the pool twice.
+      val returned = Vector.fill(4)(pool.acquire())
+      try seeded.foreach(buffer => returned.count(_ eq buffer) shouldBe 1)
       finally returned.foreach(pool.release)
     }
   }
