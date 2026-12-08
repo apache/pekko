@@ -88,6 +88,7 @@ import com.typesafe.config.ConfigException
       private var transportPacketSize = 0
       private var minimumTransportOutBufferSize = 0
       private var applicationRecordSize = 0
+      private var initialUserInBufferSize = 0
       private var maxUserInBufferSize = 0
       private var maxUserOutBufferSize = 0
 
@@ -164,10 +165,10 @@ import com.typesafe.config.ConfigException
         applicationRecordSize = applicationSize
         transportBuffers.allocate(packetSize)
         updateApplicationBufferSizes()
-        userInBuffer = ByteBuffer.allocate(applicationSize)
+        // Handshake and control-only sessions do not need an application write buffer.
+        initialUserInBufferSize = applicationSize
+        userInBuffer = EmptyApplicationBuffer
         userOutBuffer = ByteBuffer.allocate(applicationSize)
-
-        TlsEngineHelpers.emptyReadBuffer(userInBuffer)
       }
 
       private def applicationBufferSize(applicationSize: Int, packetSize: Int): Int = {
@@ -1054,9 +1055,17 @@ import com.typesafe.config.ConfigException
       private def userInBufferHasRemaining: Boolean = (userInBuffer ne null) && userInBuffer.hasRemaining
 
       private def growUserInBuffer(availableBytes: Int): ByteBuffer = {
-        val requested = math.min(maxUserInBufferSize, math.max(applicationRecordSize, availableBytes))
-        val records = (requested + applicationRecordSize - 1) / applicationRecordSize
-        val capacity = math.min(maxUserInBufferSize, records * applicationRecordSize)
+        // Preserve the initial scratch size when it would have fit the first write, even if
+        // the negotiated application size has changed since materialization.
+        val capacity =
+          if ((userInBuffer eq EmptyApplicationBuffer) &&
+            (availableBytes <= initialUserInBufferSize || initialUserInBufferSize >= maxUserInBufferSize))
+            initialUserInBufferSize
+          else {
+            val requested = math.min(maxUserInBufferSize, math.max(applicationRecordSize, availableBytes))
+            val records = (requested + applicationRecordSize - 1) / applicationRecordSize
+            math.min(maxUserInBufferSize, records * applicationRecordSize)
+          }
         val expanded = ByteBuffer.allocate(capacity)
         userInBuffer = expanded
         expanded
@@ -1255,14 +1264,16 @@ import com.typesafe.config.ConfigException
 
           var readyToWrap = true
           var continue = true
-          while (continue && target.hasRemaining && (bytesRemaining > 0 || pendingCount != 0)) {
+          while (continue && (target.hasRemaining || (target eq EmptyApplicationBuffer)) &&
+            (bytesRemaining > 0 || pendingCount != 0)) {
             if (bytesRemaining == 0 && pendingCount != 0) {
               peek() match {
                 case SendBytes(bs) =>
                   if (bs.isEmpty) dequeue()
                   else if (bs.size > target.remaining && target.position() != 0) continue = false
                   else {
-                    if (bs.size > target.remaining && target.capacity < maxUserInBufferSize)
+                    if (bs.size > target.remaining &&
+                      (target.capacity < maxUserInBufferSize || (target eq EmptyApplicationBuffer)))
                       target = growUserInBuffer(bs.size)
                     dequeue()
                     setBytes(bs)

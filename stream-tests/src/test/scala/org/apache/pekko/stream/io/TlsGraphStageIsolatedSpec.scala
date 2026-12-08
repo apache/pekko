@@ -409,6 +409,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var overflowNextUnwrap = false
     @volatile var handshakeRecordSize = Int.MaxValue
     @volatile var closeOnNextUnwrap = false
+    @volatile var lastWrapSource: ByteBuffer = _
     @volatile var lastTransportInput: ByteBuffer = _
     @volatile var lastTransportOutput: ByteBuffer = _
     @volatile var replayedInput: ByteString = _
@@ -449,6 +450,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         offset: Int,
         length: Int,
         dst: ByteBuffer): SSLEngineResult = {
+      lastWrapSource = srcs(offset)
       wrapCalls += 1
       lastTransportOutput = dst
       if (nextWrapFailure ne null) {
@@ -1563,6 +1565,68 @@ class TlsGraphStageHeapBufferSpec
         .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
 
   "TlsGraphStage heap buffers" must {
+    "use an empty wrap source until the first nonempty write and reuse the resulting buffer" in {
+      assertAllStagesStopped {
+        val harness = newHarness(
+          sessionProtocol = "TLSv1.3",
+          wrapHandshakeOnNeedWrap = true,
+          extraAttributes = Attributes.inputBuffer(1, 1))
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(3)
+
+        harness.plainIn.sendNext(SendBytes(ByteString.empty))
+        awaitAssert(harness.engine.wrapCalls should be > 0)
+        val empty = harness.engine.lastWrapSource
+        harness.cipherIn.sendNext(TlsRecord)
+        harness.cipherOut.expectNext(HandshakeCiphertext)
+        val handshakeSource = harness.engine.lastWrapSource
+
+        val bytes = ByteString("a" * 2048)
+        harness.plainIn.sendNext(SendBytes(bytes))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val allocated = harness.engine.lastWrapSource
+        harness.plainIn.sendNext(SendBytes(bytes))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        val reused = harness.engine.lastWrapSource
+
+        harness.cipherIn.sendComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        empty.capacity() shouldBe 0
+        (handshakeSource eq empty) shouldBe true
+        allocated.capacity() shouldBe 4096 // the provider's initial application size
+        (reused eq allocated) shouldBe true
+        harness.engine.applicationBytes shouldBe 4096
+      }
+    }
+
+    "retain the initial write size and grow on demand when negotiation changes the record size" in {
+      assertAllStagesStopped {
+        val harness = newHarness(negotiatedPacketSize = 8192, negotiatedApplicationSize = 8192)
+        finishInitialHandshake(harness)
+        val record = ByteString(23.toByte, 3.toByte, 3.toByte, 0x1F.toByte, 0xFB.toByte) ++
+          ByteString.fromArray(Array.fill[Byte](8187)(1))
+        harness.cipherIn.sendNext(record)
+        harness.plainOut.expectNext().asInstanceOf[SessionBytes].bytes.size shouldBe 8192
+
+        harness.cipherOut.request(2)
+        harness.plainIn.sendNext(SendBytes(ByteString("a" * 2048)))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        harness.engine.lastWrapSource.capacity() shouldBe 4096
+        harness.plainIn.sendNext(SendBytes(ByteString("b" * 6144)))
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        harness.engine.lastWrapSource.capacity() shouldBe 8192
+        harness.engine.applicationBytes shouldBe 8192
+
+        harness.plainOut.request(1)
+        harness.cipherIn.sendComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainOut.expectComplete()
+        harness.plainIn.expectCancellation()
+      }
+    }
+
     "share one allocation between the two initial transport buffers" in {
       val harness = newHarness(negotiatedPacketSize = 32768)
       finishInitialHandshake(harness)
