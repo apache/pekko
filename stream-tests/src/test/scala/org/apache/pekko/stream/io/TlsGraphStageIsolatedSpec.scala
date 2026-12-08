@@ -853,7 +853,7 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
         harness.cipherOut.expectNext(CloseCiphertext)
         harness.cipherOut.expectComplete()
-        harness.cipherIn.sendComplete()
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
         // One application wrap, the failed post-handshake wrap, and the provider's terminal output.
         harness.engine.wrapCalls shouldBe 3
       }
@@ -873,8 +873,34 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
         harness.cipherOut.expectNext(CloseCiphertext)
         harness.cipherOut.expectComplete()
-        harness.cipherIn.sendComplete()
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
         harness.engine.wrapCalls shouldBe 2
+      }
+    }
+
+    "cancel a scheduled ciphertext flush when an input fails under AfterDelay" in {
+      assertAllStagesStopped {
+        val scheduler = system.scheduler.asInstanceOf[DeferredZeroTimerScheduler]
+        val harness = newHarness(extraAttributes = Attributes(
+          Attributes.CancellationStrategy(
+            Attributes.CancellationStrategy.AfterDelay(1.second, Attributes.CancellationStrategy.PropagateFailure))))
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(1)
+        val previous = scheduler.lastZeroDelay
+        harness.plainIn.sendNext(SendBytes(ByteString("a")))
+        awaitAssert(scheduler.lastZeroDelay should not be theSameInstanceAs(previous))
+        val batchTimer = scheduler.lastZeroDelay
+        scheduler.timePasses(1.millis)
+        awaitAssert(scheduler.lastZeroDelay should not be theSameInstanceAs(batchTimer))
+        val flushTimer = scheduler.lastZeroDelay
+
+        val failure = new IllegalStateException("local transport stopped")
+        harness.cipherIn.sendError(failure)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        awaitAssert(flushTimer.isCancelled shouldBe true)
+        scheduler.timePasses(1.second)
+        harness.plainIn.expectCancellationWithCause(failure)
       }
     }
 
@@ -894,7 +920,7 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.cipherOut.request(1)
         harness.cipherOut.expectNext(CloseCiphertext)
         harness.cipherOut.expectComplete()
-        harness.cipherIn.sendComplete()
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
         harness.engine.terminalTasksRun shouldBe 1
         harness.engine.overflowWraps shouldBe 1
         harness.engine.wrapCalls shouldBe 3
@@ -918,7 +944,8 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.cipherOut.request(1)
         harness.cipherOut.expectNext(CloseCiphertext)
         harness.cipherOut.expectComplete()
-        harness.cipherIn.sendComplete()
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
       }
     }
 
@@ -941,7 +968,6 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
             harness.cipherOut.request(1)
             harness.cipherOut.expectNext(CloseCiphertext)
             harness.cipherOut.expectComplete()
-            system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(4.seconds)
             harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
           } else {
             system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(4.seconds)
@@ -1615,9 +1641,15 @@ class TlsGraphStageBufferGrowthSpec
 class DeferredZeroTimerScheduler(config: Config, log: LoggingAdapter, threadFactory: ThreadFactory)
     extends ExplicitlyTriggeredScheduler(config, log, threadFactory) {
 
+  @volatile var lastZeroDelay: Cancellable = _
+
   override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(implicit
       executor: ExecutionContext): Cancellable =
-    super.scheduleOnce(if (delay <= Duration.Zero) 1.millis else delay, runnable)
+    if (delay <= Duration.Zero) {
+      val cancellable = super.scheduleOnce(1.millis, runnable)
+      lastZeroDelay = cancellable
+      cancellable
+    } else super.scheduleOnce(delay, runnable)
 }
 
 object TlsGraphStageDeferredCloseSpec {

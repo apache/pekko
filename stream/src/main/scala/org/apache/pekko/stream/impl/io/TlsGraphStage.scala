@@ -138,7 +138,7 @@ import pekko.util.ByteString
           flushToTransport()
           runPump()
         } else if (timerKey == TerminalAlertTimer && (terminalAlertCause ne null)) {
-          finishTerminalAlert(undelivered = transportOutput.hasPending)
+          finishTerminalAlert(undelivered = true)
         } else if (timerKey == UserInputBatchTimer && (stateBits & UserInputBatchPendingFlag) != 0) {
           stateBits &= ~UserInputBatchPendingFlag
           runPump()
@@ -867,9 +867,20 @@ import pekko.util.ByteString
         }
       }
 
+      private def stopFailureTimers(): Unit = {
+        stateBits &= ~(TransportFlushPendingFlag | UserInputBatchPendingFlag)
+        cancelTimer(InitialOutputFlushTimer)
+        cancelTimer(TransportFlushTimer)
+        cancelTimer(UserInputBatchTimer)
+        cancelTimer(TerminalAlertTimer)
+      }
+
       private def failTls(ex: Throwable): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
           stateBits |= StageClosedFlag
+          stopFailureTimers()
+          transportOutput.discardPending()
+          userOutput.discardPending()
           // Signal the failures before cancelling a coupled transport, and preserve the cancellation cause.
           fail(cipherOut, ex)
           fail(plainOut, ex)
@@ -882,18 +893,19 @@ import pekko.util.ByteString
       private def failTlsFromEngine(ex: SSLException): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
           // RFC 9846 Section 6.2: an error alert is best effort; do not drain application data.
-          stateBits = (stateBits | StageClosedFlag) & ~TransportFlushPendingFlag
+          stateBits |= StageClosedFlag
           nextPhase(CompletedPhase)
-          cancelTimer(InitialOutputFlushTimer)
-          cancelTimer(TransportFlushTimer)
+          stopFailureTimers()
+          userOutput.discardPending()
           userOutput.failOutput(ex)
           if (tryWriteTerminalOutput(allowDeferred = true)) {
-            terminalAlertCause = ex
             transportOutput.completeOutput()
-            // Let the transport drain its write side first. Cancelling a coupled TCP read side
-            // with the failure can abort the socket even when the stream accepted the alert.
-            scheduleOnce(TerminalAlertTimer, 3.seconds)
+            if (transportOutput.hasPending) {
+              terminalAlertCause = ex
+              scheduleOnce(TerminalAlertTimer, 3.seconds)
+            } else cancelTransportAfterAlertHandoff()
           } else {
+            transportOutput.discardPending()
             complete(cipherOut)
             transportInput.cancel(ex)
           }
@@ -904,9 +916,17 @@ import pekko.util.ByteString
         val cause = terminalAlertCause
         terminalAlertCause = null
         cancelTimer(TerminalAlertTimer)
-        complete(cipherOut)
-        transportInput.cancel(if (undelivered) cause else NoMoreElementsNeeded)
+        if (undelivered) {
+          transportOutput.discardPending()
+          complete(cipherOut)
+          transportInput.cancel(cause)
+        } else cancelTransportAfterAlertHandoff()
       }
+
+      private def cancelTransportAfterAlertHandoff(): Unit =
+        // Managed TLS uses half-closing Pekko TCP, which drains accepted writes on non-failure
+        // cancellation. Other transports may close on cancellation; handoff is not peer receipt.
+        transportInput.cancel(NoMoreElementsNeeded)
 
       private def tryWriteTerminalOutput(allowDeferred: Boolean): Boolean =
         if (outboundCloseStarted || transportOutput.isClosed || transportOutput.hasPending ||
@@ -1292,10 +1312,13 @@ import pekko.util.ByteString
         def isCancelled: Boolean = (stateBits & TransportInputCancelledFlag) != 0
 
         override def onPush(): Unit = {
-          stateBits |= InitialPumpEnabledFlag
-          pending = grab(inlet)
-          stateBits |= TransportInputHasPendingFlag
-          runPump()
+          val elem = grab(inlet)
+          if ((stateBits & StageClosedFlag) == 0) {
+            stateBits |= InitialPumpEnabledFlag
+            pending = elem
+            stateBits |= TransportInputHasPendingFlag
+            runPump()
+          }
         }
 
         override def onUpstreamFinish(): Unit = {
@@ -1429,8 +1452,11 @@ import pekko.util.ByteString
             val elem = pending
             pending = null.asInstanceOf[T]
             push(outlet, elem)
-            if ((stateBits & completedFlag) != 0 && !logic.isClosed(outlet))
+            if ((stateBits & completedFlag) != 0 && !logic.isClosed(outlet)) {
               logic.complete(outlet)
+              if (cancelledFlag == TransportOutputCancelledFlag && (terminalAlertCause ne null))
+                finishTerminalAlert(undelivered = false)
+            }
           }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
@@ -1480,6 +1506,9 @@ import pekko.util.ByteString
             nextPhase(CompletedPhase)
           }
         }
+
+        def discardPending(): Unit =
+          pending = null.asInstanceOf[T]
 
         def completeOutput(): Unit =
           if (!isClosed) {
