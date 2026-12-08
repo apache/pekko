@@ -24,7 +24,7 @@ import javax.net.ssl.SSLEngineResult.Status._
 import javax.net.ssl._
 
 import scala.annotation.{ switch, tailrec }
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.{ Duration, DurationInt }
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
@@ -33,6 +33,7 @@ import pekko.annotation.InternalApi
 import pekko.io.{ BufferPool, TcpBufferPool }
 import pekko.stream.TLSProtocol._
 import pekko.stream._
+import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.fusing.ActorGraphInterpreter
 import pekko.stream.stage.{ GraphStage, InHandler, OutHandler, TimerGraphStageLogic }
@@ -75,7 +76,9 @@ import pekko.util.ByteString
       private var deferredTransportFlushes = 0
       private var stateBits = 0
       private var sessionEstablished = false
+      private var outboundCloseStarted = false
       private var inboundTruncationPending = false
+      private var terminalAlertCause: SSLException = _
 
       private var transportOutBuffer: ByteBuffer = _
       private var userOutBuffer: ByteBuffer = _
@@ -125,7 +128,8 @@ import pekko.util.ByteString
         }
 
       override protected def onTimer(timerKey: Any): Unit =
-        if (timerKey == InitialOutputFlushTimer && (stateBits & StageClosedFlag) == 0) {
+        if (timerKey == InitialOutputFlushTimer &&
+          ((stateBits & StageClosedFlag) == 0 || (terminalAlertCause ne null))) {
           transportOutput.pushPending()
           completeStageIfReady()
           runPump()
@@ -133,6 +137,8 @@ import pekko.util.ByteString
           stateBits &= ~TransportFlushPendingFlag
           flushToTransport()
           runPump()
+        } else if (timerKey == TerminalAlertTimer && (terminalAlertCause ne null)) {
+          finishTerminalAlert(undelivered = transportOutput.hasPending)
         } else if (timerKey == UserInputBatchTimer && (stateBits & UserInputBatchPendingFlag) != 0) {
           stateBits &= ~UserInputBatchPendingFlag
           runPump()
@@ -196,8 +202,13 @@ import pekko.util.ByteString
           pumpFinished()
       }
 
-      private def nextPhase(next: Int): Unit =
+      private def nextPhase(next: Int): Unit = {
         phase = next.toByte
+        if (next == PeerClosePhase || next == FlushingOutboundPhase) {
+          // These phases write only TLS protocol output, not application messages.
+          userInput.stopForProtocolClose()
+        }
+      }
 
       private def phaseExecutable: Boolean =
         (phase.toInt: @switch) match {
@@ -249,8 +260,6 @@ import pekko.util.ByteString
             // Do not turn a provider failure into successful completion while closing.
             // The pump reports the original failure without attempting another wrap.
             doWrap()
-            if (phase == FlushingOutboundPhase && inboundEofWithoutClose && !engineNeedsWrapReady)
-              finishAfterInboundEof()
 
           case PeerClosePhase =>
             flushPeerClose()
@@ -265,7 +274,14 @@ import pekko.util.ByteString
 
           case OutboundClosedPhase =>
             val continue = doInbound(isOutboundClosed = true, inboundHalfClosedMode = false)
-            if (continue && outboundHalfClosedReady) doWrap()
+            if (continue && outboundHalfClosedReady) {
+              if (!outboundCloseStarted)
+                try doWrap()
+                catch {
+                  case ex: SSLException => failTlsFromEngine(ex)
+                }
+              else doWrap()
+            }
 
           case InboundClosedPhase =>
             val continue = doInbound(isOutboundClosed = false, inboundHalfClosedMode = true)
@@ -306,8 +322,8 @@ import pekko.util.ByteString
         userOrEngineOutboundCompleted || transportOutput.isClosed
 
       private def inboundReady: Boolean =
-        (transportInput.isReady && userOutput.isDemandAvailable && !inboundBlockedOnWrap) ||
-        userOutput.isCancelled || inboundEofReady
+        (transportInput.isReady && userOutput.isDemandAvailable && (!inboundBlockedOnWrap || inboundEofReady)) ||
+        userOutput.isCancelled
 
       // While the engine needs to wrap, unwrap returns the record unread, so wait for ciphertext demand.
       private def inboundBlockedOnWrap: Boolean =
@@ -347,26 +363,28 @@ import pekko.util.ByteString
 
       private def pullInputs(): Unit = {
         userInput.pullIfNeeded(!userInBufferHasRemaining)
-        transportInput.pullIfNeeded(transportInput.isEmpty)
+        // Cancelling a coupled TCP read side before close_notify is written can close both directions.
+        if (!((phase == PeerClosePhase || phase == FlushingOutboundPhase) && engine.isInboundDone))
+          transportInput.pullIfNeeded(transportInput.isEmpty)
       }
 
       private def inboundEofWithoutClose: Boolean =
         (stateBits & InboundEofWithoutCloseFlag) != 0
 
-      private def completeOrFlush(): Unit = {
-        if (transportOutBuffer.position() > 0)
-          flushToTransport()
-
-        // Once the peer transport has ended, there is no more input to drive the engine.
-        if (engine.isOutboundDone || (!engineNeedsWrapReady && (inboundEofWithoutClose || engine.isInboundDone)))
-          nextPhase(CompletedPhase)
-        else nextPhase(FlushingOutboundPhase)
+      private def finishAfterInboundEof(): Unit = {
+        if (transportOutBuffer.position() > 0) flushToTransport()
+        // RFC 9846 Section 6.1: transport EOF without close_notify is not a graceful TLS shutdown.
+        // Never initiate a write close here. If the provider already has terminal output and
+        // the downstream can take it now, hand it off without waiting for any new demand.
+        tryWriteTerminalOutput(allowDeferred = false)
+        nextPhase(CompletedPhase)
       }
 
-      private def finishAfterInboundEof(): Unit =
-        if (sessionEstablished && !engineNeedsWrapReady)
-          finishLocalWriteClose()
-        else completeOrFlush()
+      private def closeEngineOutbound(): Unit = {
+        outboundCloseStarted = true
+        engine.closeOutbound()
+        lastHandshakeStatus = engine.getHandshakeStatus
+      }
 
       private def finishLocalWriteClose(): Unit = {
         if (transportOutBuffer.position() > 0) flushToTransport()
@@ -374,8 +392,7 @@ import pekko.util.ByteString
         else {
           // TLS 1.3 (RFC 9846 Section 6.1): closing our write side requires our own close_notify.
           // It does not require sending it immediately after the peer closes its write side.
-          engine.closeOutbound()
-          lastHandshakeStatus = engine.getHandshakeStatus
+          closeEngineOutbound()
           inlineHandshakeReentries = 0
           nextPhase(PeerClosePhase)
         }
@@ -384,7 +401,7 @@ import pekko.util.ByteString
       private def flushPeerClose(): Unit = {
         val before = lastHandshakeStatus
         val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
-        val ranTasks = result.getHandshakeStatus == NEED_TASK && TlsEngineHelpers.runDelegatedTasks(engine) > 0
+        val ranTasks = TlsEngineHelpers.runDelegatedTasks(engine) > 0
         lastHandshakeStatus = engine.getHandshakeStatus
         if (transportOutBuffer.position() > 0) {
           inlineHandshakeReentries = 0
@@ -413,15 +430,16 @@ import pekko.util.ByteString
               inboundTruncationPending = true
               enqueuePendingTruncation()
           }
-          updateHandshakeStatus(engine.getHandshakeStatus)
-          // A rejected read close does not imply that the write side has closed or sent an error alert.
           finishAfterInboundEof()
         }
 
       private def doInbound(isOutboundClosed: Boolean, inboundHalfClosedMode: Boolean): Boolean =
         if (inboundEofReady) {
-          settleInboundEof()
-          false
+          // The pump can enter through outbound readiness while plaintext has no demand.
+          if (inboundHalfClosedMode || userOutput.isDemandAvailable || userOutput.isCancelled) {
+            settleInboundEof()
+            false
+          } else true
         } else if (!inboundHalfClosedMode && userOutput.isCancelled) {
           if (!isOutboundClosed && closing.ignoreCancel) {
             nextPhase(InboundClosedPhase)
@@ -432,15 +450,13 @@ import pekko.util.ByteString
             nextPhase(InboundClosedPhase)
             false
           } else {
-            engine.closeOutbound()
-            lastHandshakeStatus = engine.getHandshakeStatus
+            closeEngineOutbound()
             nextPhase(FlushingOutboundPhase)
             false
           }
         } else if (inboundHalfClosedMode && mustCloseOutboundOnCancel) {
           // Cancellation must not wait for a new handshake in order to drain application data.
-          engine.closeOutbound()
-          lastHandshakeStatus = engine.getHandshakeStatus
+          closeEngineOutbound()
           nextPhase(FlushingOutboundPhase)
           false
         } else if (if (inboundHalfClosedMode) inboundHalfClosedReady else inboundReady) {
@@ -465,8 +481,7 @@ import pekko.util.ByteString
           if (!isInboundClosed && closing.ignoreComplete) {
             // keep the outbound TLS side open
           } else {
-            engine.closeOutbound()
-            lastHandshakeStatus = engine.getHandshakeStatus
+            closeEngineOutbound()
           }
           nextPhase(OutboundClosedPhase)
         } else if (transportOutput.isCancelled) {
@@ -623,7 +638,8 @@ import pekko.util.ByteString
                   if (transportUnreadBuffer ne null)
                     transportUnreadBuffer =
                       ensureReadBufferCapacity(transportUnreadBuffer, transportInBuffer.capacity())
-                } else countEngineStepWithoutProgress()
+                } else throw new IllegalStateException(
+                  s"SSLEngine needs more input but its TLS input buffer is full ($capacity bytes)")
               }
             }
 
@@ -637,7 +653,8 @@ import pekko.util.ByteString
                 val required =
                   inboundHandshakeCapacity(oldCapacity)(_.getApplicationBufferSize)
                 if (required > oldCapacity) growUserOutBuffer(required)
-                else countEngineStepWithoutProgress()
+                else throw new IllegalStateException(
+                  s"SSLEngine needs more plaintext output space but its buffer is empty ($oldCapacity bytes)")
               }
             }
             transportInput.putBackUnreadBuffer(transportInBuffer)
@@ -836,15 +853,28 @@ import pekko.util.ByteString
           releaseTransportBuffer(oldBuffer)
         }
 
+      private def cancelTlsInput[T](inlet: Inlet[T], cause: Throwable): Unit = {
+        logic.cancel(inlet, cause)
+        if ((cause ne NoMoreElementsNeeded) && !logic.isClosed(inlet)) {
+          // AfterDelay leaves the inlet open. A new signal must not replace the first failure
+          // or complete the stage before terminal protocol output can drain.
+          setHandler(inlet,
+            new InHandler {
+              override def onPush(): Unit = ()
+              override def onUpstreamFinish(): Unit = ()
+              override def onUpstreamFailure(ex: Throwable): Unit = ()
+            })
+        }
+      }
+
       private def failTls(ex: Throwable): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
           stateBits |= StageClosedFlag
-          // failStage cancels the inlets first. Signal the failures before cancelling a coupled transport.
+          // Signal the failures before cancelling a coupled transport, and preserve the cancellation cause.
           fail(cipherOut, ex)
           fail(plainOut, ex)
-          userInput.cancel()
-          transportInput.cancel()
-          failStage(ex)
+          userInput.cancel(ex)
+          transportInput.cancel(ex)
         }
 
       private val EmptyApplicationBuffer = ByteBuffer.allocate(0)
@@ -857,27 +887,63 @@ import pekko.util.ByteString
           cancelTimer(InitialOutputFlushTimer)
           cancelTimer(TransportFlushTimer)
           userOutput.failOutput(ex)
-          tryWriteFailureAlert()
-          // Complete after any immediate alert handoff, without waiting for a pending stage-owned write.
-          complete(cipherOut)
-          userInput.cancel()
-          transportInput.cancel()
-          completeStage()
+          if (tryWriteTerminalOutput(allowDeferred = true)) {
+            terminalAlertCause = ex
+            transportOutput.completeOutput()
+            // Let the transport drain its write side first. Cancelling a coupled TCP read side
+            // with the failure can abort the socket even when the stream accepted the alert.
+            scheduleOnce(TerminalAlertTimer, 3.seconds)
+          } else {
+            complete(cipherOut)
+            transportInput.cancel(ex)
+          }
+          userInput.cancel(ex)
         }
 
-      private def tryWriteFailureAlert(): Unit =
-        if (transportOutput.isDemandAvailable && transportOutBuffer.position() == 0)
+      private def finishTerminalAlert(undelivered: Boolean): Unit = {
+        val cause = terminalAlertCause
+        terminalAlertCause = null
+        cancelTimer(TerminalAlertTimer)
+        complete(cipherOut)
+        transportInput.cancel(if (undelivered) cause else NoMoreElementsNeeded)
+      }
+
+      private def tryWriteTerminalOutput(allowDeferred: Boolean): Boolean =
+        if (outboundCloseStarted || transportOutput.isClosed || transportOutput.hasPending ||
+          transportOutBuffer.position() != 0 ||
+          (!allowDeferred && !transportOutput.isDemandAvailable)) false
+        else
           try {
-            // The engine may already have an alert. Do not generate a normal close_notify or wait for credit.
-            if (!engine.isOutboundDone && engine.getHandshakeStatus == NEED_WRAP) {
-              val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
-              if (result.getStatus == CLOSED && engine.isOutboundDone && transportOutBuffer.position() > 0) {
-                transportOutBuffer.flip()
-                push(cipherOut, ByteString(transportOutBuffer))
+            // Only send terminal output already provided by the engine. Never skip a preceding record.
+            TlsEngineHelpers.runDelegatedTasks(engine)
+            if (engine.isOutboundDone || engine.getHandshakeStatus != NEED_WRAP) false
+            else {
+              @tailrec def wrapTerminal(attemptsLeft: Int, canGrow: Boolean): Boolean = {
+                val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
+                val ranTasks = TlsEngineHelpers.runDelegatedTasks(engine) > 0
+                if (result.getStatus == CLOSED && engine.isOutboundDone && transportOutBuffer.position() > 0) {
+                  transportOutBuffer.flip()
+                  transportOutput.enqueue(ByteString(transportOutBuffer))
+                  true
+                } else if (attemptsLeft <= 1 || transportOutBuffer.position() != 0) false
+                else if (result.getStatus == BUFFER_OVERFLOW && canGrow) {
+                  val capacity = transportOutBuffer.capacity()
+                  val next = math.min(MaxTerminalOutputCapacity,
+                    TlsUtils.nextTransportOutputCapacity(capacity, engine.getSession.getPacketBufferSize))
+                  if (next <= capacity) false
+                  else {
+                    ensureTransportOutBufferCapacity(next)
+                    wrapTerminal(attemptsLeft - 1, canGrow = false)
+                  }
+                } else if (ranTasks && !engine.isOutboundDone && engine.getHandshakeStatus == NEED_WRAP)
+                  wrapTerminal(attemptsLeft - 1, canGrow)
+                else false
               }
+
+              wrapTerminal(attemptsLeft = 3, canGrow = true)
             }
           } catch {
-            case NonFatal(_) => () // Keep the original application failure.
+            case NonFatal(_) => false // Keep the original application failure.
           } finally transportOutBuffer.clear()
 
       // Do not closeInbound here: a missing
@@ -1105,13 +1171,25 @@ import pekko.util.ByteString
           }
         }
 
-        def cancel(): Unit =
+        def stopForProtocolClose(): Unit = {
+          cancel()
+          // With AfterDelay, ignore normal upstream completion while protocol output is draining.
+          if (!logic.isClosed(inlet))
+            setHandler(inlet,
+              new InHandler {
+                override def onPush(): Unit = ()
+                override def onUpstreamFinish(): Unit = ()
+                override def onUpstreamFailure(ex: Throwable): Unit = failTls(ex)
+              })
+        }
+
+        def cancel(cause: Throwable = NoMoreElementsNeeded): Unit =
           if ((stateBits & UserInputCancelledFlag) == 0) {
             stateBits |= UserInputCancelledFlag
             cancelPendingBatchTimer()
             clearPending()
             clearBytes()
-            if ((stateBits & UserInputFinishedFlag) == 0 && !logic.isClosed(inlet)) logic.cancel(inlet)
+            if ((stateBits & UserInputFinishedFlag) == 0 && !logic.isClosed(inlet)) cancelTlsInput(inlet, cause)
             stateBits |= UserInputFinishedFlag
           }
 
@@ -1244,13 +1322,13 @@ import pekko.util.ByteString
             !hasBeenPulled(inlet))
             pull(inlet)
 
-        def cancel(): Unit =
+        def cancel(cause: Throwable = NoMoreElementsNeeded): Unit =
           if ((stateBits & TransportInputCancelledFlag) == 0) {
             stateBits |= TransportInputCancelledFlag
             pending = null
             clearBytes()
             stateBits &= ~TransportInputHasPendingFlag
-            if ((stateBits & TransportInputFinishedFlag) == 0 && !logic.isClosed(inlet)) logic.cancel(inlet)
+            if ((stateBits & TransportInputFinishedFlag) == 0 && !logic.isClosed(inlet)) cancelTlsInput(inlet, cause)
             stateBits |= TransportInputFinishedFlag
           }
 
@@ -1356,7 +1434,10 @@ import pekko.util.ByteString
           }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
+          val undeliveredAlert = hasPending
           onCancel()
+          if (cancelledFlag == TransportOutputCancelledFlag && (terminalAlertCause ne null))
+            finishTerminalAlert(undeliveredAlert)
           updateUserOutput()
           completeStageIfReady()
           runPump()
@@ -1420,6 +1501,9 @@ import pekko.util.ByteString
   private[pekko] final val TransportFlushTimer = "TlsGraphStageTransportFlush"
   private[pekko] final val UserInputBatchTimer = "TlsGraphStageUserInputBatch"
   private[pekko] final val InitialOutputFlushTimer = "TlsGraphStageInitialOutputFlush"
+  private val TerminalAlertTimer = "TlsGraphStageTerminalAlert"
+  // Allow one growth from the default 128 KiB TCP pool, on the failure path only.
+  private val MaxTerminalOutputCapacity = 256 * 1024
   private[pekko] final val MaxInlineEngineProgressAttempts = 1 << 10
   private[pekko] final val MaxApplicationRecordsPerEngineCall = 4
   private[pekko] final val MaxBatchedApplicationBytes = 1024

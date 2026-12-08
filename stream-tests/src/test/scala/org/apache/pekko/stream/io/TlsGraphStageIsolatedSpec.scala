@@ -387,6 +387,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
     @volatile var wrapOnCloseOutbound = false
     @volatile var closeWrapFailure: SSLException = _
+    @volatile var initialWrapFailure: SSLException = _
     @volatile var wrapCalls = 0
 
     @volatile var applicationWraps = 0
@@ -394,6 +395,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var handshakesStarted = 0
     @volatile var closeInboundCalls = 0
     @volatile var unwrapFailure: SSLException = _
+    @volatile var wrapOnLocalFailure = false
+    @volatile var taskBeforeTerminalWrap = false
+    @volatile var terminalTasksRun = 0
+    private var terminalTask: Runnable = _
     @volatile var failedUnwraps = 0
     @volatile var overflowWraps = 0
     @volatile var largestOutputCapacity = 0
@@ -433,6 +438,15 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         dst: ByteBuffer): SSLEngineResult = {
       wrapCalls += 1
       if (outboundClosePending && (closeWrapFailure ne null)) throw closeWrapFailure
+      if (outboundClosePending && taskBeforeTerminalWrap) {
+        taskBeforeTerminalWrap = false
+        handshakeStatus = SSLEngineResult.HandshakeStatus.NEED_TASK
+        terminalTask = () => {
+          terminalTasksRun += 1
+          handshakeStatus = NEED_WRAP
+        }
+        return new SSLEngineResult(OK, SSLEngineResult.HandshakeStatus.NEED_TASK, 0, 0)
+      }
       largestOutputCapacity = math.max(largestOutputCapacity, dst.capacity())
       if (dst.hasArray) outputArray = dst.array()
       if (dst.remaining() < requiredOutputSpace) {
@@ -440,6 +454,11 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         return new SSLEngineResult(BUFFER_OVERFLOW, handshakeStatus, 0, 0)
       }
       if (closeOnInitialWrap && handshakePending) {
+        if (initialWrapFailure ne null) {
+          val failure = initialWrapFailure
+          initialWrapFailure = null
+          throw failure
+        }
         handshakePending = false
         outboundDone = true
         handshakeStatus = NOT_HANDSHAKING
@@ -488,6 +507,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         length: Int): SSLEngineResult = {
       if (unwrapFailure ne null) {
         failedUnwraps += 1
+        if (wrapOnLocalFailure) {
+          outboundClosePending = true
+          handshakeStatus = NEED_WRAP
+        }
         throw unwrapFailure
       }
       if (src.hasArray) inputArray = src.array()
@@ -547,7 +570,11 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
     override def isInboundDone: Boolean = inboundDone
     override def isOutboundDone: Boolean = outboundDone
-    override def getDelegatedTask: Runnable = null
+    override def getDelegatedTask: Runnable = {
+      val task = terminalTask
+      terminalTask = null
+      task
+    }
     override def getSession: SSLSession = {
       sessionQueries += 1
       if (negotiatedPacketSize > 0 || (sessionProtocol ne null)) reportedSession else delegate.getSession
@@ -776,6 +803,113 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
+    "cancel the application inlet with the original upstream failure" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local transport failed")
+
+        harness.cipherIn.sendError(failure)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+      }
+    }
+
+    "honor existing ciphertext demand after a local failure during the initial wrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closeOnInitialWrap = true)
+        val failure = new SSLException("local provider could not start")
+        harness.engine.initialWrapFailure = failure
+
+        harness.cipherOut.request(1)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherOut.expectNoMessage(100.millis)
+
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.sendComplete()
+        harness.engine.wrapCalls shouldBe 2
+      }
+    }
+
+    "write terminal output after a provider task and one buffer growth" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local provider stopped")
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.taskBeforeTerminalWrap = true
+        harness.engine.requiredOutputSpace = pekko.io.Tcp(system).Settings.DirectBufferSize + 1
+        harness.engine.unwrapFailure = failure
+
+        harness.cipherIn.sendNext(TlsRecord)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherOut.request(1)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.sendComplete()
+        harness.engine.terminalTasksRun shouldBe 1
+        harness.engine.overflowWraps shouldBe 1
+        harness.engine.wrapCalls shouldBe 3
+      }
+    }
+
+    "keep terminal output queued when application input completes during delayed cancellation" in {
+      assertAllStagesStopped {
+        val harness = newHarness(extraAttributes = Attributes(
+          Attributes.CancellationStrategy(
+            Attributes.CancellationStrategy.AfterDelay(1.second, Attributes.CancellationStrategy.PropagateFailure))))
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local provider stopped")
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.unwrapFailure = failure
+
+        harness.cipherIn.sendNext(TlsRecord)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.sendComplete()
+        harness.cipherOut.expectNoMessage(100.millis)
+        harness.cipherOut.request(1)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.sendComplete()
+      }
+    }
+
+    for (requestInTime <- Seq(true, false)) {
+      s"bound terminal output after a local provider failure (requestInTime=$requestInTime)" in {
+        assertAllStagesStopped {
+          val harness = newHarness()
+          finishInitialHandshake(harness)
+          val failure = new SSLException("local provider stopped")
+          harness.engine.wrapOnLocalFailure = true
+          harness.engine.unwrapFailure = failure
+
+          // The input is the normal scripted record; the failure comes from the local provider.
+          harness.cipherIn.sendNext(TlsRecord)
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          harness.plainIn.expectCancellationWithCause(failure)
+          harness.engine.wrapCalls shouldBe 1
+
+          if (requestInTime) {
+            harness.cipherOut.request(1)
+            harness.cipherOut.expectNext(CloseCiphertext)
+            harness.cipherOut.expectComplete()
+            system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(4.seconds)
+            harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          } else {
+            system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(4.seconds)
+            harness.cipherOut.expectComplete()
+            harness.cipherIn.expectCancellationWithCause(failure)
+          }
+        }
+      }
+    }
+
     "propagate the original closing failure while waiting for the peer after sending our close" in {
       assertAllStagesStopped {
         val harness = newHarness(closing = EagerClose)
@@ -793,6 +927,7 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
         harness.engine.failedUnwraps shouldBe 1
         harness.engine.wrapCalls shouldBe 1 // only the successful close wrap above
+        harness.cipherIn.expectCancellationWithCause(failure)
       }
     }
 
@@ -1152,6 +1287,20 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       harness.cipherOut.expectComplete()
       harness.plainOut.expectComplete()
       harness.plainIn.expectCancellation()
+    }
+
+    "complete without waiting for ciphertext demand when the transport has ended" in {
+      assertAllStagesStopped {
+        val harness = newHarness(wrapOnCloseInbound = true)
+        finishInitialHandshake(harness)
+
+        harness.cipherIn.sendComplete()
+
+        harness.plainOut.expectComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        harness.engine.wrapCalls shouldBe 0
+      }
     }
 
     "wrap pending engine output before completing after inbound close" in {

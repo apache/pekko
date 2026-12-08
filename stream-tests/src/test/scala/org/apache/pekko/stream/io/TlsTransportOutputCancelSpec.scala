@@ -259,6 +259,22 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
 
   "A TLS graph stage with an orderly peer close" must {
     for (protocol <- Protocols) {
+      s"stop accepting plaintext while the close reply waits for demand ($protocol)" in {
+        assertAllStagesStopped {
+          val harness =
+            newHarness(protocol, useLegacyActor = false, closing = EagerClose, initialCiphertextDemand = 1)
+          establishIdleSession(harness)
+          harness.peer.assertNoCiphertextDemand()
+
+          harness.plainOut.request(1)
+          harness.peer.sendCloseNotify()
+          harness.plainIn.expectCancellation()
+          harness.peer.receiveDemand(1)
+          harness.peer.receiveCloseNotify()
+          harness.plainOut.expectComplete()
+        }
+      }
+
       s"deliver pending peer data on later demand and complete without truncation ($protocol)" in {
         assertAllStagesStopped {
           val harness = newHarness(protocol, useLegacyActor = false, closing = EagerClose)
