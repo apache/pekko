@@ -35,7 +35,7 @@ object Dependencies {
   // https://github.com/aeron-io/aeron/blob/1.x.y/gradle/libs.versions.toml
   // (remember to also update the scala-steward pin)
   val agronaVersion = "2.7.2"
-  val nettyVersion = "4.2.21.Final"
+  val nettyVersion = "4.2.22.Final"
   val logbackVersion = "1.6.8"
 
   val jacksonAnnotationsVersion = "2.23"
