@@ -17,42 +17,46 @@
 
 package org.apache.pekko.persistence.testkit.query
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import org.apache.pekko
-import pekko.Done
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
-import pekko.actor.typed.ActorRef
-import pekko.actor.typed.Behavior
+import pekko.actor.typed.scaladsl.adapter._
+import pekko.persistence.AtomicWrite
 import pekko.persistence.FilteredPayload
+import pekko.persistence.JournalProtocol
 import pekko.persistence.Persistence
+import pekko.persistence.PersistentRepr
+import pekko.persistence.journal.Tagged
 import pekko.persistence.query.NoOffset
 import pekko.persistence.query.PersistenceQuery
 import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.testkit.query.scaladsl.PersistenceTestKitReadJournal
 import pekko.persistence.typed.PersistenceId
-import pekko.persistence.typed.scaladsl.Effect
-import pekko.persistence.typed.scaladsl.EventSourcedBehavior
 import pekko.stream.scaladsl.Sink
+import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.scaladsl.TestSink
 
 import org.scalatest.wordspec.AnyWordSpecLike
 
 object FilteredPayloadQuerySpec {
-  final case class Command(evt: Any, ack: ActorRef[Done])
-  final case class State()
-
   val Tag = "tag"
 
-  def testBehavior(persistenceId: String, tagged: Boolean): Behavior[Command] =
-    EventSourcedBehavior[Command, Any, State](
-      PersistenceId.ofUniqueId(persistenceId),
-      State(),
-      (_, command) =>
-        Effect.persist(command.evt).thenRun { _ =>
-          command.ack ! Done
-        },
-      (state, _) => state).withTagger(_ => if (tagged) Set(Tag) else Set.empty)
+  /**
+   * An ordinary event whose `equals` claims equality with anything and counts its calls, so a test can tell
+   * whether the journal used it to detect the `FilteredPayload` marker.
+   */
+  final class EqualsSpy {
+    val equalsCalls = new AtomicInteger
+    override def equals(other: Any): Boolean = {
+      equalsCalls.incrementAndGet()
+      true
+    }
+    override def hashCode: Int = 0
+    override def toString: String = "EqualsSpy"
+  }
 }
 
 class FilteredPayloadQuerySpec
@@ -69,17 +73,34 @@ class FilteredPayloadQuerySpec
   private val persistence = Persistence(system)
   private val maxSlice = persistence.numberOfSlices - 1
 
-  /** Persists `evt-1`, a `FilteredPayload` placeholder and `evt-3`. */
-  private def setup(persistenceId: String, tagged: Boolean): Unit = {
-    val probe = createTestProbe[Done]()
-    val ref = spawn(testBehavior(persistenceId, tagged))
-    ref ! Command("evt-1", probe.ref)
-    ref ! Command(FilteredPayload, probe.ref)
-    ref ! Command("evt-3", probe.ref)
-    probe.receiveMessages(3)
+  /**
+   * Writes, through the journal, `evt-1`, a `FilteredPayload` placeholder and an [[EqualsSpy]] event, each with
+   * its own metadata value. Returns the spy.
+   */
+  private def setup(persistenceId: String, tagged: Boolean): EqualsSpy = {
+    val spy = new EqualsSpy
+    val events = Seq[Any]("evt-1", FilteredPayload, spy)
+    val reprs = events.zipWithIndex.map { case (evt, i) =>
+      val seqNr = i + 1L
+      val payload = if (tagged) Tagged(evt, Set(Tag)) else evt
+      PersistentRepr(payload, seqNr, persistenceId, writerUuid = "writer").withMetadata(s"meta-$seqNr")
+    }
+    val probe = createTestProbe[Any]()
+    persistence.journalFor("") ! JournalProtocol.WriteMessages(
+      reprs.map(r => AtomicWrite(r)),
+      probe.ref.toClassic,
+      actorInstanceId = 1)
+    probe.expectMessage(JournalProtocol.WriteMessagesSuccessful)
+    probe.receiveMessages(reprs.size).foreach(_ shouldBe a[JournalProtocol.WriteMessageSuccess])
+    spy.equalsCalls.set(0)
+    spy
   }
 
-  private def verify(envelopes: Seq[EventEnvelope[String]], persistenceId: String, tagged: Boolean): Unit = {
+  private def verify(
+      envelopes: Seq[EventEnvelope[Any]],
+      persistenceId: String,
+      tagged: Boolean,
+      spy: EqualsSpy): Unit = {
     val expectedTags = if (tagged) Set(Tag) else Set.empty[String]
     envelopes.map(_.sequenceNr) should ===(Seq(1L, 2L, 3L))
     envelopes.foreach { env =>
@@ -89,13 +110,17 @@ class FilteredPayloadQuerySpec
       env.slice should ===(persistence.sliceForPersistenceId(persistenceId))
       env.tags should ===(expectedTags)
     }
+    envelopes.map(_.eventMetadata) should ===(Seq(Some("meta-1"), Some("meta-2"), Some("meta-3")))
     envelopes.map(_.filtered) should ===(Seq(false, true, false))
-    envelopes.map(_.eventOption) should ===(Seq(Some("evt-1"), None, Some("evt-3")))
+    envelopes(0).eventOption should ===(Some("evt-1"))
+    envelopes(1).eventOption should ===(None)
+    // compare by reference, so that the assertion does not call the spy's equals itself
+    (envelopes(2).eventOption.get.asInstanceOf[AnyRef] should be).theSameInstanceAs(spy)
+    spy.equalsCalls.get should ===(0)
   }
 
-  private def liveResult(
-      source: pekko.stream.scaladsl.Source[EventEnvelope[String], ?]): Seq[EventEnvelope[String]] = {
-    val probe = source.runWith(TestSink[EventEnvelope[String]]())
+  private def liveResult(source: Source[EventEnvelope[Any], ?]): Seq[EventEnvelope[Any]] = {
+    val probe = source.runWith(TestSink[EventEnvelope[Any]]())
     val result = probe.request(3).expectNextN(3)
     probe.cancel()
     result
@@ -108,32 +133,32 @@ class FilteredPayloadQuerySpec
     s"Persistent test kit typed queries with $description" must {
       "flag it as filtered in currentEventsByPersistenceIdTyped" in {
         val pid = s"FilteredCurrentPid-$suffix|a"
-        setup(pid, tagged)
+        val spy = setup(pid, tagged)
         val result =
-          queries.currentEventsByPersistenceIdTyped[String](pid, 0L, Long.MaxValue).runWith(Sink.seq).futureValue
-        verify(result, pid, tagged)
+          queries.currentEventsByPersistenceIdTyped[Any](pid, 0L, Long.MaxValue).runWith(Sink.seq).futureValue
+        verify(result, pid, tagged, spy)
       }
 
       "flag it as filtered in eventsByPersistenceIdTyped" in {
         val pid = s"FilteredLivePid-$suffix|a"
-        setup(pid, tagged)
-        verify(liveResult(queries.eventsByPersistenceIdTyped[String](pid, 0L, Long.MaxValue)), pid, tagged)
+        val spy = setup(pid, tagged)
+        verify(liveResult(queries.eventsByPersistenceIdTyped[Any](pid, 0L, Long.MaxValue)), pid, tagged, spy)
       }
 
       "flag it as filtered in currentEventsBySlices" in {
         val entityType = s"FilteredCurrentSlices-$suffix"
         val pid = s"$entityType|a"
-        setup(pid, tagged)
+        val spy = setup(pid, tagged)
         val result =
-          queries.currentEventsBySlices[String](entityType, 0, maxSlice, NoOffset).runWith(Sink.seq).futureValue
-        verify(result, pid, tagged)
+          queries.currentEventsBySlices[Any](entityType, 0, maxSlice, NoOffset).runWith(Sink.seq).futureValue
+        verify(result, pid, tagged, spy)
       }
 
       "flag it as filtered in eventsBySlices" in {
         val entityType = s"FilteredLiveSlices-$suffix"
         val pid = s"$entityType|a"
-        setup(pid, tagged)
-        verify(liveResult(queries.eventsBySlices[String](entityType, 0, maxSlice, NoOffset)), pid, tagged)
+        val spy = setup(pid, tagged)
+        verify(liveResult(queries.eventsBySlices[Any](entityType, 0, maxSlice, NoOffset)), pid, tagged, spy)
       }
     }
   }

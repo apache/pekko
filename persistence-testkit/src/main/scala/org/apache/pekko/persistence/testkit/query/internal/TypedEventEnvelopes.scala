@@ -40,7 +40,8 @@ private[pekko] object TypedEventEnvelopes {
       case Tagged(p, t) => (p, t)
       case p            => (p, Set.empty[String])
     }
-    val filtered = payload == FilteredPayload
+    // reference identity, so that an event's own `equals` is never called to detect the marker
+    val filtered = FilteredPayload eq payload.asInstanceOf[AnyRef]
     val eventOption = if (filtered) None else Option(payload.asInstanceOf[Event])
     new EventEnvelope[Event](
       TimestampOffsets.offsetFor(pr),
