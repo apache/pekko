@@ -37,6 +37,7 @@ import pekko.cluster.MemberStatus
 import pekko.cluster.Member
 import pekko.cluster.UniqueAddress
 import pekko.cluster.singleton.ClusterSingletonManager.Internal.{
+  AcquireLeaseCompleted,
   AcquiringLease,
   DelayedMemberRemoved,
   HandOverDone,
@@ -750,6 +751,68 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
       testLease.probe.expectNoMessage(shortDuration)
 
       releaseResult.success(true)
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+    }
+
+    "not start the singleton when the lease is reported as lost before the result of its acquire is handled" in {
+      val lifecycleProbe = TestProbe()
+      val settings = nextSettings()
+      val singletonProps = Props(new ImportantSingleton(lifecycleProbe.ref))
+      val props = ClusterSingletonManager.props(singletonProps, PoisonPill, settings)
+      system.actorOf(
+        Props(new ClusterSingletonManager(singletonProps, PoisonPill, settings) {
+          private var firstResult = true
+          override protected[pekko] def aroundReceive(receive: Actor.Receive, msg: Any): Unit = msg match {
+            case _: AcquireLeaseCompleted if firstResult =>
+              // The acquire has completed. The lease reports the loss before the manager handles the result:
+              // the result is put back in the mailbox, after the notification of the lease.
+              firstResult = false
+              testLeaseExt.getTestLease(leaseNameFor(settings)).getCurrentCallback()(None)
+              self ! msg
+            case _ => super.aroundReceive(receive, msg)
+          }
+        }).withDispatcher(props.dispatcher),
+        settings.singletonName)
+      val testLease = awaitAssert {
+        testLeaseExt.getTestLease(leaseNameFor(settings))
+      }
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      val secondAcquireResult = Promise[Boolean]()
+      testLease.setNextAcquireResult(secondAcquireResult.future)
+
+      testLease.initialPromise.success(true)
+      // the lost lease is released and acquired again, its acquire must not start the singleton
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectNoMessage(shortDuration)
+
+      secondAcquireResult.success(true)
+      lifecycleProbe.expectMsg("preStart")
+      testLease.probe.expectNoMessage(shortDuration)
+    }
+
+    "not stop the singleton for a lease lost notification of an earlier acquire" in {
+      val (_, testLease, lifecycleProbe) = startedSingleton()
+      val firstCallback = testLease.getCurrentCallback()
+      firstCallback(None)
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      // acquired again by a later acquire, which has its own callback
+      testLease.probe.expectMsg(AcquireReq(leaseOwner))
+      lifecycleProbe.expectMsg("preStart")
+      val secondCallback = testLease.getCurrentCallback()
+      secondCallback should not be theSameInstanceAs(firstCallback)
+
+      // a late notification for the first acquire is not about the lease that is held now
+      firstCallback(None)
+      lifecycleProbe.expectNoMessage(shortDuration)
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // the notification for the acquire that holds the lease still stops the singleton
+      secondCallback(None)
+      lifecycleProbe.expectMsg("postStop")
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
       testLease.probe.expectMsg(AcquireReq(leaseOwner))
       lifecycleProbe.expectMsg("preStart")
     }

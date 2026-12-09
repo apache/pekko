@@ -368,6 +368,7 @@ object ClusterSingletonManager {
     final case class AcquireLeaseFailure(t: Throwable) extends DeadLetterSuppression
     // no longer sent, release results are logged directly; kept for binary compatibility
     final case class ReleaseLeaseFailure(t: Throwable) extends DeadLetterSuppression
+    // no longer sent, replaced by AcquiredLeaseLost; kept for binary compatibility
     final case class LeaseLost(reason: Option[Throwable]) extends DeadLetterSuppression
 
     /**
@@ -378,6 +379,13 @@ object ClusterSingletonManager {
      * @param result `AcquireLeaseResult` or `AcquireLeaseFailure`
      */
     final case class AcquireLeaseCompleted(attempt: Long, result: Any) extends DeadLetterSuppression
+
+    /**
+     * The lease that was acquired by the acquire that was started as the given attempt has been lost. The lease
+     * calls back from its own thread, so this can arrive before the `AcquireLeaseCompleted` of that attempt, and
+     * after the manager has acquired the lease again with a later attempt.
+     */
+    final case class AcquiredLeaseLost(attempt: Long, reason: Option[Throwable]) extends DeadLetterSuppression
 
     /** The `attempt` when no lease acquire is in progress, never the attempt of an acquire. */
     final val NoLeaseAcquireAttempt = 0L
@@ -668,9 +676,12 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
 
   // the lease acquire started by the latest tryAcquireLease, if any
   private var leaseAcquireInProgress: Option[Future[Boolean]] = None
-  // Identifies the lease acquire whose completion is handled. Changed when a new acquire is started and when
-  // the acquire in progress is abandoned, so that completions of earlier acquires are ignored.
+  // Identifies the lease acquire whose completion is handled, and in Oldest the acquire that the lease is held
+  // by. Changed when a new acquire is started, when the acquire in progress is abandoned and when leaving
+  // Oldest, so that completions and lease lost notifications of earlier acquires are ignored.
   private var leaseAcquireAttempt = NoLeaseAcquireAttempt
+  // The attempt of the acquire in progress, when its lease was reported as lost before its result was handled.
+  private var leaseLostAttempt = NoLeaseAcquireAttempt
   // true while the manager is in AcquiringLease without an acquire in progress, because it waits for the
   // pending releases of the lease
   private var waitingForLeaseReleases = false
@@ -1007,9 +1018,9 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       val l = lease.get
       val releasesCompleted = PendingLeaseReleases(context.system).completed(l)
       if (releasesCompleted.isCompleted) {
-        val acquired = l.acquire(reason => self ! LeaseLost(reason))
-        leaseAcquireInProgress = Some(acquired)
         val attempt = nextLeaseAcquireAttempt()
+        val acquired = l.acquire(reason => self ! AcquiredLeaseLost(attempt, reason))
+        leaseAcquireInProgress = Some(acquired)
         leaseAcquireAttempt = attempt
         pipe(acquired.map[Any](AcquireLeaseResult(_)).recover {
           case NonFatal(t) => AcquireLeaseFailure(t)
@@ -1109,9 +1120,24 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       // would run the singleton without the lease, before the acquire in progress has succeeded.
       log.debug("Ignoring result [{}] of abandoned lease acquire", result)
       stay()
-    case Event(AcquireLeaseCompleted(_, AcquireLeaseResult(result)), _) =>
+    case Event(AcquiredLeaseLost(attempt, reason), _)
+        if attempt == leaseAcquireAttempt && attempt != NoLeaseAcquireAttempt =>
+      // The lease only has to complete the acquire before it reports the loss, the result may not have been
+      // received yet. Remembered so that the result of this acquire doesn't start the singleton.
+      log.warning("Lease has been lost before the result of its acquire was handled. Reason: {}", reason)
+      leaseLostAttempt = attempt
+      stay()
+    case Event(AcquireLeaseCompleted(attempt, AcquireLeaseResult(result)), _) =>
       logInfo("Acquire lease result {}", result)
-      if (result) {
+      if (result && attempt == leaseLostAttempt) {
+        log.warning("Not starting singleton as the acquired lease has already been lost. Trying to re-acquire lease")
+        leaseAcquireInProgress = None
+        leaseAcquireAttempt = NoLeaseAcquireAttempt
+        // as when the lease is lost in Oldest: release it, and acquire it again after that release
+        releaseLease()
+        self ! LeaseRetry
+        stay().using(AcquiringLeaseData(leaseRequestInProgress = false, None))
+      } else if (result) {
         gotoOldest()
       } else {
         startSingleTimer(LeaseRetryTimer, LeaseRetry, leaseRetryInterval)
@@ -1240,7 +1266,8 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
     case Event(event: MemberEvent, _) =>
       handleMemberEvent(event)
 
-    case Event(LeaseLost(reason), OldestData(singleton)) =>
+    // a lease lost notification of an earlier acquire, not of the lease that is held now, is ignored below
+    case Event(AcquiredLeaseLost(attempt, reason), OldestData(singleton)) if attempt == leaseAcquireAttempt =>
       log.warning("Lease has been lost. Reason: {}. Terminating singleton and trying to re-acquire lease", reason)
       singleton match {
         case Some(s) =>
@@ -1448,6 +1475,11 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       // the acquire was abandoned when leaving AcquiringLease, and the lease is released if it was acquired
       log.debug("Ignoring result [{}] of abandoned lease acquire in [{}]", result, stateName)
       stay()
+    case Event(AcquiredLeaseLost(attempt, reason), _) =>
+      // The lease of that acquire is no longer held: it was abandoned or released, and the manager may have
+      // acquired the lease again since. Stopping the singleton for it would stop it while its lease is held.
+      log.debug("Ignoring loss of lease of earlier acquire [{}] in [{}]. Reason: {}", attempt, stateName, reason)
+      stay()
     case Event(PendingLeaseReleasesCompleted(id), _) =>
       // The manager no longer waits for these releases: it has left AcquiringLease, or has waited for and
       // acquired after later releases since, or the notification was asked for by the manager instance
@@ -1496,6 +1528,9 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       if (lease.nonEmpty) {
         logInfo("Releasing lease as leaving Oldest")
         releaseLease()
+        // the lease of that acquire is no longer held, a later lease lost notification for it is ignored
+        leaseAcquireInProgress = None
+        leaseAcquireAttempt = NoLeaseAcquireAttempt
       }
   }
 
