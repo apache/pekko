@@ -37,7 +37,7 @@ addSbtPlugin("org.apache.pekko" % "pekko-sbt-paradox" % "2.0.0")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox-theme" % "0.11.1")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox" % "0.11.1")
 
-addSbtPlugin("com.gradle" % "sbt-develocity" % "1.4.5")
+addSbtPlugin("com.gradle" % "sbt-develocity" % "1.4.6")
 addSbtPlugin("com.gradle" % "sbt-develocity-common-custom-user-data" % "1.5.0")
 
 // https://eed3si9n.com/reducing-scaladoc-file-size-with-sbt-salad-days/
