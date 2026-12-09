@@ -30,12 +30,12 @@ object Dependencies {
   val junit6Version = "6.1.3"
   val slf4jVersion = "2.0.20"
   // also update agrona version when updating aeron:
-  val aeronVersion = "1.54.3"
+  val aeronVersion = "1.54.4"
   // Use the major+minor agrona versions matching aeron at
   // https://github.com/aeron-io/aeron/blob/1.x.y/gradle/libs.versions.toml
   // (remember to also update the scala-steward pin)
   val agronaVersion = "2.7.2"
-  val nettyVersion = "4.2.21.Final"
+  val nettyVersion = "4.2.22.Final"
   val logbackVersion = "1.6.8"
 
   val jacksonAnnotationsVersion = "2.23"
