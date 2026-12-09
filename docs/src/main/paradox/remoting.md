@@ -551,7 +551,7 @@ Classic remoting over TLS can use a hybrid ML-KEM key exchange in the same ways 
 aware of are the same.
 
 On a Java runtime that supports the hybrid groups, list the groups with the `named-groups` setting. It needs
-JDK 20 or later, and it is the TLS implementation of the Java runtime that enforces the list:
+JDK 20 or later. The list is passed to the active JSSE provider; SunJSSE honors it, other providers may ignore it:
 
 ```
 pekko.remote.classic.netty.ssl.security {

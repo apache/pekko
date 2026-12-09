@@ -255,9 +255,9 @@ Things to be aware of:
 
  * Which group a connection uses depends on both nodes. The connecting node sends key shares for the first groups
    of its list, and the accepting node may use one of those shares even when both nodes support a group that it
-   lists earlier ([RFC 9846, section 4.3.8](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.8)). A node
-   that prefers ML-KEM therefore uses it with a peer that also lists an ML-KEM group first, and may use a classical
-   group with a peer that supports ML-KEM but lists it later. Only a list without classical groups rules them out.
+   lists earlier ([RFC 9846, section 4.3.8](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.8)). Peers
+   that prefer ML-KEM may negotiate a hybrid group they both support. If a classical group is allowed, the
+   preference alone does not rule it out: only a list without classical groups does.
  * Setting `named-groups` needs JDK 20 or later, because it uses `SSLParameters.setNamedGroups`. On earlier versions
    a node with the setting does not start, so that it cannot silently run with other groups than the configured ones.
    That check is only about the Java API. It does not tell whether the TLS implementation in use enforces the list.
