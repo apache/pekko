@@ -22,8 +22,8 @@ object Dependencies {
     // https://protobuf.dev/support/version-support/
     // The protoc version can be inferred from the Protobuf Java minor version number.
     // Example: Protobuf Java version 3.25.x uses protoc version 25.x.
-    val protobufJavaVersion = "4.36.2"
-    val protocVersion = "36.0"
+    val protobufJavaVersion = "4.37.0"
+    val protocVersion = "37.0"
   }
 
   val junitVersion = "4.13.2"
