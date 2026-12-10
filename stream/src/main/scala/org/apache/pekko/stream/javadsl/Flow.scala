@@ -4712,8 +4712,9 @@ abstract class RunnableGraph[+Mat] extends Graph[ClosedShape, Mat] {
   override def addAttributes(attr: Attributes): RunnableGraph[Mat] =
     withAttributes(traversalBuilder.attributes and attr)
 
+  /** Give this graph a name without removing its existing attributes. */
   override def named(name: String): RunnableGraph[Mat] =
-    withAttributes(Attributes.name(name))
+    addAttributes(Attributes.name(name))
 
   /**
    * Converts this Java DSL element to its Scala DSL counterpart.
