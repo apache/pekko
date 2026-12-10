@@ -507,7 +507,7 @@ public class SourceTest extends StreamTestJupiter {
     assertEquals(List.of(1, 2, 3), result.first());
 
     CompletionStage<List<Integer>> tailFuture =
-        result.second().limit(4).runWith(Sink.seq(), system);
+        result.second().limit(4L).runWith(Sink.seq(), system);
     List<Integer> tailResult = tailFuture.toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(List.of(4, 5, 6), tailResult);
   }

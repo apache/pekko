@@ -816,10 +816,11 @@ final class SubSource[Out, Mat](
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
+  @deprecated("Use limit(long) instead.", since = "2.1.0")
   def limit(n: Int): javadsl.SubSource[Out, Mat] = limit(n.toLong)
 
   /**
-   * Accepts a 64-bit element limit with the same behavior as `limit(Int)`.
+   * Limits the number of elements from upstream to the given 64-bit limit.
    */
   def limit(n: Long): javadsl.SubSource[Out, Mat] = new SubSource(delegate.limit(n))
 

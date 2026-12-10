@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import scala.annotation.nowarn
 import scala.concurrent.Await
 
 import org.apache.pekko
@@ -27,6 +28,7 @@ class FlowLimitSpec extends StreamSpec("""
   "Limit" must {
     "accept explicitly typed Int and Long method values from the Java DSL" in {
       val source = pekko.stream.javadsl.Source.single(42)
+      @nowarn("cat=deprecation")
       val intLimit: Int => pekko.stream.javadsl.Source[Int, pekko.NotUsed] = source.limit
       val longLimit: Long => pekko.stream.javadsl.Source[Int, pekko.NotUsed] = source.limit
 

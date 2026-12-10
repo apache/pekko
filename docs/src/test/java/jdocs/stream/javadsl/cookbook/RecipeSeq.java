@@ -60,7 +60,7 @@ public class RecipeSeq extends RecipeTest {
       {
         final Source<String, NotUsed> mySource = Source.from(List.of("1", "2", "3"));
         // #draining-to-list-safe
-        final int MAX_ALLOWED_SIZE = 100;
+        final long MAX_ALLOWED_SIZE = 100L;
 
         // OK. Future will fail with a `StreamLimitReachedException`
         // if the number of incoming elements is larger than max

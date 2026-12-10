@@ -3408,10 +3408,11 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
+  @deprecated("Use limit(long) instead.", since = "2.1.0")
   def limit(n: Int): javadsl.Source[Out, Mat] = limit(n.toLong)
 
   /**
-   * Accepts a 64-bit element limit with the same behavior as `limit(Int)`.
+   * Limits the number of elements from upstream to the given 64-bit limit.
    */
   def limit(n: Long): javadsl.Source[Out, Mat] = new Source(delegate.limit(n))
 
