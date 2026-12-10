@@ -57,7 +57,7 @@ See also:
 
 @@@div { .callout }
 
-**cancels** when the actor terminates
+**cancels** when the actor terminates, without invoking the failure message function
 
 **backpressures** never
 

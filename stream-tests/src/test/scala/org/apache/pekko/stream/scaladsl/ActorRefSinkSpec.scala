@@ -13,12 +13,15 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.actor.{ Actor, ActorRef, Props }
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl._
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.testkit.TestProbe
 
 object ActorRefSinkSpec {
@@ -44,18 +47,25 @@ class ActorRefSinkSpec extends StreamSpec {
       expectMsg("done")
     }
 
-    "cancel stream when actor terminates" in {
-      val fw = system.actorOf(Props(classOf[Fw], testActor).withDispatcher("pekko.test.stream-dispatcher"))
-      val publisher =
-        TestSource[Int]()
-          .to(Sink.actorRef(fw, onCompleteMessage = "done", _ => "failure"))
+    "cancel stream without creating a failure message when the target actor terminates" in {
+      val target = TestProbe()
+      val failures = new AtomicInteger
+      assertAllStagesStopped {
+        val publisher = TestSource[Int]()
+          .to(Sink.actorRef(target.ref, onCompleteMessage = "done",
+            _ => {
+              failures.incrementAndGet()
+              "failure"
+            }))
           .run()
           .sendNext(1)
           .sendNext(2)
-      expectMsg(1)
-      expectMsg(2)
-      system.stop(fw)
-      publisher.expectCancellation()
+        target.expectMsg(1)
+        target.expectMsg(2)
+        system.stop(target.ref)
+        publisher.expectCancellation()
+      }
+      failures.get() shouldBe 0
     }
 
     "sends error message if upstream fails" in {

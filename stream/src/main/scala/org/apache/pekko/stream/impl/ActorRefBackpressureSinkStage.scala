@@ -52,7 +52,9 @@ import pekko.stream.stage._
 
       private def receive(evt: (ActorRef, Any)): Unit = {
         evt._2 match {
-          case Terminated(`ref`)                                           => completeStage()
+          case Terminated(`ref`) =>
+            completionSignalled = true
+            completeStage()
           case ackMsg if ackMessage.isEmpty || ackMessage.contains(ackMsg) =>
             if (buffer.isEmpty) {
               acknowledgementReceived = true
@@ -94,7 +96,7 @@ import pekko.stream.stage._
       }
 
       override def onUpstreamFinish(): Unit = {
-        if (buffer.isEmpty) finish()
+        if (buffer.isEmpty && acknowledgementReceived) finish()
         else completeReceived = true
       }
 
