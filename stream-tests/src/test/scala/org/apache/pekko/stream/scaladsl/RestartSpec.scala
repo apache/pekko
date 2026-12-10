@@ -16,6 +16,7 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.Await
+import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
 import scala.util.Failure
@@ -36,7 +37,9 @@ import pekko.stream.scaladsl.AttributesSpec.whateverAttribute
 import pekko.stream.scaladsl.RestartWithBackoffFlow.Delay
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
+import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
 import pekko.testkit.DefaultTimeout
@@ -724,6 +727,79 @@ class RestartSpec
         .run()
 
       (created, source, flowInProbe, flowOutProbe, sink)
+    }
+
+    type InnerPorts = (TestSubscriber.Probe[Int], TestPublisher.Probe[Int])
+
+    def detachedFlowFactory(created: AtomicInteger, innerPorts: TestProbe): () => Flow[Int, Int, Unit] = { () =>
+      created.incrementAndGet()
+      Flow.fromSinkAndSourceMat(TestSink[Int](), TestSource[Int]())(Keep.both)
+        .mapMaterializedValue(ports => innerPorts.ref ! ports)
+    }
+
+    "propagate a late output failure after cancelling the input without restarting" in assertAllStagesStopped {
+      val created = new AtomicInteger
+      val failedStep = Promise[Int]()
+      val error = TE("late failure")
+      val restart = RestartFlow.onFailuresWithBackoff(shortRestartSettings) { () =>
+        created.incrementAndGet()
+        Flow[Int].take(1).mapAsync(1)(_ => failedStep.future)
+      }
+      val (upstream, downstream) = TestSource[Int]().via(restart).toMat(TestSink[Int]())(Keep.both).run()
+
+      downstream.request(1)
+      upstream.sendNext(1)
+      upstream.expectCancellation()
+      failedStep.failure(error)
+
+      (downstream.expectError() should be).theSameInstanceAs(error)
+      created.get() shouldBe 1
+    }
+
+    "cancel the input without restarting after a failure has been forwarded" in assertAllStagesStopped {
+      val created = new AtomicInteger
+      val innerPorts = TestProbe()
+      val error = TE("not restartable")
+      val settings = shortRestartSettings.withRestartOn(_ ne error)
+      val restart = RestartFlow.withBackoff(settings)(detachedFlowFactory(created, innerPorts))
+      val (upstream, downstream) = TestSource[Int]().via(restart).toMat(TestSink[Int]())(Keep.both).run()
+      val (innerIn, innerOut) = innerPorts.expectMsgType[InnerPorts]
+
+      downstream.ensureSubscription()
+      innerOut.sendError(error)
+      (downstream.expectError() should be).theSameInstanceAs(error)
+
+      // Forwarding the output failure must not close the independent input side.
+      innerIn.request(1)
+      upstream.sendNext(3)
+      innerIn.expectNext(3)
+      innerIn.cancel()
+      upstream.within(3.seconds) { upstream.expectCancellation() }
+      created.get() shouldBe 1
+    }
+
+    "not restart after the other end exhausted the restart budget even when the window has reset" taggedAs TimingTest in
+    assertAllStagesStopped {
+      val created = new AtomicInteger
+      val innerPorts = TestProbe()
+      val window = 1.second.dilated
+      val settings = shortRestartSettings.withMaxRestarts(1, window)
+      val restart = RestartFlow.withBackoff(settings)(detachedFlowFactory(created, innerPorts))
+      val (upstream, downstream) = TestSource[Int]().via(restart).toMat(TestSink[Int]())(Keep.both).run()
+
+      downstream.ensureSubscription()
+      val (_, firstOut) = innerPorts.expectMsgType[InnerPorts]
+      firstOut.sendComplete()
+      val (lastIn, lastOut) = innerPorts.expectMsgType[InnerPorts]
+      lastOut.sendComplete()
+      downstream.expectComplete()
+
+      // The retry window is measured from the last materialization. Cross that window only after observing
+      // terminal completion on the outer outlet; the input is still active until the explicit cancellation.
+      Await.result(pekko.pattern.after(window, system.scheduler)(Future.successful(Done)), remainingOrDefault)
+      lastIn.cancel()
+      upstream.within(3.seconds) { upstream.expectCancellation() }
+      created.get() shouldBe 2
     }
 
     "run normally" taggedAs TimingTest in {
