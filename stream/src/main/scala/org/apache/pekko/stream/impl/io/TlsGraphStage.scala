@@ -24,13 +24,14 @@ import javax.net.ssl.SSLEngineResult.Status._
 import javax.net.ssl._
 
 import scala.annotation.{ switch, tailrec }
-import scala.concurrent.duration.{ Duration, DurationInt }
+import scala.concurrent.duration.{ Duration, DurationInt, FiniteDuration }
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
+import pekko.actor.{ ExtendedActorSystem, Extension, ExtensionId }
 import pekko.annotation.InternalApi
-import pekko.io.{ BufferPool, TcpBufferPool }
+import pekko.io.TcpBufferPool
 import pekko.stream.TLSProtocol._
 import pekko.stream._
 import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
@@ -38,6 +39,9 @@ import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.fusing.ActorGraphInterpreter
 import pekko.stream.stage.{ GraphStage, InHandler, OutHandler, TimerGraphStageLogic }
 import pekko.util.ByteString
+import pekko.util.Helpers.{ ConfigOps, toRootLowerCase }
+
+import com.typesafe.config.ConfigException
 
 /**
  * INTERNAL API.
@@ -75,26 +79,24 @@ import pekko.util.ByteString
       private var phase: Byte = BidirectionalPhase.toByte
       private var deferredTransportFlushes = 0
       private var stateBits = 0
-      private var sessionEstablished = false
-      private var outboundCloseStarted = false
-      private var inboundTruncationPending = false
       private var terminalAlertCause: SSLException = _
+      private var idleTransportBufferDelay = Duration.Zero
 
-      private var transportOutBuffer: ByteBuffer = _
+      private val transportBuffers = new TlsBufferManager
       private var userOutBuffer: ByteBuffer = _
-      private var transportInBuffer: ByteBuffer = _
-      private var transportUnreadBuffer: ByteBuffer = _
       private var userInBuffer: ByteBuffer = _
-      private var bufferPool: BufferPool = _
-      private var pooledBufferSize = 0
       private var transportPacketSize = 0
       private var minimumTransportOutBufferSize = 0
       private var applicationRecordSize = 0
+      private var deferredUserInBufferSize = 0
       private var maxUserInBufferSize = 0
       private var maxUserOutBufferSize = 0
 
+      private def transportInBuffer: ByteBuffer = transportBuffers.input
+      private def transportOutBuffer: ByteBuffer = transportBuffers.output
+
       private val userInput = new UserInputSlot(plainIn)
-      private val transportInput = new TransportInputSlot(cipherIn)
+      private val transportInput = new TransportInputSlot(cipherIn, transportBuffers)
       private val userOutput =
         new OutputSlot[SslTlsInbound](plainOut, UserOutputCancelledFlag, UserOutputCompletedFlag, UserOutputErroredFlag)
       private val transportOutput =
@@ -112,9 +114,12 @@ import pekko.util.ByteString
 
       override def preStart(): Unit =
         try {
+          idleTransportBufferDelay =
+            inheritedAttributes.get[IdleTransportBufferReturn]
+              .fold(IdleTransportBufferSettings(materializer.system).delay)(_.delay)
+
           val transportPool = TcpBufferPool(materializer.system)
-          bufferPool = transportPool.bufferPool
-          pooledBufferSize = transportPool.bufferSize
+          transportBuffers.setPool(transportPool.bufferPool, transportPool.bufferSize)
 
           engine = createSSLEngine()
           currentSession = engine.getSession
@@ -142,6 +147,16 @@ import pekko.util.ByteString
         } else if (timerKey == UserInputBatchTimer && (stateBits & UserInputBatchPendingFlag) != 0) {
           stateBits &= ~UserInputBatchPendingFlag
           runPump()
+        } else if (timerKey == IdleTransportBufferReturnTimer && canReturnIdleTransportBuffers) {
+          if ((stateBits & TransportBufferReturnDirtyFlag) != 0) scheduleIdleTransportBufferCheck()
+          else {
+            transportBuffers.returnIdlePair()
+            // The idle check also excludes pending plaintext. Remember the working size, not its backing array.
+            if (userInBuffer ne EmptyApplicationBuffer) {
+              deferredUserInBufferSize = userInBuffer.capacity()
+              userInBuffer = EmptyApplicationBuffer
+            }
+          }
         }
 
       private def allocateBuffers(session: SSLSession): Unit = {
@@ -150,21 +165,12 @@ import pekko.util.ByteString
         transportPacketSize = packetSize
         minimumTransportOutBufferSize = packetSize
         applicationRecordSize = applicationSize
-        if (packetSize > pooledBufferSize && packetSize <= Int.MaxValue / 3) {
-          // Keep the shared-allocation cutoff, but reserve space only for the two active buffers.
-          val transportBuffers = ByteBuffer.allocate(packetSize * 2)
-          transportOutBuffer = transportBuffers.slice(0, packetSize)
-          transportInBuffer = transportBuffers.slice(packetSize, packetSize)
-        } else {
-          transportOutBuffer = acquireTransportBuffer(packetSize)
-          transportInBuffer = acquireTransportBuffer(packetSize)
-        }
+        transportBuffers.allocate(packetSize)
         updateApplicationBufferSizes()
-        userInBuffer = ByteBuffer.allocate(applicationSize)
+        // Handshake and control-only sessions do not need an application write buffer.
+        deferredUserInBufferSize = applicationSize
+        userInBuffer = EmptyApplicationBuffer
         userOutBuffer = ByteBuffer.allocate(applicationSize)
-
-        TlsEngineHelpers.emptyReadBuffer(userInBuffer)
-        TlsEngineHelpers.emptyReadBuffer(transportInBuffer)
       }
 
       private def applicationBufferSize(applicationSize: Int, packetSize: Int): Int = {
@@ -186,17 +192,32 @@ import pekko.util.ByteString
           if ((stateBits & (StageClosedFlag | StageCompletionPendingFlag)) == 0) {
             pullInputs()
             schedulePendingTransportFlush()
+            if (idleTransportBufferDelay.length > 0 &&
+              transportBuffers.hasPrimaryPair &&
+              !isTimerActive(IdleTransportBufferReturnTimer) &&
+              canReturnIdleTransportBuffers)
+              scheduleIdleTransportBufferCheck()
           }
         }
 
       private def pump(): Unit = {
         consecutiveEmptyEngineSteps = 0
         try {
-          while (phaseExecutable)
+          var executable = phaseExecutable
+          if (executable && idleTransportBufferDelay.length > 0) {
+            stateBits |= TransportBufferReturnDirtyFlag
+            if (!transportBuffers.hasPrimaryPair && phase != TransportOutputCancelledPhase)
+              transportBuffers.reacquireIdlePair()
+          }
+          while (executable) {
             runPhase()
+            executable = phaseExecutable
+          }
         } catch {
           case NonFatal(ex) => failTls(ex)
         }
+
+        transportBuffers.releaseDrainedUnread()
 
         if (phaseCompleted)
           pumpFinished()
@@ -204,6 +225,7 @@ import pekko.util.ByteString
 
       private def nextPhase(next: Int): Unit = {
         phase = next.toByte
+        if (next != BidirectionalPhase) cancelIdleTransportBufferCheck()
         if (next == PeerClosePhase || next == FlushingOutboundPhase) {
           // These phases write only TLS protocol output, not application messages.
           userInput.stopForProtocolClose()
@@ -247,8 +269,11 @@ import pekko.util.ByteString
         (phase.toInt: @switch) match {
           case TransportOutputCancelledPhase =>
             // Depletion is also ready, but cancellation must not run doInbound's closeInbound path.
-            if (inboundReady && !userOutput.isClosed && !transportInput.isDepleted)
+            if (inboundReady && !userOutput.isClosed && !transportInput.isDepleted) {
+              // Settling truncation alone does not need a new transport buffer loan.
+              if (!transportBuffers.hasPrimaryPair) transportBuffers.reacquireIdlePair()
               doInbound(isOutboundClosed = true, inboundHalfClosedMode = false)
+            }
             signalInboundTruncation()
             nextPhase(CompletedPhase)
 
@@ -272,7 +297,7 @@ import pekko.util.ByteString
                 nextPhase(CompletedPhase)
               else settleInboundEof()
             } else {
-              transportInput.chopInto(transportInBuffer)
+              transportInput.chopInto()
               if (TlsEngineHelpers.hasCompleteTlsRecord(transportInBuffer))
                 doUnwrap(ignoreOutput = true)
             }
@@ -373,6 +398,15 @@ import pekko.util.ByteString
           transportInput.pullIfNeeded(transportInput.isEmpty)
       }
 
+      private def sessionEstablished: Boolean =
+        (stateBits & SessionEstablishedFlag) != 0
+
+      private def outboundCloseStarted: Boolean =
+        (stateBits & OutboundCloseStartedFlag) != 0
+
+      private def inboundTruncationPending: Boolean =
+        (stateBits & InboundTruncationPendingFlag) != 0
+
       private def inboundEofWithoutClose: Boolean =
         (stateBits & InboundEofWithoutCloseFlag) != 0
 
@@ -386,7 +420,7 @@ import pekko.util.ByteString
       }
 
       private def closeEngineOutbound(): Unit = {
-        outboundCloseStarted = true
+        stateBits |= OutboundCloseStartedFlag
         engine.closeOutbound()
         lastHandshakeStatus = engine.getHandshakeStatus
       }
@@ -432,7 +466,7 @@ import pekko.util.ByteString
           try engine.closeInbound()
           catch {
             case _: SSLException =>
-              inboundTruncationPending = true
+              stateBits |= InboundTruncationPendingFlag
               enqueuePendingTruncation()
           }
           finishAfterInboundEof()
@@ -465,7 +499,7 @@ import pekko.util.ByteString
           nextPhase(FlushingOutboundPhase)
           false
         } else if (if (inboundHalfClosedMode) inboundHalfClosedReady else inboundReady) {
-          transportInput.chopInto(transportInBuffer)
+          transportInput.chopInto()
           if (TlsEngineHelpers.hasCompleteTlsRecord(transportInBuffer))
             try {
               val beforeUnwrap = phase
@@ -595,7 +629,7 @@ import pekko.util.ByteString
             if (!ignoreOutput && sessionEstablished && previousUserBytes > 0)
               flushPreviousSessionBytes(previousUserBytes)
             if (handshakeFinished())
-              transportInput.putBackUnreadBuffer(transportInBuffer)
+              transportBuffers.putBackUnreadInput()
 
           case OK =>
             lastHandshakeStatus match {
@@ -609,7 +643,7 @@ import pekko.util.ByteString
                     s"remaining=${transportInBuffer.remaining}, out=${userOutBuffer.position()}, " +
                     "(https://github.com/apache/pekko/issues/442)")
 
-                transportInput.putBackUnreadBuffer(transportInBuffer)
+                transportBuffers.putBackUnreadInput()
 
               case NEED_UNWRAP
                   if resultHandshakeStatus == NEED_UNWRAP && transportInBuffer.hasRemaining &&
@@ -639,10 +673,8 @@ import pekko.util.ByteString
                 val required =
                   inboundHandshakeCapacity(capacity)(_.getPacketBufferSize)
                 if (required > capacity) {
-                  transportInBuffer = ensureReadBufferCapacity(transportInBuffer, required)
-                  if (transportUnreadBuffer ne null)
-                    transportUnreadBuffer =
-                      ensureReadBufferCapacity(transportUnreadBuffer, transportInBuffer.capacity())
+                  transportBuffers.ensureInputCapacity(required)
+                  transportBuffers.ensureUnreadCapacity(transportInBuffer.capacity())
                 } else throw new IllegalStateException(
                   s"SSLEngine needs more input but its TLS input buffer is full ($capacity bytes)")
               }
@@ -662,7 +694,7 @@ import pekko.util.ByteString
                   s"SSLEngine needs more plaintext output space but its buffer is empty ($oldCapacity bytes)")
               }
             }
-            transportInput.putBackUnreadBuffer(transportInBuffer)
+            transportBuffers.putBackUnreadInput()
 
           case null =>
             failTls(new IllegalStateException("unexpected status null in doUnwrap()"))
@@ -681,28 +713,17 @@ import pekko.util.ByteString
       private def ensureInboundBufferSizes(session: SSLSession): Unit = {
         // Session requirements can increase while an incoming record is being inspected.
         val packetSize = math.max(1, session.getPacketBufferSize)
-        transportInBuffer = ensureReadBufferCapacity(transportInBuffer, packetSize)
-        if (transportUnreadBuffer ne null)
-          transportUnreadBuffer = ensureReadBufferCapacity(transportUnreadBuffer, packetSize)
+        transportBuffers.ensureInputCapacity(packetSize)
+        transportBuffers.ensureUnreadCapacity(packetSize)
         transportPacketSize = math.max(transportPacketSize, packetSize)
         minimumTransportOutBufferSize = math.max(minimumTransportOutBufferSize, transportPacketSize)
-        ensureTransportOutBufferCapacity(transportPacketSize)
+        transportBuffers.ensureOutputCapacity(transportPacketSize)
 
         val applicationSize = math.max(1, session.getApplicationBufferSize)
         applicationRecordSize = math.max(applicationRecordSize, applicationSize)
         updateApplicationBufferSizes()
         if (userOutBuffer.capacity() < applicationSize) growUserOutBuffer()
       }
-
-      private def ensureReadBufferCapacity(buffer: ByteBuffer, requiredCapacity: Int): ByteBuffer =
-        if (buffer.capacity() >= requiredCapacity) buffer
-        else {
-          val expanded = acquireTransportBuffer(requiredCapacity)
-          expanded.put(buffer)
-          expanded.flip()
-          releaseTransportBuffer(buffer)
-          expanded
-        }
 
       @inline
       private def checkEngineProgress(result: SSLEngineResult): SSLEngineResult = {
@@ -743,7 +764,7 @@ import pekko.util.ByteString
         verifySession(session) match {
           case Success(()) =>
             currentSession = session
-            sessionEstablished = true
+            stateBits |= SessionEstablishedFlag
             stateBits |= PlainDataAllowedFlag
             transportPacketSize = math.max(1, session.getPacketBufferSize)
             applicationRecordSize = math.max(1, session.getApplicationBufferSize)
@@ -837,26 +858,13 @@ import pekko.util.ByteString
       private def growTransportOutBuffer(): Unit = {
         minimumTransportOutBufferSize =
           TlsUtils.nextTransportOutputCapacity(transportOutBuffer.capacity(), engine.getSession.getPacketBufferSize)
-        ensureTransportOutBufferCapacity(minimumTransportOutBufferSize)
+        transportBuffers.ensureOutputCapacity(minimumTransportOutBufferSize)
         updateApplicationBufferSizes()
       }
 
-      private def shrinkTransportOutBufferIfNeeded(): Unit = {
-        val requiredCapacity = math.max(pooledBufferSize, minimumTransportOutBufferSize)
-        if (transportOutBuffer.position() == 0 && transportOutBuffer.capacity() > requiredCapacity) {
-          val oldBuffer = transportOutBuffer
-          transportOutBuffer = acquireTransportBuffer(requiredCapacity)
-          releaseTransportBuffer(oldBuffer)
+      private def shrinkTransportOutBufferIfNeeded(): Unit =
+        if (transportBuffers.shrinkOutputIfNeeded(minimumTransportOutBufferSize))
           updateApplicationBufferSizes()
-        }
-      }
-
-      private def ensureTransportOutBufferCapacity(requiredCapacity: Int): Unit =
-        if (transportOutBuffer.capacity() < requiredCapacity) {
-          val oldBuffer = transportOutBuffer
-          transportOutBuffer = TlsUtils.expandWriteBuffer(oldBuffer, requiredCapacity, acquireTransportBuffer)
-          releaseTransportBuffer(oldBuffer)
-        }
 
       private def cancelTlsInput[T](inlet: Inlet[T], cause: Throwable): Unit = {
         logic.cancel(inlet, cause)
@@ -874,6 +882,7 @@ import pekko.util.ByteString
 
       private def stopFailureTimers(): Unit = {
         stateBits &= ~(TransportFlushPendingFlag | UserInputBatchPendingFlag)
+        cancelIdleTransportBufferCheck()
         cancelTimer(InitialOutputFlushTimer)
         cancelTimer(TransportFlushTimer)
         cancelTimer(UserInputBatchTimer)
@@ -957,7 +966,7 @@ import pekko.util.ByteString
                     TlsUtils.nextTransportOutputCapacity(capacity, engine.getSession.getPacketBufferSize))
                   if (next <= capacity) false
                   else {
-                    ensureTransportOutBufferCapacity(next)
+                    transportBuffers.ensureOutputCapacity(next)
                     wrapTerminal(attemptsLeft - 1, canGrow = false)
                   }
                 } else if (ranTasks && !engine.isOutboundDone && engine.getHandshakeStatus == NEED_WRAP)
@@ -978,11 +987,11 @@ import pekko.util.ByteString
         if (!inboundEofWithoutClose &&
           TlsEngineHelpers.shouldReportInboundTruncation(
             sessionEstablished, engine.isInboundDone, userOutput.isClosed))
-          inboundTruncationPending = true
+          stateBits |= InboundTruncationPendingFlag
 
       private def enqueuePendingTruncation(): Unit =
         if (inboundTruncationPending && (userOutput.isClosed || !userOutput.hasPending)) {
-          inboundTruncationPending = false
+          stateBits &= ~InboundTruncationPendingFlag
           userOutput.enqueue(SessionTruncated)
         }
 
@@ -993,6 +1002,7 @@ import pekko.util.ByteString
 
       private def pumpFinished(): Unit =
         if ((stateBits & StageClosedFlag) == 0) {
+          cancelIdleTransportBufferCheck()
           userInput.cancel()
           transportInput.cancel()
           transportOutput.completeOutput()
@@ -1012,16 +1022,56 @@ import pekko.util.ByteString
         }
 
       override def postStop(): Unit = {
-        releaseBuffers()
+        transportBuffers.release()
+        userOutBuffer = null
+        userInBuffer = null
         super.postStop()
       }
+
+      private def canReturnIdleTransportBuffers: Boolean =
+        phase == BidirectionalPhase &&
+        lastHandshakeStatus == NOT_HANDSHAKING &&
+        (stateBits & (IdleTransportBufferExclusions | IdleTransportBufferRequired)) == IdleTransportBufferRequired &&
+        (terminalAlertCause eq null) &&
+        transportBuffers.canReturnIdlePair &&
+        !transportInput.isPending &&
+        !userInBufferHasRemaining &&
+        userInput.isEmpty &&
+        userOutBuffer.position() == 0 &&
+        !userOutput.isClosed &&
+        !userOutput.hasPending &&
+        !transportOutput.isClosed &&
+        !transportOutput.hasPending &&
+        !isTimerActive(InitialOutputFlushTimer)
+
+      private def scheduleIdleTransportBufferCheck(): Unit = {
+        // A busy pump marks work instead of cancelling and re-arming per record. A clean
+        // interval still gives the stage at least one full delay without pump work.
+        stateBits &= ~TransportBufferReturnDirtyFlag
+        // Both buffers are still held here. A scheduler that rejects this optional delay must
+        // not fail an established TLS connection or force another scheduling attempt on each pump.
+        try scheduleOnce(IdleTransportBufferReturnTimer, idleTransportBufferDelay)
+        catch {
+          case _: IllegalArgumentException => idleTransportBufferDelay = Duration.Zero
+        }
+      }
+
+      private def cancelIdleTransportBufferCheck(): Unit =
+        if (idleTransportBufferDelay.length > 0) cancelTimer(IdleTransportBufferReturnTimer)
 
       private def userInBufferHasRemaining: Boolean = (userInBuffer ne null) && userInBuffer.hasRemaining
 
       private def growUserInBuffer(availableBytes: Int): ByteBuffer = {
-        val requested = math.min(maxUserInBufferSize, math.max(applicationRecordSize, availableBytes))
-        val records = (requested + applicationRecordSize - 1) / applicationRecordSize
-        val capacity = math.min(maxUserInBufferSize, records * applicationRecordSize)
+        // Preserve the initial or pre-idle capacity if the write would have fit without deferring allocation.
+        val capacity =
+          if ((userInBuffer eq EmptyApplicationBuffer) &&
+            (availableBytes <= deferredUserInBufferSize || deferredUserInBufferSize >= maxUserInBufferSize))
+            deferredUserInBufferSize
+          else {
+            val requested = math.min(maxUserInBufferSize, math.max(applicationRecordSize, availableBytes))
+            val records = (requested + applicationRecordSize - 1) / applicationRecordSize
+            math.min(maxUserInBufferSize, records * applicationRecordSize)
+          }
         val expanded = ByteBuffer.allocate(capacity)
         userInBuffer = expanded
         expanded
@@ -1035,34 +1085,6 @@ import pekko.util.ByteString
         expanded.put(userOutBuffer)
         userOutBuffer = expanded
       }
-
-      private def releaseBuffers(): Unit = {
-        releaseTransportBuffer(transportOutBuffer)
-        transportOutBuffer = null
-        userOutBuffer = null
-        releaseTransportBuffer(transportInBuffer)
-        transportInBuffer = null
-        releaseTransportBuffer(transportUnreadBuffer)
-        transportUnreadBuffer = null
-        userInBuffer = null
-      }
-
-      private def acquireTransportBuffer(requiredCapacity: Int): ByteBuffer =
-        if (requiredCapacity <= pooledBufferSize) {
-          val buffer = bufferPool.acquire()
-          if (buffer.capacity() >= requiredCapacity) buffer
-          else {
-            releaseTransportBuffer(buffer)
-            ByteBuffer.allocate(requiredCapacity)
-          }
-        } else ByteBuffer.allocate(requiredCapacity)
-
-      private def releaseTransportBuffer(buffer: ByteBuffer): Unit =
-        // Stage-owned heap buffers and buffers with another size must not enter the fixed-size TCP pool.
-        if ((buffer ne null) && buffer.isDirect && buffer.capacity() == pooledBufferSize) {
-          buffer.clear()
-          bufferPool.release(buffer)
-        }
 
       private final class UserInputSlot(inlet: Inlet[SslTlsOutbound]) extends InHandler {
         private val capacity = inheritedAttributes.mandatoryAttribute[Attributes.InputBuffer].max
@@ -1248,14 +1270,16 @@ import pekko.util.ByteString
 
           var readyToWrap = true
           var continue = true
-          while (continue && target.hasRemaining && (bytesRemaining > 0 || pendingCount != 0)) {
+          while (continue && (target.hasRemaining || (target eq EmptyApplicationBuffer)) &&
+            (bytesRemaining > 0 || pendingCount != 0)) {
             if (bytesRemaining == 0 && pendingCount != 0) {
               peek() match {
                 case SendBytes(bs) =>
                   if (bs.isEmpty) dequeue()
                   else if (bs.size > target.remaining && target.position() != 0) continue = false
                   else {
-                    if (bs.size > target.remaining && target.capacity < maxUserInBufferSize)
+                    if (bs.size > target.remaining &&
+                      (target.capacity < maxUserInBufferSize || (target eq EmptyApplicationBuffer)))
                       target = growUserInBuffer(bs.size)
                     dequeue()
                     setBytes(bs)
@@ -1294,26 +1318,23 @@ import pekko.util.ByteString
         }
       }
 
-      private final class TransportInputSlot(inlet: Inlet[ByteString]) extends InHandler {
+      private final class TransportInputSlot(inlet: Inlet[ByteString], buffers: TlsBufferManager) extends InHandler {
         private var pending: ByteString = _
         private var bytes: ByteString = ByteString.empty
         private var bytesOffset = 0
         private var bytesRemaining = 0
 
-        private def unreadBufferHasRemaining: Boolean = (transportUnreadBuffer ne null) &&
-          transportUnreadBuffer.hasRemaining
-
         def isReady: Boolean =
-          unreadBufferHasRemaining || bytesRemaining > 0 || (stateBits & TransportInputHasPendingFlag) != 0 ||
+          buffers.hasUnread || bytesRemaining > 0 || (stateBits & TransportInputHasPendingFlag) != 0 ||
           isDepleted
         def isCompleted: Boolean = (stateBits & TransportInputCancelledFlag) != 0
-        def isEmpty: Boolean = bytesRemaining == 0 && !unreadBufferHasRemaining
+        def isEmpty: Boolean = bytesRemaining == 0 && !buffers.hasUnread
         def isPending: Boolean =
-          unreadBufferHasRemaining || bytesRemaining > 0 || (stateBits & TransportInputHasPendingFlag) != 0
+          buffers.hasUnread || bytesRemaining > 0 || (stateBits & TransportInputHasPendingFlag) != 0
         def isDepleted: Boolean = (stateBits & TransportInputFinishedFlag) != 0 &&
           (stateBits & TransportInputHasPendingFlag) == 0 &&
           bytesRemaining == 0 &&
-          !unreadBufferHasRemaining
+          !buffers.hasUnread
         def isCancelled: Boolean = (stateBits & TransportInputCancelledFlag) != 0
 
         override def onPush(): Unit = {
@@ -1372,9 +1393,8 @@ import pekko.util.ByteString
           bytesRemaining = 0
         }
 
-        def chopInto(buffer: ByteBuffer): Unit = {
-          TlsEngineHelpers.prepareForAppend(buffer)
-          drainUnreadBufferInto(buffer)
+        def chopInto(): Unit = {
+          val buffer = buffers.prepareInputForAppend()
           if (bytesRemaining == 0 && (stateBits & TransportInputHasPendingFlag) != 0)
             setBytes(dequeue())
 
@@ -1385,34 +1405,6 @@ import pekko.util.ByteString
             bytesRemaining -= copied
           }
           buffer.flip()
-        }
-
-        private def drainUnreadBufferInto(buffer: ByteBuffer): Unit =
-          if (unreadBufferHasRemaining) {
-            val unreadLimit = transportUnreadBuffer.limit()
-            if (transportUnreadBuffer.remaining > buffer.remaining)
-              transportUnreadBuffer.limit(transportUnreadBuffer.position() + buffer.remaining)
-
-            buffer.put(transportUnreadBuffer)
-            transportUnreadBuffer.limit(unreadLimit)
-
-            if (!transportUnreadBuffer.hasRemaining)
-              TlsEngineHelpers.emptyReadBuffer(transportUnreadBuffer)
-          }
-
-        def putBackUnreadBuffer(buffer: ByteBuffer): Unit = {
-          if (buffer.hasRemaining) {
-            // A newly acquired buffer is already in write mode.
-            if (transportUnreadBuffer eq null) transportUnreadBuffer = acquireTransportBuffer(buffer.capacity())
-            else TlsEngineHelpers.prepareForAppend(transportUnreadBuffer)
-            if (buffer.remaining > transportUnreadBuffer.remaining)
-              throw new IllegalStateException(
-                s"TLS unread transport data requires ${buffer.remaining} bytes but only " +
-                s"${transportUnreadBuffer.remaining} bytes are available")
-            transportUnreadBuffer.put(buffer)
-            transportUnreadBuffer.flip()
-          }
-          TlsEngineHelpers.emptyReadBuffer(buffer)
         }
       }
 
@@ -1536,6 +1528,36 @@ import pekko.util.ByteString
   private[pekko] final val UserInputBatchTimer = "TlsGraphStageUserInputBatch"
   private[pekko] final val InitialOutputFlushTimer = "TlsGraphStageInitialOutputFlush"
   private val TerminalAlertTimer = "TlsGraphStageTerminalAlert"
+  private val IdleTransportBufferReturnTimer = "TlsGraphStageIdleTransportBufferReturn"
+
+  // An internal per-stage override for controlled experiments and tests. Normal use reads ActorSystem settings.
+  private[stream] final case class IdleTransportBufferReturn(delay: FiniteDuration) extends Attributes.Attribute {
+    require(delay.length > 0L, "idle transport buffer delay must be positive")
+  }
+
+  private final class IdleTransportBufferSettings(val delay: FiniteDuration) extends Extension
+
+  private object IdleTransportBufferSettings extends ExtensionId[IdleTransportBufferSettings] {
+    private val DelayKey = "pekko.stream.materializer.tls.idle-transport-buffer-return"
+
+    override def createExtension(system: ExtendedActorSystem): IdleTransportBufferSettings = {
+      val config = system.settings.config
+      // Parse once per ActorSystem, and only when materializing the GraphStage engine.
+      val delay =
+        if (!config.hasPath(DelayKey)) Duration.Zero
+        else
+          toRootLowerCase(config.getString(DelayKey).trim) match {
+            case "off" | "false" => Duration.Zero
+            case _               =>
+              val configured = config.getNanosDuration(DelayKey)
+              if (configured.length <= 0L)
+                throw new ConfigException.BadValue(DelayKey, "must be off, false, or a positive finite duration")
+              configured
+          }
+      new IdleTransportBufferSettings(delay)
+    }
+  }
+
   // Allow one growth from the default 128 KiB TCP pool, on the failure path only.
   private val MaxTerminalOutputCapacity = 256 * 1024
   private[pekko] final val MaxInlineEngineProgressAttempts = 1 << 10
@@ -1583,6 +1605,17 @@ import pekko.util.ByteString
   private[pekko] final val InitialPumpDeferringOutputFlag = 1 << 18
   private final val InboundEofWithoutCloseFlag = 1 << 19
   private final val HandshakeSessionUnsupportedFlag = 1 << 20
+  private final val SessionEstablishedFlag = 1 << 21
+  private final val OutboundCloseStartedFlag = 1 << 22
+  private final val InboundTruncationPendingFlag = 1 << 23
+  private final val TransportBufferReturnDirtyFlag = 1 << 24
+
+  private final val IdleTransportBufferRequired = PlainDataAllowedFlag | SessionEstablishedFlag
+  // Deferred transport flush accesses the write buffer outside the pump.
+  private final val IdleTransportBufferExclusions =
+    StageClosedFlag | StageCompletionPendingFlag | TransportFlushPendingFlag | UserInputBatchPendingFlag |
+    UserInputFinishedFlag | UserInputCancelledFlag | TransportInputFinishedFlag | TransportInputCancelledFlag |
+    InboundEofWithoutCloseFlag | OutboundCloseStartedFlag | InboundTruncationPendingFlag
 
   private[pekko] final val BidirectionalPhase = 1
   private[pekko] final val FlushingOutboundPhase = 2
