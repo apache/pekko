@@ -1577,10 +1577,14 @@ private[stream] object Collect {
       override def onPush(): Unit = {
         try {
           val future = f(grab(in))
-          inFlight += 1
           future.value match {
-            case None    => future.onComplete(invokeFutureCB)(scala.concurrent.ExecutionContext.parasitic)
-            case Some(v) => futureCompleted(v)
+            case None =>
+              // The async callback is processed after onPush returns, even if onComplete invokes it inline.
+              future.onComplete(invokeFutureCB)(scala.concurrent.ExecutionContext.parasitic)
+              inFlight += 1
+            case Some(v) =>
+              inFlight += 1
+              futureCompleted(v)
           }
         } catch {
           case NonFatal(ex) =>
