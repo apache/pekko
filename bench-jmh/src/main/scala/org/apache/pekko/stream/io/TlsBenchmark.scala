@@ -42,10 +42,10 @@ import com.typesafe.config.{ Config, ConfigFactory }
  * JMH benchmark comparing the legacy actor-based TLS path (`TlsModule`) to the
  * GraphStage path (`TlsGraphStage`).
  *
- *  - `warmRoundTrip` drives a burst of payloads through a new client+server echo loop.
- *    This amortizes the handshake across many records in one invocation. For steady-state,
- *    single-message latency on an already established connection, use
- *    [[TlsPersistentRoundTripBenchmark]].
+ *  - `warmRoundTrip` drives a fixed payload through a client+server echo loop, with
+ *    the SSL engines reused across invocations (one materialization per @Setup).
+ *    This isolates per-record encrypt/decrypt overhead — handshake cost is amortized
+ *    away by the iteration count.
  *  - `coldHandshake` measures the cost of materializing a fresh client+server pair
  *    and completing the TLS handshake before transferring a tiny payload. This
  *    represents short-lived connections (e.g. HTTPS request/response).
@@ -184,93 +184,6 @@ class TlsBenchmark {
       .runWith(Sink.headOption)
 
     Await.result(done, 30.seconds)
-  }
-}
-
-/**
- * Sample round-trip latency on one established pair, with at most one message in flight.
- *  This measures in-memory TLS and stream scheduling, not TCP or HTTP latency.
- *
- * Run a single pair with:
- * {{{
- *   sbt "bench-jmh/Jmh/run -t 1 .*TlsPersistentRoundTripBenchmark.persistentRoundTrip"
- * }}}
- */
-@State(Scope.Thread)
-@OutputTimeUnit(TimeUnit.MICROSECONDS)
-@BenchmarkMode(Array(Mode.SampleTime))
-@Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
-@Measurement(iterations = 10, time = 1, timeUnit = TimeUnit.SECONDS)
-@Fork(1)
-class TlsPersistentRoundTripBenchmark {
-  @Param(Array("TLSv1.2", "TLSv1.3"))
-  var protocol: String = _
-
-  @Param(Array("256", "4096", "65536"))
-  var payloadSize: Int = _
-
-  private implicit var system: ActorSystem = _
-  private var upstream: BoundedSourceQueue[SslTlsOutbound] = _
-  private var downstream: SinkQueueWithCancel[ByteString] = _
-  private var message: SendBytes = _
-  private val timeout = 20.seconds
-
-  @Setup
-  def setup(): Unit = {
-    system = ActorSystem("TlsPersistentRoundTripBenchmark",
-      ConfigFactory.parseString("""
-      pekko.loglevel = OFF
-      pekko.stdout-loglevel = OFF
-      pekko.log-dead-letters-during-shutdown = off
-      """))
-    val context = TlsBenchmark.initSslContext(protocol)
-
-    def bidi(role: TLSRole): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] =
-      BidiFlow
-        .fromGraph(new TlsGraphStage(
-          () => {
-            val engine = context.createSSLEngine()
-            engine.setUseClientMode(role == Client)
-            engine.setEnabledProtocols(Array(protocol))
-            engine
-          },
-          _ => Success(()),
-          IgnoreComplete))
-        .withAttributes(TlsGraphStage.StreamTlsAttributes)
-
-    val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, data) => SendBytes(data) }
-    val (in, out) = Source
-      .queue[SslTlsOutbound](1)
-      .via(bidi(Client).atop(bidi(Server).reversed).join(echo))
-      .collect { case SessionBytes(_, data) => data }
-      .toMat(Sink.queue[ByteString]())(Keep.both)
-      .run()
-    upstream = in
-    downstream = out
-    message = SendBytes(ByteString(Array.fill[Byte](payloadSize)('a'.toByte)))
-
-    val first = persistentRoundTrip()
-    require(first == payloadSize, "TLS warm-up must complete before sampling")
-  }
-
-  @Benchmark
-  def persistentRoundTrip(): Int = {
-    require(upstream.offer(message) == QueueOfferResult.Enqueued, "TLS benchmark input was not accepted")
-    var received = 0
-    while (received < payloadSize) {
-      val data = Await.result(downstream.pull(), timeout).getOrElse(
-        throw new IllegalStateException("TLS benchmark stream closed before completing the echo"))
-      received += data.size
-    }
-    require(received == payloadSize, "TLS benchmark received bytes outside the current round trip")
-    received
-  }
-
-  @TearDown
-  def shutdown(): Unit = {
-    if (upstream ne null) upstream.complete()
-    if (downstream ne null) downstream.cancel()
-    if (system ne null) Await.result(system.terminate(), timeout)
   }
 }
 

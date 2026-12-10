@@ -172,7 +172,11 @@ object TlsEngineSelectionProbe {
         require(attributes.contains(Attributes.AsyncBoundary) == (expected == "graph-stage"))
         if (expected == "graph-stage") {
           require(attributes.nameLifted.contains("TlsGraphStage"))
-          require(attributes.get[Attributes.InputBuffer].isEmpty)
+          require(attributes.get[Attributes.InputBuffer].contains(Attributes.InputBuffer(16, 64)))
+          val overridden = graph.addAttributes(Attributes.inputBuffer(2, 8)).getAttributes
+          require(overridden.get[Attributes.InputBuffer].contains(Attributes.InputBuffer(2, 8)))
+          require(overridden.contains(Attributes.AsyncBoundary))
+          require(overridden.nameLifted.contains("TlsGraphStage"))
         }
         val port = graph.shape.in1.s
         require(if (expected == "graph-stage") port == "TlsGraphStage.plainIn" else port.endsWith(".transportIn"))

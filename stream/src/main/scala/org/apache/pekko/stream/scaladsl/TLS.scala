@@ -148,7 +148,7 @@ object TLS {
         // Keep the ordering requirement inside the island even when callers replace the flow's attributes.
         scaladsl.BidiFlow
           .fromGraph(stage.withAttributes(TlsGraphStage.InputOrdering))
-          .withAttributes(stage.initialAttributes and Attributes.asyncBoundary)
+          .withAttributes(stage.initialAttributes and TlsGraphStage.BoundaryAttributes)
     }
 
   /**

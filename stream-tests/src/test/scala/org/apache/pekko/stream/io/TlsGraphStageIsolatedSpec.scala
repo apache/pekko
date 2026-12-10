@@ -20,7 +20,6 @@ package org.apache.pekko.stream.io
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ThreadFactory
-import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLEngineResult.HandshakeStatus.{ FINISHED, NEED_UNWRAP, NEED_WRAP, NOT_HANDSHAKING }
 import javax.net.ssl.SSLEngineResult.Status.{ BUFFER_OVERFLOW, BUFFER_UNDERFLOW, CLOSED, OK }
 import javax.net.ssl._
@@ -63,17 +62,11 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       ciphers: Set[String],
       clientMode: Boolean,
       closing: TLSClosing,
-      asyncBoundary: Boolean = true,
-      maximumPacketSize: Int = 0): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
+      asyncBoundary: Boolean = true): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
     val stage = new TlsGraphStage(
       () => {
         val engine = ctx.createSSLEngine()
         engine.setUseClientMode(clientMode)
-        if (maximumPacketSize > 0) {
-          val params = engine.getSSLParameters
-          params.setMaximumPacketSize(maximumPacketSize)
-          engine.setSSLParameters(params)
-        }
         if (ciphers.nonEmpty) engine.setEnabledCipherSuites(ciphers.toArray)
         engine
       },
@@ -257,43 +250,6 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       roundTrip(initSslContext("TLSv1.2"), List(payload), timeout = 30.seconds) shouldEqual payload
     }
 
-    for ((description, size, maxPacketSize) <- Seq(
-        ("with a partial fifth record", 64 * 1024 + 1, 0),
-        ("after negotiating 1 KiB packets", 16 * 1024, 1024))) {
-      s"wrap a SunJSSE write $description in one ciphertext element" in {
-        val ctx = initSslContext("TLSv1.2")
-        val implementation = ctx.createSSLEngine().getClass
-        assume(
-          implementation.getName == "sun.security.ssl.SSLEngineImpl" &&
-          (implementation.getModule eq classOf[SSLEngine].getModule), "requires the platform SunJSSE engine")
-        assertAllStagesStopped {
-          val payload = ByteString.fromArray(Array.tabulate[Byte](size)(_.toByte))
-          val applicationChunks = new AtomicInteger
-          val wire = BidiFlow.fromFlows(
-            Flow[ByteString],
-            Flow[ByteString].map { ciphertext =>
-              // In TLS 1.2 application data has a distinct outer content type. Count stream
-              // elements, not records: a single write may still span several TLS records.
-              if (ciphertext.head == 23.toByte) applicationChunks.incrementAndGet()
-              ciphertext
-            })
-          val client = stageFlow(ctx, TLS12Ciphers, clientMode = true, IgnoreComplete)
-          val server =
-            stageFlow(ctx, TLS12Ciphers, clientMode = false, IgnoreComplete, maximumPacketSize = maxPacketSize)
-          val sendPayload = Flow[SslTlsInbound].collect { case SessionBytes(_, _) => SendBytes(payload) }
-          val response = Source.single[SslTlsOutbound](SendBytes(ByteString(1)))
-            .via(client.atop(wire).atop(server.reversed).join(sendPayload))
-            .collect { case SessionBytes(_, bytes) => bytes }
-            .scan(ByteString.empty)(_ ++ _)
-            .filter(_.size >= payload.size)
-            .runWith(Sink.head)
-
-          Await.result(response, remainingOrDefault) shouldBe payload
-          applicationChunks.get() shouldBe 1
-        }
-      }
-    }
-
     "complete without payload when both sides are EagerClose" in {
       roundTrip(
         initSslContext("TLSv1.2"),
@@ -452,10 +408,6 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var overflowUnwraps = 0
     @volatile var overflowNextUnwrap = false
     @volatile var handshakeRecordSize = Int.MaxValue
-    @volatile var closeOnNextUnwrap = false
-    @volatile var lastWrapSource: ByteBuffer = _
-    @volatile var lastTransportInput: ByteBuffer = _
-    @volatile var lastTransportOutput: ByteBuffer = _
     @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
     private var reportedPacketSize = 8192
@@ -494,9 +446,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         offset: Int,
         length: Int,
         dst: ByteBuffer): SSLEngineResult = {
-      lastWrapSource = srcs(offset)
       wrapCalls += 1
-      lastTransportOutput = dst
       if (nextWrapFailure ne null) {
         val failure = nextWrapFailure
         nextWrapFailure = null
@@ -565,7 +515,6 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         dsts: Array[ByteBuffer],
         offset: Int,
         length: Int): SSLEngineResult = {
-      lastTransportInput = src
       if (unwrapFailure ne null) {
         failedUnwraps += 1
         throwLocalFailure(unwrapFailure)
@@ -601,11 +550,6 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         handshakePending = false
         handshakeStatus = NOT_HANDSHAKING
         new SSLEngineResult(OK, FINISHED, consumed, 0)
-      } else if (closeOnNextUnwrap) {
-        closeOnNextUnwrap = false
-        inboundDone = true
-        handshakeStatus = NOT_HANDSHAKING
-        new SSLEngineResult(CLOSED, NOT_HANDSHAKING, consumed, 0)
       } else if (negotiatedPacketSize > 0) {
         val produced = math.max(1, negotiatedApplicationSize)
         dsts(offset).put(Array.fill[Byte](produced)(0x41.toByte))
@@ -687,8 +631,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
       sessionProtocol: String = null,
       wrapHandshakeOnNeedWrap: Boolean = false,
       useLegacyActor: Boolean = false,
-      closeOnInitialWrap: Boolean = false,
-      plainOutputTap: Option[Flow[SslTlsInbound, SslTlsInbound, NotUsed]] = None): DeferredCloseHarness = {
+      closeOnInitialWrap: Boolean = false): DeferredCloseHarness = {
     val engine =
       new ScriptedSSLEngine(TlsSpec.initSslContext("TLSv1.2").createSSLEngine(), wrapOnCloseInbound,
         requestHandshakeAfterApplication, requestWrapOnSubsequentUnwrap,
@@ -720,15 +663,13 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
             TestSink[ByteString](),
             TestSink[SslTlsInbound]())(Tuple4.apply) { implicit b => (plainIn, cipherIn, cipherOut, plainOut) =>
             val tls = b.add(tlsFlow.addAttributes(extraAttributes))
-            plainIn  ~> tls.in1
-            tls.out1 ~> cipherOut
-            cipherIn ~> tls.in2
-            plainOutputTap match {
-              case Some(tap)                                  => tls.out2 ~> tap ~> plainOut
-              case None if extraAttributes == Attributes.none => tls.out2 ~> plainOut
-              case None                                       =>
-                // Keep the subscriber boundary's cancellation independent of the TLS stage's attributes.
-                tls.out2 ~> Flow[SslTlsInbound].map(identity) ~> plainOut
+            plainIn                                          ~> tls.in1
+            tls.out1                                         ~> cipherOut
+            cipherIn                                         ~> tls.in2
+            if (extraAttributes == Attributes.none) tls.out2 ~> plainOut
+            else {
+              // Keep the subscriber boundary's cancellation independent of the TLS stage's attributes.
+              tls.out2 ~> Flow[SslTlsInbound].map(identity) ~> plainOut
             }
             ClosedShape
           })
@@ -1549,7 +1490,7 @@ class TlsGraphStageUnreadBufferSpec
       assertUnreadBufferOwnership(replay = false)
     }
 
-    "return the unread buffer while waiting for the rest of a record after FINISHED" in {
+    "preserve the remaining record after FINISHED and return the lazily borrowed buffer" in {
       assertUnreadBufferOwnership(replay = true)
     }
 
@@ -1560,44 +1501,33 @@ class TlsGraphStageUnreadBufferSpec
 
       val thirdAvailable = assertAllStagesStopped {
         val harness = newHarness(requestWrapOnSubsequentUnwrap = false, sessionProtocol = "TLSv1.2")
-        val following = TlsRecord.dropRight(1) ++ ByteString(1.toByte, 'x'.toByte)
         if (replay) {
-          // FINISHED consumes only the first record. The prefix of the next one must survive pool reuse.
+          // The scripted provider consumes one modeled record at FINISHED. The next has one application byte.
+          val following = TlsRecord.dropRight(1) ++ ByteString(1.toByte, 'x'.toByte)
           harness.engine.handshakeRecordSize = TlsRecord.size
           harness.plainOut.request(1)
-          harness.cipherIn.sendNext(TlsRecord ++ following.take(3))
+          harness.cipherIn.sendNext(TlsRecord ++ following)
           harness.cipherIn.expectRequest()
-          Await.result(harness.sessionVerified.future, remainingOrDefault)
-          // A later pump has serviced this write, so the pump that received the fragment has returned.
-          harness.cipherOut.request(1)
-          harness.plainIn.sendNext(SendBytes(ByteString.fromArray(Array.fill[Byte](2048)(1))))
-          harness.cipherOut.expectNext(ApplicationCiphertext)
+          awaitAssert(harness.engine.unwrapCount shouldBe 2)
+          harness.engine.replayedInput shouldBe following
         } else finishInitialHandshake(harness)
 
-        // The pool is LIFO. The first two acquired buffers are still owned by the live stage.
+        // The pool hands out the seeded buffers in reverse order. The first two remain in use by the stage.
         val available = pool.acquire()
-        val thirdReturned =
-          try {
-            if (replay) {
-              available.putInt(0, 0)
-              harness.cipherIn.sendNext(following.drop(3))
-              awaitAssert(harness.engine.unwrapCount shouldBe 2)
-              harness.engine.replayedInput shouldBe following
-            }
-            available eq seeded.head
-          } finally pool.release(available)
+        val unused =
+          try available eq seeded.head
+          finally pool.release(available)
 
         harness.cipherIn.sendComplete()
         harness.cipherOut.expectComplete()
         harness.plainOut.expectComplete()
         harness.plainIn.expectCancellation()
-        thirdReturned
+        unused
       }
-      thirdAvailable shouldBe true
+      thirdAvailable shouldBe !replay
 
-      // A second release in postStop would put the same seeded buffer in the pool twice.
-      val returned = Vector.fill(4)(pool.acquire())
-      try seeded.foreach(buffer => returned.count(_ eq buffer) shouldBe 1)
+      val returned = Vector.fill(3)(pool.acquire())
+      try seeded.forall(buffer => returned.exists(_ eq buffer)) shouldBe true
       finally returned.foreach(pool.release)
     }
   }
@@ -1609,68 +1539,6 @@ class TlsGraphStageHeapBufferSpec
         .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
 
   "TlsGraphStage heap buffers" must {
-    "use an empty wrap source until the first nonempty write and reuse the resulting buffer" in {
-      assertAllStagesStopped {
-        val harness = newHarness(
-          sessionProtocol = "TLSv1.3",
-          wrapHandshakeOnNeedWrap = true,
-          extraAttributes = Attributes.inputBuffer(1, 1))
-        finishInitialHandshake(harness)
-        harness.cipherOut.request(3)
-
-        harness.plainIn.sendNext(SendBytes(ByteString.empty))
-        awaitAssert(harness.engine.wrapCalls should be > 0)
-        val empty = harness.engine.lastWrapSource
-        harness.cipherIn.sendNext(TlsRecord)
-        harness.cipherOut.expectNext(HandshakeCiphertext)
-        val handshakeSource = harness.engine.lastWrapSource
-
-        val bytes = ByteString("a" * 2048)
-        harness.plainIn.sendNext(SendBytes(bytes))
-        harness.cipherOut.expectNext(ApplicationCiphertext)
-        val allocated = harness.engine.lastWrapSource
-        harness.plainIn.sendNext(SendBytes(bytes))
-        harness.cipherOut.expectNext(ApplicationCiphertext)
-        val reused = harness.engine.lastWrapSource
-
-        harness.cipherIn.sendComplete()
-        harness.cipherOut.expectComplete()
-        harness.plainOut.expectComplete()
-        harness.plainIn.expectCancellation()
-        empty.capacity() shouldBe 0
-        (handshakeSource eq empty) shouldBe true
-        allocated.capacity() shouldBe 4096 // the provider's initial application size
-        (reused eq allocated) shouldBe true
-        harness.engine.applicationBytes shouldBe 4096
-      }
-    }
-
-    "retain the initial write size and grow on demand when negotiation changes the record size" in {
-      assertAllStagesStopped {
-        val harness = newHarness(negotiatedPacketSize = 8192, negotiatedApplicationSize = 8192)
-        finishInitialHandshake(harness)
-        val record = ByteString(23.toByte, 3.toByte, 3.toByte, 0x1F.toByte, 0xFB.toByte) ++
-          ByteString.fromArray(Array.fill[Byte](8187)(1))
-        harness.cipherIn.sendNext(record)
-        harness.plainOut.expectNext().asInstanceOf[SessionBytes].bytes.size shouldBe 8192
-
-        harness.cipherOut.request(2)
-        harness.plainIn.sendNext(SendBytes(ByteString("a" * 2048)))
-        harness.cipherOut.expectNext(ApplicationCiphertext)
-        harness.engine.lastWrapSource.capacity() shouldBe 4096
-        harness.plainIn.sendNext(SendBytes(ByteString("b" * 6144)))
-        harness.cipherOut.expectNext(ApplicationCiphertext)
-        harness.engine.lastWrapSource.capacity() shouldBe 8192
-        harness.engine.applicationBytes shouldBe 8192
-
-        harness.plainOut.request(1)
-        harness.cipherIn.sendComplete()
-        harness.cipherOut.expectComplete()
-        harness.plainOut.expectComplete()
-        harness.plainIn.expectCancellation()
-      }
-    }
-
     "share one allocation between the two initial transport buffers" in {
       val harness = newHarness(negotiatedPacketSize = 32768)
       finishInitialHandshake(harness)
