@@ -767,6 +767,15 @@ object Sink {
     Sink.fromGraph(new EagerFutureSink(future))
 
   /**
+   * Materializes the inner sink as soon as the future completes, without waiting for an element from upstream.
+   * With `prefetch = 0`, this operator requests its first element only when the inner sink requests it.
+   * With `prefetch = 1`, it requests one element at startup, as in the one-argument overload.
+   * No other values are supported. The prefetch setting does not affect buffering in other operators.
+   */
+  def eagerFutureSink[T, M](future: Future[Sink[T, M]], prefetch: Int): Sink[T, Future[M]] =
+    Sink.fromGraph(new EagerFutureSink(future, EagerFutureSink.prefetchFirstElement(prefetch)))
+
+  /**
    * Defers invoking the `create` function to create a sink until there is a first element passed from upstream.
    *
    * The materialized future value is completed with the materialized value of the created sink when that has successfully

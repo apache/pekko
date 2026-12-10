@@ -17,6 +17,14 @@
 
 # Release Notes
 
+## Unreleased
+
+* Streams: @ref:[`Sink.eagerFutureSink`](../stream/operators/Sink/eagerFutureSink.md) and
+  @ref:[`Sink.eagerCompletionStageSink`](../stream/operators/Sink/eagerCompletionStageSink.md) now accept
+  an explicit prefetch of `0` to wait for demand from the selected sink. The one-argument methods still prefetch one element.
+  A Scala method value without an expected type may now be ambiguous: for example, `Sink.eagerFutureSink[Int, Int]`
+  in Scala 3 or `Sink.eagerFutureSink[Int, Int] _` in Scala 2.13. Give it a function type or use a one-argument lambda.
+
 @@toc { depth=1 }
 
 @@@ index
