@@ -23,6 +23,7 @@ import pekko.stream.scaladsl.AttributesSpec.AttributesSink
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.Utils._
 
 class LazySinkSpec extends StreamSpec("""
@@ -36,7 +37,7 @@ class LazySinkSpec extends StreamSpec("""
   val myAttributes = Attributes(MyAttribute())
 
   "A LazySink" must {
-    "propagate the inner sink's cancellation cause upstream" in {
+    "propagate the inner sink's cancellation cause upstream" in assertAllStagesStopped {
       val upstream = TestPublisher.probe[Int]()
       val downstream = TestSubscriber.probe[Int]()
       Source.fromPublisher(upstream).runWith(Sink.lazySink(() => Sink.fromSubscriber(downstream)))
