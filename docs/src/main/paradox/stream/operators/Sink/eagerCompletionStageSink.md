@@ -29,7 +29,8 @@ successfully. If the `CompletionStage` is completed with a failure the stream is
 
 Unlike @ref:[completionStageSink](completionStageSink.md) and @ref:[lazyCompletionStageSink](lazyCompletionStageSink.md), this operator materializes the inner sink as soon as the future
 completes, even if no elements have arrived yet. This means empty streams complete normally rather than failing
-with `NeverMaterializedException`. At most one element that arrives before the future completes is buffered.
+with `NeverMaterializedException`. At most one element is prefetched before the inner sink requests it.
+If upstream completes with an element buffered, that element is delivered on demand before completion.
 
 The materialized future value is completed with the materialized value of the inner sink once it has been
 materialized, or failed if the `CompletionStage` itself fails or if materialization of the inner sink fails.
@@ -44,7 +45,7 @@ See also @ref:[completionStageSink](completionStageSink.md), @ref:[lazyCompletio
 
 **cancels** if the future fails or if the created sink cancels 
 
-**backpressures** when initialized and when created sink backpressures
+**backpressures** after prefetching one element; subsequent elements are requested only when the inner sink signals demand
 
 @@@
 
