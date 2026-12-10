@@ -21,6 +21,10 @@ Limit number of elements from upstream to given `max` number.
 
 Limits the number of elements from upstream to a given `max` number, if the limit is passed the operator fails the stream with a @apidoc[StreamLimitReachedException](StreamLimitReachedException).
 
+@java[`Source`, `SubSource`, and `SourceWithContext` also accept a `long` limit; the existing `int` overloads remain available.
+When passing a `source::limit` method reference to another overloaded method, an explicit `IntFunction` or `LongFunction`
+target may be necessary. Assign the reference to a variable of that type or cast it at the call site.]
+
 See also @ref:[limitWeighted](limitWeighted.md) which can choose a weight for each element counting to a total max limit weight. @ref:[take](take.md) is also closely related but completes the stream instead of failing it after a certain number of elements.
 
 ## Example

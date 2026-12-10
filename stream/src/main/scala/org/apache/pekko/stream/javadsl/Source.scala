@@ -3408,7 +3408,12 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
-  def limit(n: Int): javadsl.Source[Out, Mat] = new Source(delegate.limit(n))
+  def limit(n: Int): javadsl.Source[Out, Mat] = limit(n.toLong)
+
+  /**
+   * Accepts a 64-bit element limit with the same behavior as `limit(Int)`.
+   */
+  def limit(n: Long): javadsl.Source[Out, Mat] = new Source(delegate.limit(n))
 
   /**
    * Ensure stream boundedness by evaluating the cost of incoming elements

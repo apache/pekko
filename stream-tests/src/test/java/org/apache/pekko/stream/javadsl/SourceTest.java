@@ -248,6 +248,29 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustAcceptLongLimitsOnSourceAndSubSource() throws Exception {
+    final List<Integer> input = List.of(1, 2);
+    final long limit = (long) Integer.MAX_VALUE + 1;
+
+    assertEquals(
+        input,
+        Source.from(input)
+            .limit(limit)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        input,
+        Source.from(input)
+            .groupBy(1, ignored -> 0)
+            .limit(limit)
+            .mergeSubstreams()
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseGroupBy() throws Exception {
     final Iterable<String> input = List.of("Aaa", "Abb", "Bcc", "Cdd", "Cee");
     final Source<List<String>, NotUsed> source =

@@ -25,6 +25,15 @@ class FlowLimitSpec extends StreamSpec("""
   """) {
 
   "Limit" must {
+    "accept explicitly typed Int and Long method values from the Java DSL" in {
+      val source = pekko.stream.javadsl.Source.single(42)
+      val intLimit: Int => pekko.stream.javadsl.Source[Int, pekko.NotUsed] = source.limit
+      val longLimit: Long => pekko.stream.javadsl.Source[Int, pekko.NotUsed] = source.limit
+
+      Await.result(intLimit(1).asScala.runWith(Sink.head), remainingOrDefault) shouldBe 42
+      Await.result(longLimit(Int.MaxValue.toLong + 1).asScala.runWith(Sink.head), remainingOrDefault) shouldBe 42
+    }
+
     "produce empty sequence when source is empty and n = 0" in {
       val input = Range(0, 0, 1)
       val n = input.length

@@ -816,7 +816,12 @@ final class SubSource[Out, Mat](
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
-  def limit(n: Int): javadsl.SubSource[Out, Mat] = new SubSource(delegate.limit(n))
+  def limit(n: Int): javadsl.SubSource[Out, Mat] = limit(n.toLong)
+
+  /**
+   * Accepts a 64-bit element limit with the same behavior as `limit(Int)`.
+   */
+  def limit(n: Long): javadsl.SubSource[Out, Mat] = new SubSource(delegate.limit(n))
 
   /**
    * Ensure stream boundedness by evaluating the cost of incoming elements

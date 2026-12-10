@@ -97,6 +97,20 @@ public class SourceWithContextTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustAcceptLongLimitsAndPreserveContext() throws Exception {
+    final List<Pair<Integer, String>> input = List.of(new Pair<>(1, "one"), new Pair<>(2, "two"));
+    final long limit = (long) Integer.MAX_VALUE + 1;
+
+    assertEquals(
+        input,
+        SourceWithContext.fromPairs(Source.from(input))
+            .limit(limit)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustPassContextThroughTruncatingOperators() throws Exception {
     List<Pair<Integer, String>> input =
         List.of(
