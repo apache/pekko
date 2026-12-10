@@ -205,7 +205,7 @@ class GraphStageLogicSpec extends StreamSpec with GraphInterpreterSpecKit with S
     }
 
     "preserve queued emissions when successive callbacks enqueue more elements" in new TestSetup {
-      val stage = new GraphStage[SourceShape[Int]] {
+      val stage: GraphStage[SourceShape[Int]] = new GraphStage[SourceShape[Int]] {
         val out = Outlet[Int]("out")
         override val shape = SourceShape(out)
         override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
@@ -233,7 +233,7 @@ class GraphStageLogicSpec extends StreamSpec with GraphInterpreterSpecKit with S
     }
 
     "complete without extra demand after repeated completion while emitting" in new TestSetup {
-      val stage = new GraphStage[SourceShape[Int]] {
+      val stage: GraphStage[SourceShape[Int]] = new GraphStage[SourceShape[Int]] {
         val out = Outlet[Int]("out")
         override val shape = SourceShape(out)
         override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
@@ -253,7 +253,7 @@ class GraphStageLogicSpec extends StreamSpec with GraphInterpreterSpecKit with S
 
     "propagate a callback failure ahead of queued emissions and completion" in new TestSetup {
       val failure = new RuntimeException("callback failed")
-      val stage = new GraphStage[SourceShape[Int]] {
+      val stage: GraphStage[SourceShape[Int]] = new GraphStage[SourceShape[Int]] {
         val out = Outlet[Int]("out")
         override val shape = SourceShape(out)
         override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
