@@ -43,6 +43,7 @@ import pekko.persistence.testkit.query.internal.EventsByPersistenceIdStage
 import pekko.persistence.testkit.query.internal.EventsBySliceStage
 import pekko.persistence.testkit.query.internal.EventsByTagStage
 import pekko.persistence.testkit.query.internal.TimestampOffsets
+import pekko.persistence.testkit.query.internal.TypedEventEnvelopes
 import pekko.persistence.testkit.query.internal.TypedEventsByPersistenceIdStage
 import pekko.persistence.typed.PersistenceId
 import pekko.stream.scaladsl.Source
@@ -84,11 +85,6 @@ final class PersistenceTestKitReadJournal(system: ExtendedActorSystem, @nowarn("
     case payload            => payload
   }
 
-  private def tagsFor(payload: Any): Set[String] = payload match {
-    case Tagged(_, tags) => tags
-    case _               => Set.empty
-  }
-
   override def eventsByPersistenceId(
       persistenceId: String,
       fromSequenceNr: Long = 0,
@@ -126,17 +122,7 @@ final class PersistenceTestKitReadJournal(system: ExtendedActorSystem, @nowarn("
     val slice = persistence.sliceForPersistenceId(persistenceId)
     val entityType = PersistenceId.extractEntityType(persistenceId)
     Source(storage.tryRead(persistenceId, fromSequenceNr, toSequenceNr, Long.MaxValue)).map { pr =>
-      typed.EventEnvelope(
-        TimestampOffsets.offsetFor(pr),
-        persistenceId,
-        pr.sequenceNr,
-        unwrapTaggedPayload(pr.payload).asInstanceOf[Event],
-        pr.timestamp,
-        entityType,
-        slice,
-        filtered = false,
-        source = "",
-        tags = tagsFor(pr.payload))
+      TypedEventEnvelopes.envelopeFor[Event](pr, entityType, slice)
     }
   }
 
@@ -168,17 +154,7 @@ final class PersistenceTestKitReadJournal(system: ExtendedActorSystem, @nowarn("
       })
     Source(prs).map { pr =>
       val slice = persistence.sliceForPersistenceId(pr.persistenceId)
-      typed.EventEnvelope(
-        TimestampOffsets.offsetFor(pr),
-        pr.persistenceId,
-        pr.sequenceNr,
-        unwrapTaggedPayload(pr.payload).asInstanceOf[Event],
-        pr.timestamp,
-        entityType,
-        slice,
-        filtered = false,
-        source = "",
-        tags = tagsFor(pr.payload))
+      TypedEventEnvelopes.envelopeFor[Event](pr, entityType, slice)
     }
   }
 
