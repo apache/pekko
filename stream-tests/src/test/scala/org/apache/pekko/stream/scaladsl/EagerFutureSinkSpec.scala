@@ -159,6 +159,7 @@ class EagerFutureSinkSpec extends StreamSpec("""
       upstream.firstPull.futureValue shouldBe Done
       upstream.send(1).futureValue shouldBe Done
       upstream.awaitProcessedEvents().futureValue shouldBe Done
+      upstream.secondPull.isCompleted shouldBe false
       sinkPromise.success(Sink.seq[Int])
       upstream.secondPull.futureValue shouldBe Done
       upstream.send(2, last = true).futureValue shouldBe Done
@@ -304,7 +305,7 @@ class EagerFutureSinkSpec extends StreamSpec("""
       upstream.fail(ex).futureValue shouldBe Done
       // Sink.head would succeed if the buffered element were delivered before the failure.
       sinkPromise.success(Sink.head[Int])
-      result.flatten.failed.futureValue shouldBe theSameInstanceAs(ex)
+      result.futureValue.failed.futureValue shouldBe theSameInstanceAs(ex)
     }
 
     "propagate upstream failure while the prefetched element is waiting for inner demand" in assertAllStagesStopped {
