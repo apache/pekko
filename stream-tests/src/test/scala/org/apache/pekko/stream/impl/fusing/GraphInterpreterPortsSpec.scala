@@ -416,6 +416,16 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
       }
 
+      s"preserve the first cancellation cause when a stage then completes (chasing = $chasing)" in new PortTestSetup(
+        chasing) {
+        val cause = new RuntimeException("downstream stopped")
+        in.cancelStage(cause)
+        in.completeStage()
+
+        stepAll()
+        lastEvents() should be(Set(Cancel(out, cause)))
+      }
+
       s"propagate cancel while downstream is active (chasing = $chasing)" in new PortTestSetup(chasing) {
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
