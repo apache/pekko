@@ -17,7 +17,7 @@ import java.util.concurrent.CompletionStage
 
 import scala.annotation.unchecked.uncheckedVariance
 import scala.annotation.{ nowarn, switch, tailrec, varargs }
-import scala.collection.{ AbstractIterator, immutable }
+import scala.collection.immutable
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ Future, Promise }
 import scala.jdk.FutureConverters._
@@ -34,6 +34,7 @@ import pekko.stream.impl.fusing.{
   ArraySource,
   GraphStages,
   IterableSource,
+  IterateSource,
   IteratorSource,
   LazyFutureSource,
   LazySingleSource,
@@ -550,29 +551,17 @@ object Source {
 
   /**
    * Creates a sequential `Source` by iterating with the given predicate and function,
-   * starting with the given `seed` value. If the predicate returns `false` for the seed,
-   * the `Source` completes with empty.
+   * starting with the given `seed` value. Each candidate is tested before it is emitted.
+   * The first candidate for which the predicate returns `false` is not emitted, even if it is the seed.
    *
    * @see [[unfold]]
    * @since 1.1.0
    */
   def iterate[T](seed: T)(p: T => Boolean, f: T => T): Source[T, NotUsed] =
-    fromGraphStage(new IteratorSource[T](
-      () =>
-        new AbstractIterator[T] {
-          private var first = true
-          private var acc = seed
-          override def hasNext: Boolean = p(acc)
-          override def next(): T = {
-            if (first) {
-              first = false
-            } else {
-              acc = f(acc)
-            }
-            acc
-          }
-        },
-      DefaultAttributes.iterateSource))
+    if (p eq ConstantFun.anyToTrue)
+      fromGraphStage(new IteratorSource(() => Iterator.iterate(seed)(f), DefaultAttributes.iterateSource))
+    else
+      fromGraphStage(new IterateSource(seed, p, f))
 
   /**
    * A `Source` with no elements, i.e. an empty stream that is completed immediately for every connected `Sink`.

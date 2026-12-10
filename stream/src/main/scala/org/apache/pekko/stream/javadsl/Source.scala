@@ -301,8 +301,8 @@ object Source {
 
   /**
    * Creates a sequential `Source` by iterating with the given predicate and function,
-   * starting with the given `seed` value. If the predicate returns `false` for the seed,
-   * the `Source` completes with empty.
+   * starting with the given `seed` value. Each candidate is tested before it is emitted.
+   * The first candidate for which the predicate returns `false` is not emitted, even if it is the seed.
    *
    * @see [[unfold]]
    * @since 1.1.0
