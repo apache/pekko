@@ -532,9 +532,8 @@ import pekko.stream.stage._
          *    pressure on array load-store
          *  - no need to dequeue the Connection from the queue, similar to above
          *  - no need to decode the event, we know it is a Push already
-         *  - no need to check for validity of the event because we already checked at the push() call, and there
-         *    can be no concurrent events interleaved unlike with the normal dispatch (think about a cancel() that is
-         *    called in the target stage just before the onPush() arrives). This avoids unnecessary branching.
+         *  - no need to check the port state again: if a terminal operation changes a chased event,
+         *    it moves the connection back to the queue for normal decoding.
          */
 
         // Chasing PUSH events
@@ -886,16 +885,25 @@ import pekko.stream.stage._
     } else enqueue(connection)
   }
 
+  // A terminal operation can change either kind of chased event, for example when closing a feedback loop.
+  // An event already in the ordinary queue will be decoded there and must not be enqueued a second time.
+  private def enqueueIfChased(connection: Connection): Unit = {
+    if (chasedPush eq connection) {
+      chasedPush = NoEvent
+      enqueue(connection)
+    } else if (chasedPull eq connection) {
+      chasedPull = NoEvent
+      enqueue(connection)
+    }
+  }
+
   private[stream] def complete(connection: Connection): Unit = {
     val currentState = connection.portState
     if (Debug) println(s"$Name   complete($connection) [$currentState]")
     connection.portState = currentState | OutClosed
 
-    // Push-Close needs special treatment, cannot be chased, convert back to ordinary event
-    if (chasedPush == connection) {
-      chasedPush = NoEvent
-      enqueue(connection)
-    } else if ((currentState & (InClosed | Pushing | Pulling | OutClosed)) == 0) enqueue(connection)
+    if ((currentState & (InClosed | Pushing | Pulling | OutClosed)) == 0) enqueue(connection)
+    else enqueueIfChased(connection)
 
     if ((currentState & OutClosed) == 0 && (connection.outOwner ne null))
       completeConnection(connection.outOwner.stageId)
@@ -910,12 +918,7 @@ import pekko.stream.stage._
       connection.portState = currentState | (OutClosed | InFailed)
       connection.slot = Failed(ex, connection.slot)
       if ((currentState & (Pulling | Pushing)) == 0) enqueue(connection)
-      else if (chasedPush eq connection) {
-        // Abort chasing so Failure is not lost (chasing does NOT decode the event but assumes it to be a PUSH
-        // but we just changed the event!)
-        chasedPush = NoEvent
-        enqueue(connection)
-      }
+      else enqueueIfChased(connection)
     }
     if ((currentState & OutClosed) == 0 && (connection.outOwner ne null))
       completeConnection(connection.outOwner.stageId)
@@ -929,12 +932,7 @@ import pekko.stream.stage._
     if ((currentState & (InClosed | OutClosed)) == 0) {
       connection.slot = Cancelled(cause)
       if ((currentState & (Pulling | Pushing)) == 0) enqueue(connection)
-      else if (chasedPull eq connection) {
-        // Abort chasing so Cancel is not lost (chasing does NOT decode the event but assumes it to be a PULL
-        // but we just changed the event!)
-        chasedPull = NoEvent
-        enqueue(connection)
-      }
+      else enqueueIfChased(connection)
     }
     if ((currentState & InClosed) == 0 && (connection.inOwner ne null)) completeConnection(connection.inOwner.stageId)
   }
