@@ -19,7 +19,6 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.pattern.RetrySupport
 import pekko.stream.SubscriptionWithCancelException.NonFailureCancellation
-import pekko.stream.impl.fusing.GraphInterpreter.InClosed
 import pekko.stream.stage._
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
 import pekko.util.OptionVal
@@ -162,7 +161,7 @@ import pekko.util.OptionVal
 
     // With fused ports, the wrapped inlet can be closed before our cancellation notification arrives.
     // GraphStageLogic.push would discard an element sent in that interval.
-    private def wrappedInputClosed: Boolean = (portToConn(inCount + internalOut.id).portState & InClosed) != 0
+    private def wrappedInputClosed: Boolean = isDownstreamInletClosed(internalOut)
 
     private def trySendRetry(): Unit = {
       if (isAvailable(internalOut) && !wrappedInputClosed) {
