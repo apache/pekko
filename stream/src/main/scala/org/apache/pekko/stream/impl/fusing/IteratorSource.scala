@@ -22,6 +22,7 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.stream.ActorAttributes.SupervisionStrategy
+import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.fusing.GraphStages.ValuePresentedSource
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
 import pekko.stream.{ Attributes, Outlet, SourceShape, Supervision }
@@ -93,4 +94,48 @@ private[pekko] final class IteratorSource[T](
     }
 
   override def toString: String = "IteratorSource"
+}
+
+/**
+ * A bounded iteration must not probe for its next element immediately after pushing: doing so would
+ * run the user-supplied step even when downstream cancels without requesting another element.
+ */
+@InternalApi
+private[pekko] final class IterateSource[T](seed: T, p: T => Boolean, f: T => T) extends GraphStage[SourceShape[T]] {
+  private val out = Outlet[T]("IterateSource.out")
+  override val shape: SourceShape[T] = SourceShape(out)
+  override def initialAttributes: Attributes = DefaultAttributes.iterateSource
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with OutHandler {
+      private var candidate = seed
+      private var advance = false
+
+      private def emitCandidate(): Unit = {
+        if (advance) {
+          candidate = f(candidate)
+          advance = false
+        }
+        if (p(candidate)) {
+          push(out, candidate)
+          advance = true
+        } else completeStage()
+      }
+
+      override def onPull(): Unit =
+        try emitCandidate()
+        catch {
+          case NonFatal(ex) =>
+            inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider(ex) match {
+              case Supervision.Stop    => failStage(ex)
+              case Supervision.Resume  => emitCandidate()
+              case Supervision.Restart =>
+                candidate = seed
+                advance = false
+                emitCandidate()
+            }
+        }
+
+      setHandler(out, this)
+    }
 }

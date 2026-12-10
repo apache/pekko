@@ -478,7 +478,48 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
     }
 
     "be able to generate an empty sequence" in {
-      Source.iterate[Int](0)(_ => false, _ + 1).runWith(Sink.seq).futureValue should ===(Seq())
+      Source.iterate[Int](0)(_ => false, _ => throw TE("unexpected step"))
+        .runWith(Sink.seq).futureValue should ===(Seq())
+    }
+
+    "test each candidate once and exclude the first rejected one" in {
+      val tested = Vector.newBuilder[Int]
+      val source = Source.iterate(0)(n => { tested += n; n < 2 }, _ + 1)
+
+      source.runWith(Sink.seq).futureValue should ===(Seq(0, 1))
+      tested.result() should ===(Seq(0, 1, 2))
+    }
+
+    "not advance beyond the last requested element" in {
+      val advanced = Vector.newBuilder[Int]
+      Source.iterate(0)(_ => true, n => { advanced += n; n + 1 })
+        .take(2).runWith(Sink.seq).futureValue should ===(Seq(0, 1))
+      advanced.result() should ===(Seq(0))
+    }
+
+    "resume with the same candidate or restart from the seed after a callback failure" in {
+      def run(decider: Supervision.Decider, failInStep: Boolean): Seq[Int] = {
+        var shouldFail = true
+        def failOnce(): Unit = if (shouldFail) {
+          shouldFail = false
+          throw TE("once")
+        }
+        def predicate(n: Int): Boolean = {
+          if (!failInStep && n == 1) failOnce()
+          n < 2
+        }
+        def step(n: Int): Int = {
+          if (failInStep && n == 0) failOnce()
+          n + 1
+        }
+        Source.iterate(0)(predicate, step)
+          .withAttributes(ActorAttributes.supervisionStrategy(decider))
+          .runWith(Sink.seq).futureValue
+      }
+      for (failInStep <- Seq(false, true)) {
+        run(Supervision.resumingDecider, failInStep) should ===(Seq(0, 1))
+        run(Supervision.restartingDecider, failInStep) should ===(Seq(0, 0, 1))
+      }
     }
   }
 
