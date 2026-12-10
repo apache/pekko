@@ -35,6 +35,7 @@ import pekko.actor.ActorSystem
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Identify
 import pekko.actor.Kill
+import pekko.actor.Status
 import pekko.io.Dns
 import pekko.io.DnsProvider
 import pekko.io.SimpleDnsCache
@@ -709,21 +710,41 @@ class TcpSpec extends StreamSpec("""
       }
     }
 
+    case object Accepted
+
+    final class WriteInput(ref: ActorRef, producer: TestProbe, val completion: Future[Done]) {
+      def send(bytes: ByteString): Unit = {
+        producer.send(ref, bytes)
+        producer.expectMsg(Accepted)
+      }
+      def complete(): Unit = producer.send(ref, Done)
+      def fail(cause: Throwable): Unit = producer.send(ref, Status.Failure(cause))
+    }
+
     def withConnection(halfClose: Boolean)(
-        test: (TestProbe, ActorRef, SourceQueueWithComplete[ByteString], Future[ByteString],
-            () => Future[Boolean]) => Unit): Unit = {
+        test: (TestProbe, ActorRef, WriteInput, Future[ByteString], () => Future[Boolean]) => Unit): Unit = {
       val connection = TestProbe()
+      val producer = TestProbe()
       try {
         val stage = new IncomingConnectionStage(connection.ref, new InetSocketAddress(0), halfClose, () => ())
-        val ((input, hasWriteDemand), read) = Source.queue[ByteString](0, OverflowStrategy.backpressure)
+        // The source acknowledges after the fused push, not merely after buffering the input.
+        val (((ref, completion), hasWriteDemand), read) = Source
+          .actorRefWithBackpressure[ByteString](
+            Accepted,
+            { case Done => CompletionStrategy.draining },
+            { case Status.Failure(cause) => cause })
+          .watchTermination(Keep.both)
           .viaMat(new WriteDemandProbe)(Keep.both)
           .via(stage)
           .toMat(Sink.head)(Keep.both)
           .run()
         val handler = connection.expectMsgType[Register].handler
         connection.expectMsg(ResumeReading)
-        test(connection, handler, input, read, hasWriteDemand)
-      } finally system.stop(connection.ref)
+        test(connection, handler, new WriteInput(ref, producer, completion), read, hasWriteDemand)
+      } finally {
+        system.stop(producer.ref)
+        system.stop(connection.ref)
+      }
     }
 
     def nextWrite(connection: TestProbe, handler: ActorRef): Write = {
@@ -743,10 +764,10 @@ class TcpSpec extends StreamSpec("""
         val first = ByteString("first")
         val second = ByteString("second")
         val late = ByteString("late")
-        input.offer(first).futureValue shouldBe QueueOfferResult.Enqueued
+        input.send(first)
         val pending = nextWrite(connection, handler)
         pending.data shouldBe first
-        input.offer(second).futureValue shouldBe QueueOfferResult.Enqueued
+        input.send(second)
 
         connection.send(handler, Received(ByteString("reply")))
         read.futureValue shouldBe ByteString("reply") // Sink.head cancels the read side.
@@ -755,7 +776,7 @@ class TcpSpec extends StreamSpec("""
         connection.send(handler, Received(ByteString("remainder")))
         connection.expectMsg(ResumeReading)
         hasWriteDemand().futureValue shouldBe true // a pull was already outstanding
-        input.offer(late).futureValue shouldBe QueueOfferResult.Enqueued
+        input.send(late)
 
         connection.send(handler, pending.ack)
         val buffered = nextWrite(connection, handler)
@@ -765,13 +786,13 @@ class TcpSpec extends StreamSpec("""
         connection.expectMsg(Close)
         if (!halfClose) hasWriteDemand().futureValue shouldBe false
         connection.send(handler, Closed)
-        input.watchCompletion().futureValue shouldBe Done
+        input.completion.futureValue shouldBe Done
       }
     }
 
     "abort on upstream failure while draining a write for full close" in withConnection(halfClose = false) {
       (connection, handler, input, read, _) =>
-        input.offer(ByteString("pending")).futureValue shouldBe QueueOfferResult.Enqueued
+        input.send(ByteString("pending"))
         nextWrite(connection, handler).data shouldBe ByteString("pending")
         connection.send(handler, Received(ByteString("reply")))
         read.futureValue shouldBe ByteString("reply")
