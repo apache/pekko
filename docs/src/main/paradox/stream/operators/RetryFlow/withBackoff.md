@@ -32,7 +32,8 @@ When `decideRetry` returns @scala[`None`]@java[`Optional.empty`], no retries wil
 A retry is sent only after the backoff has elapsed and the wrapped flow is ready to receive it.
 If the wrapped flow stops accepting input normally, any response from the current attempt is emitted as the final
 result. If it completes or stops accepting input before a scheduled retry can be sent, the last received response is
-emitted instead. A failure from the wrapped flow is propagated rather than retried.
+emitted instead. Once a retry has been sent, an earlier response is not replayed if the flow completes without
+responding to that attempt. A failure from the wrapped flow is propagated rather than retried.
 
 @@@ note
 

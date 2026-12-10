@@ -13,6 +13,9 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+
 import scala.concurrent.duration._
 import scala.util.{ Failure, Success, Try }
 
@@ -20,7 +23,7 @@ import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
 import pekko.actor.ActorRef
-import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, OverflowStrategy }
+import pekko.stream.{ ActorAttributes, Attributes, FlowShape, Inlet, Outlet, OverflowStrategy }
 import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
 import pekko.stream.stage.{ AsyncCallback, GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -584,6 +587,7 @@ private object RetryFlowLifecycleSpec {
   case object Read extends Command
   final case class Respond(value: Int) extends Command
   case object CancelInput extends Command
+  final case class CloseBoth(afterCancel: () => Unit) extends Command
   case object CompleteOutput extends Command
   case object FailOutput extends Command
   case object ResponseDemand
@@ -606,9 +610,13 @@ class RetryFlowLifecycleSpec extends StreamSpec(
     override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, AsyncCallback[Command]) = {
       class Logic extends GraphStageLogic(shape) {
         val control: AsyncCallback[Command] = getAsyncCallback {
-          case Read           => pull(in)
-          case Respond(value) => push(out, value)
-          case CancelInput    => cancel(in, NoMoreElementsNeeded)
+          case Read                   => pull(in)
+          case Respond(value)         => push(out, value)
+          case CancelInput            => cancel(in, NoMoreElementsNeeded)
+          case CloseBoth(afterCancel) =>
+            cancel(in, NoMoreElementsNeeded)
+            afterCancel()
+            complete(out)
           case CompleteOutput => complete(out)
           case FailOutput     => fail(out, failure)
         }
@@ -627,13 +635,15 @@ class RetryFlowLifecycleSpec extends StreamSpec(
     }
   }
 
-  private final class Bench(backoff: FiniteDuration = Duration.Zero) {
+  private final class Bench(
+      backoff: FiniteDuration = Duration.Zero,
+      attributes: Attributes = Attributes.none) {
     val inner = TestProbe()
     val retryFlow = RetryFlow.withBackoff(backoff, 1.second, 0d, 1, Flow.fromGraph(new ControlledInner(inner.ref))) {
       (in, result) => if (result == -1) Some(in + 1) else None
     }
     val ((upstream, control), downstream) =
-      TestSource[Int]().viaMat(retryFlow)(Keep.both).toMat(TestSink[Int]())(Keep.both).run()
+      TestSource[Int]().viaMat(retryFlow)(Keep.both).toMat(TestSink[Int]())(Keep.both).withAttributes(attributes).run()
 
     def send(command: Command): Unit = control.invokeWithFeedback(command).futureValue shouldBe Done
 
@@ -710,6 +720,27 @@ class RetryFlowLifecycleSpec extends StreamSpec(
       bench.upstream.expectCancellation()
     }
 
+    "keep the last response when the timer runs before the input cancellation is delivered" in assertAllStagesStopped {
+      val bench = new Bench(1.second, ActorAttributes.syncProcessingLimit(1))
+      bench.startAttempt()
+      bench.send(Read)
+      bench.startRetry()
+
+      val inputCancelled = new CountDownLatch(1)
+      val timerEnqueued = new CountDownLatch(1)
+      bench.control.invoke(CloseBoth(() => {
+        inputCancelled.countDown()
+        require(timerEnqueued.await(5, SECONDS))
+      }))
+      try {
+        inputCancelled.await(5, SECONDS) shouldBe true
+        // Enqueue the timer before the fused interpreter can process the cancellation on its next turn.
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      } finally timerEnqueued.countDown()
+
+      bench.expectLastResult(-1)
+    }
+
     "emit the last result when the wrapped output completes during backoff" in assertAllStagesStopped {
       val bench = new Bench(1.second)
       bench.startAttempt()
@@ -722,6 +753,18 @@ class RetryFlowLifecycleSpec extends StreamSpec(
     assertAllStagesStopped {
       val bench = new Bench()
       bench.startAttempt()
+      bench.send(CancelInput)
+      bench.send(CompleteOutput)
+      bench.downstream.expectComplete()
+      bench.upstream.expectCancellation()
+    }
+
+    "not replay an earlier response after a retry has been sent" in assertAllStagesStopped {
+      val bench = new Bench()
+      bench.startAttempt()
+      bench.startRetry()
+      bench.send(Read)
+      bench.inner.expectMsg(11)
       bench.send(CancelInput)
       bench.send(CompleteOutput)
       bench.downstream.expectComplete()

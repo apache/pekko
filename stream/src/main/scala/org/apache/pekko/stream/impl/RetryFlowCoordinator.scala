@@ -19,6 +19,7 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.pattern.RetrySupport
 import pekko.stream.SubscriptionWithCancelException.NonFailureCancellation
+import pekko.stream.impl.fusing.GraphInterpreter.InClosed
 import pekko.stream.stage._
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
 import pekko.util.OptionVal
@@ -91,7 +92,7 @@ import pekko.util.OptionVal
 
         override def onPull(): Unit = {
           if (retryReady) {
-            pushRetry()
+            trySendRetry()
           } else if (elementInProgress.isEmpty && !hasBeenPulled(externalIn) && !isClosed(externalIn)) {
             pull(externalIn)
           }
@@ -156,10 +157,15 @@ import pekko.util.OptionVal
       scheduleOnce(RetryCurrentElement, delay)
     }
 
-    private def pushRetry(): Unit = {
-      pendingRetryResult = OptionVal.none
-      retryReady = false
-      push(internalOut, elementInProgress.get)
+    private def trySendRetry(): Unit = {
+      // A fused peer may already have cancelled its inlet while our outlet still reports demand.
+      // In that interval push would discard the retry. Keep its previous result until the
+      // cancellation handler decides whether to forward it or propagate a failure.
+      if (isAvailable(internalOut) && (portToConn(inCount + internalOut.id).portState & InClosed) == 0) {
+        pendingRetryResult = OptionVal.none
+        retryReady = false
+        push(internalOut, elementInProgress.get)
+      } else retryReady = true
     }
 
     private def finishWrappedFlow(): Unit = {
@@ -174,10 +180,7 @@ import pekko.util.OptionVal
       completeStage()
     }
 
-    override def onTimer(timerKey: Any): Unit = {
-      if (isAvailable(internalOut)) pushRetry()
-      else retryReady = true
-    }
+    override def onTimer(timerKey: Any): Unit = trySendRetry()
 
   }
 }
