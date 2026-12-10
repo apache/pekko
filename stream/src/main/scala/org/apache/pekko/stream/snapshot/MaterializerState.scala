@@ -161,6 +161,8 @@ object ConnectionSnapshot {
   @DoNotInherit sealed trait ConnectionState
   case object ShouldPull extends ConnectionState
   case object ShouldPush extends ConnectionState
+
+  /** At least one port has closed, even if the other port has not yet received the terminal signal. */
   case object Closed extends ConnectionState
 }
 

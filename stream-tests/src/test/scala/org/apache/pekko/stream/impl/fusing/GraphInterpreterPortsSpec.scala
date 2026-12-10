@@ -15,6 +15,7 @@ package org.apache.pekko.stream.impl.fusing
 
 import org.apache.pekko
 import pekko.stream.SubscriptionWithCancelException
+import pekko.stream.snapshot.ConnectionSnapshot
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.Utils._
 
@@ -27,6 +28,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
     for (chasing <- List(false, true)) {
 
       s"properly transition on push and pull (chasing = $chasing)" in new PortTestSetup(chasing) {
+        interpreter.toSnapshot.connections.last.state should ===(ConnectionSnapshot.ShouldPull)
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
         out.isClosed should be(false)
@@ -37,6 +39,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
 
         in.pull()
+        interpreter.toSnapshot.connections.last.state should ===(ConnectionSnapshot.ShouldPush)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -49,6 +52,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
 
         stepAll()
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.ShouldPush)
 
         lastEvents() should be(Set(RequestOne(out)))
         out.isAvailable should be(true)
@@ -60,6 +64,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
 
         out.push(0)
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.ShouldPull)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -118,6 +123,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         in.isClosed should be(false)
 
         out.complete()
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -128,6 +134,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { out.push(0) }
 
         stepAll()
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set(OnComplete(in)))
         out.isAvailable should be(false)
@@ -425,6 +432,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         in.isClosed should be(false)
 
         in.cancel()
+        interpreter.toSnapshot.connections.last.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -1019,6 +1027,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         in.isClosed should be(false)
 
         out.fail(TE("test"))
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
