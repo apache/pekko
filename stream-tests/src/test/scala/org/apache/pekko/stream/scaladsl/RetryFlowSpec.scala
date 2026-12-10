@@ -23,7 +23,7 @@ import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
 import pekko.actor.ActorRef
-import pekko.stream.{ ActorAttributes, Attributes, FlowShape, Inlet, Outlet, OverflowStrategy }
+import pekko.stream.{ ActorAttributes, Attributes, FlowShape, Inlet, Outlet, OverflowStrategy, SourceShape }
 import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
 import pekko.stream.stage.{ AsyncCallback, GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -591,6 +591,7 @@ private object RetryFlowLifecycleSpec {
   case object CompleteOutput extends Command
   case object FailOutput extends Command
   case object ResponseDemand
+  case object InputDemand
 }
 
 class RetryFlowLifecycleSpec extends StreamSpec(
@@ -632,6 +633,25 @@ class RetryFlowLifecycleSpec extends StreamSpec(
       }
       val logic = new Logic
       (logic, logic.control)
+    }
+  }
+
+  private final class ControlledUpstream(events: ActorRef, afterPush: () => Unit)
+      extends GraphStageWithMaterializedValue[SourceShape[Int], AsyncCallback[Int]] {
+    private val out = Outlet[Int]("retryTest.source.out")
+    override val shape: SourceShape[Int] = SourceShape(out)
+
+    override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, AsyncCallback[Int]) = {
+      class Logic extends GraphStageLogic(shape) with OutHandler {
+        val send: AsyncCallback[Int] = getAsyncCallback { value =>
+          push(out, value)
+          afterPush()
+        }
+        override def onPull(): Unit = events ! InputDemand
+        setHandler(out, this)
+      }
+      val logic = new Logic
+      (logic, logic.send)
     }
   }
 
@@ -718,6 +738,38 @@ class RetryFlowLifecycleSpec extends StreamSpec(
       bench.send(Respond(42))
       bench.downstream.expectError().getMessage should include("the flow must be one-in one-out")
       bench.upstream.expectCancellation()
+    }
+
+    "complete when the wrapped input cancels before the first attempt can reach it" in assertAllStagesStopped {
+      val firstPushQueued = new CountDownLatch(1)
+      val cancelQueued = new CountDownLatch(1)
+      val outer = TestProbe()
+      val inner = TestProbe()
+      val upstream = Source.fromGraph(new ControlledUpstream(outer.ref,
+        () => {
+          firstPushQueued.countDown()
+          require(cancelQueued.await(5, SECONDS))
+        }))
+      val retry = RetryFlow.withBackoff(1.second, 1.second, 0d, 1, Flow.fromGraph(new ControlledInner(inner.ref))) {
+        (_, _) => None
+      }
+      val ((send, wrapped), downstream) = upstream
+        .viaMat(retry)(Keep.both)
+        .toMat(TestSink[Int]())(Keep.both)
+        .withAttributes(ActorAttributes.syncProcessingLimit(1))
+        .run()
+
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      wrapped.invoke(Read)
+      outer.expectMsg(InputDemand)
+      send.invoke(10)
+      try {
+        firstPushQueued.await(5, SECONDS) shouldBe true
+        // The cancellation callback runs before the actor resumes its queued first input push.
+        wrapped.invoke(CancelInput)
+      } finally cancelQueued.countDown()
+      downstream.expectComplete()
     }
 
     "keep the last response when the timer runs before the input cancellation is delivered" in assertAllStagesStopped {

@@ -75,9 +75,12 @@ import pekko.util.OptionVal
       new InHandler {
         override def onPush(): Unit = {
           val element = grab(externalIn)
-          elementInProgress = OptionVal.Some(element)
-          retryNo = 0
-          push(internalOut, element)
+          if (!wrappedInputClosed) {
+            elementInProgress = OptionVal.Some(element)
+            retryNo = 0
+            push(internalOut, element)
+          }
+          // An already-queued cancellation will finish the stage; no attempt was sent.
         }
 
         override def onUpstreamFinish(): Unit =
@@ -157,11 +160,12 @@ import pekko.util.OptionVal
       scheduleOnce(RetryCurrentElement, delay)
     }
 
+    // With fused ports, the wrapped inlet can be closed before our cancellation notification arrives.
+    // GraphStageLogic.push would discard an element sent in that interval.
+    private def wrappedInputClosed: Boolean = (portToConn(inCount + internalOut.id).portState & InClosed) != 0
+
     private def trySendRetry(): Unit = {
-      // A fused peer may already have cancelled its inlet while our outlet still reports demand.
-      // In that interval push would discard the retry. Keep its previous result until the
-      // cancellation handler decides whether to forward it or propagate a failure.
-      if (isAvailable(internalOut) && (portToConn(inCount + internalOut.id).portState & InClosed) == 0) {
+      if (isAvailable(internalOut) && !wrappedInputClosed) {
         pendingRetryResult = OptionVal.none
         retryReady = false
         push(internalOut, elementInProgress.get)
