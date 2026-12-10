@@ -72,6 +72,7 @@ import pekko.util.ByteString
       private var lastHandshakeStatus: HandshakeStatus = NOT_HANDSHAKING
       private var inlineHandshakeReentries = 0
       private var consecutiveEmptyEngineSteps = 0
+      private var inlineDelegatedTasks = 0
       private var phase: Byte = BidirectionalPhase.toByte
       private var deferredTransportFlushes = 0
       private var stateBits = 0
@@ -191,6 +192,7 @@ import pekko.util.ByteString
 
       private def pump(): Unit = {
         consecutiveEmptyEngineSteps = 0
+        inlineDelegatedTasks = 0
         try {
           while (phaseExecutable)
             runPhase()
@@ -406,7 +408,7 @@ import pekko.util.ByteString
       private def flushPeerClose(): Unit = {
         val before = lastHandshakeStatus
         val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
-        val ranTasks = TlsEngineHelpers.runDelegatedTasks(engine) > 0
+        val ranTasks = runDelegatedTasks()
         lastHandshakeStatus = engine.getHandshakeStatus
         if (transportOutBuffer.position() > 0) {
           inlineHandshakeReentries = 0
@@ -719,9 +721,23 @@ import pekko.util.ByteString
       private def countEngineStepWithoutProgress(): Unit =
         consecutiveEmptyEngineSteps = nextEmptyEngineStep(consecutiveEmptyEngineSteps)
 
+      private def runDelegatedTasks(): Boolean = {
+        val before = inlineDelegatedTasks
+        var task = engine.getDelegatedTask
+        while (task ne null) {
+          // Bound synchronous work from a provider that keeps returning tasks. Count across all drains in this pump.
+          if (inlineDelegatedTasks == MaxInlineEngineProgressAttempts)
+            throw new IllegalStateException("SSLEngine returned too many delegated tasks in one pump")
+          inlineDelegatedTasks += 1
+          task.run()
+          task = engine.getDelegatedTask
+        }
+        inlineDelegatedTasks != before
+      }
+
       private def updateHandshakeStatus(resultStatus: HandshakeStatus): Unit = {
         // FINISHED is a one-shot result of wrap/unwrap, never a state returned by the engine.
-        val ranTasks = TlsEngineHelpers.runDelegatedTasks(engine) > 0
+        val ranTasks = runDelegatedTasks()
         lastHandshakeStatus =
           if (ranTasks || resultStatus == NEED_TASK || resultStatus == FINISHED) engine.getHandshakeStatus
           else resultStatus
@@ -940,12 +956,12 @@ import pekko.util.ByteString
         else
           try {
             // Only send terminal output already provided by the engine. Never skip a preceding record.
-            TlsEngineHelpers.runDelegatedTasks(engine)
+            runDelegatedTasks()
             if (engine.isOutboundDone || engine.getHandshakeStatus != NEED_WRAP) false
             else {
               @tailrec def wrapTerminal(attemptsLeft: Int, canGrow: Boolean): Boolean = {
                 val result = engine.wrap(EmptyApplicationBuffer, transportOutBuffer)
-                val ranTasks = TlsEngineHelpers.runDelegatedTasks(engine) > 0
+                val ranTasks = runDelegatedTasks()
                 if (result.getStatus == CLOSED && engine.isOutboundDone && transportOutBuffer.position() > 0) {
                   transportOutBuffer.flip()
                   transportOutput.enqueue(ByteString(transportOutBuffer))
@@ -1551,9 +1567,6 @@ import pekko.util.ByteString
 
   private[pekko] final val InputBufferInitialSize = 16
   private[pekko] final val InputBufferMaxSize = 64
-  // Retain the milestone accessors; the queue itself uses the effective InputBuffer.
-  private[pekko] final val UserInputQueueSize = InputBufferMaxSize
-  private[pekko] final val UserInputQueueMask = UserInputQueueSize - 1
 
   // Keep the default buffer on the outer boundary so an explicit addAttributes takes precedence.
   private[stream] val BoundaryAttributes: Attributes =

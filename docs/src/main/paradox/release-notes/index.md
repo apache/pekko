@@ -19,6 +19,14 @@
 
 @@toc { depth=1 }
 
+## 2.1.0 (Unreleased)
+
+* Streams: With the TLS graph-stage engine, an `SSLException` from the TLS provider while closing now fails the
+  stream instead of being reported as normal completion. Transport EOF is handled separately, and
+  the legacy TLS engine is unchanged. The graph stage also bounds synchronous provider work to 1,024 delegated tasks
+  per processing pass; exceeding that budget fails the stream. This does not time out individual provider callbacks.
+  ([PR3871](https://github.com/apache/pekko/pull/3871))
+
 @@@ index
 
 * [2.0 Milestone Releases](releases-2.0.md)

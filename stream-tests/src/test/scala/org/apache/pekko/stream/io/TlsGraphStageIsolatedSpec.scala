@@ -398,6 +398,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var wrapOnLocalFailure = false
     @volatile var taskBeforeTerminalWrap = false
     @volatile var terminalTasksRun = 0
+    @volatile var pendingDelegatedTasks = 0
+    @volatile var delegatedTasksPerUnwrap = 0
+    @volatile var delegatedTasksRun = 0
+    private val countDelegatedTask: Runnable = () => delegatedTasksRun += 1
     private var terminalTask: Runnable = _
     @volatile var failedUnwraps = 0
     @volatile var overflowWraps = 0
@@ -515,6 +519,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         dsts: Array[ByteBuffer],
         offset: Int,
         length: Int): SSLEngineResult = {
+      if (delegatedTasksPerUnwrap > 0) pendingDelegatedTasks = delegatedTasksPerUnwrap
       if (unwrapFailure ne null) {
         failedUnwraps += 1
         throwLocalFailure(unwrapFailure)
@@ -581,11 +586,15 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
     override def isInboundDone: Boolean = inboundDone
     override def isOutboundDone: Boolean = outboundDone
-    override def getDelegatedTask: Runnable = {
-      val task = terminalTask
-      terminalTask = null
-      task
-    }
+    override def getDelegatedTask: Runnable =
+      if (pendingDelegatedTasks > 0) {
+        pendingDelegatedTasks -= 1
+        countDelegatedTask
+      } else {
+        val task = terminalTask
+        terminalTask = null
+        task
+      }
     override def getSession: SSLSession = {
       sessionQueries += 1
       if (negotiatedPacketSize > 0 || (sessionProtocol ne null)) reportedSession else delegate.getSession
@@ -697,6 +706,84 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGraphStageDeferredCloseSpec.config) {
 
   "TlsGraphStage deferred close handling" must {
+
+    "reset the delegated task budget between pumps" in {
+      assertAllStagesStopped {
+        val harness = newHarness(requestWrapOnSubsequentUnwrap = false)
+        harness.engine.pendingDelegatedTasks = 1024
+        finishInitialHandshake(harness)
+        harness.engine.delegatedTasksRun shouldBe 1024
+
+        harness.engine.pendingDelegatedTasks = 1024
+        harness.cipherIn.sendNext(TlsRecord)
+        awaitAssert(harness.engine.delegatedTasksRun shouldBe 2048)
+        harness.engine.unwrapCount shouldBe 2
+
+        harness.plainOut.cancel()
+        harness.plainIn.expectCancellation()
+        harness.cipherIn.expectCancellation()
+        harness.cipherOut.expectComplete()
+      }
+    }
+
+    "fail without executing a delegated task beyond the pump limit" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        harness.engine.pendingDelegatedTasks = 1025
+        harness.plainOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        val failure = harness.plainOut.expectError()
+        failure shouldBe a[IllegalStateException]
+        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherIn.expectCancellationWithCause(failure)
+        harness.engine.delegatedTasksRun shouldBe 1024
+        harness.engine.wrapCalls shouldBe 0
+      }
+    }
+
+    "count delegated tasks across consecutive engine operations in the same pump" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        harness.engine.handshakeRecordSize = TlsRecord.size
+        harness.engine.delegatedTasksPerUnwrap = 600
+        harness.plainOut.request(1)
+        // One upstream element, replayed within the same pump after the first unwrap finishes the handshake.
+        harness.cipherIn.sendNext(TlsRecord ++ TlsRecord)
+
+        val failure = harness.plainOut.expectError()
+        failure shouldBe a[IllegalStateException]
+        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherIn.expectCancellationWithCause(failure)
+        harness.engine.unwrapCount shouldBe 2
+        harness.engine.delegatedTasksRun shouldBe 1024
+      }
+    }
+
+    "preserve the original provider failure when delegated tasks exceed the terminal output budget" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        finishInitialHandshake(harness)
+        val failure = new SSLException("original provider failure")
+        harness.engine.unwrapFailure = failure
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.pendingDelegatedTasks = 1025
+        harness.plainOut.request(1)
+        harness.cipherOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectComplete()
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherIn.expectCancellationWithCause(failure)
+        harness.engine.delegatedTasksRun shouldBe 1024
+        harness.engine.wrapCalls shouldBe 0
+      }
+    }
 
     for (closing <- Seq(IgnoreComplete, EagerClose)) {
       s"close on initial plaintext output cancellation without transport demand with $closing" in {
