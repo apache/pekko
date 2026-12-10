@@ -41,10 +41,12 @@ import pekko.io.SimpleDnsCache
 import pekko.io.Tcp._
 import pekko.io.dns.DnsProtocol
 import pekko.stream._
+import pekko.stream.impl.io.IncomingConnectionStage
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Tcp.IncomingConnection
 import pekko.stream.scaladsl.Tcp.ServerBinding
 import pekko.stream.scaladsl._
+import pekko.stream.stage.{ AsyncCallback, GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.stream.testkit._
 import pekko.testkit.EventFilter
 import pekko.testkit.SocketUtil.{ temporaryServerAddress, temporaryServerHostnameAndPort }
@@ -677,6 +679,107 @@ class TcpSpec extends StreamSpec("""
       } finally {
         TestKit.shutdownActorSystem(systemWithBrokenDns)
       }
+    }
+  }
+
+  "A connected TCP stage" must {
+    // Fused with the TCP stage: observe its demand without racing the connection's shutdown against a queue offer.
+    final class WriteDemandProbe
+        extends GraphStageWithMaterializedValue[FlowShape[ByteString, ByteString], () => Future[Boolean]] {
+      private val in = Inlet[ByteString]("writeDemandProbe.in")
+      private val out = Outlet[ByteString]("writeDemandProbe.out")
+      override val shape: FlowShape[ByteString, ByteString] = FlowShape(in, out)
+
+      override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, () => Future[Boolean]) = {
+        class Logic extends GraphStageLogic(shape) with InHandler with OutHandler {
+          val inspect: AsyncCallback[Promise[Boolean]] = getAsyncCallback { result =>
+            val _ = result.success(isAvailable(out))
+          }
+          override def onPush(): Unit = push(out, grab(in))
+          override def onPull(): Unit = pull(in)
+          setHandlers(in, out, this)
+        }
+        val logic = new Logic
+        (logic,
+          () => {
+            val result = Promise[Boolean]()
+            logic.inspect.invoke(result)
+            result.future
+          })
+      }
+    }
+
+    def withConnection(halfClose: Boolean)(
+        test: (TestProbe, ActorRef, SourceQueueWithComplete[ByteString], Future[ByteString],
+            () => Future[Boolean]) => Unit): Unit = {
+      val connection = TestProbe()
+      try {
+        val stage = new IncomingConnectionStage(connection.ref, new InetSocketAddress(0), halfClose, () => ())
+        val ((input, hasWriteDemand), read) = Source.queue[ByteString](0, OverflowStrategy.backpressure)
+          .viaMat(new WriteDemandProbe)(Keep.both)
+          .via(stage)
+          .toMat(Sink.head)(Keep.both)
+          .run()
+        val handler = connection.expectMsgType[Register].handler
+        connection.expectMsg(ResumeReading)
+        test(connection, handler, input, read, hasWriteDemand)
+      } finally system.stop(connection.ref)
+    }
+
+    def nextWrite(connection: TestProbe, handler: ActorRef): Write = {
+      val write = connection.expectMsgType[Write]
+      if (write.data.nonEmpty) write
+      else {
+        // Acknowledge the empty message used by the TCP stage to coalesce writes.
+        connection.send(handler, write.ack)
+        connection.expectMsgType[Write]
+      }
+    }
+
+    for ((halfClose, behavior) <- List(
+        false -> "drain accepted writes before a full close on read cancellation",
+        true -> "keep accepting writes after read cancellation in half-close mode")) {
+      behavior in withConnection(halfClose) { (connection, handler, input, read, hasWriteDemand) =>
+        val first = ByteString("first")
+        val second = ByteString("second")
+        val late = ByteString("late")
+        input.offer(first).futureValue shouldBe QueueOfferResult.Enqueued
+        val pending = nextWrite(connection, handler)
+        pending.data shouldBe first
+        input.offer(second).futureValue shouldBe QueueOfferResult.Enqueued
+
+        connection.send(handler, Received(ByteString("reply")))
+        read.futureValue shouldBe ByteString("reply") // Sink.head cancels the read side.
+        if (halfClose) connection.expectMsg(ResumeReading)
+        // The stage drains an already outstanding read only after the outlet has closed.
+        connection.send(handler, Received(ByteString("remainder")))
+        connection.expectMsg(ResumeReading)
+        hasWriteDemand().futureValue shouldBe true // a pull was already outstanding
+        input.offer(late).futureValue shouldBe QueueOfferResult.Enqueued
+
+        connection.send(handler, pending.ack)
+        val buffered = nextWrite(connection, handler)
+        buffered.data shouldBe (if (halfClose) second ++ late else second)
+        if (halfClose) input.complete()
+        connection.send(handler, buffered.ack)
+        connection.expectMsg(Close)
+        if (!halfClose) hasWriteDemand().futureValue shouldBe false
+        connection.send(handler, Closed)
+        input.watchCompletion().futureValue shouldBe Done
+      }
+    }
+
+    "abort on upstream failure while draining a write for full close" in withConnection(halfClose = false) {
+      (connection, handler, input, read, _) =>
+        input.offer(ByteString("pending")).futureValue shouldBe QueueOfferResult.Enqueued
+        nextWrite(connection, handler).data shouldBe ByteString("pending")
+        connection.send(handler, Received(ByteString("reply")))
+        read.futureValue shouldBe ByteString("reply")
+        connection.send(handler, Received(ByteString("remainder")))
+        connection.expectMsg(ResumeReading)
+        input.fail(new IllegalStateException("write side failed"))
+        connection.expectMsg(Abort)
+        connection.send(handler, Aborted)
     }
   }
 
