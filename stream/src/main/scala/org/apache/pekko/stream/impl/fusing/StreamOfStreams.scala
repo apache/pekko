@@ -403,20 +403,21 @@ import pekko.util.OptionVal
       private val timeout: FiniteDuration =
         inheritedAttributes.mandatoryAttribute[ActorAttributes.StreamSubscriptionTimeout].timeout
       private var substreamWaitingToBePushed: Option[SubstreamSource] = None
-      private var nextElementKey: K = null.asInstanceOf[K]
+      private var nextElementOwner: SubstreamSource = _
       private var nextElementValue: T = null.asInstanceOf[T]
       private var _nextId = 0
-      private val substreamsJustStared = new java.util.HashSet[Any]()
       private var firstPushCounter: Int = 0
+      // More than one substream can have demand while there is a single upstream pull in flight.
+      private var waitingSubstreamPulls = 0
 
       private val tooManySubstreamsOpenException = new TooManySubstreamsOpenException
 
       private def nextId(): Long = { _nextId += 1; _nextId }
 
-      private def hasNextElement = nextElementKey != null
+      private def hasNextElement = nextElementOwner ne null
 
       private def clearNextElement(): Unit = {
-        nextElementKey = null.asInstanceOf[K]
+        nextElementOwner = null
         nextElementValue = null.asInstanceOf[T]
       }
 
@@ -428,8 +429,7 @@ import pekko.util.OptionVal
         } else false
 
       private def tryCancel(cause: Throwable): Boolean =
-        // if there's no active substreams or there's only one but it's not been pushed yet
-        if (activeSubstreamsMap.isEmpty || (activeSubstreamsMap.size == 1 && substreamWaitingToBePushed.isDefined)) {
+        if (activeSubstreamsMap.isEmpty) {
           cancelStage(cause)
           true
         } else false
@@ -442,18 +442,25 @@ import pekko.util.OptionVal
       private def needToPull: Boolean =
         !(hasBeenPulled(in) || isClosed(in) || hasNextElement || substreamWaitingToBePushed.nonEmpty)
 
+      private def pullForSubstreams(): Unit =
+        if (waitingSubstreamPulls > 0 && needToPull) pull(in)
+
+      private def publishSubstream(substream: SubstreamSource): Unit = {
+        push(out, Source.fromGraph(substream.source))
+        scheduleOnce(substream.key, timeout)
+        substreamWaitingToBePushed = None
+        pullForSubstreams()
+      }
+
       override def onPull(): Unit = {
         substreamWaitingToBePushed match {
-          case Some(substreamSource) =>
-            push(out, Source.fromGraph(substreamSource.source))
-            scheduleOnce(substreamSource.key, timeout)
-            substreamWaitingToBePushed = None
-          case None =>
+          case Some(substreamSource) => publishSubstream(substreamSource)
+          case None                  =>
             if (hasNextElement) {
-              val subSubstreamSource = activeSubstreamsMap.get(nextElementKey)
-              if (subSubstreamSource.isAvailable) {
-                subSubstreamSource.push(nextElementValue)
+              if (nextElementOwner.isAvailable) {
+                nextElementOwner.pushAwaited(nextElementValue)
                 clearNextElement()
+                pullForSubstreams()
               }
             } else if (!hasBeenPulled(in)) tryPull(in)
         }
@@ -463,7 +470,23 @@ import pekko.util.OptionVal
 
       override def onUpstreamFinish(): Unit = if (!tryCompleteAll()) setKeepGoing(true)
 
-      override def onDownstreamFinish(cause: Throwable): Unit = if (!tryCancel(cause)) setKeepGoing(true)
+      override def onDownstreamFinish(cause: Throwable): Unit = {
+        // A group that was never emitted can no longer be consumed.
+        val hadWaitingSubstream = substreamWaitingToBePushed.isDefined
+        substreamWaitingToBePushed.foreach { waiting =>
+          waiting.complete()
+          activeSubstreamsMap.remove(waiting.key)
+          firstPushCounter -= 1
+        }
+        substreamWaitingToBePushed = None
+
+        if (!tryCancel(cause) && (!isClosed(in) || !tryCompleteAll())) {
+          // Keep the emitted groups alive until they drain or cancel.
+          setKeepGoing(true)
+          // The waiting group may have blocked an already outstanding substream demand.
+          if (hadWaitingSubstream) pullForSubstreams()
+        }
+      }
 
       override def onPush(): Unit =
         try {
@@ -472,24 +495,29 @@ import pekko.util.OptionVal
           require(key != null, "Key cannot be null")
           val substreamSource = activeSubstreamsMap.get(key)
           if (substreamSource ne null) {
-            if (substreamSource.isAvailable) substreamSource.push(elem)
-            else {
-              nextElementKey = key
+            if (substreamSource.isAvailable) {
+              substreamSource.pushAwaited(elem)
+              pullForSubstreams()
+            } else {
+              nextElementOwner = substreamSource
               nextElementValue = elem
             }
-          } else {
-            if (closedSubstreams.contains(key)) {
-              // If the sub stream is already closed, we just skip the current element and pull the next element.
-              pull(in)
-            } else if (activeSubstreamsMap.size + closedSubstreams.size == maxSubstreams) {
-              throw tooManySubstreamsOpenException
-            } else runSubstream(key, elem)
-          }
+          } else if (isClosed(out)) {
+            // Only existing substreams can still request data.
+            pullForSubstreams()
+          } else if (closedSubstreams.contains(key)) {
+            // Skip an element for a substream that cannot be reopened.
+            pull(in)
+          } else if (activeSubstreamsMap.size + closedSubstreams.size == maxSubstreams) {
+            throw tooManySubstreamsOpenException
+          } else runSubstream(key, elem)
         } catch {
           case NonFatal(ex) =>
             decider(ex) match {
               case Supervision.Stop                         => fail(ex)
-              case Supervision.Resume | Supervision.Restart => if (!hasBeenPulled(in)) pull(in)
+              case Supervision.Resume | Supervision.Restart =>
+                if (isClosed(out)) pullForSubstreams()
+                else if (!hasBeenPulled(in)) pull(in)
             }
         }
 
@@ -497,20 +525,14 @@ import pekko.util.OptionVal
         val substreamSource = new SubstreamSource("GroupBySource " + nextId(), key, value)
         activeSubstreamsMap.put(key, substreamSource)
         firstPushCounter += 1
-        if (isAvailable(out)) {
-          push(out, Source.fromGraph(substreamSource.source))
-          scheduleOnce(key, timeout)
-          substreamWaitingToBePushed = None
-        } else {
-          setKeepGoing(true)
-          substreamsJustStared.add(substreamSource)
-          substreamWaitingToBePushed = Some(substreamSource)
-        }
+        if (isAvailable(out)) publishSubstream(substreamSource)
+        else substreamWaitingToBePushed = Some(substreamSource)
       }
 
       override protected def onTimer(timerKey: Any): Unit = {
         val substreamSource = activeSubstreamsMap.get(timerKey)
         if (substreamSource ne null) {
+          substreamSource.stopTrackingDemand()
           if (!allowClosedSubstreamRecreation) {
             closedSubstreams.add(timerKey)
           }
@@ -524,13 +546,37 @@ import pekko.util.OptionVal
       private class SubstreamSource(name: String, val key: K, var firstElement: T)
           extends SubSourceOutlet[T](name)
           with OutHandler {
+        private var awaitingElement = false
+        private var tracksDemand = true
+
         def firstPush(): Boolean = firstElement != null
-        def hasNextForSubSource = hasNextElement && nextElementKey == key
+        def hasNextForSubSource = nextElementOwner eq this
+
+        private def clearDemand(): Unit =
+          if (awaitingElement) {
+            awaitingElement = false
+            waitingSubstreamPulls -= 1
+          }
+
+        def pushAwaited(elem: T): Unit = {
+          clearDemand()
+          push(elem)
+        }
+
+        def stopTrackingDemand(): Unit = {
+          clearDemand()
+          tracksDemand = false
+        }
+
         private def completeSubStream(): Unit = {
           complete()
-          activeSubstreamsMap.remove(key)
-          if (!allowClosedSubstreamRecreation) {
-            closedSubstreams.add(key)
+          if (tracksDemand) {
+            stopTrackingDemand()
+            cancelTimer(key)
+            activeSubstreamsMap.remove(key)
+            if (!allowClosedSubstreamRecreation) {
+              closedSubstreams.add(key)
+            }
           }
         }
 
@@ -542,27 +588,34 @@ import pekko.util.OptionVal
         }
 
         override def onPull(): Unit = {
-          cancelTimer(key)
+          if (tracksDemand) cancelTimer(key)
           if (firstPush()) {
             firstPushCounter -= 1
             push(firstElement)
             firstElement = null.asInstanceOf[T]
-            substreamsJustStared.remove(this)
-            if (substreamsJustStared.isEmpty) setKeepGoing(false)
           } else if (hasNextForSubSource) {
             push(nextElementValue)
             clearNextElement()
+            pullForSubstreams()
+          } else if (tracksDemand) {
+            awaitingElement = true
+            waitingSubstreamPulls += 1
+            pullForSubstreams()
           } else if (needToPull) pull(in)
 
           tryCompleteHandler()
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
-          if (hasNextElement && nextElementKey == key) clearNextElement()
+          if (hasNextForSubSource) clearNextElement()
           if (firstPush()) firstPushCounter -= 1
           completeSubStream()
-          if (parent.isClosed(out)) tryCancel(cause)
-          if (parent.isClosed(in)) tryCompleteAll() else if (needToPull) pull(in)
+          val masterClosed = parent.isClosed(out)
+          if (!masterClosed || !tryCancel(cause)) {
+            if (parent.isClosed(in)) tryCompleteAll()
+            else if (masterClosed) pullForSubstreams()
+            else if (needToPull) pull(in)
+          }
         }
 
         setHandler(this)

@@ -25,6 +25,10 @@ This operation demultiplexes the incoming stream into separate output streams, o
 key is computed for each element using the given function. When a new key is encountered for the first time
 a new substream is opened and subsequently fed with all elements belonging to that key.
 
+If the stream of substreams is cancelled, substreams that have already been emitted can continue consuming
+elements for their keys. The operator does not open new groups, and discards elements that do not belong
+to an active substream.
+
 Note: If `allowClosedSubstreamRecreation` is set to `true` substream completion and incoming
 elements are subject to race-conditions. If elements arrive for a stream that is in the process
 of closing these elements might get lost.
@@ -54,6 +58,8 @@ Java
 **backpressures** when there is an element pending for a group whose substream backpressures
 
 **completes** when upstream completes (Until the end of stream it is not possible to know whether new substreams will be needed or not)
+
+**cancels** upstream when the stream of substreams is cancelled and no emitted substream is still active
 
 @@@
 
