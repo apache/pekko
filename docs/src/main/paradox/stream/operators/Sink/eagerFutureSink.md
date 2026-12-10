@@ -49,7 +49,7 @@ See also @ref:[futureSink](futureSink.md), @ref:[lazyFutureSink](lazyFutureSink.
 
 **cancels** if the future fails or if the created sink cancels 
 
-**backpressures** after the initial prefetch, until the inner sink requests another element
+**backpressures** after prefetching one element; subsequent elements are requested only when the inner sink signals demand
 
 @@@
 

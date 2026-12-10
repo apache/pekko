@@ -724,6 +724,7 @@ import org.reactivestreams.Subscriber
                 }
               }
               override def onUpstreamFailure(ex: Throwable): Unit = {
+                bufferedElement = OptionVal.none
                 subOutlet.fail(ex)
                 failStage(ex)
               }
@@ -774,6 +775,7 @@ import org.reactivestreams.Subscriber
       }
 
       override def postStop(): Unit = {
+        bufferedElement = OptionVal.none
         if (!promise.isCompleted) promise.failure(new AbruptStageTerminationException(this))
       }
 
