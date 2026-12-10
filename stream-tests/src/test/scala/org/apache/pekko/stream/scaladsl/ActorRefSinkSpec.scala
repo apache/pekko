@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
-import pekko.actor.{ Actor, ActorRef, Props }
+import pekko.actor.{ Actor, ActorRef }
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl._
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
