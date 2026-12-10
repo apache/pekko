@@ -674,80 +674,70 @@ private[stream] object Collect {
     new GraphStageLogic(shape) with InHandler with OutHandler {
       lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 
+      private final val Empty = 0
+      private final val Folding = 1
+      private final val Ready = 2
+      private var state = Empty
       private var aggregator: Out = zero
-      private var aggregating: Future[Out] = Future.successful(aggregator)
 
-      private def onRestart(@nowarn("msg=never used") t: Throwable): Unit = {
-        aggregator = zero
-      }
-
-      private val futureCB = getAsyncCallback[Try[Out]] {
-        case Success(update) if update != null =>
-          aggregator = update
-
+      private def advance(): Unit = {
+        if (state != Folding) {
           if (isClosed(in)) {
-            push(out, update)
-            completeStage()
-          } else if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-
-        case other =>
-          val ex = other match {
-            case Failure(t)    => t
-            case Success(null) =>
-              ReactiveStreamsCompliance.elementMustNotBeNullException
-            case Success(_) =>
-              throw new IllegalArgumentException() // won't happen, compiler exhaustiveness check pleaser
-          }
-          val supervision = decider(ex)
-
-          if (supervision == Supervision.Stop) failStage(ex)
-          else {
-            if (supervision == Supervision.Restart) onRestart(ex)
-
-            if (isClosed(in)) {
+            if (aggregator == null) {
+              val ex = ReactiveStreamsCompliance.elementMustNotBeNullException
+              // A null seed can be used by the first fold step, but can never be emitted from an empty stream.
+              // Notify supervision just as for a null fold result; no directive can produce a non-null final value.
+              if (state == Empty) { val _ = decider(ex) }
+              failStage(ex)
+            } else if (isAvailable(out)) {
               push(out, aggregator)
               completeStage()
-            } else if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-          }
-      }.invoke _
+            }
+          } else if (isAvailable(out) && !hasBeenPulled(in)) pull(in)
+        }
+      }
+
+      private def onFailure(ex: Throwable): Unit = decider(ex) match {
+        case Supervision.Stop    => failStage(ex)
+        case Supervision.Resume  => advance()
+        case Supervision.Restart =>
+          aggregator = zero
+          advance()
+      }
+
+      private def onResult(result: Try[Out]): Unit = {
+        state = Ready
+        result match {
+          case Success(update) if update != null =>
+            aggregator = update
+            advance()
+          case Success(_)  => onFailure(ReactiveStreamsCompliance.elementMustNotBeNullException)
+          case Failure(ex) => onFailure(ex)
+        }
+      }
+
+      private val futureCB = getAsyncCallback[Try[Out]](onResult).invoke _
 
       def onPush(): Unit = {
+        state = Folding
         try {
-          aggregating = f(aggregator, grab(in))
-          handleAggregatingValue()
+          val next = f(aggregator, grab(in))
+          next.value match {
+            case Some(result) => futureCB(result)
+            case None         => next.onComplete(futureCB)(ExecutionContext.parasitic)
+          }
         } catch {
-          case NonFatal(ex) =>
-            decider(ex) match {
-              case Supervision.Stop => failStage(ex)
-              case supervision      => {
-                supervision match {
-                  case Supervision.Restart => onRestart(ex)
-                  case _                   => () // just ignore on Resume
-                }
-
-                tryPull(in)
-              }
-            }
+          case NonFatal(ex) => onResult(Failure(ex))
         }
       }
 
-      override def onUpstreamFinish(): Unit = {
-        handleAggregatingValue()
-      }
+      override def onUpstreamFinish(): Unit = advance()
 
-      def onPull(): Unit = if (!hasBeenPulled(in)) tryPull(in)
-
-      private def handleAggregatingValue(): Unit = {
-        aggregating.value match {
-          case Some(result) => futureCB(result) // already completed
-          case _            => aggregating.onComplete(futureCB)(ExecutionContext.parasitic)
-        }
-      }
+      def onPull(): Unit = advance()
 
       setHandlers(in, out, this)
 
-      override def toString =
-        s"FoldAsync.Logic(completed=${aggregating.isCompleted})"
+      override def toString = s"FoldAsync.Logic(inFlight=${state == Folding})"
     }
 }
 
