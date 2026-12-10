@@ -13,10 +13,13 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.ConcurrentLinkedDeque
+
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
+import pekko.actor.Cancellable
 import pekko.stream.Attributes
 import pekko.stream.Attributes.CancellationStrategy
 import pekko.stream.Attributes.CancellationStrategy.FailStage
@@ -29,6 +32,8 @@ import pekko.stream.SharedKillSwitch
 import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.UniformFanOutShape
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
+import pekko.stream.impl.fusing.NoMaterializer
+import pekko.stream.snapshot.MaterializerState
 import pekko.stream.stage.GraphStage
 import pekko.stream.stage.GraphStageLogic
 import pekko.stream.stage.InHandler
@@ -85,6 +90,64 @@ class CancellationStrategySpec extends StreamSpec("""pekko.loglevel = DEBUG
         }
       }
       "AfterDelay" should {
+        "schedule only the first cancellation of an open inlet" in {
+          val test = new DelayedInlet(completeAfterCancel = true)
+          val upstream = TestPublisher.probe[Int]()
+          val completed = Source.fromPublisher(upstream).via(test.flow).runWith(Sink.ignore)
+          upstream.sendNext(1)
+          completed.futureValue
+
+          // A pending cancellation is not a new port state for snapshots.
+          MaterializerState.streamSnapshots(system).futureValue should not be empty
+
+          val registrations = test.timers.size()
+          test.deliverTimersInReverse()
+          upstream.expectCancellationWithCause(test.first)
+          registrations shouldBe 1
+        }
+
+        "not schedule a cancellation for an already closed inlet" in {
+          val test = new DelayedInlet(completeAfterCancel = true)
+          Source.empty[Int].via(test.flow).runWith(Sink.ignore).futureValue
+          test.timers.isEmpty shouldBe true
+        }
+
+        for (failure <- List(None, Some(TE("upstream failed")))) {
+          val terminal = if (failure.isEmpty) "complete" else "fail"
+          s"let upstream $terminal while a delayed cancellation is pending" in {
+            val test = new DelayedInlet(completeAfterCancel = false)
+            val upstream = TestPublisher.probe[Int]()
+            val downstream = TestSubscriber.probe[Int]()
+            Source.fromPublisher(upstream).via(test.flow).runWith(Sink.fromSubscriber(downstream))
+            downstream.request(1)
+            upstream.sendNext(1)
+            downstream.expectNext(1)
+
+            failure match {
+              case Some(ex) =>
+                upstream.sendError(ex)
+                downstream.expectError(ex)
+              case None =>
+                upstream.sendComplete()
+                downstream.expectComplete()
+            }
+            test.timers.size() shouldBe 1
+            test.deliverTimersInReverse()
+          }
+        }
+
+        "not remember a cancellation whose timer registration was rejected" in {
+          val rejected = TE("timer rejected")
+          val test = new DelayedInlet(completeAfterCancel = true, rejectFirst = Some(rejected))
+          val upstream = TestPublisher.probe[Int]()
+          val completed = Source.fromPublisher(upstream).via(test.flow).runWith(Sink.ignore)
+          upstream.sendNext(1)
+          completed.failed.futureValue shouldBe rejected
+          test.timers.size() shouldBe 1
+          test.deliverTimersInReverse()
+          upstream.expectCancellationWithCause(rejected)
+        }
+
         "apply given strategy after delay" in new TestSetup(CancellationStrategy.AfterDelay(500.millis, FailStage)) {
           out1Probe.cancel()
           inProbe.expectNoMessage(200.millis)
@@ -168,6 +231,40 @@ class CancellationStrategySpec extends StreamSpec("""pekko.loglevel = DEBUG
     def toB: B = B(str.toInt)
   }
   case class B(i: Int)
+
+  // Only the scheduler is controlled; the real stage and interpreter deliver cancellation and terminal signals.
+  private final class DelayedInlet(completeAfterCancel: Boolean, rejectFirst: Option[Throwable] = None) {
+    val timers = new ConcurrentLinkedDeque[Runnable]()
+    val first = TE("first cancellation")
+
+    val flow = Flow.fromGraph(new SimpleLinearGraphStage[Int] {
+      override def createLogic(attributes: Attributes): GraphStageLogic =
+        new GraphStageLogic(shape) with InHandler with OutHandler {
+          override protected val materializer: Materializer = new NoMaterializer(system) {
+            private var rejected = false
+            override def scheduleOnce(delay: FiniteDuration, task: Runnable): Cancellable = {
+              if (!rejected) rejectFirst.foreach { ex =>
+                rejected = true
+                throw ex
+              }
+              timers.addLast(task)
+              Cancellable.alreadyCancelled
+            }
+          }
+          setHandlers(in, out, this)
+          override def onPull(): Unit = pull(in)
+          override def onPush(): Unit = {
+            val element = grab(in)
+            cancel(in, first)
+            if (completeAfterCancel) completeStage() else push(out, element)
+          }
+          override def onUpstreamFinish(): Unit = completeStage()
+        }
+    }).withAttributes(Attributes(CancellationStrategy(CancellationStrategy.AfterDelay(1.second, FailStage))))
+
+    // Equal-delay scheduler callbacks are not required to run FIFO.
+    def deliverTimersInReverse(): Unit = while (!timers.isEmpty) timers.removeLast().run()
+  }
 
   class TestSetup(cancellationStrategy: Option[CancellationStrategy.Strategy]) {
     def this(strategy: CancellationStrategy.Strategy) = this(Some(strategy))

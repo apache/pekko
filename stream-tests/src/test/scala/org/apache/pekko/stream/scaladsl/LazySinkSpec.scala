@@ -14,10 +14,12 @@
 package org.apache.pekko.stream.scaladsl
 
 import scala.concurrent.Future
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.Attributes.Attribute
+import pekko.NotUsed
+import pekko.stream.Attributes.{ Attribute, CancellationStrategy }
 import pekko.stream._
 import pekko.stream.scaladsl.AttributesSpec.AttributesSink
 import pekko.stream.testkit.StreamSpec
@@ -37,16 +39,26 @@ class LazySinkSpec extends StreamSpec("""
   val myAttributes = Attributes(MyAttribute())
 
   "A LazySink" must {
-    "propagate the inner sink's cancellation cause upstream" in assertAllStagesStopped {
-      val upstream = TestPublisher.probe[Int]()
-      val downstream = TestSubscriber.probe[Int]()
-      Source.fromPublisher(upstream).runWith(Sink.lazySink(() => Sink.fromSubscriber(downstream)))
+    val afterDelay = Attributes(CancellationStrategy(CancellationStrategy.AfterDelay(50.millis,
+      CancellationStrategy.PropagateFailure)))
+    for ((strategy, attributes) <- List("default" -> Attributes.none, "delayed" -> afterDelay)) {
+      s"propagate the inner cancellation cause and stop ($strategy)" in assertAllStagesStopped {
+        val upstream = TestPublisher.probe[Int]()
+        val downstream = TestSubscriber.probe[Int]()
+        Source.fromPublisher(upstream).runWith(
+          Sink.lazySink(() => Sink.fromSubscriber(downstream)).addAttributes(attributes))
 
-      upstream.sendNext(1)
-      downstream.request(1).expectNext(1)
-      val cause = new RuntimeException("inner sink stopped")
-      downstream.cancel(cause)
-      upstream.expectCancellationWithCause(cause)
+        upstream.sendNext(1)
+        downstream.request(1).expectNext(1)
+        val cause = new RuntimeException("inner sink stopped")
+        downstream.cancel(cause)
+        upstream.expectCancellationWithCause(cause)
+      }
+    }
+
+    "stop when the inner sink cancels without requesting the buffered last element" in assertAllStagesStopped {
+      Source.single(1).runWith(Sink.lazySink(() => Sink.cancelled[Int]).addAttributes(afterDelay)).futureValue shouldBe
+      NotUsed
     }
 
     "provide attributes to inner sink" in {

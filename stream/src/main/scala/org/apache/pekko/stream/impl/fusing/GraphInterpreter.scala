@@ -51,6 +51,7 @@ import pekko.stream.stage._
   final val InClosed = 16
   final val OutClosed = 32
   final val InFailed = 64
+  final val InCancelScheduled = 128
 
   final val PullStartFlip = 3 // 0011
   final val PullEndFlip = 10 // 1010
@@ -211,6 +212,9 @@ import pekko.stream.stage._
  *   |   +--------------------- OutClosed: The output port is closed and will not receive any events.
  *   +------------------------- InFailed:  Always set in conjunction with InClosed. Indicates that the close event
  *                                         is a failure
+ *
+ * InCancelScheduled (128) records that a delayed cancellation has already been requested for this inlet.
+ * It is independent of the port state machine: the upstream may still finish or fail during the delay.
  *
  * Sending an event is usually the following sequence:
  *  - An action is requested by an operator logic (push, pull, complete, etc.)
@@ -963,7 +967,7 @@ import pekko.stream.stage._
         connection.id,
         safeLogicSnapshot(connectionInStageId(connection)),
         safeLogicSnapshot(connectionOutStageId(connection)),
-        connection.portState match {
+        (connection.portState & ~InCancelScheduled) match {
           case InReady | Pushing                                           => ConnectionSnapshot.ShouldPull
           case OutReady | Pulling                                          => ConnectionSnapshot.ShouldPush
           case x if (x & (InClosed | OutClosed)) == (InClosed | OutClosed) =>

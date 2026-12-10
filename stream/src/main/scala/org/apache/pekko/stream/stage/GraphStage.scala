@@ -770,21 +770,23 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   /**
    * Requests to stop receiving events from a given input port. Cancelling clears any ungrabbed elements from the port.
    * Once cancellation has closed the inlet, a later cancellation does not replace the cause sent upstream.
-   * With a delayed cancellation strategy, calling this method does not close the inlet immediately.
+   * With a delayed cancellation strategy, the first request starts the delay and determines the cancellation cause.
+   * The upstream can still finish or fail before the delay expires.
    */
   final protected def cancel[T](in: Inlet[T], cause: Throwable): Unit = cancel(conn(in), cause)
 
   private def cancel[T](connection: Connection, cause: Throwable): Unit =
     attributes.mandatoryAttribute[Attributes.CancellationStrategy].strategy match {
       case Attributes.CancellationStrategy.AfterDelay(delay, _) =>
-        // since the port is not actually cancelled, we install a handler to ignore upcoming
-        // ignore pushs now, since the stage wanted it cancelled already
-        // do not ignore termination signals
-        connection.inHandler = EagerTerminateInput
-        val callback = getAsyncCallback[(Connection, Throwable)] {
-          case (connection, cause) => doCancel(connection, cause)
+        if ((connection.portState & (InClosed | InCancelScheduled)) == 0) {
+          // Ignore pushes while waiting, but let upstream termination take effect before the timer fires.
+          connection.inHandler = EagerTerminateInput
+          val callback = getAsyncCallback[Unit] { _ =>
+            if ((connection.portState & InClosed) == 0) doCancel(connection, cause)
+          }
+          materializer.scheduleOnce(delay, () => callback.invoke(()))
+          connection.portState |= InCancelScheduled
         }
-        materializer.scheduleOnce(delay, () => callback.invoke((connection, cause)))
       case _ =>
         doCancel(connection, cause)
     }
