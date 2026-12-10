@@ -853,5 +853,72 @@ class GroupByParkedDemandSpec extends StreamSpec("""
       lateA.expectComplete()
       b.expectComplete()
     }
+
+    "complete a drained group without discarding the first element of its retired peer" in {
+      val (up, master) = TestSource[String]()
+        .via(new GroupBy[String, Char](2, _.head)).take(2).toMat(TestSink())(Keep.both).run()
+      master.request(2)
+      up.sendNext("a1").sendNext("b1")
+      val a = master.expectNext()
+      val b = master.expectNext().runWith(TestSink())
+      master.expectComplete()
+
+      b.request(2).expectNext("b1")
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      // A non-retired A would park a2 and prevent b2 from reaching B.
+      up.sendNext("a2").sendNext("b2")
+      b.expectNext("b2")
+      up.sendComplete()
+      b.expectComplete()
+      a.runWith(TestSink()).request(2).expectNext("a1").expectComplete()
+    }
+
+    for (subscription <- List("after EOF", "before EOF without demand", "before EOF with one demand")) {
+      s"complete a drained peer without discarding parked data ($subscription)" in {
+        val (up, master) = TestSource[String]()
+          .via(new GroupBy[String, Char](2,
+            e => {
+              if (e == "a2") testActor ! e
+              e.head
+            })).take(2).toMat(TestSink())(Keep.both).run()
+        master.request(2)
+        up.sendNext("a1").sendNext("b1")
+        val a = master.expectNext()
+        val b = master.expectNext().runWith(TestSink())
+        master.expectComplete()
+        b.request(2).expectNext("b1")
+        up.sendNext("a2")
+        expectMsg("a2")
+
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        val earlyA = if (subscription == "after EOF") None else Some(a.runWith(TestSink()).ensureSubscription())
+        if (subscription == "before EOF with one demand") earlyA.get.request(1).expectNext("a1")
+        up.sendComplete()
+        b.expectComplete()
+
+        val lateA = earlyA.getOrElse(a.runWith(TestSink())).request(2)
+        if (subscription != "before EOF with one demand") lateA.expectNext("a1")
+        lateA.expectNext("a2").expectComplete()
+      }
+    }
+
+    "still finish when every group was already retired before EOF" in {
+      val (up, master) = TestSource[String]()
+        .via(new GroupBy[String, Char](2,
+          e => {
+            if (e == "a3") testActor ! e
+            e.head
+          })).toMat(TestSink())(Keep.both).run()
+      master.request(2)
+      up.sendNext("a1")
+      val a = master.expectNext()
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      // Reaching a3 on the real stage proves it skipped a2 for the retired key.
+      up.sendNext("a2").sendNext("a3")
+      expectMsg("a3")
+      up.sendComplete()
+      master.expectComplete()
+      a.runWith(TestSink()).request(1).expectComplete()
+    }
   }
 }

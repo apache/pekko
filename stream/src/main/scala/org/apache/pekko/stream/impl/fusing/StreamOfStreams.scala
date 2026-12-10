@@ -423,7 +423,7 @@ import pekko.util.OptionVal
 
       private def tryCompleteAll(): Boolean =
         if (activeSubstreamsMap.isEmpty || (!hasNextElement && firstPushCounter == 0)) {
-          for (value <- activeSubstreamsMap.values().asScala) value.complete()
+          for (value <- activeSubstreamsMap.values().asScala if !value.isClosed) value.complete()
           completeStage()
           true
         } else false
@@ -468,7 +468,14 @@ import pekko.util.OptionVal
 
       override def onUpstreamFailure(ex: Throwable): Unit = fail(ex)
 
-      override def onUpstreamFinish(): Unit = if (!tryCompleteAll()) setKeepGoing(true)
+      override def onUpstreamFinish(): Unit = {
+        if (!tryCompleteAll()) {
+          // A different group's buffered data must not delay EOF for a group that has drained.
+          // The parent keeps its existing completion/timeout policy for the remaining buffered data.
+          activeSubstreamsMap.values().asScala.foreach(_.completeIfDrained())
+          setKeepGoing(true)
+        }
+      }
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
         // A group that was never emitted can no longer be consumed.
@@ -561,6 +568,13 @@ import pekko.util.OptionVal
         def pushAwaited(elem: T): Unit = {
           clearDemand()
           push(elem)
+        }
+
+        def completeIfDrained(): Unit = {
+          if (!firstPush() && !hasNextForSubSource && !isClosed) {
+            clearDemand()
+            complete()
+          }
         }
 
         def stopTrackingDemand(): Unit = {
