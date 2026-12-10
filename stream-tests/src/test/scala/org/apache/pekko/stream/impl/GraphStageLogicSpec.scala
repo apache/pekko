@@ -204,6 +204,107 @@ class GraphStageLogicSpec extends StreamSpec with GraphInterpreterSpecKit with S
 
     }
 
+    "preserve queued emissions when successive callbacks enqueue more elements" in new TestSetup {
+      val stage = new GraphStage[SourceShape[Int]] {
+        val out = Outlet[Int]("out")
+        override val shape = SourceShape(out)
+        override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          setHandler(out, eagerTerminateOutput)
+          override def preStart(): Unit = {
+            emit(out, 1,
+              () => {
+                emit(out, 3)
+                emit(out, 4)
+              })
+            emit(out, 2, () => emit(out, 5))
+            complete(out)
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+
+      (1 to 4).foreach { expected =>
+        sink.requestOne()
+        lastEvents() should ===(Set(OnNext(sink, expected)))
+      }
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 5), OnComplete(sink)))
+    }
+
+    "complete without extra demand after repeated completion while emitting" in new TestSetup {
+      val stage = new GraphStage[SourceShape[Int]] {
+        val out = Outlet[Int]("out")
+        override val shape = SourceShape(out)
+        override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          setHandler(out, eagerTerminateOutput)
+          override def preStart(): Unit = {
+            emit(out, 1)
+            complete(out)
+            completeStage()
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 1), OnComplete(sink)))
+    }
+
+    "propagate a callback failure ahead of queued emissions and completion" in new TestSetup {
+      val failure = new RuntimeException("callback failed")
+      val stage = new GraphStage[SourceShape[Int]] {
+        val out = Outlet[Int]("out")
+        override val shape = SourceShape(out)
+        override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          setHandler(out, eagerTerminateOutput)
+          override def preStart(): Unit = {
+            emit(out, 1, () => fail(out, failure))
+            emit(out, 2)
+            completeStage()
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 1), OnError(sink, failure)))
+    }
+
+    "drain both secondary inputs of a backpressured MergePreferred before completing" in new TestSetup {
+      val merge = MergePreferred[Int](2)
+      val preferred = new UpstreamProbe[Int]("preferred")
+      val first = new UpstreamProbe[Int]("first")
+      val second = new UpstreamProbe[Int]("second")
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(merge)
+        .connect(preferred, merge.preferred)
+        .connect(first, merge.in(0))
+        .connect(second, merge.in(1))
+        .connect(merge.out, sink)
+        .init()
+      stepAll()
+      lastEvents() should ===(Set(RequestOne(preferred), RequestOne(first), RequestOne(second)))
+
+      preferred.onNext(1)
+      first.onNext(10)
+      second.onNext(20)
+      preferred.onComplete()
+      first.onComplete()
+      second.onComplete()
+      clearEvents()
+
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 1)))
+      sink.requestOne()
+      val firstSecondary = lastEvents()
+      firstSecondary should not contain OnComplete(sink)
+      sink.requestOne()
+      val lastSecondary = lastEvents()
+      lastSecondary should contain(OnComplete(sink))
+      (firstSecondary ++ lastSecondary) should ===(Set(OnNext(sink, 10), OnNext(sink, 20), OnComplete(sink)))
+    }
+
     "emit properly after empty iterable" in {
 
       Source.fromGraph(emitEmptyIterable).runWith(Sink.seq).futureValue should ===(List(42))

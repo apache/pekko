@@ -909,8 +909,8 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    */
   final protected def complete[T](out: Outlet[T]): Unit =
     getHandler(out) match {
-      case e: Emitting[T @unchecked] => e.addFollowUp(new EmittingCompletion[T](e.out, e.previous))
-      case _                         => interpreter.complete(conn(out))
+      case e: Emitting[?] => e.completeAfterEmission = true
+      case _              => interpreter.complete(conn(out))
     }
 
   /**
@@ -969,8 +969,8 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
         interpreter.fail(portToConn(i), optionalFailureCause.get)
       else
         handlers(i) match {
-          case e: Emitting[Any @unchecked] => e.addFollowUp(new EmittingCompletion[Any](e.out, e.previous))
-          case _                           => interpreter.complete(portToConn(i))
+          case e: Emitting[?] => e.completeAfterEmission = true
+          case _              => interpreter.complete(portToConn(i))
         }
       i += 1
     }
@@ -1279,64 +1279,32 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
       extends OutHandler {
     private var followUps: Emitting[T] = _
     private var followUpsTail: Emitting[T] = _
+    var completeAfterEmission = false
 
     protected def followUp(): Unit = {
       setHandler(out, previous)
       andThen()
-      if (followUps ne null) {
-
-        /*
-         * If (while executing andThen() callback) handler was changed to new emitting,
-         * we should add it to the end of emission queue
-         */
-        val currentHandler = getHandler(out)
-        if (currentHandler.isInstanceOf[Emitting[?]])
-          addFollowUp(currentHandler.asInstanceOf[Emitting[T]])
-
-        val next = dequeue()
-        if (next.isInstanceOf[EmittingCompletion[?]]) {
-
-          /*
-           * If next element is emitting completion and there are some elements after it,
-           * we to need pass them before completion
-           */
-          if (next.followUps ne null) {
-            setHandler(out, dequeueHeadAndAddToTail(next))
-          } else {
-            complete(out)
+      if (((followUps ne null) || completeAfterEmission) && !isClosed(out)) {
+        if (followUps ne null) {
+          // Work already queued takes precedence over any emissions installed by the callback.
+          getHandler(out) match {
+            case e: Emitting[T @unchecked] => addFollowUp(e)
+            case _                         =>
           }
-        } else {
+          val next = followUps
+          if (next.followUps ne null) next.followUpsTail = followUpsTail
           setHandler(out, next)
         }
+        // The callback may itself have installed a new emission, even if the queue was empty.
+        if (completeAfterEmission) complete(out)
       }
     }
 
-    def addFollowUp(e: Emitting[T]): Unit =
-      if (followUps eq null) {
-        followUps = e
-        followUpsTail = e
-      } else {
-        followUpsTail.followUps = e
-        followUpsTail = e
-      }
-
-    private def dequeueHeadAndAddToTail(head: Emitting[T]): Emitting[T] = {
-      val next = head.dequeue()
-      next.addFollowUp(head)
-      head.followUps = null
-      head.followUpsTail = null
-      next
-    }
-
-    /**
-     * Dequeue `this` from the head of the queue, meaning that this object will
-     * not be retained (setHandler will install the followUp). For this reason
-     * the followUpsTail knowledge needs to be passed on to the next runner.
-     */
-    private def dequeue(): Emitting[T] = {
-      val ret = followUps
-      ret.followUpsTail = followUpsTail
-      ret
+    def addFollowUp(e: Emitting[T]): Unit = {
+      if (followUps eq null) followUps = e
+      else followUpsTail.followUps = e
+      // A callback can enqueue a whole chain, not just one element.
+      followUpsTail = if (e.followUpsTail eq null) e else e.followUpsTail
     }
 
     override def onDownstreamFinish(cause: Throwable): Unit = previous.onDownstreamFinish(cause)
@@ -1373,11 +1341,6 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
     def tryPush(): Boolean = elems.tryAdvance(this)
 
     override def accept(elem: T): Unit = push(out, elem)
-  }
-
-  private class EmittingCompletion[T](_out: Outlet[T], _previous: OutHandler)
-      extends Emitting[T](_out, _previous, DoNothing) {
-    override def onPull(): Unit = complete(out)
   }
 
   /**
