@@ -1320,7 +1320,8 @@ private[stream] object Collect {
  */
 @InternalApi private[pekko] object MapAsync {
 
-  final class Holder[T](var elem: Try[T], val cb: AsyncCallback[Holder[T]]) extends (Try[T] => Unit) {
+  // The stage can read this result while draining a different completion, before processing this holder's callback.
+  final class Holder[T](@volatile var elem: Try[T], val cb: AsyncCallback[Holder[T]]) extends (Try[T] => Unit) {
 
     // To support both fail-fast when the supervision directive is Stop
     // and not calling the decider multiple times (#23888) we need to cache the decider result and reuse that

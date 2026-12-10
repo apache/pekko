@@ -39,7 +39,9 @@ import pekko.util.OptionVal
 private[stream] object MapAsyncPartitioned {
   private val NotYetThere = Failure(new Exception with NoStackTrace)
 
-  private final class Holder[In, Out](val in: In, var out: Try[Out], val cb: AsyncCallback[Holder[In, Out]]) extends (
+  // The stage can read this result while draining a different completion, before processing this holder's callback.
+  private final class Holder[In, Out](val in: In, @volatile var out: Try[Out], val cb: AsyncCallback[Holder[In, Out]])
+      extends (
           Try[Out] => Unit) {
     private var cachedSupervisionDirective: OptionVal[Supervision.Directive] = OptionVal.None
 
