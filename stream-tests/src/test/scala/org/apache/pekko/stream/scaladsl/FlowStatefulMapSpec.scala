@@ -24,12 +24,13 @@ import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.{ AbruptStageTerminationException, ActorAttributes, ActorMaterializer, ClosedShape, Supervision }
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
+import pekko.stream.{ AbruptStageTerminationException, ActorAttributes, ActorMaterializer, ClosedShape, Supervision }
 import pekko.testkit.EventFilter
 
 class FlowStatefulMapSpec extends StreamSpec {
@@ -218,6 +219,36 @@ class FlowStatefulMapSpec extends StreamSpec {
       testSink.expectNext((10, -1))
       testSink.expectError(ex)
       gate.ensure()
+    }
+
+    for (failure <- List(None, Some(ex))) {
+      val terminal = if (failure.isDefined) "fail" else "complete"
+      s"close the state once when upstream signals $terminal and downstream cancels the pending final element" in {
+        val closes = new AtomicInteger
+        val closed = Promise[Int]()
+        assertAllStagesStopped {
+          val (in, out) = TestSource[Int]()
+            .statefulMap(() => 0)((state, elem) => (state + elem, elem),
+              state => {
+                closes.incrementAndGet()
+                closed.trySuccess(state)
+                Some(state)
+              })
+            .toMat(TestSink[Int]())(Keep.both)
+            .run()
+
+          out.request(1)
+          in.sendNext(1)
+          out.expectNext(1)
+          failure match {
+            case Some(error) => in.sendError(error)
+            case None        => in.sendComplete()
+          }
+          closed.future.futureValue shouldBe 1
+          out.cancel()
+        }
+        closes.get() shouldBe 1
+      }
     }
 
     "cancel upstream when downstream cancel" in {

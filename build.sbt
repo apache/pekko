@@ -21,13 +21,16 @@ sourceDistIncubating := false
 ThisBuild / reproducibleBuildsCheckResolver := Resolver.ApacheMavenStagingRepo
 
 ThisBuild / pekkoCoreProject := true
+// MiMa filters for changes made after 2.0.0 go in src/main/mima-filters/2.1.x.backwards.excludes (or a later 2.x directory)
+ThisBuild / pekkoMimaPreviousVersion := "2.0.0"
 
 Global / excludeLintKeys ++= Set(
   projectInfoVersion,
   logManager,
   unidocProjectFilter,
   fork,
-  javacOptions
+  javacOptions,
+  mimaReportSignatureProblems
 )
 
 enablePlugins(
@@ -48,7 +51,7 @@ addCommandAlias(
   name = "fixall",
   value = ";scalafixEnable; scalafixAll; scalafmtAll; test:compile; multi-jvm:compile; reload")
 
-addCommandAlias(name = "sortImports", value = ";scalafixEnable; scalafixAll SortImports; scalafmtAll")
+addCommandAlias(name = "sortImports", value = ";scalafixEnable; scalafixAll OrganizeImports; scalafmtAll")
 
 import PekkoBuild._
 import com.typesafe.tools.mima.plugin.MimaPlugin
@@ -286,7 +289,6 @@ lazy val jackson3 = pekkoModule("serialization-jackson3")
   .settings(OSGi.jackson3)
   .settings(javacOptions += "-parameters")
   .enablePlugins(ScaladocNoVerificationOfDiagrams, SbtOsgi)
-  .disablePlugins(MimaPlugin)
 
 lazy val multiNodeTestkit = pekkoModule("multi-node-testkit")
   .dependsOn(remote, testkit)
@@ -342,7 +344,6 @@ lazy val persistenceTck = pekkoModule("persistence-tck")
   .settings(AutomaticModuleName.settings("pekko.persistence.tck"))
   // .settings(OSGi.persistenceTck) TODO: we do need to export this as OSGi bundle too?
   .settings(Test / fork := true)
-  .disablePlugins(MimaPlugin)
 
 lazy val persistenceTestkit = pekkoModule("persistence-testkit")
   .dependsOn(
@@ -352,7 +353,6 @@ lazy val persistenceTestkit = pekkoModule("persistence-testkit")
     persistenceTck % Test)
   .settings(Dependencies.persistenceTestKit)
   .settings(AutomaticModuleName.settings("pekko.persistence.testkit"))
-  .disablePlugins(MimaPlugin)
 
 lazy val persistenceTypedTests = pekkoModule("persistence-typed-tests")
   .dependsOn(
@@ -381,6 +381,11 @@ lazy val protobufV3 = pekkoModule("protobuf-v3")
         // https://github.com/sbt/sbt-assembly/issues/400
         .inLibrary(Dependencies.Compile.Provided.protobufRuntime)
         .inProject),
+    assembly / assemblyMergeStrategy := {
+      case "META-INF/LICENSE" | "META-INF/NOTICE" => sbtassembly.MergeStrategy.concat
+      case "META-INF/COPYING.protobuf"            => sbtassembly.MergeStrategy.first
+      case path                                   => (assembly / assemblyMergeStrategy).value(path)
+    },
     assembly / assemblyOption := (assembly / assemblyOption).value.withIncludeScala(false).withIncludeBin(true),
     autoScalaLibrary := false, // do not include scala dependency in pom
     exportJars := true, // in dependent projects, use assembled and shaded jar
@@ -416,7 +421,6 @@ lazy val pki =
     .settings(Dependencies.pki)
     .settings(AutomaticModuleName.settings("pekko.pki"))
     .settings(OSGi.pki)
-    .disablePlugins(MimaPlugin)
 
 lazy val remote =
   pekkoModule("remote")
@@ -570,6 +574,7 @@ lazy val clusterShardingTyped = pekkoModule("cluster-sharding-typed")
     remoteTests % "test->test",
     remoteTests % "test->test;multi-jvm->multi-jvm",
     jackson % "test->test")
+  .settings(Dependencies.clusterShardingTyped)
   .settings(javacOptions += "-parameters") // for Jackson
   .settings(AutomaticModuleName.settings("pekko.cluster.sharding.typed"))
   // To be able to import ContainerFormats.proto

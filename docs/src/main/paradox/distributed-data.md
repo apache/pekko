@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Classic Distributed Data
 
 @@include[includes.md](includes.md) { #actor-api }
@@ -37,6 +46,15 @@ will not participate in any actions where the consistency mode is to read/write 
 nodes or the majority of nodes. The `WeaklyUp` node is not counted
 as part of the cluster. So 3 nodes + 5 `WeaklyUp` is essentially a
 3 node cluster as far as consistent actions are concerned.
+
+The membership check for replication reads, writes and deltas recognizes members first observed in
+`Leaving`, `Exiting`, `Down`, `PreparingForShutdown` or `ReadyForShutdown` status until `MemberRemoved`.
+Including `Down` is intentional: members already known before becoming `Down` also remain known until removal.
+Passing this check does not guarantee that a message is applied. For example, deltas are discarded if a key's
+pruning state already includes the sender, even before `MemberRemoved`.
+Learning about a member for the first time in one of these statuses does not add it to consistency quorums.
+The configured role restrictions still apply. Replication reads, writes and deltas from unknown members
+or earlier incarnations at the same address are ignored.
 
 Below is an example of an actor that schedules tick messages to itself and for each tick
 adds or removes elements from a @apidoc[ORSet](cluster.ddata.ORSet) (observed-remove set). It also subscribes to
@@ -119,6 +137,18 @@ For the full documentation of this feature and for new projects see @ref:[Distri
 
 To retrieve the current value of a data you send @apidoc[Replicator.Get](cluster.ddata.Replicator.Get) message to the
 `Replicator`. You supply a consistency level which has the following meaning:
+
+ * @scala[`ReadLocal`]@java[`readLocal`] the value will only be read from the local replica
+ * `ReadFrom(n)` the value will be read and merged from `n` replicas,
+   including the local replica
+ * `ReadMajority` the value will be read and merged from a majority of replicas, i.e.
+   at least **N/2 + 1** replicas, where N is the number of nodes in the cluster
+   (or cluster role group)
+ * `ReadMajorityPlus` is like `ReadMajority` but with the given number of `additional` nodes added
+   to the majority count. At most all nodes.
+ * `ReadAll` the value will be read and merged from all nodes in the cluster (or all nodes in the cluster role group)
+
+See @ref:[Read consistency](typed/distributed-data.md#read-consistency) for more details.
 
 Scala
 : @@snip [DistributedDataDocSpec.scala](/docs/src/test/scala/docs/ddata/DistributedDataDocSpec.scala) { #get }
@@ -205,7 +235,7 @@ the @apidoc[cluster.ddata.Replicator.Update] when the @apidoc[cluster.ddata.Repl
 needed when you need to base a decision on latest information or when removing entries from an @apidoc[cluster.ddata.ORSet]
 or @apidoc[cluster.ddata.ORMap]. If an entry is added to an `ORSet` or `ORMap` from one node and removed from another
 node the entry will only be removed if the added entry is visible on the node where the removal is
-performed (hence the name observed-removed set).
+performed (hence the name observed-remove set).
 
 The following example illustrates how to do that:
 

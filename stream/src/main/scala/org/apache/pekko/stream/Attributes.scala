@@ -23,14 +23,14 @@ import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.DurationConverters._
 import scala.jdk.OptionConverters._
-import scala.reflect.{ classTag, ClassTag }
+import scala.reflect.{ ClassTag, classTag }
 import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
-import pekko.annotation.ApiMayChange
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
+import pekko.annotation.InternalStableApi
 import pekko.event.Logging
 import pekko.japi.function
 import pekko.stream.impl.TraversalBuilder
@@ -303,25 +303,31 @@ final class Attributes private[pekko] (
   }
 
   /**
+   *  INTERNAL API
+   *
    * Java API: Get the least specific attribute (added first) of a given `Class` or subclass thereof.
    * If no such attribute exists the `default` value is returned.
    */
-  @deprecated("Attributes should always be most specific, use getAttribute[T]", "Akka 2.5.7")
+  @InternalStableApi
   def getFirstAttribute[T <: Attribute](c: Class[T], default: T): T =
     getFirstAttribute(c).orElse(default)
 
   /**
+   *  INTERNAL API
+   *
    * Java API: Get the least specific attribute (added first) of a given `Class` or subclass thereof.
    */
-  @deprecated("Attributes should always be most specific, use get[T]", "Akka 2.5.7")
+  @InternalStableApi
   def getFirstAttribute[T <: Attribute](c: Class[T]): Optional[T] =
     attributeList.reverseIterator.collectFirst { case attr if c.isInstance(attr) => c.cast(attr) }.toJava
 
   /**
+   *  INTERNAL API
+   *
    * Scala API: Get the least specific attribute (added first) of a given type parameter T `Class` or subclass thereof.
    * If no such attribute exists the `default` value is returned.
    */
-  @deprecated("Attributes should always be most specific, use get[T]", "Akka 2.5.7")
+  @InternalStableApi
   def getFirst[T <: Attribute: ClassTag](default: T): T = {
     getFirst[T] match {
       case Some(a) => a
@@ -330,9 +336,11 @@ final class Attributes private[pekko] (
   }
 
   /**
+   * INTERNAL API
+   *
    * Scala API: Get the least specific attribute (added first) of a given type parameter T `Class` or subclass thereof.
    */
-  @deprecated("Attributes should always be most specific, use get[T]", "Akka 2.5.7")
+  @InternalStableApi
   def getFirst[T <: Attribute: ClassTag]: Option[T] = {
     val c = classTag[T].runtimeClass.asInstanceOf[Class[T]]
     attributeList.reverseIterator.collectFirst { case attr if c.isInstance(attr) => c.cast(attr) }
@@ -448,13 +456,12 @@ object Attributes {
    * is to call `cancelStage` which shuts down the stage completely. The given strategy will allow customization of how
    * the shutdown procedure should be done precisely.
    */
-  @ApiMayChange
   final case class CancellationStrategy(strategy: CancellationStrategy.Strategy) extends MandatoryAttribute
-  @ApiMayChange
   object CancellationStrategy {
     private[stream] val Default: CancellationStrategy = CancellationStrategy(PropagateFailure)
 
-    sealed trait Strategy
+    /** Not for user extension */
+    @DoNotInherit sealed trait Strategy
 
     /**
      * Strategy that treats `cancelStage` the same as `completeStage`, i.e. all inlets are cancelled (propagating the
@@ -471,7 +478,6 @@ object Attributes {
      * which arrive late at the other hand will just be ignored (that connection will have been cancelled already and also
      * the paths through which the error could propagates are already shut down).
      */
-    @ApiMayChange
     case object CompleteStage extends Strategy
 
     /**
@@ -491,14 +497,12 @@ object Attributes {
      * which arrive late at the other hand will just be ignored (that connection will have been cancelled already and also
      * the paths through which the error could propagates are already shut down).
      */
-    @ApiMayChange
     def completeStage: Strategy = CompleteStage
 
     /**
      * Strategy that treats `cancelStage` the same as `failStage`, i.e. all inlets are cancelled (propagating the
      * cancellation cause) and all outlets are failed propagating the cause from cancellation.
      */
-    @ApiMayChange
     case object FailStage extends Strategy
 
     /**
@@ -507,7 +511,6 @@ object Attributes {
      * Strategy that treats `cancelStage` the same as `failStage`, i.e. all inlets are cancelled (propagating the
      * cancellation cause) and all outlets are failed propagating the cause from cancellation.
      */
-    @ApiMayChange
     def failStage: Strategy = FailStage
 
     /**
@@ -520,7 +523,6 @@ object Attributes {
      *
      * This is a good default strategy.
      */
-    @ApiMayChange
     case object PropagateFailure extends Strategy
 
     /**
@@ -535,7 +537,6 @@ object Attributes {
      *
      * This is a good default strategy.
      */
-    @ApiMayChange
     def propagateFailure: Strategy = PropagateFailure
 
     /**
@@ -548,7 +549,6 @@ object Attributes {
      * such a delay. During this time, the stream will be mostly "silent", i.e. it cannot make progress because of backpressure,
      * but you might still be able observe a long delay at the ultimate source.
      */
-    @ApiMayChange
     final case class AfterDelay(delay: FiniteDuration, strategy: Strategy) extends Strategy
 
     /**
@@ -563,7 +563,6 @@ object Attributes {
      * such a delay. During this time, the stream will be mostly "silent", i.e. it cannot make progress because of backpressure,
      * but you might still be able observe a long delay at the ultimate source.
      */
-    @ApiMayChange
     def afterDelay(delay: java.time.Duration, strategy: Strategy): Strategy = AfterDelay(delay.toScala, strategy)
   }
 
@@ -584,7 +583,6 @@ object Attributes {
    * which arrive late at the other hand will just be ignored (that connection will have been cancelled already and also
    * the paths through which the error could propagates are already shut down).
    */
-  @ApiMayChange
   def cancellationStrategyCompleteState: CancellationStrategy.Strategy = CancellationStrategy.CompleteStage
 
   /**
@@ -593,7 +591,6 @@ object Attributes {
    * Strategy that treats `cancelStage` the same as `failStage`, i.e. all inlets are cancelled (propagating the
    * cancellation cause) and all outlets are failed propagating the cause from cancellation.
    */
-  @ApiMayChange
   def cancellationStrategyFailStage: CancellationStrategy.Strategy = CancellationStrategy.FailStage
 
   /**
@@ -608,7 +605,6 @@ object Attributes {
    *
    * This is a good default strategy.
    */
-  @ApiMayChange
   def cancellationStrategyPropagateFailure: CancellationStrategy.Strategy = CancellationStrategy.PropagateFailure
 
   /**
@@ -623,7 +619,6 @@ object Attributes {
    * such a delay. During this time, the stream will be mostly "silent", i.e. it cannot make progress because of backpressure,
    * but you might still be able observe a long delay at the ultimate source.
    */
-  @ApiMayChange
   def cancellationStrategyAfterDelay(
       delay: FiniteDuration,
       strategy: CancellationStrategy.Strategy): CancellationStrategy.Strategy =
@@ -641,7 +636,6 @@ object Attributes {
    * this [[Attribute]]: when set to true they will 'stash' the signal and later deliver it to the materialized nested flow
    * , otherwise these stages will immediately cancel without materializing the nested flow.
    */
-  @ApiMayChange
   final class NestedMaterializationCancellationPolicy private[NestedMaterializationCancellationPolicy] (
       val propagateToNestedMaterialization: Boolean,
       name: String)
@@ -649,7 +643,6 @@ object Attributes {
     override def toString: String = name
   }
 
-  @ApiMayChange
   object NestedMaterializationCancellationPolicy {
 
     /**
@@ -684,7 +677,6 @@ object Attributes {
    * nested flow materialization.
    * This applies to [[pekko.stream.scaladsl.FlowOps.flatMapPrefix]], [[pekko.stream.scaladsl.Flow.futureFlow]] and derived operators.
    */
-  @ApiMayChange
   def nestedMaterializationCancellationPolicyEagerCancellation(): NestedMaterializationCancellationPolicy =
     NestedMaterializationCancellationPolicy.EagerCancellation
 
@@ -695,7 +687,6 @@ object Attributes {
    * nested flow materialization. Once the nested flow is materialized it will be cancelled immediately.
    * This applies to [[pekko.stream.scaladsl.FlowOps.flatMapPrefix]], [[pekko.stream.scaladsl.Flow.futureFlow]] and derived operators.
    */
-  @ApiMayChange
   def nestedMaterializationCancellationPolicyPropagateToNested(): NestedMaterializationCancellationPolicy =
     NestedMaterializationCancellationPolicy.PropagateToNested
 

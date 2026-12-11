@@ -22,32 +22,38 @@ object Dependencies {
     // https://protobuf.dev/support/version-support/
     // The protoc version can be inferred from the Protobuf Java minor version number.
     // Example: Protobuf Java version 3.25.x uses protoc version 25.x.
-    val protobufJavaVersion = "4.35.1"
-    val protocVersion = "35.0"
+    val protobufJavaVersion = "4.37.0"
+    val protocVersion = "37.0"
   }
 
   val junitVersion = "4.13.2"
-  val junit6Version = "6.1.1"
-  val slf4jVersion = "2.0.18"
+  val junit6Version = "6.1.3"
+  val slf4jVersion = "2.0.20"
   // also update agrona version when updating aeron:
-  val aeronVersion = "1.52.0"
+  val aeronVersion = "1.54.4"
   // Use the major+minor agrona versions matching aeron at
   // https://github.com/aeron-io/aeron/blob/1.x.y/gradle/libs.versions.toml
   // (remember to also update the scala-steward pin)
-  val agronaVersion = "2.4.1"
-  val nettyVersion = "4.2.16.Final"
-  val logbackVersion = "1.5.37"
+  val agronaVersion = "2.7.2"
+  val nettyVersion = "4.2.22.Final"
+  val logbackVersion = "1.6.8"
 
-  val jacksonAnnotationsVersion = "2.21"
-  val jacksonVersion2 = "2.22.0"
-  val jacksonVersion3 = "3.2.0"
+  val jacksonAnnotationsVersion = "2.23"
+  val jacksonVersion2 = "2.23.0"
+  val jacksonVersion3 = "3.3.0"
 
   val scala213Version = "2.13.18"
-  val scala3Version = "3.3.8"
-  val scala3NextVersion = "3.8.4"
+  val scala3Version = "3.3.9"
+  val scala3NextVersion = "3.9.0"
   val publishedScalaVersions = Seq(scala213Version, scala3Version)
 
   val reactiveStreamsVersion = "1.0.4"
+
+  val zstdJniVersion = "1.6.0-1"
+
+  // for the ML-KEM key exchange examples in the docs, which run as tests
+  val bouncyCastleVersion = "1.87"
+  val conscryptVersion = "2.10.0"
 
   val scalaTestVersion = "3.2.20"
   val scalaTestScalaCheckVersion = "1-19"
@@ -58,7 +64,7 @@ object Dependencies {
   object Compile {
     // Compile
 
-    val config = "com.typesafe" % "config" % "1.4.9"
+    val config = "com.typesafe" % "config" % "1.4.10"
     val `netty-transport` = "io.netty" % "netty-transport" % nettyVersion
     val `netty-handler` = "io.netty" % "netty-handler" % nettyVersion
 
@@ -73,7 +79,7 @@ object Dependencies {
 
     val sigar = "org.fusesource" % "sigar" % "1.6.4"
 
-    val jctools = "org.jctools" % "jctools-core" % "4.0.6"
+    val jctools = "org.jctools" % "jctools-core" % "4.0.7"
 
     // reactive streams
     val reactiveStreams = "org.reactivestreams" % "reactive-streams" % reactiveStreamsVersion
@@ -88,7 +94,7 @@ object Dependencies {
     // Added explicitly for when artery tcp is used
     val agrona = "org.agrona" % "agrona" % agronaVersion
 
-    val asnOne = ("com.hierynomus" % "asn-one" % "0.6.0").exclude("org.slf4j", "slf4j-api")
+    val asnOne = ("com.hierynomus" % "asn-one" % "0.8.0").exclude("org.slf4j", "slf4j-api")
 
     val jacksonCore = "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion2
     val jacksonAnnotations = "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion
@@ -106,25 +112,32 @@ object Dependencies {
       .excludeAll(ExclusionRule(organization = "org.scala-lang"))
     val jacksonCbor3 = "tools.jackson.dataformat" % "jackson-dataformat-cbor" % jacksonVersion3
 
-    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.11.1"
+    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.15.0"
+
+    val zstdJni = "com.github.luben" % "zstd-jni" % zstdJniVersion
 
     val logback = "ch.qos.logback" % "logback-classic" % logbackVersion
 
-    val jspecify = "org.jspecify" % "jspecify" % "1.0.0" % Optional
+    val jspecify = "org.jspecify" % "jspecify" % "1.0.1" % Optional
 
     object Docs {
       val sprayJson = "io.spray" %% "spray-json" % "1.3.6" % Test
-      val gson = "com.google.code.gson" % "gson" % "2.14.0" % Test
+      val gson = "com.google.code.gson" % "gson" % "2.15.0" % Test
+
+      // for the ML-KEM key exchange examples, which run as tests
+      val bcprov = "org.bouncycastle" % "bcprov-jdk18on" % bouncyCastleVersion % Test
+      val bctls = "org.bouncycastle" % "bctls-jdk18on" % bouncyCastleVersion % Test
+      val conscrypt = "org.conscrypt" % "conscrypt-openjdk-uber" % conscryptVersion % Test
     }
 
     object TestDependencies {
       val commonsIo = "commons-io" % "commons-io" % "2.22.0" % Test
-      val commonsCodec = "commons-codec" % "commons-codec" % "1.22.0" % Test
+      val commonsCodec = "commons-codec" % "commons-codec" % "1.23.0" % Test
       val junit = "junit" % "junit" % junitVersion % Test
       val junit6 = "org.junit.jupiter" % "junit-jupiter-engine" % junit6Version % Test
       val junitPlatformLauncher = "org.junit.platform" % "junit-platform-launcher" % junit6Version % Test
       val junitInterface = "com.github.sbt" % "junit-interface" % "0.13.3" % Test
-      val jupiterInterface = "com.github.sbt.junit" % "jupiter-interface" % "0.19.0" % Test
+      val jupiterInterface = "com.github.sbt.junit" % "jupiter-interface" % "0.20.0" % Test
       val httpClient = "org.apache.httpcomponents" % "httpclient" % "4.5.14" % Test
 
       val logback = Compile.logback % Test
@@ -143,13 +156,13 @@ object Dependencies {
 
       val pojosr = "com.googlecode.pojosr" % "de.kalpatec.pojosr.framework" % "0.2.1" % Test
       val tinybundles = "org.ops4j.pax.tinybundles" % "tinybundles" % "4.0.1" % Test
-      val bndlib = "biz.aQute.bnd" % "biz.aQute.bndlib" % "7.3.0" % Test
+      val bndlib = "biz.aQute.bnd" % "biz.aQute.bndlib" % "7.5.0" % Test
       val `pax-exam` = "org.ops4j.pax.exam" % "pax-exam" % "4.14.0" % Test
       val `pax-exam-cm` = "org.ops4j.pax.exam" % "pax-exam-cm" % "4.14.0" % Test
       val `pax-exam-container-forked` = "org.ops4j.pax.exam" % "pax-exam-container-forked" % "4.14.0" % Test
 
       // in-memory filesystem for file related tests
-      val jimfs = "com.google.jimfs" % "jimfs" % "1.3.1" % Test
+      val jimfs = "com.google.jimfs" % "jimfs" % "1.3.2" % Test
 
       val dockerClientVersion = "3.7.1"
       val dockerClient = Seq(
@@ -165,8 +178,8 @@ object Dependencies {
         "com.fasterxml.jackson.datatype" % "jackson-datatype-guava" % jacksonVersion2 % Test)
 
       // metrics, measurements, perf testing
-      val metrics = "io.dropwizard.metrics" % "metrics-core" % "4.2.39" % Test
-      val metricsJvm = "io.dropwizard.metrics" % "metrics-jvm" % "4.2.39" % Test
+      val metrics = "io.dropwizard.metrics" % "metrics-core" % "4.2.40" % Test
+      val metricsJvm = "io.dropwizard.metrics" % "metrics-jvm" % "4.2.40" % Test
       val latencyUtils = "org.latencyutils" % "LatencyUtils" % "2.0.3" % Test
       val hdrHistogram = "org.hdrhistogram" % "HdrHistogram" % "2.2.2" % Test
       val metricsAll = Seq(metrics, metricsJvm, latencyUtils, hdrHistogram)
@@ -180,6 +193,7 @@ object Dependencies {
         .exclude("org.testng", "testng")
 
       val protobufRuntime = "com.google.protobuf" % "protobuf-java" % Protobuf.protobufJavaVersion % Test
+      val scalaPbRuntime = "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.21" % Test
 
       // YCSB (Yahoo Cloud Serving Benchmark https://ycsb.site)
       val ycsb = "site.ycsb" % "core" % "0.17.0" % Test
@@ -214,13 +228,14 @@ object Dependencies {
 
   lazy val actor = l ++= Seq(config)
 
-  val actorTyped = l ++= Seq(slf4jApi)
+  val actorTyped = l ++= Seq(slf4jApi, jspecify)
 
   val discovery = l ++= Seq(TestDependencies.junit, TestDependencies.scalatest)
 
   val coordination = l ++= Seq(TestDependencies.junit, TestDependencies.scalatest)
 
   val testkit = l ++= Seq(
+    jspecify,
     TestDependencies.junit,
     TestDependencies.junit6,
     TestDependencies.junitPlatformLauncher,
@@ -260,7 +275,8 @@ object Dependencies {
     TestDependencies.junit,
     TestDependencies.scalatest,
     TestDependencies.jimfs,
-    TestDependencies.protobufRuntime) ++ remoteOptionalDependencies
+    TestDependencies.protobufRuntime,
+    TestDependencies.scalaPbRuntime) ++ remoteOptionalDependencies
 
   lazy val remoteTests = l ++= Seq(TestDependencies.junit, TestDependencies.scalatest) ++ remoteDependencies
 
@@ -277,6 +293,8 @@ object Dependencies {
     TestDependencies.scalatest,
     TestDependencies.commonsIo,
     TestDependencies.ycsb)
+
+  lazy val clusterShardingTyped = l ++= Seq(jspecify)
 
   lazy val clusterMetrics = l ++= Seq(
     Provided.sigarLoader,
@@ -336,6 +354,8 @@ object Dependencies {
     jacksonCbor,
     jacksonScala,
     lz4Java,
+    // optional, only needed for zstd compression
+    zstdJni % Optional,
     TestDependencies.junit,
     TestDependencies.scalatest)
 
@@ -346,6 +366,8 @@ object Dependencies {
     jacksonCbor3,
     jacksonScala3,
     lz4Java,
+    // optional, only needed for zstd compression
+    zstdJni % Optional,
     TestDependencies.junit,
     TestDependencies.scalatest)
 
@@ -368,13 +390,18 @@ object Dependencies {
     TestDependencies.junit,
     Docs.sprayJson,
     Docs.gson,
+    Docs.bcprov,
+    Docs.bctls,
+    Docs.conscrypt,
     Provided.levelDB)
 
-  lazy val benchJmh = l ++= Seq(logback, Provided.levelDB, Provided.levelDBNative, Compile.jctools)
+  lazy val benchJmh = l ++= Seq(logback, Provided.levelDB, Provided.levelDBNative, Compile.jctools, zstdJni)
 
   // pekko stream
 
-  lazy val stream = l ++= Seq[sbt.ModuleID](reactiveStreams, jspecify, TestDependencies.scalatest)
+  // zstd-jni is optional, users of the zstd compression operators need to add it themselves
+  lazy val stream =
+    l ++= Seq[sbt.ModuleID](reactiveStreams, jspecify, zstdJni % Optional, TestDependencies.scalatest)
 
   lazy val streamTyped = l ++= Seq[sbt.ModuleID](jspecify)
 
@@ -385,6 +412,7 @@ object Dependencies {
     TestDependencies.junit)
 
   lazy val streamTests = l ++= Seq(
+    zstdJni % Test,
     TestDependencies.scalatest,
     TestDependencies.scalatestScalaCheck,
     TestDependencies.junit,

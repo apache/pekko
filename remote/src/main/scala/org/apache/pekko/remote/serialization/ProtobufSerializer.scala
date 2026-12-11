@@ -13,10 +13,10 @@
 
 package org.apache.pekko.remote.serialization
 
-import java.lang.reflect.Method
-import java.util.concurrent.atomic.AtomicReference
+import java.lang.invoke.{ MethodHandle, MethodHandles, MethodType }
+import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.ConcurrentHashMap
 
-import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import org.apache.pekko
@@ -24,11 +24,69 @@ import pekko.actor.{ ActorRef, ExtendedActorSystem }
 import pekko.event.LogMarker
 import pekko.event.Logging
 import pekko.remote.WireFormats.ActorRefData
-import pekko.serialization.{ BaseSerializer, Serialization }
 import pekko.serialization.SerializationExtension
+import pekko.serialization.{ BaseSerializer, Serialization }
 
 object ProtobufSerializer {
-  private val ARRAY_OF_BYTE_ARRAY = Array[Class[?]](classOf[Array[Byte]])
+  private val lookup = MethodHandles.lookup()
+  private val publicLookup = MethodHandles.publicLookup()
+  private val toByteArrayMethodType = MethodType.methodType(classOf[Array[Byte]])
+  private val parsingInvokerType = MethodType.methodType(classOf[AnyRef], classOf[Array[Byte]])
+  private val toByteArrayInvokerType = MethodType.methodType(classOf[AnyRef], classOf[AnyRef])
+  private val invocationTargetExceptionConstructor =
+    lookup.findConstructor(
+      classOf[InvocationTargetException],
+      MethodType.methodType(Void.TYPE, classOf[Throwable]))
+
+  private def parsingHandle(clazz: Class[?]): MethodHandle = {
+    // ScalaPB's static forwarder can return GeneratedMessage rather than the concrete message class.
+    val method =
+      try clazz.getDeclaredMethod("parseFrom", classOf[Array[Byte]])
+      catch {
+        case _: NoSuchMethodException => clazz.getMethod("parseFrom", classOf[Array[Byte]])
+      }
+    val returnType = method.getReturnType
+    require(
+      returnType.isAssignableFrom(clazz),
+      s"parseFrom of [${clazz.getName}] returns unrelated type [${returnType.getName}]")
+    val methodType = MethodType.methodType(returnType, classOf[Array[Byte]])
+    val handle =
+      try lookup.findStatic(clazz, "parseFrom", methodType)
+      catch {
+        case _: IllegalAccessException => publicLookup.findStatic(clazz, "parseFrom", methodType)
+      }
+    val typedHandle = handle.asType(MethodType.methodType(clazz, classOf[Array[Byte]]))
+    val invoker = wrapTargetException(typedHandle).asType(parsingInvokerType)
+    ensureInitialized(clazz)
+    invoker
+  }
+
+  private def toByteArrayHandle(clazz: Class[?]): MethodHandle = {
+    val handle =
+      try lookup.findVirtual(clazz, "toByteArray", toByteArrayMethodType)
+      catch {
+        case _: IllegalAccessException => publicLookup.findVirtual(clazz, "toByteArray", toByteArrayMethodType)
+      }
+    val invoker = wrapTargetException(handle).asType(toByteArrayInvokerType)
+    ensureInitialized(clazz)
+    invoker
+  }
+
+  private def wrapTargetException(target: MethodHandle): MethodHandle = {
+    val exceptionThrower =
+      MethodHandles.throwException(target.`type`().returnType(), classOf[InvocationTargetException])
+    val handler = MethodHandles.filterArguments(exceptionThrower, 0, invocationTargetExceptionConstructor)
+    val handlerWithArguments = MethodHandles.dropArguments(handler, 1, target.`type`().parameterList())
+    MethodHandles.catchException(target, classOf[Throwable], handlerWithArguments)
+  }
+
+  private def ensureInitialized(clazz: Class[?]): Unit = {
+    try lookup.ensureInitialized(clazz)
+    catch {
+      case _: IllegalAccessException =>
+        publicLookup.ensureInitialized(clazz)
+    }
+  }
 
   /**
    * Helper to serialize a [[pekko.actor.ActorRef]] to Pekko's
@@ -56,8 +114,8 @@ object ProtobufSerializer {
  */
 class ProtobufSerializer(val system: ExtendedActorSystem) extends BaseSerializer {
 
-  private val parsingMethodBindingRef = new AtomicReference[Map[Class[?], Method]](Map.empty)
-  private val toByteArrayMethodBindingRef = new AtomicReference[Map[Class[?], Method]](Map.empty)
+  private val parsingMethodBindings = new ConcurrentHashMap[Class[?], MethodHandle]
+  private val toByteArrayMethodBindings = new ConcurrentHashMap[Class[?], MethodHandle]
 
   private val allowedClassNames: Set[String] = {
     import scala.jdk.CollectionConverters._
@@ -74,25 +132,18 @@ class ProtobufSerializer(val system: ExtendedActorSystem) extends BaseSerializer
   override def fromBinary(bytes: Array[Byte], manifest: Option[Class[?]]): AnyRef = {
     manifest match {
       case Some(clazz) =>
-        @tailrec
-        def parsingMethod(method: Method = null): Method = {
-          val parsingMethodBinding = parsingMethodBindingRef.get()
-          parsingMethodBinding.get(clazz) match {
-            case Some(cachedParsingMethod) => cachedParsingMethod
-            case None                      =>
-              checkAllowedClass(clazz)
-              val unCachedParsingMethod =
-                if (method eq null) clazz.getDeclaredMethod("parseFrom", ProtobufSerializer.ARRAY_OF_BYTE_ARRAY: _*)
-                else method
-              if (parsingMethodBindingRef.compareAndSet(
-                  parsingMethodBinding,
-                  parsingMethodBinding.updated(clazz, unCachedParsingMethod)))
-                unCachedParsingMethod
-              else
-                parsingMethod(unCachedParsingMethod)
+        def parsingMethod(): MethodHandle = {
+          val cached = parsingMethodBindings.get(clazz)
+          if (cached ne null) cached
+          else {
+            checkAllowedClass(clazz)
+            val handle = ProtobufSerializer.parsingHandle(clazz)
+            val existing = parsingMethodBindings.putIfAbsent(clazz, handle)
+            if (existing eq null) handle else existing
           }
         }
-        parsingMethod().invoke(null, bytes)
+        val result: AnyRef = parsingMethod().invokeExact(bytes)
+        result
 
       case None =>
         throw new IllegalArgumentException("Need a protobuf message class to be able to serialize bytes using protobuf")
@@ -101,24 +152,17 @@ class ProtobufSerializer(val system: ExtendedActorSystem) extends BaseSerializer
 
   override def toBinary(obj: AnyRef): Array[Byte] = {
     val clazz = obj.getClass
-    @tailrec
-    def toByteArrayMethod(method: Method = null): Method = {
-      val toByteArrayMethodBinding = toByteArrayMethodBindingRef.get()
-      toByteArrayMethodBinding.get(clazz) match {
-        case Some(cachedtoByteArrayMethod) => cachedtoByteArrayMethod
-        case None                          =>
-          val unCachedtoByteArrayMethod =
-            if (method eq null) clazz.getMethod("toByteArray")
-            else method
-          if (toByteArrayMethodBindingRef.compareAndSet(
-              toByteArrayMethodBinding,
-              toByteArrayMethodBinding.updated(clazz, unCachedtoByteArrayMethod)))
-            unCachedtoByteArrayMethod
-          else
-            toByteArrayMethod(unCachedtoByteArrayMethod)
+    def toByteArrayMethod(): MethodHandle = {
+      val cached = toByteArrayMethodBindings.get(clazz)
+      if (cached ne null) cached
+      else {
+        val handle = ProtobufSerializer.toByteArrayHandle(clazz)
+        val existing = toByteArrayMethodBindings.putIfAbsent(clazz, handle)
+        if (existing eq null) handle else existing
       }
     }
-    toByteArrayMethod().invoke(obj).asInstanceOf[Array[Byte]]
+    val result: AnyRef = toByteArrayMethod().invokeExact(obj)
+    result.asInstanceOf[Array[Byte]]
   }
 
   private def checkAllowedClass(clazz: Class[?]): Unit = {
@@ -148,7 +192,10 @@ class ProtobufSerializer(val system: ExtendedActorSystem) extends BaseSerializer
    * and still bind with the same class (interface).
    */
   private def isInAllowList(clazz: Class[?]): Boolean = {
-    isBoundToProtobufSerializer(clazz) || isInAllowListClassName(clazz)
+    // The name check comes first because it cannot throw: `isBoundToProtobufSerializer` calls
+    // `serializerFor`, which raises (and fills in the stack trace of) a NotSerializableException
+    // for a class that is not bound.
+    isInAllowListClassName(clazz) || isBoundToProtobufSerializer(clazz)
   }
 
   private def isBoundToProtobufSerializer(clazz: Class[?]): Boolean = {
@@ -161,8 +208,10 @@ class ProtobufSerializer(val system: ExtendedActorSystem) extends BaseSerializer
   }
 
   private def isInAllowListClassName(clazz: Class[?]): Boolean = {
+    // getSuperclass is null for an interface, for Object and for a primitive, and the manifest
+    // class comes off the wire, so it can be any of those
     allowedClassNames(clazz.getName) ||
-    allowedClassNames(clazz.getSuperclass.getName) ||
+    ((clazz.getSuperclass ne null) && allowedClassNames(clazz.getSuperclass.getName)) ||
     clazz.getInterfaces.exists(c => allowedClassNames(c.getName))
   }
 }

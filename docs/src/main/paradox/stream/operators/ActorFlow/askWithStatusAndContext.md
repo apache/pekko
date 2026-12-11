@@ -1,4 +1,13 @@
-# ActorFlow.askWithContext
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
+# ActorFlow.askWithStatusAndContext
 
 Use the "Ask Pattern" to send each stream element (without the context) as an `ask` to the target actor (of the new actors API), and expect a reply of Type @scala[`StatusReply[T]`]@java[`StatusReply<T>`] where the T will be unwrapped and emitted downstream.
 
@@ -26,7 +35,7 @@ This operator is included in:
 Use the @ref[Ask pattern](../../../typed/interaction-patterns.md#request-response-with-ask-from-outside-an-actor) to send a request-reply message to the target `ref` actor when you expect the reply to be `org.apache.pekko.pattern.StatusReply`.
 The stream context is not sent, instead it is locally recombined to the actor's reply.
 
-If any of the asks times out it will fail the stream with an @apidoc[AskTimeoutException].
+If any of the asks times out it will fail the stream with a `java.util.concurrent.TimeoutException`.
 
 The `ask` operator requires
 

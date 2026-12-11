@@ -13,12 +13,15 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.annotation.nowarn
-import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Future, Promise }
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.stream._
 import pekko.stream.stage.{ GraphStage, GraphStageLogic }
 import pekko.stream.testkit.StreamSpec
@@ -68,6 +71,21 @@ class FlowRecoverWithSpec
         .expectNextN(1 to 2)
         .request(1)
         .expectComplete()
+    }
+
+    "materialize an empty recovery source with a materialized value callback" in {
+      val materializations = new AtomicInteger(0)
+      val empty = Source.empty[Int].mapMaterializedValue { _ =>
+        val _ = materializations.incrementAndGet()
+        NotUsed
+      }
+
+      val result = Source.failed[Int](ex)
+        .recoverWith { case `ex` => empty }
+        .runWith(Sink.seq)
+
+      result.futureValue shouldBe Seq.empty
+      materializations.get() shouldBe 1
     }
 
     "recover with a completed future source" in {

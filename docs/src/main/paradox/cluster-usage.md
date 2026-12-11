@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Classic Cluster Usage
 
 @@include[includes.md](includes.md) { #actor-api } 
@@ -194,7 +203,7 @@ Scala
 Java
 :  @@snip [TransformationFrontend.java](/docs/src/test/java/jdocs/cluster/TransformationFrontend.java) { #frontend }
 
-Note that the `TransformationFrontend` actor watch the registered backend
+Note that the `TransformationFrontend` actor watches the registered backend
 to be able to remove it from its list of available backend workers.
 Death watch uses the cluster failure detector for nodes in the cluster, i.e. it detects
 network failures and JVM crashes, in addition to graceful termination of watched
@@ -216,14 +225,14 @@ A common use case is to start actors after the cluster has been initialized,
 members have joined, and the cluster has reached a certain size.
 
 With a configuration option you can define required number of members
-before the leader changes member status of 'Joining' members to 'Up'.:
+before the leader changes member status of 'Joining' members to 'Up':
 
 ```
 pekko.cluster.min-nr-of-members = 3
 ```
 
 In a similar way you can define required number of members of a certain role
-before the leader changes member status of 'Joining' members to 'Up'.:
+before the leader changes member status of 'Joining' members to 'Up':
 
 ```
 pekko.cluster.role {
@@ -245,16 +254,16 @@ Java
 ## How To Cleanup when Member is Removed
 
 You can do some clean up in a @apidoc[registerOnMemberRemoved](cluster.Cluster) {scala="#registerOnMemberRemoved[T](code:=%3ET):Unit" java="#registerOnMemberRemoved(java.lang.Runnable)"} callback, which will
-be invoked when the current member status is changed to 'Removed' or the cluster have been shutdown.
+be invoked when the current member status is changed to 'Removed' or the cluster has been shut down.
 
 An alternative is to register tasks to the @ref:[Coordinated Shutdown](coordinated-shutdown.md).
 
 @@@ note
 
-Register a OnMemberRemoved callback on a cluster that have been shutdown, the callback will be invoked immediately on
+Registering an OnMemberRemoved callback on a cluster that has been shut down, the callback will be invoked immediately on
 the caller thread, otherwise it will be invoked later when the current member status changed to @scala[@scaladoc[Removed](pekko.cluster.MemberStatus$$Removed$)]@java[@javadoc[Removed](pekko.cluster.MemberStatus#removed())]. You may
 want to install some cleanup handling after the cluster was started up, but the cluster might already be shutting
-down when you installing, and depending on the race is not healthy.
+down when you install it, and depending on the race is not healthy.
 
 @@@
 
@@ -380,45 +389,11 @@ There are several management tools for the cluster. Please refer to the
 <a id="cluster-command-line"></a>
 ### Command Line
 
-@@@ warning
+Use the @ref:[HTTP management](additional/operations.md#http) API with [curl](https://curl.se/)
+or a similar HTTP client to manage the cluster from the command line.
 
-**Deprecation warning** - The command line script has been deprecated and is scheduled for removal
-in the next major version. Use the @ref:[HTTP management](additional/operations.md#http) API with [curl](https://curl.se/)
-or similar instead.
-
-@@@
-
-The cluster can be managed with the script `pekko-cluster` provided in the Pekko GitHub repository @extref[here](github:cluster/jmx-client). Place the script and the `jmxsh-R5.jar` library in the same directory.
-
-Run it without parameters to see instructions about how to use the script:
-
-```
-Usage: ./pekko-cluster <node-hostname> <jmx-port> <command> ...
-
-Supported commands are:
-           join <node-url> - Sends request a JOIN node with the specified URL
-          leave <node-url> - Sends a request for node with URL to LEAVE the cluster
-           down <node-url> - Sends a request for marking node with URL as DOWN
-             member-status - Asks the member node for its current status
-                   members - Asks the cluster for addresses of current members
-               unreachable - Asks the cluster for addresses of unreachable members
-            cluster-status - Asks the cluster for its current status (member ring,
-                             unavailable nodes, meta data etc.)
-                    leader - Asks the cluster who the current leader is
-              is-singleton - Checks if the cluster is a singleton cluster (single
-                             node cluster)
-              is-available - Checks if the member node is available
-Where the <node-url> should be on the format of
-  'pekko.<protocol>://<actor-system-name>@<hostname>:<port>'
-
-Examples: ./pekko-cluster localhost 9999 is-available
-          ./pekko-cluster localhost 9999 join pekko://MySystem@darkstar:7355
-          ./pekko-cluster localhost 9999 cluster-status
-```
-
-To be able to use the script you must enable remote monitoring and management when starting the JVMs of the cluster nodes,
-as described in [Monitoring and Management Using JMX Technology](https://docs.oracle.com/javase/8/docs/technotes/guides/management/agent.html).
-Make sure you understand the security implications of enabling remote monitoring and management.
+The deprecated `pekko-cluster` JMX client script has been removed. Cluster management through
+@ref:[JMX](additional/operations.md#jmx) remains available using a JMX console.
 
 <a id="cluster-configuration"></a>
 

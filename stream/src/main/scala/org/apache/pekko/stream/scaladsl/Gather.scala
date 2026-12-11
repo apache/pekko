@@ -17,14 +17,14 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import org.apache.pekko.annotation.DoNotInherit
+import org.apache.pekko.annotation.{ DoNotInherit, InternalApi }
 
 /**
  * Collector passed to [[Gatherer]] for emitting output elements.
  *
  * The collector is only valid while the current [[Gatherer]] callback is running.
  *
- * @since 1.3.0
+ * @since 2.1.0
  */
 @DoNotInherit
 trait GatherCollector[-Out] {
@@ -37,7 +37,7 @@ trait GatherCollector[-Out] {
  * A new gatherer instance is created for each materialization and on each supervision restart.
  * It can keep mutable state in fields or closures.
  *
- * @since 1.3.0
+ * @since 2.1.0
  */
 @FunctionalInterface
 trait Gatherer[-In, +Out] {
@@ -45,26 +45,29 @@ trait Gatherer[-In, +Out] {
 
   /**
    * Called once whenever the stage terminates or restarts: on upstream completion, upstream failure,
-   * downstream cancellation, abrupt stage termination, or when the stage is restarted due to supervision.
+   * supervision stop or restart, downstream cancellation, or abrupt stage termination.
    *
-   * Elements pushed to the collector are emitted only on upstream completion, upstream failure,
-   * or supervision restart. They are ignored on downstream cancellation and abrupt termination.
+   * Elements pushed to the collector are drained before failure, completion, or restart.
+   * They are ignored on downstream cancellation and abrupt termination.
    */
   def onComplete(collector: GatherCollector[Out]): Unit = ()
 }
 
-/** Factory methods for [[Gatherer]]. */
+/**
+ * Factory methods for [[Gatherer]].
+ *
+ * @since 2.1.0
+ */
 object Gatherer {
 
   /**
    * Creates a specialized `Gatherer` for one-to-one transformations (exactly one output per input).
    *
-   * This variant avoids the overhead of the `GatherCollector` indirection and achieves the
-   * same performance as the native `map` operator while still supporting mutable state and
+   * This variant maps inputs without invoking the collector while still supporting mutable state and
    * the `onComplete` callback.
    *
    * @param f the one-to-one transformation function
-   * @since 1.3.0
+   * @since 2.1.0
    */
   def oneToOne[In, Out](f: In => Out): Gatherer[In, Out] =
     new OneToOneGathererImpl(f)
@@ -74,7 +77,7 @@ object Gatherer {
    *
    * @param f the one-to-one transformation function
    * @param onComplete callback invoked when the stage terminates or restarts
-   * @since 1.3.0
+   * @since 2.1.0
    */
   def oneToOne[In, Out](f: In => Out, onComplete: () => Unit): Gatherer[In, Out] =
     new OneToOneGathererImpl(f, onComplete)
@@ -91,9 +94,8 @@ object Gatherer {
 /**
  * INTERNAL API
  */
-@DoNotInherit
-@FunctionalInterface
-private[stream] trait OneToOneGatherer[-In, +Out] extends Gatherer[In, Out] {
+@InternalApi
+private[pekko] trait OneToOneGatherer[-In, +Out] extends Gatherer[In, Out] {
   def applyOne(in: In): Out
 
   final override def apply(in: In, collector: GatherCollector[Out]): Unit =

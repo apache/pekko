@@ -17,8 +17,11 @@
 
 package org.apache.pekko.stream.javadsl
 
-import org.apache.pekko.annotation.DoNotInherit
+import java.util.Objects
+
+import org.apache.pekko.annotation.{ DoNotInherit, InternalApi }
 import org.apache.pekko.japi.function
+import org.apache.pekko.stream.scaladsl
 
 /**
  * Collector passed to [[Gatherer]] for emitting output elements.
@@ -26,7 +29,7 @@ import org.apache.pekko.japi.function
  * The collector is only valid while the current [[Gatherer]] callback is running.
  * Emitted elements MUST NOT be `null`.
  *
- * @since 1.3.0
+ * @since 2.1.0
  */
 @DoNotInherit
 trait GatherCollector[-Out] extends function.Procedure[Out] {
@@ -41,33 +44,37 @@ trait GatherCollector[-Out] extends function.Procedure[Out] {
  * A new gatherer instance is created for each materialization and on each supervision restart.
  * It can keep mutable state in fields or via captured variables.
  *
- * @since 1.3.0
+ * @since 2.1.0
  */
 @FunctionalInterface
 trait Gatherer[-In, Out] extends function.Procedure2[In, GatherCollector[Out]] {
 
   /**
    * Called once whenever the stage terminates or restarts: on upstream completion, upstream failure,
-   * downstream cancellation, abrupt stage termination, or when the stage is restarted due to supervision.
+   * supervision stop or restart, downstream cancellation, or abrupt stage termination.
    *
-   * Elements pushed to the collector are emitted only on upstream completion, upstream failure,
-   * or supervision restart. They are ignored on downstream cancellation and abrupt termination.
+   * Elements pushed to the collector are drained before failure, completion, or restart.
+   * They are ignored on downstream cancellation and abrupt termination.
    */
+  @throws[Exception]
   def onComplete(collector: GatherCollector[Out]): Unit = ()
 }
 
-/** Factory methods for [[Gatherer]]. */
+/**
+ * Factory methods for [[Gatherer]].
+ *
+ * @since 2.1.0
+ */
 object Gatherers {
 
   /**
    * Creates a specialized `Gatherer` for one-to-one transformations (exactly one output per input).
    *
-   * This variant avoids the overhead of the `GatherCollector` indirection and achieves the
-   * same performance as the native `map` operator while still supporting mutable state and
+   * This variant maps inputs without invoking the collector while still supporting mutable state and
    * the `onComplete` callback.
    *
    * @param f the one-to-one transformation function
-   * @since 1.3.0
+   * @since 2.1.0
    */
   def oneToOne[In, Out](f: function.Function[In, Out]): Gatherer[In, Out] =
     new OneToOneGathererImpl[In, Out](f)
@@ -77,30 +84,60 @@ object Gatherers {
    *
    * @param f the one-to-one transformation function
    * @param onComplete callback invoked when the stage terminates or restarts
-   * @since 1.3.0
+   * @since 2.1.0
    */
   def oneToOne[In, Out](f: function.Function[In, Out], onComplete: function.Effect): Gatherer[In, Out] =
     new OneToOneGathererImpl[In, Out](f, onComplete)
 
   /**
-   * A specialized [[Gatherer]] for one-to-one transformations that avoids the `GatherCollector` overhead.
-   *
-   * @since 1.3.0
+   * INTERNAL API
    */
-  @DoNotInherit
-  trait OneToOneGatherer[In, Out] extends Gatherer[In, Out] {
-    def applyOne(in: In): Out
+  @InternalApi
+  private[pekko] def toScala[In, Out](create: function.Creator[Gatherer[In, Out]]): () => scaladsl.Gatherer[In, Out] = {
+    Objects.requireNonNull(create, "create should not be null")
+    () =>
+      create.create() match {
+        case null                                          => null
+        case one: OneToOneGathererImpl[In, Out] @unchecked =>
+          new scaladsl.OneToOneGatherer[In, Out] {
+            override def applyOne(in: In): Out = one.applyOne(in)
+            override def onComplete(collector: scaladsl.GatherCollector[Out]): Unit = one.complete()
+          }
+        case gatherer => new ScalaGathererAdapter(gatherer)
+      }
+  }
 
-    final override def apply(in: In, collector: GatherCollector[Out]): Unit =
-      collector.push(applyOne(in))
+  private final class ScalaGathererAdapter[In, Out](gatherer: Gatherer[In, Out])
+      extends scaladsl.Gatherer[In, Out] {
+    private var currentCollector: scaladsl.GatherCollector[Out] = _
+    private val javaCollector = new GatherCollector[Out] {
+      override def push(elem: Out): Unit = currentCollector.push(elem)
+    }
+
+    override def apply(in: In, collector: scaladsl.GatherCollector[Out]): Unit = {
+      currentCollector = collector
+      try gatherer.apply(in, javaCollector)
+      finally currentCollector = null
+    }
+
+    override def onComplete(collector: scaladsl.GatherCollector[Out]): Unit = {
+      currentCollector = collector
+      try gatherer.onComplete(javaCollector)
+      finally currentCollector = null
+    }
   }
 
   private final class OneToOneGathererImpl[In, Out](
       f: function.Function[In, Out],
       onCompleteCallback: function.Effect = null)
-      extends OneToOneGatherer[In, Out] {
-    override def applyOne(in: In): Out = f.apply(in)
-    override def onComplete(@annotation.nowarn collector: GatherCollector[Out]): Unit =
-      if (onCompleteCallback != null) onCompleteCallback.apply()
+      extends Gatherer[In, Out] {
+    def applyOne(in: In): Out = f.apply(in)
+
+    override def apply(in: In, collector: GatherCollector[Out]): Unit = collector.push(applyOne(in))
+
+    def complete(): Unit =
+      if (onCompleteCallback ne null) onCompleteCallback.apply()
+
+    override def onComplete(collector: GatherCollector[Out]): Unit = complete()
   }
 }

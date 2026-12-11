@@ -1,6 +1,15 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # @scala[Source.apply]@java[Source.from]
 
-Stream the values of an @scala[`immutable.Seq`]@java[`Iterable`].
+Stream the values of an @scala[`Seq`]@java[`Iterable`].
 
 @ref[Source operators](../index.md#source-operators)
 
@@ -20,7 +29,7 @@ Stream the values of an @scala[`immutable.Seq`]@java[`Iterable`].
 
 ## Description
 
-Stream the values of an @scala[`immutable.Seq`]@java[`Iterable`]. @java[Make sure the `Iterable` is immutable or at least not modified after being used
+Stream the values of an @scala[`Seq`]@java[`Iterable`]. @java[Make sure the `Iterable` is immutable or at least not modified after being used
 as a source. Otherwise the stream may fail with `ConcurrentModificationException` or other more subtle errors may occur.]
 
 ## Examples

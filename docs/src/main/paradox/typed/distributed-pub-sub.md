@@ -1,18 +1,27 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Distributed Publish Subscribe in Cluster
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Distributed Publish Subscribe](../distributed-pub-sub.md).
 
 ## Module info
 
-The distributed publish subscribe topic API is available and usable with the core `(/actor-typed` module, however it will only be distributed
+The distributed publish subscribe topic API is available and usable with the core `pekko-actor-typed` module, however it will only be distributed
 when used in a clustered application:
 
 @@dependency[sbt,Maven,Gradle] {
-  bomGroup=org.apache.pekko bomArtifact=(/bom_$scala.binary.version$ bomVersionSymbols=PekkoVersion
+  bomGroup=org.apache.pekko bomArtifact=pekko-bom_$scala.binary.version$ bomVersionSymbols=PekkoVersion
   symbol1=PekkoVersion
   value1="$pekko.version$"
   group="org.apache.pekko"
-  artifact="(/cluster-typed_$scala.binary.version$"
+  artifact="pekko-cluster-typed_$scala.binary.version$"
   version=PekkoVersion
 }
 
@@ -63,6 +72,13 @@ for the topic will not be sent to it.
 
 As in @ref:[Message Delivery Reliability](../general/message-delivery-reliability.md) of Pekko, message delivery guarantee in distributed pub sub modes is **at-most-once delivery**. In other words, messages can be lost over the wire. In addition to that the registry of nodes which have subscribers is eventually consistent
 meaning that subscribing an actor on one node will have a short delay before it is known on other nodes and published to.
+
+The same applies to a newly started topic actor, which only learns about the other topic instances some time after it started.
+To not lose the first messages published to it, a topic actor keeps the messages published during a short startup window, and
+also delivers them to the topic instances and local subscribers that become known during that window. A topic instance that
+drops out of the listing and comes back during the window is sent the kept messages it missed while absent. Kept messages that
+reached no subscriber when the window closes, or when the topic actor stops before that, are sent to dead letters. This is configured with
+`pekko.actor.typed.pubsub.startup-replay-window` and `pekko.actor.typed.pubsub.startup-replay-buffer-size`.
 
 If you are looking for at-least-once delivery guarantee, we recommend [Pekko Connector Kafka]($pekko.doc.dns$/docs/pekko-connectors-kafka/current/).
 

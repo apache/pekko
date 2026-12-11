@@ -20,6 +20,8 @@ import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.stream.impl.Stages.DefaultAttributes
+import pekko.stream.stage.{ GraphStageLogic, GraphStageLogicWithLogging, GraphStageWithMaterializedValue, OutHandler }
 import pekko.stream.{
   AbruptStageTerminationException,
   Attributes,
@@ -29,8 +31,6 @@ import pekko.stream.{
   SourceShape,
   SubscriptionWithCancelException
 }
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.stage.{ GraphStageLogic, GraphStageLogicWithLogging, GraphStageWithMaterializedValue, OutHandler }
 import pekko.util.ByteString
 
 /**
@@ -101,6 +101,13 @@ private[pekko] final class InputStreamSource(factory: () => InputStream, chunkSi
 
       override def postStop(): Unit = {
         if (!isClosed) {
+          // abrupt termination skips the handlers, so this is the last chance to release the stream.
+          // The stage is already torn down here, so a close failure is not routed through failStage.
+          try {
+            if (inputStream ne null) inputStream.close()
+          } catch {
+            case NonFatal(ex) => log.debug("Failed to close input stream on abrupt termination: {}", ex.getMessage)
+          }
           mat.tryFailure(new AbruptStageTerminationException(this))
         }
       }

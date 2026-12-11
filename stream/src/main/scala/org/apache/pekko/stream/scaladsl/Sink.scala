@@ -21,14 +21,14 @@ import scala.concurrent.Future
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
-import pekko.{ util, Done, NotUsed }
 import pekko.actor.ActorRef
 import pekko.annotation.InternalApi
 import pekko.stream._
-import pekko.stream.impl._
 import pekko.stream.impl.Stages.DefaultAttributes
+import pekko.stream.impl._
 import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink }
 import pekko.stream.stage._
+import pekko.{ Done, NotUsed, util }
 
 import org.reactivestreams.{ Publisher, Subscriber }
 
@@ -237,13 +237,13 @@ object Sink {
   }
 
   /**
-   * A `Sink` that materializes into a `Future` of `immutable.Seq[T]` containing the last `n` collected elements.
+   * A `Sink` that materializes into a `Future` of `Seq[T]` containing the last `n` collected elements.
    *
    * If the stream completes before signaling at least n elements, the `Future` will complete with all elements seen so far.
    * If the stream never completes, the `Future` will never complete.
    * If there is a failure signaled in the stream the `Future` will be completed with failure.
    */
-  def takeLast[T](n: Int): Sink[T, Future[immutable.Seq[T]]] =
+  def takeLast[T](n: Int): Sink[T, Future[Seq[T]]] =
     Sink.fromGraph(new TakeLastStage[T](n)).withAttributes(DefaultAttributes.takeLastSink)
 
   /**
@@ -256,7 +256,7 @@ object Sink {
    *
    * See also [[Flow.limit]], [[Flow.limitWeighted]], [[Flow.take]], [[Flow.takeWithin]], `Flow.takeWhile`
    */
-  def seq[T]: Sink[T, Future[immutable.Seq[T]]] = Sink.fromGraph(new SeqStage[T, Vector[T]])
+  def seq[T]: Sink[T, Future[Seq[T]]] = Sink.fromGraph(new SeqStage[T, Vector[T]])
 
   /**
    * A `Sink` that counts all incoming elements until upstream terminates.
@@ -283,7 +283,7 @@ object Sink {
    * As upstream may be unbounded, `Flow[T].take` or the stricter `Flow[T].limit` (and their variants)
    * may be used to ensure boundedness.
    * Materializes into a `Future` of `That[T]` containing all the collected elements.
-   * `That[T]` is limited to the limitations of the CanBuildFrom associated with it. For example, `Seq` is limited to
+   * `That[T]` is limited to the limitations of the `Factory` associated with it. For example, `Seq` is limited to
    * `Int.MaxValue` elements. See [The Architecture of Scala 2.13's Collections](https://docs.scala-lang.org/overviews/core/architecture-of-scala-213-collections.html) for more info.
    * This Sink will cancel the stream after having received that many elements.
    *
@@ -392,11 +392,11 @@ object Sink {
    * The fanoutGraph's outlets size must match the provides sinks'.
    * @since 1.1.0
    */
-  def combine[T, U, M](sinks: immutable.Seq[Graph[SinkShape[U], M]])(
-      fanOutStrategy: Int => Graph[UniformFanOutShape[T, U], NotUsed]): Sink[T, immutable.Seq[M]] =
+  def combine[T, U, M](sinks: Seq[Graph[SinkShape[U], M]])(
+      fanOutStrategy: Int => Graph[UniformFanOutShape[T, U], NotUsed]): Sink[T, Seq[M]] =
     sinks match {
-      case immutable.Seq()     => Sink.cancelled.mapMaterializedValue(_ => Nil)
-      case immutable.Seq(sink) =>
+      case Seq()     => Sink.cancelled.mapMaterializedValue(_ => Nil)
+      case Seq(sink) =>
         // Single-sink optimization: bypass the fan-out strategy if and only if the strategy
         // is type-preserving (T == U), marked by the TypePreservingFanOut trait.
         // For type-transforming strategies, we MUST route through the strategy even for a
@@ -753,7 +753,8 @@ object Sink {
    *
    * Unlike [[futureSink]] and [[lazyFutureSink]], this operator materializes the inner sink as soon as the future
    * completes, even if no elements have arrived yet. This means empty streams complete normally rather than failing
-   * with [[NeverMaterializedException]]. At most one element that arrives before the future completes is buffered.
+   * with [[NeverMaterializedException]]. At most one element is prefetched before the inner sink requests it.
+   * If upstream completes with an element buffered, that element is delivered on demand before completion.
    *
    * The materialized future value is completed with the materialized value of the inner sink once it has been
    * materialized, or failed if the future itself fails or if materialization of the inner sink fails. Upstream

@@ -17,25 +17,25 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.collection.immutable.VectorBuilder
 import scala.concurrent.Future
 import scala.concurrent.duration.{ FiniteDuration, _ }
-import scala.util.{ Failure, Success, Try }
-import scala.util.control.{ NoStackTrace, NonFatal }
 import scala.util.control.Exception.Catcher
+import scala.util.control.{ NoStackTrace, NonFatal }
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.actor.{ ActorRef, Terminated }
 import pekko.annotation.InternalApi
-import pekko.event._
 import pekko.event.Logging.LogLevel
-import pekko.stream.{ Supervision, _ }
+import pekko.event._
 import pekko.stream.ActorAttributes.SupervisionStrategy
-import pekko.stream.Attributes.{ InputBuffer, LogLevels }
 import pekko.stream.Attributes.SourceLocation
+import pekko.stream.Attributes.{ InputBuffer, LogLevels }
 import pekko.stream.OverflowStrategies._
 import pekko.stream.Supervision.Decider
+import pekko.stream.impl.Stages.DefaultAttributes
+import pekko.stream.impl.fusing.GraphStages.{ FutureSource, RepeatSource, SimpleLinearGraphStage, SingleSource }
 import pekko.stream.impl.{
   Buffer => BufferImpl,
   ContextPropagation,
@@ -44,8 +44,6 @@ import pekko.stream.impl.{
   ReactiveStreamsCompliance,
   TraversalBuilder
 }
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.GraphStages.{ FutureSource, RepeatSource, SimpleLinearGraphStage, SingleSource }
 import pekko.stream.scaladsl.{
   DelayStrategy,
   GatherCollector,
@@ -55,8 +53,8 @@ import pekko.stream.scaladsl.{
   StatefulMapConcatAccumulator,
   StatefulMapConcatAccumulatorFactory
 }
-import pekko.stream.javadsl.{ Gatherers => JGatherers }
 import pekko.stream.stage._
+import pekko.stream.{ Supervision, _ }
 import pekko.util.{ ConstantFun, OptionVal }
 
 /**
@@ -679,80 +677,70 @@ private[stream] object Collect {
     new GraphStageLogic(shape) with InHandler with OutHandler {
       lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 
+      private final val Empty = 0
+      private final val Folding = 1
+      private final val Ready = 2
+      private var state = Empty
       private var aggregator: Out = zero
-      private var aggregating: Future[Out] = Future.successful(aggregator)
 
-      private def onRestart(@nowarn("msg=never used") t: Throwable): Unit = {
-        aggregator = zero
-      }
-
-      private val futureCB = getAsyncCallback[Try[Out]] {
-        case Success(update) if update != null =>
-          aggregator = update
-
+      private def advance(): Unit = {
+        if (state != Folding) {
           if (isClosed(in)) {
-            push(out, update)
-            completeStage()
-          } else if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-
-        case other =>
-          val ex = other match {
-            case Failure(t)    => t
-            case Success(null) =>
-              ReactiveStreamsCompliance.elementMustNotBeNullException
-            case Success(_) =>
-              throw new IllegalArgumentException() // won't happen, compiler exhaustiveness check pleaser
-          }
-          val supervision = decider(ex)
-
-          if (supervision == Supervision.Stop) failStage(ex)
-          else {
-            if (supervision == Supervision.Restart) onRestart(ex)
-
-            if (isClosed(in)) {
+            if (aggregator == null) {
+              val ex = ReactiveStreamsCompliance.elementMustNotBeNullException
+              // A null seed can be used by the first fold step, but can never be emitted from an empty stream.
+              // Notify supervision just as for a null fold result; no directive can produce a non-null final value.
+              if (state == Empty) { val _ = decider(ex) }
+              failStage(ex)
+            } else if (isAvailable(out)) {
               push(out, aggregator)
               completeStage()
-            } else if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-          }
-      }.invoke _
+            }
+          } else if (isAvailable(out) && !hasBeenPulled(in)) pull(in)
+        }
+      }
+
+      private def onFailure(ex: Throwable): Unit = decider(ex) match {
+        case Supervision.Stop    => failStage(ex)
+        case Supervision.Resume  => advance()
+        case Supervision.Restart =>
+          aggregator = zero
+          advance()
+      }
+
+      private def onResult(result: Try[Out]): Unit = {
+        state = Ready
+        result match {
+          case Success(update) if update != null =>
+            aggregator = update
+            advance()
+          case Success(_)  => onFailure(ReactiveStreamsCompliance.elementMustNotBeNullException)
+          case Failure(ex) => onFailure(ex)
+        }
+      }
+
+      private val futureCB = getAsyncCallback[Try[Out]](onResult).invoke _
 
       def onPush(): Unit = {
+        state = Folding
         try {
-          aggregating = f(aggregator, grab(in))
-          handleAggregatingValue()
+          val next = f(aggregator, grab(in))
+          next.value match {
+            case Some(result) => futureCB(result)
+            case None         => next.onComplete(futureCB)(ExecutionContext.parasitic)
+          }
         } catch {
-          case NonFatal(ex) =>
-            decider(ex) match {
-              case Supervision.Stop => failStage(ex)
-              case supervision      => {
-                supervision match {
-                  case Supervision.Restart => onRestart(ex)
-                  case _                   => () // just ignore on Resume
-                }
-
-                tryPull(in)
-              }
-            }
+          case NonFatal(ex) => onResult(Failure(ex))
         }
       }
 
-      override def onUpstreamFinish(): Unit = {
-        handleAggregatingValue()
-      }
+      override def onUpstreamFinish(): Unit = advance()
 
-      def onPull(): Unit = if (!hasBeenPulled(in)) tryPull(in)
-
-      private def handleAggregatingValue(): Unit = {
-        aggregating.value match {
-          case Some(result) => futureCB(result) // already completed
-          case _            => aggregating.onComplete(futureCB)(ExecutionContext.parasitic)
-        }
-      }
+      def onPull(): Unit = advance()
 
       setHandlers(in, out, this)
 
-      override def toString =
-        s"FoldAsync.Logic(completed=${aggregating.isCompleted})"
+      override def toString = s"FoldAsync.Logic(inFlight=${state == Folding})"
     }
 }
 
@@ -801,12 +789,12 @@ private[stream] object Collect {
  * INTERNAL API
  */
 @InternalApi private[pekko] final case class GroupedWeighted[T](minWeight: Long, costFn: T => Long)
-    extends GraphStage[FlowShape[T, immutable.Seq[T]]] {
+    extends GraphStage[FlowShape[T, Seq[T]]] {
   require(minWeight > 0, "minWeight must be greater than 0")
 
   val in = Inlet[T]("GroupedWeighted.in")
-  val out = Outlet[immutable.Seq[T]]("GroupedWeighted.out")
-  override val shape: FlowShape[T, immutable.Seq[T]] = FlowShape(in, out)
+  val out = Outlet[Seq[T]]("GroupedWeighted.out")
+  override val shape: FlowShape[T, Seq[T]] = FlowShape(in, out)
 
   override def initialAttributes: Attributes = DefaultAttributes.groupedWeighted
 
@@ -894,13 +882,13 @@ private[stream] object Collect {
  * INTERNAL API
  */
 @InternalApi private[pekko] final case class Sliding[T](val n: Int, val step: Int)
-    extends GraphStage[FlowShape[T, immutable.Seq[T]]] {
+    extends GraphStage[FlowShape[T, Seq[T]]] {
   require(n > 0, "n must be greater than 0")
   require(step > 0, "step must be greater than 0")
 
   val in = Inlet[T]("Sliding.in")
-  val out = Outlet[immutable.Seq[T]]("Sliding.out")
-  override val shape: FlowShape[T, immutable.Seq[T]] = FlowShape(in, out)
+  val out = Outlet[Seq[T]]("Sliding.out")
+  override val shape: FlowShape[T, Seq[T]] = FlowShape(in, out)
 
   override protected val initialAttributes: Attributes = DefaultAttributes.sliding
 
@@ -1325,7 +1313,8 @@ private[stream] object Collect {
  */
 @InternalApi private[pekko] object MapAsync {
 
-  final class Holder[T](var elem: Try[T], val cb: AsyncCallback[Holder[T]]) extends (Try[T] => Unit) {
+  // The stage can read this result while draining a different completion, before processing this holder's callback.
+  final class Holder[T](@volatile var elem: Try[T], val cb: AsyncCallback[Holder[T]]) extends (Try[T] => Unit) {
 
     // To support both fail-fast when the supervision directive is Stop
     // and not calling the decider multiple times (#23888) we need to cache the decider result and reuse that
@@ -1582,10 +1571,14 @@ private[stream] object Collect {
       override def onPush(): Unit = {
         try {
           val future = f(grab(in))
-          inFlight += 1
           future.value match {
-            case None    => future.onComplete(invokeFutureCB)(scala.concurrent.ExecutionContext.parasitic)
-            case Some(v) => futureCompleted(v)
+            case None =>
+              // The async callback is processed after onPush returns, even if onComplete invokes it inline.
+              future.onComplete(invokeFutureCB)(scala.concurrent.ExecutionContext.parasitic)
+              inFlight += 1
+            case Some(v) =>
+              inFlight += 1
+              futureCompleted(v)
           }
         } catch {
           case NonFatal(ex) =>
@@ -1888,13 +1881,13 @@ private[stream] object Collect {
     val maxNumber: Int,
     val costFn: T => Long,
     val interval: FiniteDuration)
-    extends GraphStage[FlowShape[T, immutable.Seq[T]]] {
+    extends GraphStage[FlowShape[T, Seq[T]]] {
   require(maxWeight > 0, "maxWeight must be greater than 0")
   require(maxNumber > 0, "maxNumber must be greater than 0")
   require(interval > Duration.Zero)
 
   val in = Inlet[T]("in")
-  val out = Outlet[immutable.Seq[T]]("out")
+  val out = Outlet[Seq[T]]("out")
 
   override def initialAttributes = DefaultAttributes.groupedWeightedWithin and SourceLocation.forLambda(costFn)
 
@@ -2494,32 +2487,28 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
       override def onUpstreamFailure(ex: Throwable): Unit = closeStateAndFail(ex)
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state)
+        closeState()
         super.onDownstreamFinish(cause)
       }
 
       private def resetStateAndPull(): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => push(out, elem)
           case None       => pull(in)
         }
         state = create()
-        needInvokeOnCompleteCallback = true;
+        needInvokeOnCompleteCallback = true
       }
 
       private def closeStateAndComplete(): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => emit(out, elem, () => completeStage())
           case None       => completeStage()
         }
       }
 
       private def closeStateAndFail(ex: Throwable): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => emit(out, elem, () => failStage(ex))
           case None       => failStage(ex)
         }
@@ -2527,11 +2516,13 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
 
       override def onPull(): Unit = pull(in)
 
-      override def postStop(): Unit = {
+      private def closeState(): Option[Out] =
         if (needInvokeOnCompleteCallback) {
+          needInvokeOnCompleteCallback = false
           onComplete(state)
-        }
-      }
+        } else None
+
+      override def postStop(): Unit = { val _ = closeState() }
 
       setHandlers(in, out, this)
     }
@@ -2607,17 +2598,13 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
       private var hasPendingFirst = false
       private var multiMode = false
       private var gatherer: Gatherer[In, Out] = _
-      // Hot-path handle for one-to-one mappings. Supports both Scala and Java DSL implementations.
-      private var oneToOneGatherer: AnyRef = _
+      private var oneToOneGatherer: OneToOneGatherer[In, Out] = _
       private var finalAction = FinalAction.None
       private var finalFailure: Throwable = null
       private var needInvokeOnCompleteCallback = false
       private var downstreamFinished = false
 
-      override def preStart(): Unit = {
-        restartGatherer()
-        pull(in)
-      }
+      override def preStart(): Unit = restartGatherer()
 
       override def onPush(): Unit =
         try {
@@ -2657,6 +2644,9 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
         downstreamFinished = true
+        clearPending()
+        finalAction = FinalAction.None
+        finalFailure = null
         if (needInvokeOnCompleteCallback) {
           needInvokeOnCompleteCallback = false
           gatherer.onComplete(noopCollector)
@@ -2664,10 +2654,19 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
         super.onDownstreamFinish(cause)
       }
 
-      override def postStop(): Unit = {
-        if (needInvokeOnCompleteCallback)
-          gatherer.onComplete(noopCollector)
-      }
+      override def postStop(): Unit =
+        try {
+          if (needInvokeOnCompleteCallback) {
+            needInvokeOnCompleteCallback = false
+            gatherer.onComplete(noopCollector)
+          }
+        } finally {
+          clearPending()
+          pendingOverflow = null
+          finalFailure = null
+          gatherer = null
+          oneToOneGatherer = null
+        }
 
       private def enqueuePendingOutput(elem: Out): Unit = {
         ReactiveStreamsCompliance.requireNonNullElement(elem)
@@ -2683,10 +2682,7 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
       }
 
       private def onPushOneToOne(): Unit = {
-        val elem = oneToOneGatherer match {
-          case s: OneToOneGatherer[In, Out] @unchecked            => s.applyOne(grab(in))
-          case j: JGatherers.OneToOneGatherer[In, Out] @unchecked => j.applyOne(grab(in))
-        }
+        val elem = oneToOneGatherer.applyOne(grab(in))
         ReactiveStreamsCompliance.requireNonNullElement(elem)
         if (isAvailable(out))
           push(out, elem)
@@ -2699,8 +2695,7 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
 
       // Optimised hot path for the common case (<=1 output per gather call, output available).
       // The callbackFirst sentinel eliminates the hasCallbackFirst boolean field and its writes.
-      // After a successful push the pull is inlined, removing the maybePull call chain that was
-      // adding extra virtual dispatches per element.
+      // Once an output satisfies the pull, wait for the next downstream demand.
       private def onPushSingle(): Unit = {
         gatherer(grab(in), singleCollector)
         val cb = callbackFirst
@@ -2709,13 +2704,7 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
           callbackFirst = null.asInstanceOf[Out]
           if (isAvailable(out)) {
             push(out, cb)
-            // Inline the common post-push continuation: pull for next element.
-            // finalAction is almost never set on the hot path; keep it in a cold branch.
-            if (finalAction == FinalAction.None) {
-              // grab() cleared hasBeenPulled, so pull(in) is always safe here.
-              if (!isClosed(in)) pull(in)
-            } else
-              afterPushFinalAction()
+            if (finalAction != FinalAction.None) maybeRunFinalAction()
           } else {
             pendingFirst = cb
             hasPendingFirst = true
@@ -2743,23 +2732,8 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
           maybePull()
       }
 
-      // Cold path: handles a deferred final action after an inlined push in onPushSingle.
-      private def afterPushFinalAction(): Unit = {
-        if (downstreamFinished || isClosed(out)) {
-          finalAction = FinalAction.None
-          finalFailure = null
-        } else {
-          val action = finalAction
-          val failure = finalFailure
-          finalAction = FinalAction.None
-          finalFailure = null
-          if (needInvokeOnCompleteCallback) invokeOnCompleteAndThen(action, failure)
-          else execute(action, failure)
-        }
-      }
-
       private def maybePull(): Unit =
-        if (!isClosed(in) && !hasBeenPulled(in))
+        if (isAvailable(out) && !isClosed(in) && !hasBeenPulled(in))
           pull(in)
 
       private def restartGatherer(): Unit = {
@@ -2768,9 +2742,8 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
           throw new IllegalStateException("Gatherer factory must not return null")
         gatherer = newGatherer
         oneToOneGatherer = gatherer match {
-          case _: OneToOneGatherer[?, ?]            => gatherer
-          case _: JGatherers.OneToOneGatherer[?, ?] => gatherer
-          case _                                    => null
+          case one: OneToOneGatherer[In, Out] @unchecked => one
+          case _                                         => null
         }
         multiMode = false
         pendingOverflow = null
@@ -2781,6 +2754,7 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
         callbackFirst = null.asInstanceOf[Out]
         pendingFirst = null.asInstanceOf[Out]
         hasPendingFirst = false
+        multiMode = false
         if (pendingOverflow ne null)
           pendingOverflow.clear()
       }
@@ -2815,9 +2789,7 @@ private[pekko] final class Gather[In, Out](factory: () => Gatherer[In, Out]) ext
         if (downstreamFinished || isClosed(out)) {
           finalAction = FinalAction.None
           finalFailure = null
-        } else if (finalAction == FinalAction.None)
-          maybePull()
-        else {
+        } else if (finalAction != FinalAction.None) {
           val action = finalAction
           val failure = finalFailure
           finalAction = FinalAction.None

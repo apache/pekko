@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Flow.flattenOptional
 
 Collect the value of `Optional` from all the elements passing through this flow , empty `Optional` is filtered out.
@@ -6,13 +15,13 @@ Collect the value of `Optional` from all the elements passing through this flow 
 
 ## Signature
 
-@apidoc[Flow.flattenOptional](Flow$) { java="#flattenOptional(org.apache.pekko.stream.javadsl.Flow)" }
+@apidoc[Flow.flattenOptional](Flow$) { java="#flattenOptional()" }
 
 
 ## Description
 
-Streams the elements through the given future flow once it successfully completes. 
-If the future fails the stream is failed.
+Creates a `Flow` that emits the value of each present @javadoc[Optional](java.util.Optional) element passing through it,
+while empty `Optional` elements are filtered out (dropped).
 
 ## Reactive Streams semantics
 

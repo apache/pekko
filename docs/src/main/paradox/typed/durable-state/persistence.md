@@ -1,6 +1,15 @@
 ---
 project.description: Durable State with Apache Pekko Persistence enables actors to persist its state for recovery on failure or when migrated within a cluster.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Durable State
 
 ## Module info
@@ -20,7 +29,7 @@ To use Pekko Persistence, add the module to your project:
   scope2=test
 }
 
-You also have to select durable state store plugin, see @ref:[Persistence Plugins](../../persistence-plugins.md).
+You also have to select a durable state store plugin, see @ref:[Persistence Plugins](../../persistence-plugins.md).
 
 @@project-info{ projectId="persistence-typed" }
 
@@ -64,7 +73,7 @@ Next we'll discuss each of these in detail.
 ### PersistenceId
 
 The @apidoc[persistence.typed.PersistenceId] is the stable unique identifier for the persistent actor in the backend
-durabe state store.
+durable state store.
 
 @ref:[Cluster Sharding](../cluster-sharding.md) is typically used together with `DurableStateBehavior` to ensure
 that there is only one active entity for each `PersistenceId` (`entityId`). There are techniques to ensure this 
@@ -95,6 +104,13 @@ The two most commonly used effects are:
 
 * `persist` will persist the latest value of the state. No history of state changes will be stored
 * `none` no state to be persisted, for example a read-only command
+
+The state is typically an immutable class, with a new instance passed to the `persist` effect.
+If using a mutable state class, do not mutate the current state instance in place; pass a new instance to `persist`.
+Keep the initial `emptyState` instance unchanged, since it is reused after deletion and when recovery
+finds no stored state. The change is only durable after persistence completes successfully; use
+`thenRun` for side effects that depend on that success. Do not mutate the state from asynchronous
+callbacks or other threads, which may race with serialization or subsequent commands.
 
 More effects are explained in @ref:[Effects and Side Effects](#effects-and-side-effects).
 
@@ -175,6 +191,22 @@ In addition to `thenRun` the following actions can also be performed after succe
 * `thenUnstashAll` process the commands that were stashed with @scala[`Effect.stash`]@java[`Effect().stash`]
 * `thenReply` send a reply message to the given `ActorRef`
 
+`reply`, `thenReply`, `noReply`, and `thenNoReply` return `ReplyEffectWithStop`, a subtype of `ReplyEffect`
+that supports `thenStop`. For example:
+@scala[`Effect.reply(replyTo)(response).thenStop()`]@java[`Effect().reply(replyTo, response).thenStop()`].
+The reply is sent before the actor stops, and the result can be returned from a command handler with enforced replies.
+Shared chaining operations are declared in `ReplyEffectOps`, which extends `ReplyEffect` with a recursive `Self` type parameter.
+`ReplyEffectWithStop` binds `Self` to its own type, so `thenUnstashAll` preserves this capability without
+redeclaring the method in each stage. A generic helper can accept `ReplyEffectOps` and return `Self`,
+retaining the caller's stage.
+
+`stash` returns the base `ReplyEffect`, so
+@scala[`Effect.stash().thenStop()`]@java[`Effect().stash().thenStop()`] is rejected at compile time,
+also when `thenUnstashAll` is inserted between the calls. A helper whose result will be followed by `thenStop`
+must declare `ReplyEffectWithStop` as its return type; a helper that may stash must return `ReplyEffect`.
+This restriction applies to the current command's effect chain. Stopping can still discard commands
+left in the stash by earlier commands.
+
 In the example below, we use a different constructor of `DurableStateBehavior.withEnforcedReplies`, which creates
 a `Behavior` for a persistent actor that ensures that every command sends a reply back. Hence it will be
 a compilation error if the returned effect from a `CommandHandler` isn't a `ReplyEffect`.
@@ -238,7 +270,7 @@ Scala
 :  @@snip [DurableStatePersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorCompileOnly.scala) { #actor-context }
 
 Java
-:  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #actor-context }
+:  @@snip [DurableStatePersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #actor-context }
 
 ## Changing Behavior
 
@@ -307,15 +339,15 @@ There is also an example illustrating an @ref:[optional initial state](persisten
 
 The @ref:[Request-Response interaction pattern](../interaction-patterns.md#request-response) is very common for
 persistent actors, because you typically want to know if the command was rejected due to validation errors and
-when accepted you want a confirmation when the events have been successfully stored.
+when accepted you want a confirmation when the state has been successfully stored.
 
 Therefore you typically include a @scala[`ActorRef[ReplyMessageType]`]@java[`ActorRef<ReplyMessageType>`]. If the 
-command can either have a successful response or a validation error returned, the generic response type @scala[`StatusReply[ReplyType]]`]
+command can either have a successful response or a validation error returned, the generic response type @scala[`StatusReply[ReplyType]`]
 @java[`StatusReply<ReplyType>`] can be used. If the successful reply does not contain a value but is more of an acknowledgement
 a pre defined @scala[`StatusReply.Ack`]@java[`StatusReply.ack()`] of type @scala[`StatusReply[Done]`]@java[`StatusReply<Done>`]
 can be used.
 
-After validation errors or after persisting events, using a `thenRun` side effect, the reply message can
+After validation errors or after persisting the state, using a `thenRun` side effect, the reply message can
 be sent to the `ActorRef`.
 
 Scala
@@ -357,7 +389,7 @@ The `ReplyEffect` is created with @scala[`Effect.reply`]@java[`Effect().reply`],
 @scala[`Effect.thenReply`]@java[`Effect().thenReply`], or @scala[`Effect.thenNoReply`]@java[`Effect().thenNoReply`].
 
 @java[Note that command handlers are defined with `newCommandHandlerWithReplyBuilder` when using
-`EventSourcedBehaviorWithEnforcedReplies`, as opposed to newCommandHandlerBuilder when using `EventSourcedBehavior`.]
+`DurableStateBehaviorWithEnforcedReplies`, as opposed to newCommandHandlerBuilder when using `DurableStateBehavior`.]
 
 Scala
 :  @@snip [AccountExampleWithCommandHandlersInDurableState.scala](/cluster-sharding-typed/src/test/scala/docs/org/apache/pekko/cluster/sharding/typed/AccountExampleWithCommandHandlersInDurableState.scala) { #reply }
@@ -397,7 +429,7 @@ other behaviors such as `Behaviors.setup` in order to access the `ActorContext` 
 to access the logger from within the `ActorContext` to log for debugging the `commandHandler`.
 
 Scala
-:  @@snip [DurableStatePersistentActorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorCompileOnly.scala) { #wrapPersistentBehavior }
+:  @@snip [DurableStatePersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorCompileOnly.scala) { #wrapPersistentBehavior }
 
 Java
 :  @@snip [DurableStatePersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #wrapPersistentBehavior }

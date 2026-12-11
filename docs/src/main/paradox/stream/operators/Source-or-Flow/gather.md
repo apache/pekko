@@ -1,3 +1,20 @@
+<!--
+   Licensed to the Apache Software Foundation (ASF) under one or more
+   contributor license agreements. See the NOTICE file distributed with
+   this work for additional information regarding copyright ownership.
+   The ASF licenses this file to You under the Apache License, Version 2.0
+   (the "License"); you may not use this file except in compliance with
+   the License. You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+-->
+
 # gather
 
 Transform each input element into zero or more output elements using a stateful gatherer.
@@ -6,7 +23,8 @@ Transform each input element into zero or more output elements using a stateful 
 
 ## Signature
 
-@apidoc[Flow.gather](Flow) { scala="#gather%5BT%5D%28create%3A%28%29%3D%3EGatherer%5BOut%2CT%5D%29%3ARepr%5BT%5D" java="#gather(org.apache.pekko.japi.function.Creator)" }
+@apidoc[Source.gather](Source) { scala="#gather[T](create:()=&gt;org.apache.pekko.stream.scaladsl.Gatherer[Out,T]):FlowOps.this.Repr[T]" java="#gather(org.apache.pekko.japi.function.Creator)" }
+@apidoc[Flow.gather](Flow) { scala="#gather[T](create:()=&gt;org.apache.pekko.stream.scaladsl.Gatherer[Out,T]):FlowOps.this.Repr[T]" java="#gather(org.apache.pekko.japi.function.Creator)" }
 
 ## Description
 
@@ -19,13 +37,15 @@ The provided `GatherCollector` can emit zero or more output elements for each in
 The collector is only valid while the callback is running. Emitted elements MUST NOT be `null`.
 
 The `onComplete` callback is invoked once whenever the stage terminates or restarts: on upstream completion,
-upstream failure, downstream cancellation, abrupt stage termination, or supervision restart.
-Elements emitted from `onComplete` are emitted before upstream-failure propagation, completion, or restart,
-and are ignored on downstream cancellation and abrupt termination.
+upstream failure, supervision stop or restart, downstream cancellation, or abrupt stage termination.
+Its outputs are drained before failure, completion, or restart, and are ignored on downstream cancellation
+and abrupt termination.
 
-The `gather` operator adheres to the @ref:[ActorAttributes.SupervisionStrategy](../../../actors.md) attribute.
+The `gather` operator adheres to the @apidoc[ActorAttributes.SupervisionStrategy] attribute.
 
-For a simpler stateless mapping, use @ref:[map](map.md) or @ref:[mapConcat](mapConcat.md).
+Each callback runs synchronously. The stage buffers that callback's outputs until downstream consumes them;
+it does not request another input until the current outputs have drained and downstream has demand.
+For stateless mapping, use @ref:[map](map.md) or @ref:[mapConcat](mapConcat.md).
 
 ## Examples
 
@@ -59,7 +79,7 @@ Java
 
 **emits** when the gatherer emits an element and downstream is ready to consume it
 
-**backpressures** when downstream backpressures
+**backpressures** when downstream backpressures or output from the previous input is pending
 
 **completes** upstream completes and the gatherer has emitted all pending elements, including `onComplete`
 

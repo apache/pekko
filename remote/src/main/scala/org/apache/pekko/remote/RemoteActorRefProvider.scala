@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2009-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.remote
@@ -22,18 +22,19 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.ConfigurationException
 import pekko.Done
-import pekko.actor._
 import pekko.actor.SystemGuardian.RegisterTerminationHook
 import pekko.actor.SystemGuardian.TerminationHook
 import pekko.actor.SystemGuardian.TerminationHookDone
+import pekko.actor._
 import pekko.annotation.InternalApi
 import pekko.dispatch.RequiresMessageQueue
 import pekko.dispatch.UnboundedMessageQueueSemantics
 import pekko.dispatch.sysmsg._
 import pekko.event.EventStream
+import pekko.event.LogMarker
 import pekko.event.Logging
 import pekko.event.Logging.Error
-import pekko.event.LoggingAdapter
+import pekko.event.MarkerLoggingAdapter
 import pekko.pattern.pipe
 import pekko.remote.artery.ArterySettings
 import pekko.remote.artery.ArterySettings.AeronUpd
@@ -166,6 +167,10 @@ private[pekko] class RemoteActorRefProvider(
     extends ActorRefProvider {
   import RemoteActorRefProvider._
 
+  // One part of the system uid generation. Taking this early to allow for some execution randomness until later
+  // when actually generating the uid.
+  private[pekko] val systemUidTimestamp1: Long = System.nanoTime()
+
   val remoteSettings: RemoteSettings = new RemoteSettings(settings.config)
 
   private[pekko] final val hasClusterOrUseUnsafe =
@@ -194,7 +199,7 @@ private[pekko] class RemoteActorRefProvider(
 
   @volatile
   private var _log = local.log
-  def log: LoggingAdapter = _log
+  def log: MarkerLoggingAdapter = _log
 
   override def rootPath: ActorPath = local.rootPath
   override def deadLetters: InternalActorRef = local.deadLetters
@@ -267,6 +272,7 @@ private[pekko] class RemoteActorRefProvider(
 
     warnIfDirectUse()
     warnIfUseUnsafeWithoutCluster()
+    warnIfNoTls()
 
     // this enables reception of remote requests
     transport.start()
@@ -350,6 +356,43 @@ private[pekko] class RemoteActorRefProvider(
         log.warning(
           "Pekko Cluster not in use - Using Pekko Cluster is recommended if you need remote watch and deploy.")
     }
+
+  // Log on `init` to warn about non-TLS remote transports.
+  private def warnIfNoTls(): Unit = {
+    if (remoteSettings.Artery.Enabled) {
+      remoteSettings.Artery.Transport match {
+        case ArterySettings.Tcp =>
+          log.warning(
+            LogMarker.Security,
+            "Artery remote is configured without TLS (transport = tcp), " +
+            "messages are not encrypted in transit. " +
+            "Use 'tls-tcp' transport to enable TLS. " +
+            "See https://pekko.apache.org/docs/pekko/current/remoting-artery.html#configuring-ssl-tls-for-artery")
+        case AeronUpd =>
+          log.warning(
+            LogMarker.Security,
+            "Artery remote is configured without TLS (transport = aeron-udp), " +
+            "messages are not encrypted in transit. " +
+            "Use 'tls-tcp' transport if encryption is required. " +
+            "See https://pekko.apache.org/docs/pekko/current/remoting-artery.html#configuring-ssl-tls-for-artery")
+        case _ => // TlsTcp, no warning needed
+      }
+    } else {
+      remoteSettings.Transports.foreach {
+        case (transportClass, _, transportConfig) =>
+          val enableSsl = transportConfig.hasPath("enable-ssl") && transportConfig.getBoolean("enable-ssl")
+          if (!enableSsl) {
+            log.warning(
+              LogMarker.Security,
+              "Classic Netty remote is configured without TLS (enable-ssl = false for transport [{}]), " +
+              "messages are not encrypted in transit. " +
+              "Enable SSL or use Artery with 'tls-tcp' transport. " +
+              "See https://pekko.apache.org/docs/pekko/current/remoting.html",
+              transportClass)
+          }
+      }
+    }
+  }
 
   protected def warnOnUnsafe(message: String): Unit =
     if (warnOnUnsafeRemote) log.warning(message)
@@ -659,6 +702,9 @@ private[pekko] class RemoteActorRefProvider(
         local.addressString
     }
   }
+
+  override private[pekko] def systemUid: Long =
+    transport.systemUid
 }
 
 private[pekko] trait RemoteRef extends ActorRefScope {

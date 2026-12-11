@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Sink.actorRef
 
 Send the elements from the stream to an `ActorRef` of the classic actors API.
@@ -14,7 +23,7 @@ Send the elements from the stream to an `ActorRef`. No backpressure so care must
 
 See also:
 
-* @ref[`Sink.actorRefWithBackpressue`](../Sink/actorRefWithBackpressure.md) Send elements to an actor with backpressure support
+* @ref[`Sink.actorRefWithBackpressure`](../Sink/actorRefWithBackpressure.md) Send elements to an actor with backpressure support
 * @ref[`ActorSink.actorRef`](../ActorSink/actorRef.md) The corresponding operator for the new actors API
 * @ref[`ActorSink.actorRefWithBackpressure`](../ActorSink/actorRefWithBackpressure.md) Send elements to an actor of the new actors API supporting backpressure
 

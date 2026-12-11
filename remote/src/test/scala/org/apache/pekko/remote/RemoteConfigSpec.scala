@@ -47,6 +47,7 @@ class RemoteConfigSpec extends PekkoSpec("""
       RetryGateClosedFor should ===(5.seconds)
       Dispatcher should ===("pekko.remote.default-remote-dispatcher")
       UsePassiveConnections should ===(true)
+      PassiveConnectionBufferSize should ===(128)
       BackoffPeriod should ===(5.millis)
       LogBufferSizeExceeding should ===(50000)
       SysMsgAckTimeout should ===(0.3.seconds)
@@ -144,6 +145,7 @@ class RemoteConfigSpec extends PekkoSpec("""
       sslSettings.SSLEnabledAlgorithms should ===(
         Set("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"))
       sslSettings.SSLRandomNumberGenerator should ===("")
+      sslSettings.SSLNamedGroups should ===(Nil)
     }
 
     "have debug logging of the failure injector turned off in reference.conf" in {

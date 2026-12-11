@@ -35,9 +35,9 @@ import org.apache.pekko.stream.{
 }
 import org.apache.pekko.stream.testkit.{ StreamSpec, TestSubscriber }
 import org.apache.pekko.stream.testkit.Utils.TE
+import org.apache.pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import org.apache.pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
-import org.apache.pekko.stream.scaladsl.{ Flow, Keep }
-import org.apache.pekko.testkit.EventFilter
+import org.apache.pekko.testkit.{ EventFilter, TestProbe }
 
 class FlowGatherSpec extends StreamSpec {
 
@@ -235,10 +235,7 @@ class FlowGatherSpec extends StreamSpec {
 
     "respect backpressure for one-to-one gatherers" in {
       Source(List("A", "B", "C"))
-        .gather(() =>
-          new OneToOneGatherer[String, String] {
-            override def applyOne(elem: String): String = elem
-          })
+        .gather(() => Gatherer.oneToOne[String, String](identity))
         .runWith(TestSink[String]())
         .request(1)
         .expectNext("A")
@@ -248,6 +245,76 @@ class FlowGatherSpec extends StreamSpec {
         .request(1)
         .expectNext("C")
         .expectComplete()
+    }
+
+    "wait for demand before processing the first input" in assertAllStagesStopped {
+      val probe = TestProbe()
+      val sink = Source(List(1, 2, 3))
+        .map { elem =>
+          probe.ref ! elem
+          elem
+        }
+        .gather(() => {
+          probe.ref ! "created"
+          (elem: Int, collector: GatherCollector[Int]) => collector.push(elem)
+        })
+        .runWith(TestSink[Int]())
+
+      try {
+        probe.expectMsg("created")
+        probe.expectNoMessage(100.millis)
+        sink.request(1).expectNext(1)
+        probe.expectMsg(1)
+      } finally sink.cancel()
+    }
+
+    "not pull another input after using the current demand" in assertAllStagesStopped {
+      val probe = TestProbe()
+      val sink = Source(List(1, 2, 3))
+        .map { elem =>
+          probe.ref ! elem
+          elem
+        }
+        .gather(() => (elem: Int, collector: GatherCollector[Int]) => collector.push(elem))
+        .runWith(TestSink[Int]())
+
+      try {
+        sink.request(1).expectNext(1)
+        probe.expectMsg(1)
+        probe.expectNoMessage(100.millis)
+        sink.request(2).expectNext(2, 3).expectComplete()
+        probe.expectMsg(2)
+        probe.expectMsg(3)
+      } finally sink.cancel()
+    }
+
+    "consume only the first fused input with take(1)" in {
+      val upstreamSeen = new AtomicInteger(0)
+      val result = assertAllStagesStopped {
+        Source(List(1, 2, 3))
+          .map { elem =>
+            upstreamSeen.incrementAndGet()
+            elem
+          }
+          .gather(() => (elem: Int, collector: GatherCollector[Int]) => collector.push(elem))
+          .take(1)
+          .runWith(Sink.seq)
+          .futureValue
+      }
+
+      result shouldBe Seq(1)
+      upstreamSeen.get() shouldBe 1
+    }
+
+    "close a public one-to-one gatherer once on completion" in {
+      val gate = BeenCalledTimesGate()
+      Source(List(1, 2))
+        .gather(() => Gatherer.oneToOne[Int, Int](_ + 10, () => gate.mark()))
+        .runWith(TestSink[Int]())
+        .request(2)
+        .expectNext(11, 12)
+        .expectComplete()
+      gate.ensure()
     }
 
     "be usable as bufferUntilChanged" in {
@@ -561,53 +628,60 @@ class FlowGatherSpec extends StreamSpec {
 
     "invoke onComplete exactly once when downstream cancels while draining final elements" in {
       val closedCounter = new AtomicInteger(0)
-      val (source, sink) = TestSource[Int]()
-        .gather(() =>
-          new Gatherer[Int, Int] {
-            override def apply(elem: Int, collector: GatherCollector[Int]): Unit =
-              collector.push(elem)
+      assertAllStagesStopped {
+        val (source, sink) = TestSource[Int]()
+          .gather(() =>
+            new Gatherer[Int, Int] {
+              override def apply(elem: Int, collector: GatherCollector[Int]): Unit =
+                collector.push(elem)
 
-            override def onComplete(collector: GatherCollector[Int]): Unit = {
-              closedCounter.incrementAndGet()
-              collector.push(100)
-              collector.push(200)
-            }
-          })
-        .toMat(TestSink[Int]())(Keep.both)
-        .run()
+              override def onComplete(collector: GatherCollector[Int]): Unit = {
+                closedCounter.incrementAndGet()
+                collector.push(100)
+                collector.push(200)
+              }
+            })
+          .toMat(TestSink[Int]())(Keep.both)
+          .run()
 
-      sink.request(2)
-      source.sendNext(1)
-      sink.expectNext(1)
-      source.sendComplete()
-      sink.expectNext(100)
-      sink.cancel()
+        try {
+          sink.request(2)
+          source.sendNext(1)
+          sink.expectNext(1)
+          source.sendComplete()
+          sink.expectNext(100)
+        } finally sink.cancel()
+      }
       closedCounter.get() shouldBe 1
     }
 
     "not restart gatherer when downstream cancels while draining restart elements" in {
       val generation = new AtomicInteger(0)
-      val (source, sink) = TestSource[Int]()
-        .gather(() => {
-          val currentGeneration = generation.incrementAndGet()
-          new Gatherer[Int, Int] {
-            override def apply(elem: Int, collector: GatherCollector[Int]): Unit =
-              throw TE(s"boom-$currentGeneration")
+      assertAllStagesStopped {
+        val (source, sink) = TestSource[Int]()
+          .gather(() => {
+            val currentGeneration = generation.incrementAndGet()
+            new Gatherer[Int, Int] {
+              override def apply(elem: Int, collector: GatherCollector[Int]): Unit =
+                throw TE(s"boom-$currentGeneration")
 
-            override def onComplete(collector: GatherCollector[Int]): Unit = {
-              collector.push(100 + currentGeneration)
-              collector.push(200 + currentGeneration)
+              override def onComplete(collector: GatherCollector[Int]): Unit = {
+                collector.push(100 + currentGeneration)
+                collector.push(200 + currentGeneration)
+              }
             }
-          }
-        })
-        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
-        .toMat(TestSink[Int]())(Keep.both)
-        .run()
+          })
+          .withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
+          .toMat(TestSink[Int]())(Keep.both)
+          .run()
 
-      sink.request(1)
-      source.sendNext(1)
-      sink.expectNext(101)
-      sink.cancel()
+        try {
+          sink.request(1)
+          source.sendNext(1)
+          sink.expectNext(101)
+        } finally sink.cancel()
+        source.expectCancellation()
+      }
       generation.get() shouldBe 1
     }
 
@@ -742,108 +816,108 @@ class FlowGatherSpec extends StreamSpec {
       }
       closedCounter.get() shouldBe 1
     }
-  }
 
-  "create independent gatherer instances per materialization" in {
-    val stateCounter = new AtomicInteger(0)
-    val flow = Flow[Int]
-      .gather(() => {
-        stateCounter.incrementAndGet()
-        new Gatherer[Int, Int] {
-          private var acc = 0
-          override def apply(elem: Int, collector: GatherCollector[Int]): Unit = {
-            acc += elem
-            collector.push(acc)
+    "create independent gatherer instances per materialization" in {
+      val stateCounter = new AtomicInteger(0)
+      val flow = Flow[Int]
+        .gather(() => {
+          stateCounter.incrementAndGet()
+          new Gatherer[Int, Int] {
+            private var acc = 0
+            override def apply(elem: Int, collector: GatherCollector[Int]): Unit = {
+              acc += elem
+              collector.push(acc)
+            }
           }
-        }
+        })
+
+      val source1 = Source(1 to 3).via(flow).runWith(TestSink[Int]())
+      val source2 = Source(10 to 12).via(flow).runWith(TestSink[Int]())
+
+      source1.request(3)
+        .expectNext(1, 3, 6)
+        .expectComplete()
+      source2.request(3)
+        .expectNext(10, 21, 33)
+        .expectComplete()
+
+      // Factory should be called once per materialization
+      stateCounter.get() shouldBe 2
+    }
+
+    "call onComplete for empty upstream" in {
+      val gate = BeenCalledTimesGate()
+      Source.empty[Int]
+        .gather(() =>
+          new Gatherer[Int, Int] {
+            override def apply(elem: Int, collector: GatherCollector[Int]): Unit =
+              collector.push(elem)
+
+            override def onComplete(collector: GatherCollector[Int]): Unit =
+              gate.mark()
+          })
+        .runWith(TestSink[Int]())
+        .request(1)
+        .expectComplete()
+      gate.ensure()
+    }
+
+    "fail when onComplete emits null" in {
+      Source.single(1)
+        .gather(() =>
+          new Gatherer[Int, String] {
+            override def apply(elem: Int, collector: GatherCollector[String]): Unit = ()
+            override def onComplete(collector: GatherCollector[String]): Unit =
+              collector.push(null.asInstanceOf[String])
+          })
+        .runWith(TestSink[String]())
+        .request(1)
+        .expectError() shouldBe a[NullPointerException]
+    }
+
+    "handle 3+ outputs with backpressure mid-drain" in {
+      Source.single(1)
+        .gather(() =>
+          new Gatherer[Int, Int] {
+            override def apply(elem: Int, collector: GatherCollector[Int]): Unit = {
+              collector.push(elem)
+              collector.push(elem + 1)
+              collector.push(elem + 2)
+              collector.push(elem + 3)
+            }
+          })
+        .runWith(TestSink[Int]())
+        .request(2)
+        .expectNext(1, 2)
+        .expectNoMessage(200.millis)
+        .request(2)
+        .expectNext(3, 4)
+        .expectComplete()
+    }
+
+    "support junction output ports" in {
+      val source = Source(List((1, 1), (2, 2)))
+      val graph = RunnableGraph.fromGraph(GraphDSL.createGraph(TestSink[(Int, Int)]()) { implicit b => sink =>
+        import GraphDSL.Implicits._
+        val unzip = b.add(Unzip[Int, Int]())
+        val zip = b.add(Zip[Int, Int]())
+        val gather = b.add(Flow[(Int, Int)].gather(() =>
+          (elem: (Int, Int), collector: GatherCollector[(Int, Int)]) => collector.push(elem)))
+
+        source     ~> unzip.in
+        unzip.out0 ~> zip.in0
+        unzip.out1 ~> zip.in1
+        zip.out    ~> gather ~> sink.in
+
+        ClosedShape
       })
 
-    val source1 = Source(1 to 3).via(flow).runWith(TestSink[Int]())
-    val source2 = Source(10 to 12).via(flow).runWith(TestSink[Int]())
-
-    source1.request(3)
-      .expectNext(1, 3, 6)
-      .expectComplete()
-    source2.request(3)
-      .expectNext(10, 21, 33)
-      .expectComplete()
-
-    // Factory should be called once per materialization
-    stateCounter.get() shouldBe 2
-  }
-
-  "call onComplete for empty upstream" in {
-    val gate = BeenCalledTimesGate()
-    Source.empty[Int]
-      .gather(() =>
-        new Gatherer[Int, Int] {
-          override def apply(elem: Int, collector: GatherCollector[Int]): Unit =
-            collector.push(elem)
-
-          override def onComplete(collector: GatherCollector[Int]): Unit =
-            gate.mark()
-        })
-      .runWith(TestSink[Int]())
-      .request(1)
-      .expectComplete()
-    gate.ensure()
-  }
-
-  "fail when onComplete emits null" in {
-    Source.single(1)
-      .gather(() =>
-        new Gatherer[Int, String] {
-          override def apply(elem: Int, collector: GatherCollector[String]): Unit = ()
-          override def onComplete(collector: GatherCollector[String]): Unit =
-            collector.push(null.asInstanceOf[String])
-        })
-      .runWith(TestSink[String]())
-      .request(1)
-      .expectError() shouldBe a[NullPointerException]
-  }
-
-  "handle 3+ outputs with backpressure mid-drain" in {
-    Source.single(1)
-      .gather(() =>
-        new Gatherer[Int, Int] {
-          override def apply(elem: Int, collector: GatherCollector[Int]): Unit = {
-            collector.push(elem)
-            collector.push(elem + 1)
-            collector.push(elem + 2)
-            collector.push(elem + 3)
-          }
-        })
-      .runWith(TestSink[Int]())
-      .request(2)
-      .expectNext(1, 2)
-      .expectNoMessage(200.millis)
-      .request(2)
-      .expectNext(3, 4)
-      .expectComplete()
-  }
-
-  "support junction output ports" in {
-    val source = Source(List((1, 1), (2, 2)))
-    val graph = RunnableGraph.fromGraph(GraphDSL.createGraph(TestSink[(Int, Int)]()) { implicit b => sink =>
-      import GraphDSL.Implicits._
-      val unzip = b.add(Unzip[Int, Int]())
-      val zip = b.add(Zip[Int, Int]())
-      val gather = b.add(Flow[(Int, Int)].gather(() =>
-        (elem: (Int, Int), collector: GatherCollector[(Int, Int)]) => collector.push(elem)))
-
-      source     ~> unzip.in
-      unzip.out0 ~> zip.in0
-      unzip.out1 ~> zip.in1
-      zip.out    ~> gather ~> sink.in
-
-      ClosedShape
-    })
-
-    graph
-      .run()
-      .request(2)
-      .expectNext((1, 1))
-      .expectNext((2, 2))
-      .expectComplete()
+      graph
+        .run()
+        .request(2)
+        .expectNext((1, 1))
+        .expectNext((2, 2))
+        .expectComplete()
+    }
   }
 }

@@ -1,6 +1,15 @@
 ---
 project.description: Shard a clustered compute process across the network with locationally transparent message routing using Apache Pekko Cluster Sharding.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Cluster Sharding
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Cluster Sharding](../cluster-sharding.md)
@@ -82,7 +91,7 @@ Java
 :  @@snip [ShardingCompileOnlyTest.java](/cluster-sharding-typed/src/test/java/jdocs/org/apache/pekko/cluster/sharding/typed/ShardingCompileOnlyTest.java) { #init }
 
 Messages to a specific entity are then sent via an @apidoc[typed.*.EntityRef].  The `entityId` and the name of the Entity's key can be retrieved from the `EntityRef`.
-It is also possible to wrap methods in a @apidoc[typed.ShardingEnvelope] or define extractor functions and send messages directly to the shard region.
+It is also possible to wrap messages in a @apidoc[typed.ShardingEnvelope] or define extractor functions and send messages directly to the shard region.
 
 Scala
 :  @@snip [ShardingCompileOnlySpec.scala](/cluster-sharding-typed/src/test/scala/docs/org/apache/pekko/cluster/sharding/typed/ShardingCompileOnlySpec.scala) { #send }
@@ -141,7 +150,7 @@ Scala
 Java
 :  @@snip [HelloWorldPersistentEntityExample.java](/cluster-sharding-typed/src/test/java/jdocs/org/apache/pekko/cluster/sharding/typed/HelloWorldPersistentEntityExample.java) { #persistent-entity-usage-import #persistent-entity-usage }
 
-Note how an unique @apidoc[persistence.typed.PersistenceId] can be constructed from the @apidoc[typed.*.EntityTypeKey] and the `entityId`
+Note how a unique @apidoc[persistence.typed.PersistenceId] can be constructed from the @apidoc[typed.*.EntityTypeKey] and the `entityId`
 provided by the @apidoc[typed.*.EntityContext] in the factory function for the @apidoc[typed.Behavior]. This is a typical way
 of defining the `PersistenceId` but other formats are possible, as described in the
 @ref:[PersistenceId section](persistence.md#persistenceid).
@@ -185,6 +194,11 @@ previously allocated shards, i.e. new members in the cluster. The amount of shar
 round can be limited to make it progress slower since rebalancing too many shards at the same time could
 result in additional load on the system. For example, causing many Event Sourced entities to be started
 at the same time.
+
+During shard handoff, the coordinator first waits for all participating regions to acknowledge that
+they have stopped routing messages to the previous owner. If that owner terminates during this phase,
+the handoff can complete once the remaining regions acknowledge, without waiting for the terminated
+owner to confirm that the shard has stopped. This also applies to handoff during graceful shutdown.
 
 A new rebalance algorithm is included in Pekko. It can reach optimal balance in a few rebalance rounds
 (typically 1 or 2 rounds). For backwards compatibility the new algorithm is not enabled by default.
@@ -318,6 +332,11 @@ Note that in the above example the `stopMessage` is specified as `GoodByeCounter
 the entity when it's supposed to stop itself due to rebalance or passivation. If the `stopMessage` is not defined
 it will be stopped automatically without receiving a specific message. It can be useful to define a custom stop
 message if the entity needs to perform some asynchronous cleanup or interactions before stopping.
+
+If a passivating entity has not stopped within `pekko.cluster.sharding.passivation.stop-timeout` (default 60 seconds)
+after it was sent the stop message, it is stopped forcefully. This prevents an entity that never stops itself, for
+example because it does not handle the stop message, from being stuck in passivation with messages for it buffered
+indefinitely. Set the timeout to `off` to wait indefinitely for the entity to stop itself.
 
 The stop message is only sent locally, from the shard to the entity so does not require an entity id to end up in the right actor. When using a custom @apidoc[typed.ShardingMessageExtractor] without envelopes, the extractor will still have to handle the stop message type to please the compiler, even though it will never actually be passed to the extractor.
 
@@ -587,6 +606,9 @@ The state of the `ShardCoordinator` is replicated across the cluster but is not 
 When all nodes in the cluster have been stopped, the state is no longer needed and dropped.
 
 Cluster Sharding uses its own Distributed Data @apidoc[ddata.Replicator] per node. 
+If its durable store fails to load and stops the replicator, starting a new entity type creates a fresh replicator.
+This does not reconnect entity types that were already using the failed replicator.
+
 If using roles with sharding there is one `Replicator` per role, which enables a subset of
 all nodes for some entity types and another subset for other entity types. Each replicator has a name
 that contains the node role and therefore the role configuration must be the same on all nodes in the
@@ -669,10 +691,11 @@ Reasons for disabling:
 
 For supporting remembered entities in an environment without disk storage use `eventsourced` mode instead.
 
-@@@ note { title="Java 17" }
+@@@ note
 
-When using `remember-entities-store=ddata` the remember entities store is persisted to disk by LMDB.
-When running with Java 17 you have to add JVM flags `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED`.
+When using `remember-entities-store=ddata` the remember entities store is persisted to disk by LMDB, which requires
+the JVM flags `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED` on the JDK 17+
+runtimes required by this Pekko version.
 
 @@@
 
@@ -746,7 +769,7 @@ for more information about `min-nr-of-members`.
 
 ## Health check
 
-An [Pekko Management compatible health check]($pekko.doc.dns$/docs/pekko-management/current/healthchecks.html) is included that returns healthy once the local shard region
+A [Pekko Management compatible health check]($pekko.doc.dns$/docs/pekko-management/current/healthchecks.html) is included that returns healthy once the local shard region
 has registered with the coordinator. This health check should be used in cases where you don't want to receive production traffic until the local shard region is ready to retrieve locations
 for shards. For shard regions that aren't critical and therefore should not block this node becoming ready do not include them.
 
@@ -817,14 +840,31 @@ To use a lease for sharding set `pekko.cluster.sharding.use-lease` to the config
 of the lease to use. Each shard will try and acquire a lease with the name `<actor system name>-shard-<type name>-<shard id>` and
 the owner is set to the `Cluster(system).selfAddress.hostPort`.
 
+A shard can acknowledge hand-off while it is waiting to acquire its lease or load its remembered entity identifiers,
+because no entities have started in these states. When a lease acquisition is still pending, the old shard waits for
+that operation to complete before releasing the lease and stopping. This prevents a replacement on the same node from
+acquiring the same lease instance before the old acquisition and subsequent release complete. If the acquisition was
+declined, there is nothing to release and the shard stops as soon as the result arrives. The wait is bounded by
+`pekko.cluster.sharding.handoff-timeout`; if the lease operations have not completed by then, the shard logs a warning and
+stops anyway. When the node is preparing for shutdown, the shard stops right away without waiting.
+
 If a shard can't acquire a lease it will remain uninitialized so messages for entities it owns will
 be buffered in the `ShardRegion`. If the lease is lost after initialization the Shard will be terminated.
 
+A lease can also be used for the coordinator singleton by setting it in the
+`pekko.cluster.sharding.coordinator-singleton` properties. If the coordinator singleton loses its
+lease, the coordinator is stopped and started again
+once the lease is re-acquired, but the local `ShardRegion` on the node keeps running and
+re-registers with the restarted coordinator. Normal singleton hand-over still waits for the local
+region to shut down before the coordinator stops.
+While no coordinator is available, messages for shards with unknown locations are buffered up to
+`pekko.cluster.sharding.buffer-size`; excess messages are sent to dead letters.
+
 ## Removal of internal Cluster Sharding data
 
-Removal of internal Cluster Sharding data is only relevant for "Persistent Mode".
+Removal of internal Cluster Sharding data is only relevant for "Persistence Mode".
 The Cluster Sharding `ShardCoordinator` stores locations of the shards.
-This data is safely be removed when restarting the whole Pekko Cluster.
+This data can safely be removed when restarting the whole Pekko Cluster.
 Note that this does not include application data.
 
 There is a utility program @apidoc[cluster.sharding.RemoveInternalClusterShardingData$]
@@ -847,7 +887,7 @@ Use this program as a standalone Java main program:
 ```
 java -classpath <jar files, including pekko-cluster-sharding>
   org.apache.pekko.cluster.sharding.RemoveInternalClusterShardingData
-    -2.3 entityType1 entityType2 entityType3
+    entityType1 entityType2 entityType3
 ```
 
 The program is included in the `pekko-cluster-sharding` jar file. It
@@ -867,7 +907,7 @@ with the same layout as below.
 
 One important configuration property is `number-of-shards` as described in @ref:[Shard allocation](#shard-allocation).
 
-You may also need to tune the configuration properties is `rebalance-absolute-limit` and `rebalance-relative-limit`
+You may also need to tune the configuration properties `rebalance-absolute-limit` and `rebalance-relative-limit`
 as described in @ref:[Shard allocation](#shard-allocation).
 
 @@snip [reference.conf](/cluster-sharding/src/main/resources/reference.conf) { #sharding-ext-config }

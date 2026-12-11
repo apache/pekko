@@ -1,6 +1,15 @@
 ---
 project.description: Logging options with Apache Pekko.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Logging
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Logging](../logging.md).
@@ -199,7 +208,7 @@ A starting point for configuration of `logback.xml` for production:
 
 @@snip [logback.xml](/actor-typed-tests/src/test/resources/logback-doc-prod.xml)
 
-Note that the [AsyncAppender](https://logback.qos.ch/apidocs/ch.qos.logback.classic/ch/qos/logback/classic/AsyncAppender.html) may drop log events if the queue becomes full, which may happen if the
+Note that the [AsyncAppender](https://logback.qos.ch/manual/appenders.html#AsyncAppender) may drop log events if the queue becomes full, which may happen if the
 logging backend can't keep up with the throughput of produced log events. Dropping log events is necessary
 if you want to gracefully degrade your application if only your logging backend or filesystem is experiencing
 issues. 
@@ -292,8 +301,9 @@ pekko {
 }
 ```
 
-The `stdout-loglevel` is only in effect during system startup and shutdown, and setting
-it to `OFF` as well, ensures that nothing gets logged during system startup or shutdown.
+The `stdout-loglevel` is only in effect during system startup and shutdown.
+Setting it to `OFF` disables normal logging during these phases. Recursive
+dispatcher failures can still use the emergency stdout fallback described below.
 
 See @ref:[Logger names](#logger-names) for configuration of log level in SLF4J backend for certain
 modules of Pekko.
@@ -302,8 +312,13 @@ modules of Pekko.
 
 When the actor system is starting up and shutting down the configured `loggers` are not used.
 Instead log messages are printed to stdout (System.out). The default log level for this
-stdout logger is `WARNING` and it can be silenced completely by setting
+stdout logger is `WARNING` and its normal output can be silenced by setting
 `pekko.stdout-loglevel=OFF`.
+
+If reporting a dispatcher failure triggers another failure on the same thread, for example because
+an executor also rejects the logging actor's task, Pekko prints the nested failure directly to stdout.
+This prevents recursive logging from overflowing the stack. The outermost failure still goes to the
+EventStream. This emergency fallback bypasses configured loggers and `pekko.stdout-loglevel`.
 
 ### Logging of Dead Letters
 
@@ -323,7 +338,7 @@ pekko {
 ```
 
 To customize the logging further or take other actions for dead letters you can subscribe
-to the @ref:[Event Stream](../event-bus.md#event-stream).
+to the @ref:[Event Stream](event-stream.md).
 
 ### Auxiliary logging options
 

@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.{ nowarn, tailrec }
 import scala.collection.mutable.ListBuffer
-import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ Await, Promise }
 import scala.util.Success
 import scala.util.control.NoStackTrace
 
@@ -33,14 +33,14 @@ import com.google.common.jimfs.{ Configuration, Jimfs }
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterializer, Attributes, SystemMaterializer }
 import pekko.stream.ActorAttributes.supervisionStrategy
 import pekko.stream.Supervision.{ restartingDecider, resumingDecider, stoppingDecider }
-import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
 import pekko.stream.impl.StreamSupervisor.Children
-import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
-import pekko.stream.testkit.Utils.{ assertDispatcher, TE, UnboundedMailboxConfig }
+import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
+import pekko.stream.testkit.Utils.{ TE, UnboundedMailboxConfig, assertDispatcher }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
+import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
+import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterializer, Attributes, SystemMaterializer }
 import pekko.testkit.{ EventFilter, TestDuration }
 import pekko.util.ByteString
 
@@ -416,7 +416,7 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       val promise = Promise[Done]()
       val created = Promise[Done]()
       val matVal = Source
-        .single(1)
+        .maybe[Int]
         .mapWithResource(() => {
           created.trySuccess(Done)
           newBufferedReader()
@@ -429,6 +429,7 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         .mapConcat(identity)
         .runWith(Sink.never)(mat)
       Await.result(created.future, 3.seconds.dilated) shouldBe Done
+      promise.isCompleted shouldBe false
       mat.shutdown()
       matVal.failed.futureValue shouldBe an[AbruptTerminationException]
       Await.result(promise.future, 3.seconds.dilated) shouldBe Done
@@ -531,10 +532,11 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         }
       }
       val matVal = Source
-        .single(1)
+        .maybe[Int]
         .mapWithResource(create, (_: AutoCloseable, count) => count)
         .runWith(Sink.never)(mat)
       Await.result(created.future, 3.seconds.dilated) shouldBe Done
+      closedCounter.get shouldBe 0
       mat.shutdown()
       matVal.failed.futureValue shouldBe an[AbruptTerminationException]
       Await.result(promise.future, 3.seconds.dilated) shouldBe Done

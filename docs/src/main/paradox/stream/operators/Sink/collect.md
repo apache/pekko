@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Sink.collect
 
 Collect all input elements using a Java @javadoc[Collector](java.util.stream.Collector).
@@ -15,7 +24,7 @@ which will be completed with a result of the Java @javadoc[Collector](java.util.
 
 ## Example
 
-Given a stream of numbers we can collect the numbers into a collection with the `seq` operator
+Given a stream of numbers we can collect the numbers into a `List` with the `collect` operator and `Collectors.toList()`
 
 Java
 :   @@snip [SinkTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/SinkTest.java) { #collect-to-list }

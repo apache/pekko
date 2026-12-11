@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # interleaveAll
 
 Emits a specifiable number of elements from the original source, then from the provided sources and repeats.
@@ -6,8 +15,8 @@ Emits a specifiable number of elements from the original source, then from the p
 
 ## Signature
 
-@apidoc[Source.interleaveAll](Source) { scala="#interleaveAll[U&gt;:Out](that:List[org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],_]],segmentSize:Int,eagerClose:Boolean):FlowOps.this.Repr[U]" java="#interleaveAll(java.util.List[org.apache.pekko.stream.Graph],int,boolean)" }
-@apidoc[Flow.interleaveAll](Flow) { scala="#interleaveAll[U&gt;:Out](that:List[org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],_]],segmentSize:Int,eagerClose:Boolean):FlowOps.this.Repr[U]" java="#interleaveAll(java.util.List[org.apache.pekko.stream.Graph],int,boolean)" }
+@apidoc[Source.interleaveAll](Source) { scala="#interleaveAll[U&gt;:Out](those:Seq[org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],_]],segmentSize:Int,eagerClose:Boolean):FlowOps.this.Repr[U]" java="#interleaveAll(java.util.List,int,boolean)" }
+@apidoc[Flow.interleaveAll](Flow) { scala="#interleaveAll[U&gt;:Out](those:Seq[org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],_]],segmentSize:Int,eagerClose:Boolean):FlowOps.this.Repr[U]" java="#interleaveAll(java.util.List,int,boolean)" }
 
 
 ## Description
@@ -29,7 +38,7 @@ Java
 
 **emits** when element is available from the currently consumed upstream
 
-**backpressures** when upstream backpressures
+**backpressures** when downstream backpressures
 
 **completes** when all upstreams have completed if `eagerClose` is false, or any upstream completes if `eagerClose` is true.
 

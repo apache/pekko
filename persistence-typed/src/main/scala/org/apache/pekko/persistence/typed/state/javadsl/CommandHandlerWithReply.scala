@@ -14,10 +14,10 @@
 package org.apache.pekko.persistence.typed.state.javadsl
 
 import java.util.Objects
-import java.util.function.{ Function => JFunction }
 import java.util.function.BiFunction
 import java.util.function.Predicate
 import java.util.function.Supplier
+import java.util.function.{ Function => JFunction }
 
 import scala.jdk.FunctionConverters._
 
@@ -64,7 +64,7 @@ final class CommandHandlerWithReplyBuilder[Command, State]() {
    *
    * @return A new, mutable, CommandHandlerWithReplyBuilderByState
    */
-  def forState(statePredicate: Predicate[State]): CommandHandlerWithReplyBuilderByState[Command, State, State] = {
+  def forState(statePredicate: Predicate[? >: State]): CommandHandlerWithReplyBuilderByState[Command, State, State] = {
     val builder = CommandHandlerWithReplyBuilderByState.builder[Command, State](statePredicate)
     builders = builder :: builders
     builder
@@ -85,7 +85,7 @@ final class CommandHandlerWithReplyBuilder[Command, State]() {
    */
   def forState[S <: State](
       stateClass: Class[S],
-      statePredicate: Predicate[S]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
+      statePredicate: Predicate[? >: S]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
     val builder = new CommandHandlerWithReplyBuilderByState[Command, S, State](stateClass, statePredicate)
     builders = builder.asInstanceOf[CommandHandlerWithReplyBuilderByState[Command, State, State]] :: builders
     builder
@@ -177,9 +177,7 @@ final class CommandHandlerWithReplyBuilder[Command, State]() {
 
 object CommandHandlerWithReplyBuilderByState {
 
-  private val _trueStatePredicate: Predicate[Any] = new Predicate[Any] {
-    override def test(t: Any): Boolean = true
-  }
+  private val _trueStatePredicate: Predicate[Any] = (_: Any) => true
 
   private def trueStatePredicate[S]: Predicate[S] = _trueStatePredicate.asInstanceOf[Predicate[S]]
 
@@ -197,7 +195,7 @@ object CommandHandlerWithReplyBuilderByState {
    * @return A new, mutable, CommandHandlerWithReplyBuilderByState
    */
   def builder[Command, State](
-      statePredicate: Predicate[State]): CommandHandlerWithReplyBuilderByState[Command, State, State] =
+      statePredicate: Predicate[? >: State]): CommandHandlerWithReplyBuilderByState[Command, State, State] =
     new CommandHandlerWithReplyBuilderByState(classOf[Any].asInstanceOf[Class[State]], statePredicate)
 
   /**
@@ -211,13 +209,14 @@ object CommandHandlerWithReplyBuilderByState {
 
 final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @InternalApi private[persistence] (
     private val stateClass: Class[S],
-    private val statePredicate: Predicate[S]) {
+    private val statePredicate: Predicate[? >: S]) {
 
   import CommandHandlerWithReplyBuilderByState.CommandHandlerCase
 
   private var cases: List[CommandHandlerCase[Command, State]] = Nil
 
-  private def addCase(predicate: Command => Boolean, handler: BiFunction[S, Command, ReplyEffect[State]]): Unit = {
+  private def addCase(predicate: Command => Boolean, handler: BiFunction[? >: S, ? >: Command, ? <: ReplyEffect[State]])
+      : Unit = {
     cases = CommandHandlerCase[Command, State](
       commandPredicate = predicate,
       statePredicate = state =>
@@ -235,8 +234,9 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    * otherwise you risk to 'shadow' part of your command handlers.
    */
   def onCommand(
-      predicate: Predicate[Command],
-      handler: BiFunction[S, Command, ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
+      predicate: Predicate[? >: Command],
+      handler: BiFunction[? >: S, ? >: Command, ? <: ReplyEffect[State]])
+      : CommandHandlerWithReplyBuilderByState[Command, S, State] = {
     addCase(cmd => predicate.test(cmd), handler)
     this
   }
@@ -252,12 +252,11 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    * otherwise you risk to 'shadow' part of your command handlers.
    */
   def onCommand(
-      predicate: Predicate[Command],
-      handler: JFunction[Command, ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
+      predicate: Predicate[? >: Command],
+      handler: JFunction[? >: Command, ? <: ReplyEffect[State]])
+      : CommandHandlerWithReplyBuilderByState[Command, S, State] = {
     addCase(cmd => predicate.test(cmd),
-      new BiFunction[S, Command, ReplyEffect[State]] {
-        override def apply(state: S, cmd: Command): ReplyEffect[State] = handler(cmd)
-      })
+      ((_: S, cmd: Command) => handler(cmd)): BiFunction[S, Command, ReplyEffect[State]])
     this
   }
 
@@ -270,7 +269,8 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    */
   def onCommand[C <: Command](
       commandClass: Class[C],
-      handler: BiFunction[S, C, ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
+      handler: BiFunction[? >: S, ? >: C, ? <: ReplyEffect[State]])
+      : CommandHandlerWithReplyBuilderByState[Command, S, State] = {
     addCase(
       cmd => commandClass.isAssignableFrom(cmd.getClass),
       handler.asInstanceOf[BiFunction[S, Command, ReplyEffect[State]]])
@@ -289,11 +289,9 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    */
   def onCommand[C <: Command](
       commandClass: Class[C],
-      handler: JFunction[C, ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
+      handler: JFunction[? >: C, ? <: ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
     onCommand[C](commandClass,
-      new BiFunction[S, C, ReplyEffect[State]] {
-        override def apply(state: S, cmd: C): ReplyEffect[State] = handler(cmd)
-      })
+      ((_: S, cmd: C) => handler(cmd)): BiFunction[S, C, ReplyEffect[State]])
   }
 
   /**
@@ -307,11 +305,9 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    */
   def onCommand[C <: Command](
       commandClass: Class[C],
-      handler: Supplier[ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
+      handler: Supplier[? <: ReplyEffect[State]]): CommandHandlerWithReplyBuilderByState[Command, S, State] = {
     onCommand[C](commandClass,
-      new BiFunction[S, C, ReplyEffect[State]] {
-        override def apply(state: S, cmd: C): ReplyEffect[State] = handler.get()
-      })
+      ((_: S, _: C) => handler.get()): BiFunction[S, C, ReplyEffect[State]])
   }
 
   /**
@@ -329,7 +325,8 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    *
    * @return A CommandHandlerWithReply from the appended states.
    */
-  def onAnyCommand(handler: BiFunction[S, Command, ReplyEffect[State]]): CommandHandlerWithReply[Command, State] = {
+  def onAnyCommand(
+      handler: BiFunction[? >: S, ? >: Command, ? <: ReplyEffect[State]]): CommandHandlerWithReply[Command, State] = {
     addCase(_ => true, handler)
     build()
   }
@@ -351,11 +348,10 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    *
    * @return A CommandHandlerWithReply from the appended states.
    */
-  def onAnyCommand(handler: JFunction[Command, ReplyEffect[State]]): CommandHandlerWithReply[Command, State] = {
+  def onAnyCommand(
+      handler: JFunction[? >: Command, ? <: ReplyEffect[State]]): CommandHandlerWithReply[Command, State] = {
     addCase(_ => true,
-      new BiFunction[S, Command, ReplyEffect[State]] {
-        override def apply(state: S, cmd: Command): ReplyEffect[State] = handler(cmd)
-      })
+      ((_: S, cmd: Command) => handler(cmd)): BiFunction[S, Command, ReplyEffect[State]])
     build()
   }
 
@@ -376,11 +372,9 @@ final class CommandHandlerWithReplyBuilderByState[Command, S <: State, State] @I
    *
    * @return A CommandHandlerWithReply from the appended states.
    */
-  def onAnyCommand(handler: Supplier[ReplyEffect[State]]): CommandHandlerWithReply[Command, State] = {
+  def onAnyCommand(handler: Supplier[? <: ReplyEffect[State]]): CommandHandlerWithReply[Command, State] = {
     addCase(_ => true,
-      new BiFunction[S, Command, ReplyEffect[State]] {
-        override def apply(state: S, cmd: Command): ReplyEffect[State] = handler.get()
-      })
+      ((_: S, _: Command) => handler.get()): BiFunction[S, Command, ReplyEffect[State]])
     build()
   }
 

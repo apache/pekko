@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # statefulMap
 
 Transform each stream element with the help of a state.
@@ -16,7 +25,7 @@ The state creation function is invoked once when the stream is materialized and 
 
 The mapping function returns a mapped element to emit downstream and a state to pass to the next mapping function. The state can be the same for each mapping return, be a new immutable state but it is also safe to use a mutable state.
 
-The on complete function is called, once, when the first of upstream completion, downstream cancellation or stream failure happens. If the cause is upstream completion and the downstream is still accepting elements, the returned value from the function is passed downstream before completing the operator itself, for the other cases the returned value is ignored.
+`onComplete` closes the current state once, whether upstream completes or fails, or downstream cancels. On upstream completion or failure, the operator waits for demand to emit any final element returned by `onComplete` before signaling completion or failure. Downstream cancellation discards any pending final element without calling `onComplete` a second time.
 
 The `statefulMap` operator adheres to the
 ActorAttributes.SupervisionStrategy attribute.

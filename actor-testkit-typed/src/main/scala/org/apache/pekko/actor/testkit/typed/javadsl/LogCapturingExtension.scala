@@ -17,10 +17,11 @@ import java.lang.reflect.Method
 
 import scala.util.control.NonFatal
 
-import org.junit.jupiter.api.extension.{ ExtensionContext, InvocationInterceptor, ReflectiveInvocationContext }
 import org.junit.jupiter.api.extension.InvocationInterceptor.Invocation
+import org.junit.jupiter.api.extension.{ ExtensionContext, InvocationInterceptor, ReflectiveInvocationContext }
 
-import org.apache.pekko.actor.testkit.typed.internal.CapturingAppender
+import org.apache.pekko
+import pekko.actor.testkit.typed.internal.CapturingAppender
 
 import org.slf4j.LoggerFactory
 
@@ -38,10 +39,9 @@ final class LogCapturingExtension extends InvocationInterceptor {
     val testMethodName = invocationContext.getExecutable.getName
 
     try {
-      myLogger.info(s"Logging started for test [${testClassName}: ${testMethodName}]")
+      myLogger.info("Logging started for test [{}: {}]", testClassName, testMethodName)
       invocation.proceed
-      myLogger.info(
-        s"Logging finished for test [${testClassName}: ${testMethodName}] that was successful")
+      myLogger.info("Logging finished for test [{}: {}] that was successful", testClassName, testMethodName)
     } catch {
       case NonFatal(e) =>
         println(

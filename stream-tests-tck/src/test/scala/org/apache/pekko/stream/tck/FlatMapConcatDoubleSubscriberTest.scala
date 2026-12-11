@@ -13,10 +13,11 @@
 
 package org.apache.pekko.stream.tck
 
-import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Promise }
 
-import org.apache.pekko.stream.scaladsl.{ Sink, Source }
+import org.apache.pekko
+import pekko.stream.scaladsl.{ Sink, Source }
 
 import org.reactivestreams.{ Publisher, Subscriber }
 

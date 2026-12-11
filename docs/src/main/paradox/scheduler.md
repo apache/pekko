@@ -1,6 +1,15 @@
 ---
 project.description: How to schedule processes in Apache Pekko with the Scheduler.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Classic Scheduler
 
 @@include[includes.md](includes.md) { #actor-api }
@@ -104,7 +113,7 @@ necessary parameters) and then call the method when the message is received.
 
 @@@ warning
 
-All scheduled task will be executed when the @apidoc[actor.ActorSystem] is terminated, i.e.
+All scheduled tasks will be executed when the @apidoc[actor.ActorSystem] is terminated, i.e.
 the task may execute before its timeout.
 
 @@@

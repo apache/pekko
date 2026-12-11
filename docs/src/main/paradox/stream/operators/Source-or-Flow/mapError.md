@@ -1,6 +1,15 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # mapError
 
-While similar to `recover` this operators can be used to transform an error signal to a different one *without* logging it as an error in the process.
+While similar to `recover` this operator can be used to transform an error signal to a different one *without* logging it as an error in the process.
 
 @ref[Error handling](../index.md#error-handling)
 
@@ -12,12 +21,12 @@ While similar to `recover` this operators can be used to transform an error sign
 
 ## Description
 
-While similar to `recover` this operators can be used to transform an error signal to a different one *without* logging
+While similar to `recover` this operator can be used to transform an error signal to a different one *without* logging
 it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
 would log the `t2` error.
 
 Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-This operators can recover the failure signal, but not the skipped elements, which will be dropped.
+This operator can recover the failure signal, but not the skipped elements, which will be dropped.
 
 Similarly to `recover` throwing an exception inside `mapError` _will_ be logged on ERROR level automatically.
 

@@ -15,13 +15,13 @@ package org.apache.pekko.persistence.testkit.state.scaladsl
 
 import java.util.concurrent.atomic.AtomicLong
 
-import scala.collection.immutable
 import scala.concurrent.Future
 
 import org.apache.pekko
-import pekko.{ Done, NotUsed }
 import pekko.actor.ExtendedActorSystem
 import pekko.persistence.Persistence
+import pekko.persistence.query.scaladsl.{ DurableStateStorePagedPersistenceIdsQuery, DurableStateStoreQuery }
+import pekko.persistence.query.typed.scaladsl.DurableStateStoreBySliceQuery
 import pekko.persistence.query.{
   DeletedDurableState,
   DurableStateChange,
@@ -30,8 +30,6 @@ import pekko.persistence.query.{
   Sequence,
   UpdatedDurableState
 }
-import pekko.persistence.query.scaladsl.{ DurableStateStorePagedPersistenceIdsQuery, DurableStateStoreQuery }
-import pekko.persistence.query.typed.scaladsl.DurableStateStoreBySliceQuery
 import pekko.persistence.state.scaladsl.{ DurableStateUpdateStore, GetObjectResult }
 import pekko.persistence.typed.PersistenceId
 import pekko.stream.OverflowStrategy
@@ -39,6 +37,7 @@ import pekko.stream.scaladsl.BroadcastHub
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Source
 import pekko.stream.typed.scaladsl.ActorSource
+import pekko.{ Done, NotUsed }
 
 object PersistenceTestKitDurableStateStore {
   val Identifier = "pekko.persistence.testkit.state"
@@ -53,6 +52,14 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
   private implicit val sys: ExtendedActorSystem = system
   private val persistence = Persistence(system)
   private var store = Map.empty[String, Record[A]]
+
+  private[pekko] def clearAll(): Unit = this.synchronized {
+    store = Map.empty
+  }
+
+  private[pekko] def clearByPersistenceId(persistenceId: String): Unit = this.synchronized {
+    store = store - persistenceId
+  }
 
   private val (publisher, changesSource) =
     ActorSource
@@ -188,7 +195,7 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
   override def sliceForPersistenceId(persistenceId: String): Int =
     persistence.sliceForPersistenceId(persistenceId)
 
-  override def sliceRanges(numberOfRanges: Int): immutable.Seq[Range] =
+  override def sliceRanges(numberOfRanges: Int): Seq[Range] =
     persistence.sliceRanges(numberOfRanges)
 
   override def currentPersistenceIds(afterId: Option[String], limit: Long): Source[String, NotUsed] =

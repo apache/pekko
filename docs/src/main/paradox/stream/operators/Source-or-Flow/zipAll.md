@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # zipAll
 
 Combines elements from two sources into @scala[tuples] @java[*Pair*] handling early completion of either source.
@@ -19,7 +28,6 @@ See also:
 
  * @ref:[zip](zip.md)
  * @ref:[zipWith](zipWith.md)
- * @ref:[zipWith](zipWith.md)  
  * @ref:[zipWithIndex](zipWithIndex.md)
 
 ## Example
@@ -39,6 +47,6 @@ Java
 
 **backpressures** both upstreams when downstream backpressures but also on an upstream that has emitted an element until the other upstream has emitted an element
 
-**completes** when both upstream completes
+**completes** when both upstreams complete
 
 @@@

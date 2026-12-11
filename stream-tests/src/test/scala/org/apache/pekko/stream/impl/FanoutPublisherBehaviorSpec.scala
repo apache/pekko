@@ -21,13 +21,6 @@ import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.stream.{
-  AbruptStageTerminationException,
-  ActorAttributes,
-  Attributes,
-  Materializer,
-  StreamSubscriptionTimeoutTerminationMode
-}
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
@@ -36,6 +29,13 @@ import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.{
+  AbruptStageTerminationException,
+  ActorAttributes,
+  Attributes,
+  Materializer,
+  StreamSubscriptionTimeoutTerminationMode
+}
 import pekko.testkit.EventFilter
 
 class FanoutPublisherBehaviorSpec extends StreamSpec {
@@ -151,6 +151,39 @@ class FanoutPublisherBehaviorSpec extends StreamSpec {
       upstream.sendComplete()
       subscriber1.expectComplete()
       subscriber2.expectComplete()
+    }
+
+    "bound subscriber lag while readers join and the oldest readers cancel" in {
+      val (start, publisher) = Source
+        .maybe[Int]
+        .concat(Source(1 to 16))
+        .toMat(Sink.asPublisher[Int](true).withAttributes(Attributes.inputBuffer(1, 4)))(Keep.both)
+        .run()
+      val fast = TestSubscriber.manualProbe[Int]()
+      val slow = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(fast)
+      fast.expectSubscription().request(Long.MaxValue)
+      publisher.subscribe(slow)
+      val slowSubscription = slow.expectSubscription()
+      start.success(None)
+
+      fast.expectNext(1, 2, 3, 4)
+      fast.expectNoMessage()
+      slowSubscription.request(1)
+      slow.expectNext(1)
+      fast.expectNext(5)
+
+      val joining = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(joining)
+      val joiningSubscription = joining.expectSubscription()
+      joiningSubscription.request(1)
+      joining.expectNext(2)
+      slowSubscription.cancel()
+      fast.expectNext(6)
+      fast.expectNoMessage()
+      joiningSubscription.cancel()
+      fast.expectNextN(7 to 16)
+      fast.expectComplete()
     }
 
     "shut down late subscribers normally after buffered active subscribers drain a completed upstream" in {

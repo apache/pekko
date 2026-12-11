@@ -20,12 +20,28 @@ package org.apache.pekko.stream.impl.io
 import java.nio.ByteBuffer
 import javax.net.ssl.SSLEngine
 
-import org.apache.pekko.annotation.InternalApi
+import org.apache.pekko
+import pekko.annotation.InternalApi
 
 /**
  * INTERNAL API.
  */
 @InternalApi private[stream] object TlsEngineHelpers {
+
+  def shouldReportInboundTruncation(
+      sessionEstablished: Boolean,
+      inboundClosed: Boolean,
+      userOutputClosed: Boolean): Boolean =
+    sessionEstablished && !inboundClosed && !userOutputClosed
+
+  def transportOutputCancellationReady(
+      userOutputDemand: Boolean,
+      transportInputPending: Boolean,
+      sessionEstablished: Boolean,
+      inboundClosed: Boolean,
+      userOutputClosed: Boolean): Boolean =
+    userOutputDemand || !transportInputPending ||
+    !shouldReportInboundTruncation(sessionEstablished, inboundClosed, userOutputClosed)
 
   @inline
   def emptyReadBuffer(buffer: ByteBuffer): Unit = {

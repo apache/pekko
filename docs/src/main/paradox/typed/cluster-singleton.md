@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Cluster Singleton
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Cluster Singleton](../cluster-singleton.md).
@@ -65,13 +74,13 @@ and the new oldest before a new singleton is started up.
 
 The cluster @ref:[failure detector](cluster.md#failure-detector) will notice when oldest node becomes unreachable due to
 things like JVM crash, hard shut down, or network failure. After @ref:[Downing](cluster.md#downing) and removing that
-node the a new oldest node will take over and a new singleton actor is created. For these failure scenarios there will
+node a new oldest node will take over and a new singleton actor is created. For these failure scenarios there will
 not be a graceful hand-over, but more than one active singletons is prevented by all reasonable means. Some corner
 cases are eventually resolved by configurable timeouts. Additional safety can be added by using a @ref:[Lease](#lease). 
 
 ### Singleton proxy
 
-To communicate with a given named singleton in the cluster you can access it though a proxy @apidoc[ActorRef](typed.ActorRef).
+To communicate with a given named singleton in the cluster you can access it through a proxy @apidoc[ActorRef](typed.ActorRef).
 When calling @apidoc[ClusterSingleton.init](ClusterSingleton) {scala="#init[M](singleton:org.apache.pekko.cluster.typed.SingletonActor[M]):org.apache.pekko.actor.typed.ActorRef[M]" java="#init(org.apache.pekko.cluster.typed.SingletonActor)"} for a given `singletonName` on a node an `ActorRef` is returned. It is
 to this `ActorRef` that you can send messages to the singleton instance, independent of which node the singleton
 instance is active. `ClusterSingleton.init` can be called multiple times, if there already is a singleton manager 
@@ -123,7 +132,7 @@ Java
 :  @@snip [SingletonCompileOnlyTest.java](/cluster-typed/src/test/java/jdocs/org/apache/pekko/cluster/typed/SingletonCompileOnlyTest.java) { #counter }
 
 Then on every node in the cluster, or every node with a given role, use the @apidoc[ClusterSingleton$] extension
-to spawn the singleton. An instance will per data centre of the cluster:
+to spawn the singleton. One instance will run per data centre of the cluster:
 
 
 Scala
@@ -180,6 +189,9 @@ the owner is set to the @scala[`Cluster(system).selfAddress.hostPort`]@java[`Clu
 
 If the cluster singleton manager can't acquire the lease it will keep retrying while it is the oldest node in the cluster.
 If the lease is lost then the singleton actor will be terminated then the lease will be retried.
+
+When the manager releases its lease, failed releases are logged even if the manager has stopped before the release
+completes. A failed release can delay singleton activation on another node until the lease expires.
 
 ## Configuration
 

@@ -14,21 +14,21 @@
 package org.apache.pekko.pattern
 
 import java.util.Optional
-import java.util.concurrent.{ Callable, CompletionException, CompletionStage, CopyOnWriteArrayList, ThreadLocalRandom }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger, AtomicLong }
+import java.util.concurrent.{ Callable, CompletionException, CompletionStage, CopyOnWriteArrayList, ThreadLocalRandom }
 import java.util.function.BiFunction
 import java.util.function.Consumer
 
 import scala.annotation.nowarn
-import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.concurrent.ExecutionContext.parasitic
 import scala.concurrent.TimeoutException
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.jdk.DurationConverters._
 import scala.jdk.FutureConverters._
-import scala.util.{ Failure, Success, Try }
 import scala.util.control.NoStackTrace
 import scala.util.control.NonFatal
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.PekkoException
@@ -363,9 +363,7 @@ class CircuitBreaker(
    *   `scala.concurrent.TimeoutException` if the call timed out
    */
   def callWithCircuitBreakerCS[T](body: Callable[CompletionStage[T]]): CompletionStage[T] =
-    callWithCircuitBreaker(new Callable[Future[T]] {
-      override def call(): Future[T] = body.call().asScala
-    }).asJava
+    callWithCircuitBreaker(() => body.call().asScala).asJava
 
   /**
    * Java API (8) for `withCircuitBreaker`.
@@ -378,9 +376,7 @@ class CircuitBreaker(
   def callWithCircuitBreakerCS[T](
       body: Callable[CompletionStage[T]],
       defineFailureFn: BiFunction[Optional[T], Optional[Throwable], java.lang.Boolean]): CompletionStage[T] =
-    callWithCircuitBreaker(new Callable[Future[T]] {
-        override def call(): Future[T] = body.call().asScala
-      }, defineFailureFn).asJava
+    callWithCircuitBreaker(() => body.call().asScala, defineFailureFn).asJava
 
   /**
    * Wraps invocations of synchronous calls that need to be protected.
@@ -497,7 +493,7 @@ class CircuitBreaker(
    * @param callback Handler to be invoked on state change
    * @return CircuitBreaker for fluent usage
    */
-  def onOpen(callback: => Unit): CircuitBreaker = addOnOpenListener(new Runnable { def run = callback })
+  def onOpen(callback: => Unit): CircuitBreaker = addOnOpenListener(() => callback)
 
   /**
    * Java API for onOpen
@@ -517,7 +513,7 @@ class CircuitBreaker(
    * @param callback Handler to be invoked on state change
    * @return CircuitBreaker for fluent usage
    */
-  def onHalfOpen(callback: => Unit): CircuitBreaker = addOnHalfOpenListener(new Runnable { def run = callback })
+  def onHalfOpen(callback: => Unit): CircuitBreaker = addOnHalfOpenListener(() => callback)
 
   /**
    * JavaAPI for onHalfOpen
@@ -538,7 +534,7 @@ class CircuitBreaker(
    * @param callback Handler to be invoked on state change
    * @return CircuitBreaker for fluent usage
    */
-  def onClose(callback: => Unit): CircuitBreaker = addOnCloseListener(new Runnable { def run = callback })
+  def onClose(callback: => Unit): CircuitBreaker = addOnCloseListener(() => callback)
 
   /**
    * JavaAPI for onClose
@@ -560,9 +556,7 @@ class CircuitBreaker(
    * @return CircuitBreaker for fluent usage
    */
   def onCallSuccess(callback: Long => Unit): CircuitBreaker =
-    addOnCallSuccessListener(new Consumer[Long] {
-      def accept(result: Long): Unit = callback(result)
-    })
+    addOnCallSuccessListener(result => callback(result))
 
   /**
    * JavaAPI for onCallSuccess
@@ -584,9 +578,7 @@ class CircuitBreaker(
    * @return CircuitBreaker for fluent usage
    */
   def onCallFailure(callback: Long => Unit): CircuitBreaker =
-    addOnCallFailureListener(new Consumer[Long] {
-      def accept(result: Long): Unit = callback(result)
-    })
+    addOnCallFailureListener(result => callback(result))
 
   /**
    * JavaAPI for onCallFailure.
@@ -608,9 +600,7 @@ class CircuitBreaker(
    * @return CircuitBreaker for fluent usage
    */
   def onCallTimeout(callback: Long => Unit): CircuitBreaker =
-    addOnCallTimeoutListener(new Consumer[Long] {
-      def accept(result: Long): Unit = callback(result)
-    })
+    addOnCallTimeoutListener(result => callback(result))
 
   /**
    * JavaAPI for onCallTimeout.
@@ -632,7 +622,7 @@ class CircuitBreaker(
    * @return CircuitBreaker for fluent usage
    */
   def onCallBreakerOpen(callback: => Unit): CircuitBreaker =
-    addOnCallBreakerOpenListener(new Runnable { def run = callback })
+    addOnCallBreakerOpenListener(() => callback)
 
   /**
    * JavaAPI for onCallBreakerOpen.
@@ -686,9 +676,7 @@ class CircuitBreaker(
     val iterator = successListeners.iterator()
     while (iterator.hasNext) {
       val listener = iterator.next()
-      executor.execute(new Runnable {
-        def run() = listener.accept(elapsed)
-      })
+      executor.execute(() => listener.accept(elapsed))
     }
   }
 
@@ -702,9 +690,7 @@ class CircuitBreaker(
     val iterator = callFailureListeners.iterator()
     while (iterator.hasNext) {
       val listener = iterator.next()
-      executor.execute(new Runnable {
-        def run() = listener.accept(elapsed)
-      })
+      executor.execute(() => listener.accept(elapsed))
     }
   }
 
@@ -718,9 +704,7 @@ class CircuitBreaker(
     val iterator = callTimeoutListeners.iterator()
     while (iterator.hasNext) {
       val listener = iterator.next()
-      executor.execute(new Runnable {
-        def run() = listener.accept(elapsed)
-      })
+      executor.execute(() => listener.accept(elapsed))
     }
   }
 

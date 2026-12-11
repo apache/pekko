@@ -13,15 +13,16 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicIntegerArray
+
 import scala.annotation.nowarn
-import scala.collection.immutable
-import scala.concurrent.{ Await, Future }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Future }
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream._
 import pekko.stream.ActorAttributes.supervisionStrategy
+import pekko.stream._
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.testkit.DefaultTimeout
@@ -200,16 +201,16 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
       // Broadcast has TypePreservingFanOut, so the single-sink case is safely bypassed.
       implicit val ex: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.parasitic
       val result = Source(List(1, 2, 3))
-        .runWith(Sink.combine(immutable.Seq(Sink.seq[Int]))(Broadcast[Int](_)))
-      Future.sequence(result).futureValue should ===(List(immutable.Seq(1, 2, 3)))
+        .runWith(Sink.combine(Seq(Sink.seq[Int]))(Broadcast[Int](_)))
+      Future.sequence(result).futureValue should ===(List(Seq(1, 2, 3)))
     }
 
     "combine single sink with Balance should work (type-preserving bypass)" in {
       // Balance has TypePreservingFanOut, so the single-sink case is safely bypassed.
       implicit val ex: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.parasitic
       val result = Source(List(1, 2, 3))
-        .runWith(Sink.combine(immutable.Seq(Sink.seq[Int]))(Balance[Int](_)))
-      Future.sequence(result).futureValue should ===(List(immutable.Seq(1, 2, 3)))
+        .runWith(Sink.combine(Seq(Sink.seq[Int]))(Balance[Int](_)))
+      Future.sequence(result).futureValue should ===(List(Seq(1, 2, 3)))
     }
 
     "combine single sink with Partition should route through strategy (not type-preserving)" in {
@@ -217,9 +218,16 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
       // provides user-specified routing semantics that would be lost if bypassed.
       // Single-sink Partition goes through the fan-out graph, honoring partitioner semantics.
       implicit val ex: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.parasitic
+      val routed = new AtomicIntegerArray(3)
+      val partitioner: Int => Int = element => {
+        val _ = routed.incrementAndGet(element - 1)
+        0
+      }
       val result = Source(List(1, 2, 3))
-        .runWith(Sink.combine(immutable.Seq(Sink.seq[Int]))(Partition[Int](_, _ => 0)))
-      Future.sequence(result).futureValue should ===(List(immutable.Seq(1, 2, 3)))
+        .runWith(Sink.combine(Seq(Sink.seq[Int]))(Partition[Int](_, partitioner)))
+
+      Future.sequence(result).futureValue should ===(List(Seq(1, 2, 3)))
+      List(routed.get(0), routed.get(1), routed.get(2)) should ===(List(1, 1, 1))
     }
 
     "combine single sink with wrapped Broadcast (.named) should still work" in {
@@ -227,8 +235,8 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
       // (e.g., .named()), routing through the strategy is still correct.
       implicit val ex: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.parasitic
       val result = Source(List(1, 2, 3))
-        .runWith(Sink.combine(immutable.Seq(Sink.seq[Int]))(n => Broadcast[Int](n).named("myBroadcast")))
-      Future.sequence(result).futureValue should ===(List(immutable.Seq(1, 2, 3)))
+        .runWith(Sink.combine(Seq(Sink.seq[Int]))(n => Broadcast[Int](n).named("myBroadcast")))
+      Future.sequence(result).futureValue should ===(List(Seq(1, 2, 3)))
     }
 
     "suitably override attribute handling methods" in {

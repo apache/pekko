@@ -8,13 +8,13 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package doc.org.apache.pekko.serialization.jackson.v2a
 
-import doc.org.apache.pekko.serialization.jackson.MySerializable
+import org.apache.pekko.serialization.jackson.JsonSerializable
 
 // #structural
-case class Customer(name: String, shippingAddress: Address, billingAddress: Option[Address]) extends MySerializable
+case class Customer(name: String, shippingAddress: Address, billingAddress: Option[Address]) extends JsonSerializable
 // #structural

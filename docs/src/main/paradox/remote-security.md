@@ -1,6 +1,23 @@
 ---
 project.description: Details about security aspects of the remoting module for Apache Pekko Cluster.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements. See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License. You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
 # Remote Security
 
 An @apidoc[actor.ActorSystem] should not be exposed via @ref:[Pekko Cluster](typed/cluster.md) or
@@ -53,8 +70,8 @@ pekko.remote.artery {
 Always use [substitution from environment variables](https://github.com/lightbend/config#optional-system-or-env-variable-overrides)
 for passwords. Don't define real passwords in config files.
 
-According to [RFC 7525](https://www.rfc-editor.org/rfc/rfc7525.html), the recommended algorithms to use with TLS 1.2
-are:
+According to [RFC 9325](https://www.rfc-editor.org/rfc/rfc9325.html) (which obsoletes RFC 7525), the recommended
+algorithms to use with TLS 1.2 are:
 
  * TLS_DHE_RSA_WITH_AES_128_GCM_SHA256
  * TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
@@ -65,7 +82,7 @@ For TLS 1.3, these are good options:
 
  * TLS_AES_128_GCM_SHA256
  * TLS_AES_256_GCM_SHA384
- * TLS_CHACHA20_POLY1305_SHA256 (may not be supported on Java 8 runtimes)
+ * TLS_CHACHA20_POLY1305_SHA256
 
 You should always check the latest information about security and algorithm recommendations before configuring your
 system.
@@ -73,7 +90,7 @@ system.
 Since Pekko remoting is inherently @ref:[peer-to-peer](general/remoting.md#symmetric-communication), both the key-store
 and trust-store need to be configured on each remoting node participating in the cluster.
 
-The official [Java Secure Socket Extension documentation](https://docs.oracle.com/javase/8/docs/technotes/guides/security/jsse/JSSERefGuide.html)
+The official [Java Secure Socket Extension documentation](https://docs.oracle.com/en/java/javase/25/security/java-secure-socket-extension-jsse-reference-guide.html)
 as well as the [Oracle documentation on creating KeyStore and TrustStores](https://docs.oracle.com/cd/E19509-01/820-3503/6nf1il6er/index.html)
 are both great resources to research when setting up security on the JVM. Please consult those resources when
 troubleshooting and configuring SSL.
@@ -121,15 +138,282 @@ You have a few choices how to set up certificates and hostname verification:
     * If keys/certificates are stolen, only the same node can access the cluster (unless DNS is tampered with as well).
       You can revoke single certificates.
 
+### Custom post-handshake session verification
+
+After every successful TLS handshake, Pekko calls back into the configured `SSLEngineProvider` to allow additional
+verification of the session:
+
+```
+def verifyClientSession(hostname: String, session: SSLSession): Option[Throwable]
+def verifyServerSession(hostname: String, session: SSLSession): Option[Throwable]
+```
+
+Returning `None` accepts the session. Returning `Some(cause)` rejects it and the connection is failed with that cause.
+`verifyClientSession` is called on the side that initiated the connection, `verifyServerSession` on the side that
+accepted it.
+
+The default `ConfigSSLEngineProvider` accepts every session that completed the handshake, because the certificate chain
+has already been validated against the configured trust-store, and `hostname-verification` covers the usual case of
+checking that you reached the host you expected. Prefer `hostname-verification=on` over a custom verifier whenever the
+peer hostnames are known up front.
+
+A verifier is useful for authorization checks the trust-store cannot express. A common example is a shared internal CA:
+every node in the organisation holds a certificate signed by the same CA, so the trust-store accepts all of them, but
+only a subset should be allowed into this particular cluster. Subclass `ConfigSSLEngineProvider` and inspect the peer
+certificate:
+
+@@snip [SSLEngineProviderDocSpec.scala](/docs/src/test/scala/docs/remoting/SSLEngineProviderDocSpec.scala) { #ssl-engine-provider-session-verification }
+
+The provider is selected by class name, and the constructor taking a single `ActorSystem` is the one Pekko uses:
+
+```
+pekko.remote.artery {
+  transport = tls-tcp
+  ssl.ssl-engine-provider = "docs.remoting.ClusterScopedSSLEngineProvider"
+}
+```
+
+Requiring mutual authentication is what makes these checks meaningful on the accepting side. With
+`require-mutual-authentication = on` (the default) the accepting side requests a certificate from the connecting peer,
+so the peer certificates are available in `verifyServerSession`. If mutual authentication is disabled, the connecting
+peer presents no certificate and `getPeerCertificates` throws `SSLPeerUnverifiedException`.
+
+@@@ note
+
+Both methods are invoked on every handshake, so keep them cheap and non-blocking. Inspect only the already-parsed
+`SSLSession`; do not perform I/O such as CRL or OCSP lookups inline.
+
+@@@
+
+The built-in `RotatingKeysSSLEngineProvider` uses this same mechanism: it deliberately does not use
+`hostname-verification`, and instead verifies after the handshake that the peer certificate shares at least one subject
+name (CN or SAN) with its own certificate. See
+@ref:[mTLS with rotated certificates in Kubernetes](#mtls-with-rotated-certificates-in-kubernetes).
+
 See also a description of the settings in the @ref:[Remote Configuration](remoting-artery.md#remote-configuration-artery)
 section.
 
 @@@ note
 
-When using SHA1PRNG on Linux it's recommended to specify `-Djava.security.egd=file:/dev/urandom` as argument
-to the JVM to prevent blocking. It is NOT as secure because it reuses the seed.
+`random-number-generator` defaults to the platform `SecureRandom`, which is the recommended
+setting. `SHA1PRNG` is a legacy algorithm: it draws a single seed at startup and never reseeds,
+where the platform default mixes fresh kernel randomness into every request.
+
+On Linux the seed comes from `securerandom.source` (`file:/dev/random` by default), overridable
+with `-Djava.security.egd`. On older kernels `/dev/random` could block on hosts with little
+entropy, which is the origin of the frequently suggested
+`-Djava.security.egd=file:/dev/urandom`; current kernels do not block once the pool is seeded
+at boot.
 
 @@@
+
+<a id="ml-kem"></a>
+## ML-KEM key exchange
+
+A hybrid ML-KEM key exchange for TLS 1.3 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)), such as
+`X25519MLKEM768`, protects recorded traffic between nodes against being decrypted later by a quantum computer.
+It applies to the `tls-tcp` transport. Only the key exchange changes: certificates and their signatures are the ones
+in your key store.
+
+Whether you need to do anything depends on the TLS implementation (the JSSE provider) of your Java runtime, not only
+on its major version. JDK 27 supports the hybrid groups and prefers `X25519MLKEM768` by default
+([JEP 527](https://openjdk.org/jeps/527)), and some vendors ship the same support in update releases of earlier JDKs.
+On such a runtime, nodes already offer ML-KEM to each other, and still accept nodes that do not support it.
+
+### Choosing the named groups
+
+The `named-groups` setting of `pekko.remote.artery.ssl.config-ssl-engine` and of
+`pekko.remote.artery.ssl.rotating-keys-engine` lists the groups of the key exchange, in order of preference.
+It is passed to the TLS implementation with `SSLParameters.setNamedGroups`, and what it guarantees is what that
+implementation does with it. The following describes the TLS implementation of the JDK (SunJSSE), which is the one
+these two providers use unless another JSSE provider is registered ahead of it. It gives you two policies:
+
+ * **Prefer ML-KEM.** List the ML-KEM group first and classical groups after it. This is a preference and not a
+   guarantee: a peer without ML-KEM can still connect with a classical key exchange, and a peer with ML-KEM does not
+   necessarily end up using it, see below.
+ * **Require ML-KEM.** List only ML-KEM groups. The handshake with any peer that does not support one of them fails.
+   Keep `protocol = "TLSv1.3"`, which is the default: the hybrid groups are not defined for TLS 1.2, and a TLS 1.2
+   connection never uses them.
+
+```
+pekko.remote.artery {
+  transport = tls-tcp
+
+  ssl.config-ssl-engine {
+    # prefer ML-KEM
+    named-groups = ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"]
+
+    # require ML-KEM
+    # named-groups = ["X25519MLKEM768"]
+  }
+}
+```
+
+The default, an empty list, leaves the default groups of the Java runtime in place.
+
+Things to be aware of:
+
+ * Which group a connection uses depends on both nodes. The connecting node sends key shares for the first groups
+   of its list, and the accepting node may use one of those shares even when both nodes support a group that it
+   lists earlier ([RFC 9846, section 4.3.8](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3.8)). Peers
+   that prefer ML-KEM may negotiate a hybrid group they both support. If a classical group is allowed, the
+   preference alone does not rule it out: only a list without classical groups does.
+ * Setting `named-groups` needs JDK 20 or later, because it uses `SSLParameters.setNamedGroups`. On earlier versions
+   a node with the setting does not start, so that it cannot silently run with other groups than the configured ones.
+   That check is only about the Java API. It does not tell whether the TLS implementation in use enforces the list.
+ * A JSSE provider is allowed to ignore `SSLParameters.setNamedGroups`. If you register another JSSE provider
+   ahead of the one of the JDK, check that it enforces the list before you rely on it to require ML-KEM, by
+   connecting with a peer that only allows classical groups and seeing the handshake fail.
+ * The Java runtime ignores names that its TLS implementation does not support. With a list that prefers ML-KEM,
+   a runtime without ML-KEM support therefore uses the classical groups without any warning. With a list that only
+   has unsupported names, every handshake fails.
+ * The JDK does not report which group a connection negotiated. To check your deployment, look at the handshake with
+   `-Djavax.net.debug=ssl:handshake`, or require ML-KEM on one node and see that the others still connect. That a
+   node has the groups configured does not show what a connection negotiated.
+
+### Rolling upgrades
+
+Nodes can only connect when they have a group in common. To move a running cluster to requiring ML-KEM:
+
+ 1. Roll out a Java runtime, or one of the providers below, that supports ML-KEM, with a policy that prefers it.
+    Old and new nodes keep connecting with a classical key exchange. New nodes that list an ML-KEM group first
+    offer it to each other, which does not yet guarantee that every connection between them uses it.
+ 1. When every node supports ML-KEM, roll out the policy that requires it. From then on a connection is either
+    made with ML-KEM or not at all.
+
+<a id="ml-kem-bouncy-castle"></a>
+### Bouncy Castle
+
+If your Java runtime does not support the hybrid groups, which includes many builds of the JDK 17 baseline of
+Apache Pekko, you can use another JSSE provider. An `SSLEngineProvider` can return the `SSLEngine` of any provider,
+so this needs no additional Apache Pekko module. The examples below are complete and can be copied into your project.
+They are run as tests in the Apache Pekko build, with the versions of the libraries named below.
+
+[Bouncy Castle](https://www.bouncycastle.org/) has a TLS implementation (BCJSSE) that is written in Java and supports
+the hybrid groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`. Add its TLS and provider artifacts to
+your project. The examples are tested with version $bouncycastle_version$:
+
+@@dependency [sbt,Maven,Gradle] {
+  group="org.bouncycastle"
+  artifact="bctls-jdk18on"
+  version="$bouncycastle_version$"
+  group2="org.bouncycastle"
+  artifact2="bcprov-jdk18on"
+  version2="$bouncycastle_version$"
+}
+
+Copy this class into your project. It creates the engines from the same settings as the `ConfigSSLEngineProvider`:
+
+Scala
+:  @@snip [BouncyCastleEngines.scala](/docs/src/test/scala/docs/remoting/BouncyCastleEngines.scala) { #bouncy-castle }
+
+Java
+:  @@snip [BouncyCastleEngines.java](/docs/src/test/java/jdocs/remoting/BouncyCastleEngines.java) { #bouncy-castle }
+
+and an `SSLEngineProvider` that uses it:
+
+Scala
+:  @@snip [BouncyCastleSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/BouncyCastleSSLEngineProvider.scala) { #bouncy-castle-artery }
+
+Java
+:  @@snip [BouncyCastleSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/BouncyCastleSSLEngineProvider.java) { #bouncy-castle-artery }
+
+The provider is selected by class name, and reads the settings of `config-ssl-engine`:
+
+```
+pekko.remote.artery {
+  transport = tls-tcp
+
+  ssl.ssl-engine-provider = "docs.remoting.BouncyCastleSSLEngineProvider"
+
+  ssl.config-ssl-engine {
+    key-store = "/example/path/to/mykeystore.p12"
+    trust-store = "/example/path/to/mytruststore.p12"
+
+    key-store-password = ${SSL_KEY_STORE_PASSWORD}
+    key-password = ${SSL_KEY_PASSWORD}
+    trust-store-password = ${SSL_TRUST_STORE_PASSWORD}
+
+    # require ML-KEM
+    named-groups = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"]
+  }
+}
+```
+
+It can also be passed in when the `ActorSystem` is created:
+
+Scala
+:  @@snip [MlKemTlsDocSpec.scala](/docs/src/test/scala/docs/remoting/MlKemTlsDocSpec.scala) { #bouncy-castle-setup }
+
+Java
+:  @@snip [MlKemTlsDocTest.java](/docs/src/test/java/jdocs/remoting/MlKemTlsDocTest.java) { #bouncy-castle-setup }
+
+Things to be aware of:
+
+ * With this example `named-groups` works on JDK 17 as well, because the groups are set with the API of Bouncy Castle.
+ * The node that accepts a connection decides which group is used. By default, Bouncy Castle selects the first group
+   of the *connecting* peer's list that it also accepts, so a node that merely lists the ML-KEM groups first does not
+   prefer them. The example calls `setUseNamedGroupsOrder(true)` for the accepting side, which makes it select the
+   first group of *its own* list that the peer supports. Keep this call if the order of your list is meant as a
+   preference. This behaviour and the call are specific to Bouncy Castle.
+ * Create the key managers with the `KeyManagerFactory` of Bouncy Castle, as the example does. With an `SSLContext`
+   of Bouncy Castle and key managers of the JDK's own TLS provider, handshakes work for RSA keys and fail for EC keys.
+ * The example only allows TLS 1.3, and does not read the `protocol`, `enabled-algorithms` and
+   `random-number-generator` settings.
+ * By default, Bouncy Castle only matches a host name against the subject alternative names of a certificate, in line
+   with [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html). This matters when `hostname-verification` is on.
+ * The example does not register the Bouncy Castle providers with `java.security.Security`, so the rest of the
+   process keeps using the providers of the JDK. The Bouncy Castle providers still read the system and security
+   properties that Bouncy Castle documents, such as `jdk.tls.namedGroups`.
+ * Bouncy Castle does not report which group a connection negotiated.
+ * The example reads the key store once. It does not reload rotated certificates and does not verify the session after
+   the handshake as the `RotatingKeysSSLEngineProvider` does. On a Java runtime that supports ML-KEM, the
+   `RotatingKeysSSLEngineProvider` can be used as it is, with its own `named-groups` setting.
+
+<a id="ml-kem-conscrypt"></a>
+### Conscrypt
+
+[Conscrypt](https://github.com/google/conscrypt) is a JSSE provider backed by the native BoringSSL library, and an
+alternative when performance matters. Recent versions offer `X25519MLKEM768` and prefer it by default, when
+connecting and when accepting a connection. The examples are tested with version $conscrypt_version$:
+
+@@dependency [sbt,Maven,Gradle] {
+  group="org.conscrypt"
+  artifact="conscrypt-openjdk-uber"
+  version="$conscrypt_version$"
+}
+
+Copy this class into your project:
+
+Scala
+:  @@snip [ConscryptEngines.scala](/docs/src/test/scala/docs/remoting/ConscryptEngines.scala) { #conscrypt }
+
+Java
+:  @@snip [ConscryptEngines.java](/docs/src/test/java/jdocs/remoting/ConscryptEngines.java) { #conscrypt }
+
+and an `SSLEngineProvider` that uses it:
+
+Scala
+:  @@snip [ConscryptSSLEngineProvider.scala](/docs/src/test/scala/docs/remoting/ConscryptSSLEngineProvider.scala) { #conscrypt-artery }
+
+Java
+:  @@snip [ConscryptSSLEngineProvider.java](/docs/src/test/java/jdocs/remoting/ConscryptSSLEngineProvider.java) { #conscrypt-artery }
+
+It is selected and configured in the same way as the Bouncy Castle provider above.
+
+Things to be aware of:
+
+ * Create the trust managers with the `TrustManagerFactory` of Conscrypt, as the example does. With the trust
+   managers of the JDK's own provider, TLS 1.3 handshakes fail.
+ * The example uses the default groups of Conscrypt, which prefer ML-KEM and do not require it: a peer that only
+   offers classical groups still connects. It does not read the `named-groups` setting.
+ * Conscrypt reads the `jdk.tls.namedGroups` system property when an engine has no groups of its own. That is a
+   setting for the whole process, which the other JSSE providers in it read as well.
+ * Like Bouncy Castle, Conscrypt only matches a host name against the subject alternative names of a certificate.
+ * `conscrypt-openjdk-uber` contains native code for several platforms. See the Conscrypt documentation for the
+   artifacts of single platforms and for the JVM options that native code needs on recent JDKs.
+
+For classic remoting see @ref:[ML-KEM key exchange](remoting.md#ml-kem-classic).
 
 ## mTLS with rotated certificates in Kubernetes
 

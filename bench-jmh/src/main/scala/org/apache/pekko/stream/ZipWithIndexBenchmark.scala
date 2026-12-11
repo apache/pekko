@@ -28,7 +28,7 @@ import org.openjdk.jmh.annotations._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
-import pekko.stream.scaladsl.{ GatherCollector, Gatherer, Keep, OneToOneGatherer, Sink, Source }
+import pekko.stream.scaladsl.{ GatherCollector, Gatherer, Keep, Sink, Source }
 
 import com.typesafe.config.ConfigFactory
 
@@ -97,19 +97,17 @@ class ZipWithIndexBenchmark {
       })
     .toMat(Sink.ignore)(Keep.right)
 
-  private val gatherInternalOneToOneZipWithIndex = Source
+  private val gatherOneToOneZipWithIndex = Source
     .repeat(1)
     .take(OperationsPerInvocation)
-    .gather(() =>
-      new OneToOneGatherer[Int, (Int, Long)] {
-        private var index = 0L
-
-        override def applyOne(elem: Int): (Int, Long) = {
-          val zipped = (elem, index)
-          index += 1
-          zipped
-        }
-      })
+    .gather(() => {
+      var index = 0L
+      Gatherer.oneToOne[Int, (Int, Long)] { elem =>
+        val zipped = (elem, index)
+        index += 1
+        zipped
+      }
+    })
     .toMat(Sink.ignore)(Keep.right)
 
   private val statefulMapIncrement = Source
@@ -128,13 +126,10 @@ class ZipWithIndexBenchmark {
       })
     .toMat(Sink.ignore)(Keep.right)
 
-  private val gatherInternalOneToOneIncrement = Source
+  private val gatherOneToOneIncrement = Source
     .repeat(1)
     .take(OperationsPerInvocation)
-    .gather(() =>
-      new OneToOneGatherer[Int, Int] {
-        override def applyOne(elem: Int): Int = elem + 1
-      })
+    .gather(() => Gatherer.oneToOne[Int, Int](_ + 1))
     .toMat(Sink.ignore)(Keep.right)
 
   private val statefulMapCountedIncrement = Source
@@ -158,20 +153,55 @@ class ZipWithIndexBenchmark {
       })
     .toMat(Sink.ignore)(Keep.right)
 
-  private val gatherInternalOneToOneCountedIncrement = Source
+  private val gatherOneToOneCountedIncrement = Source
     .repeat(1)
     .take(OperationsPerInvocation)
-    .gather(() =>
-      new OneToOneGatherer[Int, Int] {
-        private var index = 0L
+    .gather(() => {
+      var index = 0L
+      Gatherer.oneToOne[Int, Int] { elem =>
+        val incremented = elem + index.toInt
+        index += 1
+        incremented
+      }
+    })
+    .toMat(Sink.ignore)(Keep.right)
 
-        override def applyOne(elem: Int): Int = {
-          val incremented = elem + index.toInt
-          index += 1
-          incremented
+  // Both variants process the same inputs and emit two outputs each.
+  private val expandedInputs = Source(1 to OperationsPerInvocation)
+  private val foldExpanded = Sink.fold[Long, Int](0L)((sum, elem) => sum + elem)
+
+  private val statefulMapConcatExpand = expandedInputs
+    .statefulMapConcat(() => {
+      var previous = 0
+      elem => {
+        val pair = List(previous, elem)
+        previous = elem
+        pair
+      }
+    })
+    .toMat(foldExpanded)(Keep.right)
+
+  private val gatherExpand = expandedInputs
+    .gather(() =>
+      new Gatherer[Int, Int] {
+        private var previous = 0
+        override def apply(elem: Int, collector: GatherCollector[Int]): Unit = {
+          collector.push(previous)
+          collector.push(elem)
+          previous = elem
         }
       })
-    .toMat(Sink.ignore)(Keep.right)
+    .toMat(foldExpanded)(Keep.right)
+
+  @Benchmark
+  @OperationsPerInvocation(OperationsPerInvocation)
+  def benchStatefulMapConcatExpand(): Long =
+    Await.result(statefulMapConcatExpand.run(), Duration.Inf)
+
+  @Benchmark
+  @OperationsPerInvocation(OperationsPerInvocation)
+  def benchGatherExpand(): Long =
+    Await.result(gatherExpand.run(), Duration.Inf)
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
@@ -195,8 +225,8 @@ class ZipWithIndexBenchmark {
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
-  def benchGatherInternalOneToOneZipWithIndex(): Unit =
-    Await.result(gatherInternalOneToOneZipWithIndex.run(), Duration.Inf)
+  def benchGatherOneToOneZipWithIndex(): Unit =
+    Await.result(gatherOneToOneZipWithIndex.run(), Duration.Inf)
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
@@ -210,8 +240,8 @@ class ZipWithIndexBenchmark {
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
-  def benchGatherInternalOneToOneIncrement(): Unit =
-    Await.result(gatherInternalOneToOneIncrement.run(), Duration.Inf)
+  def benchGatherOneToOneIncrement(): Unit =
+    Await.result(gatherOneToOneIncrement.run(), Duration.Inf)
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
@@ -225,7 +255,7 @@ class ZipWithIndexBenchmark {
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
-  def benchGatherInternalOneToOneCountedIncrement(): Unit =
-    Await.result(gatherInternalOneToOneCountedIncrement.run(), Duration.Inf)
+  def benchGatherOneToOneCountedIncrement(): Unit =
+    Await.result(gatherOneToOneCountedIncrement.run(), Duration.Inf)
 
 }

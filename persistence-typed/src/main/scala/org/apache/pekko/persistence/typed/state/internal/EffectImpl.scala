@@ -13,8 +13,6 @@
 
 package org.apache.pekko.persistence.typed.state.internal
 
-import scala.collection.immutable
-
 import org.apache.pekko
 import pekko.actor.typed.ActorRef
 import pekko.annotation.InternalApi
@@ -25,8 +23,8 @@ import pekko.persistence.typed.state.scaladsl
 @InternalApi
 private[pekko] abstract class EffectImpl[State]
     extends javadsl.EffectBuilder[State]
-    with javadsl.ReplyEffect[State]
-    with scaladsl.ReplyEffect[State]
+    with javadsl.ReplyEffectWithStop[State]
+    with scaladsl.ReplyEffectWithStop[State]
     with scaladsl.EffectBuilder[State] {
   /* The state that will be persisted in this effect */
   override def state: Option[State] = None
@@ -60,7 +58,7 @@ private[pekko] object CompositeEffect {
 @InternalApi
 private[pekko] final case class CompositeEffect[State](
     persistingEffect: scaladsl.EffectBuilder[State],
-    _sideEffects: immutable.Seq[SideEffect[State]])
+    _sideEffects: Seq[SideEffect[State]])
     extends EffectImpl[State] {
 
   override val state: Option[State] = persistingEffect.state

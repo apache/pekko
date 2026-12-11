@@ -18,10 +18,11 @@
 package org.apache.pekko.dispatch
 
 import java.util
-import java.util.concurrent.{ Callable, Executor, ExecutorService, Future, ThreadFactory, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
+import java.util.concurrent.{ Callable, Executor, ExecutorService, Future, ThreadFactory, TimeUnit }
 
-import org.apache.pekko.annotation.InternalApi
+import org.apache.pekko
+import pekko.annotation.InternalApi
 
 /**
  * A virtualized executor service that creates a new virtual thread for each task.
@@ -100,21 +101,19 @@ final class VirtualizedExecutorService(
       } else if (underlyingShutdownScheduled.compareAndSet(false, true)) {
         VirtualThreadSupport.startVirtualThread(
           "pekko-virtualized-executor-shutdown",
-          new Runnable {
-            override def run(): Unit = {
-              var interrupted = false
-              try {
-                while (!executor.isTerminated) {
-                  try executor.awaitTermination(Long.MaxValue, TimeUnit.NANOSECONDS)
-                  catch {
-                    case _: InterruptedException => interrupted = true
-                  }
+          () => {
+            var interrupted = false
+            try {
+              while (!executor.isTerminated) {
+                try executor.awaitTermination(Long.MaxValue, TimeUnit.NANOSECONDS)
+                catch {
+                  case _: InterruptedException => interrupted = true
                 }
-              } finally {
-                shutdownUnderlying()
-                if (interrupted) {
-                  Thread.currentThread().interrupt()
-                }
+              }
+            } finally {
+              shutdownUnderlying()
+              if (interrupted) {
+                Thread.currentThread().interrupt()
               }
             }
           })

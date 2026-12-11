@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Learning Pekko Typed from Classic
 
 Pekko Classic is the original Actor APIs, which have been improved by more type safe and guided Actor APIs,
@@ -110,7 +119,7 @@ A classic actor is started with the `actorOf` method of the `ActorContext` or `A
 
 Corresponding method in Typed is called `spawn` in the @scala[`org.apache.pekko.actor.typed.scaladsl.ActorContext`]@java[`org.apache.pekko.actor.typed.javadsl.ActorContext`].
 
-There is no `spawn` method in the @scala[`org.apache.pekko.actor.typed.scaladsl.ActorSystem`]@java[`org.apache.pekko.actor.typed.javadsl.ActorSystem`]
+There is no `spawn` method in the `org.apache.pekko.actor.typed.ActorSystem`
 for creating top level actors. Instead, there is a single top level actor defined by a user guardian `Behavior` that is given
 when starting the `ActorSystem`. Other actors are started as children of that user guardian actor or
 children of other actors in the actor hierarchy. This is explained more in @ref:[ActorSystem](#actorsystem).
@@ -305,6 +314,27 @@ Links to reference documentation:
 removes the need for `pipeTo`. However, for interactions with other APIs that return
 @scala[`Future`]@java[`CompletionStage`] it is still useful to send the result as a message to the actor.
 For this purpose there is a `pipeToSelf` method in the `ActorContext` in Typed.
+
+## ActorContext
+
+The @apidoc[ActorContext](typed.*.ActorContext) belongs to the running actor. A behavior can access it through
+@apidoc[Behaviors.setup](typed.*.Behaviors$) {scala="#setup[T](factory:org.apache.pekko.actor.typed.scaladsl.ActorContext[T]=%3Eorg.apache.pekko.actor.typed.Behavior[T]):org.apache.pekko.actor.typed.Behavior[T]" java="#setup(org.apache.pekko.japi.function.Function)"}, and nested setup blocks for the same actor receive the same context.
+Returning a different behavior does not create a different actor or context.
+
+An `ActorRef` provides access to the actor from the outside, while its `ActorContext` provides operations for
+the actor's current behavior, such as spawning children, logging and accessing its own reference.
+Follow the @ref:[ActorContext thread safety rules](actor-lifecycle.md#actorcontext-thread-safety) when using these operations.
+
+The context and the current behavior have different responsibilities. In Classic, an actor class contains
+state and defines a `Receive` behavior, while the context provides actor operations. In Typed, a
+@apidoc[AbstractBehavior](typed.*.AbstractBehavior) can hold mutable state, or a function-based behavior can
+return a new behavior carrying updated state for the next message. In either style, changing the behavior
+does not change the identity of the running actor.
+
+On a supervised restart, the original behavior passed to `Behaviors.supervise` is reinstalled,
+including rerunning any `Behaviors.setup` inside it. A `setup` outside the `supervise` does not run again,
+and the `ActorContext` stays the same. Do not assume that an `AbstractBehavior` instance survives a restart.
+See @ref:[fault tolerance](fault-tolerance.md) for the restart lifecycle.
 
 ## ActorContext.children
 
