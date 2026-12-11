@@ -571,7 +571,10 @@ object Sink {
 
             var completionSignalled = false
 
-            override def onPush(): Unit = pull(in)
+            override def onPush(): Unit = {
+              val _ = grab(in)
+              pull(in)
+            }
 
             override def onPull(): Unit = pull(in)
 

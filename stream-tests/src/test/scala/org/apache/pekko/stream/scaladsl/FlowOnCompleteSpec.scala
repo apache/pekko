@@ -20,7 +20,9 @@ import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.Materializer
+import pekko.stream.{ Attributes, Materializer, Outlet, SourceShape }
+import pekko.stream.impl.fusing.GraphInterpreter
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
 import pekko.stream.testkit._
 import pekko.testkit.TestProbe
 
@@ -40,6 +42,38 @@ class FlowOnCompleteSpec extends StreamSpec("""
       onCompleteProbe.expectNoMessage(100.millis)
       proc.sendComplete()
       onCompleteProbe.expectMsg(Success(Done))
+    }
+
+    "release each discarded element before requesting the next one" in {
+      val slots = TestProbe()
+      val completed = TestProbe()
+      val input = Source.fromGraph(new GraphStage[SourceShape[Int]] {
+        val out: Outlet[Int] = Outlet("onCompleteTest.out")
+        override val shape: SourceShape[Int] = SourceShape(out)
+
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with OutHandler {
+            private var next = 1
+
+            override def onPull(): Unit = {
+              // The fused stage requested again, but no new element has overwritten the slot.
+              val connection = interpreter.connections.find(c => (c ne null) && (c.outOwner eq this)).get
+              slots.ref ! connection.slot
+              if (next <= 2) {
+                push(out, next)
+                next += 1
+              } else completeStage()
+            }
+
+            setHandler(out, this)
+          }
+      })
+
+      input.runWith(Sink.onComplete[Int](completed.ref ! _))
+      slots.expectMsg(GraphInterpreter.Empty) // initial demand
+      slots.expectMsg(GraphInterpreter.Empty) // after the first element
+      slots.expectMsg(GraphInterpreter.Empty) // after the second element, before upstream completion
+      completed.expectMsg(Success(Done))
     }
 
     "yield the first error" in {

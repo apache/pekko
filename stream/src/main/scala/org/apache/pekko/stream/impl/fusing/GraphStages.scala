@@ -451,7 +451,10 @@ import pekko.stream.{ Shape, _ }
       val logic = new GraphStageLogic(shape) with InHandler {
 
         override def preStart(): Unit = pull(in)
-        override def onPush(): Unit = pull(in)
+        override def onPush(): Unit = {
+          val _ = grab(in)
+          pull(in)
+        }
 
         override def onUpstreamFinish(): Unit = {
           super.onUpstreamFinish()
