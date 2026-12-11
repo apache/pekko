@@ -2456,8 +2456,7 @@ private[pekko] object TakeWithin {
         (resource, in) => (resource, f(resource, in)),
         resource => close(resource),
         locationHint))
-      // Preserve the location of an atomic flow without moving the dispatcher default to the stage itself.
-      .addAttributes(DefaultAttributes.mapWithResource)
+      .withAttributes(DefaultAttributes.mapWithResource)
 }
 
 /**

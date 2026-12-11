@@ -20,6 +20,7 @@ import javax.net.ssl.SSLContext
 import scala.concurrent.Promise
 
 import org.apache.pekko
+import pekko.stream.ActorAttributes.Dispatcher
 import pekko.stream.Attributes.{ Name, SourceLocation }
 import pekko.stream.javadsl
 import pekko.stream.scaladsl.{ Flow, GraphDSL, Keep, Merge, Partition, ResourceMapperFixtures, Sink, Source, Tcp }
@@ -79,6 +80,32 @@ class MaterializerStateSpec extends PekkoSpec() {
         } finally {
           mat.shutdown()
         }
+      }
+    }
+
+    "retain mapper attributes in an identity Scala Flow" in {
+      val flow = Flow[Int].mapWithResource(() => 3)(ResourceMapperFixtures.ScalaMapper, _ => None)
+      implicit val mat = Materializer(system)
+      try {
+        val subscriber = Source.single(2).concat(Source.maybe[Int]).via(flow).runWith(TestSink[Int]())
+        subscriber.request(1).expectNext(5)
+
+        awaitAssert({
+            val operators = MaterializerState
+              .streamSnapshots(mat)
+              .futureValue
+              .flatMap(_.activeInterpreters.flatMap(_.logics))
+              .filter(_.attributes.get[Name].contains(Name("mapWithResource")))
+            operators should have size 1
+
+            val attributes = operators.head.attributes
+            attributes.get[SourceLocation].map(_.locationName.takeWhile(_ != ':')) shouldBe
+            Some("org.apache.pekko.stream.scaladsl-FlowMapWithResourceSpec.scala")
+            attributes.get[Dispatcher] shouldBe
+            Some(Dispatcher("pekko.stream.materializer.blocking-io-dispatcher"))
+          }, remainingOrDefault)
+      } finally {
+        mat.shutdown()
       }
     }
 
