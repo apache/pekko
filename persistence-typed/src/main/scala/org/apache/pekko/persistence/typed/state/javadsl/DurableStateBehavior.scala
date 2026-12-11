@@ -70,6 +70,17 @@ abstract class DurableStateBehavior[Command, State] @InternalApi private[javadsl
   }
 
   /**
+   * Use a custom stash capacity for this behavior with the default persistence failure supervision.
+   * The capacity must be greater than zero.
+   *
+   * @param persistenceId stable unique identifier for the `DurableStateBehavior`
+   * @param stashCapacity capacity of each command stash
+   * @since 2.1.0
+   */
+  def this(persistenceId: PersistenceId, stashCapacity: Int) =
+    this(persistenceId, Optional.empty[BackoffSupervisorStrategy], OptionalInt.of(stashCapacity))
+
+  /**
    * Use a custom stash capacity for this behavior. The capacity must be greater than zero.
    * The constructors without a capacity use `pekko.persistence.typed.stash-capacity`.
    *
@@ -220,6 +231,17 @@ abstract class DurableStateBehaviorWithEnforcedReplies[Command, State] private (
   def this(persistenceId: PersistenceId, @Nullable backoffSupervisorStrategy: BackoffSupervisorStrategy) = {
     this(persistenceId, Optional.ofNullable(backoffSupervisorStrategy))
   }
+
+  /**
+   * Use a custom stash capacity for this behavior with the default persistence failure supervision.
+   * The capacity must be greater than zero.
+   *
+   * @param persistenceId stable unique identifier for the `DurableStateBehavior`
+   * @param stashCapacity capacity of each command stash
+   * @since 2.1.0
+   */
+  def this(persistenceId: PersistenceId, stashCapacity: Int) =
+    this(persistenceId, Optional.empty[BackoffSupervisorStrategy], OptionalInt.of(stashCapacity))
 
   /**
    * Use a custom stash capacity for this behavior. The capacity must be greater than zero.

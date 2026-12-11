@@ -261,8 +261,8 @@ Scala
 
 Java
 : In a `DurableStateBehavior` or `DurableStateBehaviorWithEnforcedReplies` subclass, use
-  `super(persistenceId, backoffSupervisorStrategy, capacity)`. Pass `null` when no backoff supervision
-  is needed.
+  `super(persistenceId, capacity)` for default persistence failure supervision, or
+  `super(persistenceId, backoffSupervisorStrategy, capacity)` to also set a backoff strategy.
 
 Setting a custom capacity does not change the configured stash overflow strategy.
 

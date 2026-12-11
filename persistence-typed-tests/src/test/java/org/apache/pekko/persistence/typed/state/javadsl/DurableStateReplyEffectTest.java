@@ -32,6 +32,7 @@ import org.apache.pekko.actor.testkit.typed.javadsl.LogCapturingExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestKitJUnitJupiterExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
 import org.apache.pekko.actor.typed.ActorRef;
+import org.apache.pekko.actor.typed.BackoffSupervisorStrategy;
 import org.apache.pekko.actor.typed.Behavior;
 import org.apache.pekko.actor.typed.javadsl.Adapter;
 import org.apache.pekko.japi.function.Function;
@@ -207,37 +208,55 @@ public class DurableStateReplyEffectTest {
     }
   }
 
+  private static final class StashingBehavior extends DurableStateBehavior<StashCommand, Boolean> {
+    private StashingBehavior(String id, int capacity) {
+      super(PersistenceId.ofUniqueId(id), capacity);
+    }
+
+    private StashingBehavior(String id, BackoffSupervisorStrategy backoff, int capacity) {
+      super(PersistenceId.ofUniqueId(id), backoff, capacity);
+    }
+
+    @Override
+    public Boolean emptyState() {
+      return false;
+    }
+
+    @Override
+    public CommandHandler<StashCommand, Boolean> commandHandler() {
+      return (state, command) -> handleStashCommand(Effect(), state, command);
+    }
+  }
+
+  private static final class StashingBehaviorWithReplies
+      extends DurableStateBehaviorWithEnforcedReplies<StashCommand, Boolean> {
+    private StashingBehaviorWithReplies(String id, int capacity) {
+      super(PersistenceId.ofUniqueId(id), capacity);
+    }
+
+    private StashingBehaviorWithReplies(
+        String id, BackoffSupervisorStrategy backoff, int capacity) {
+      super(PersistenceId.ofUniqueId(id), backoff, capacity);
+    }
+
+    @Override
+    public Boolean emptyState() {
+      return false;
+    }
+
+    @Override
+    public CommandHandlerWithReply<StashCommand, Boolean> commandHandler() {
+      return (state, command) -> handleStashCommand(Effect(), state, command);
+    }
+  }
+
   @Test
   public void overrideStashCapacityOnBothJavaBehaviorClasses() {
+    expectStashCapacity(new StashingBehavior("custom-stash", 2), 2);
+    expectStashCapacity(new StashingBehaviorWithReplies("custom-stash-replies", 2), 2);
+    expectStashCapacity(new StashingBehavior("custom-stash-explicit-backoff", null, 2), 2);
     expectStashCapacity(
-        new DurableStateBehavior<StashCommand, Boolean>(
-            PersistenceId.ofUniqueId("custom-stash"), null, 2) {
-          @Override
-          public Boolean emptyState() {
-            return false;
-          }
-
-          @Override
-          public CommandHandler<StashCommand, Boolean> commandHandler() {
-            return (state, command) -> handleStashCommand(Effect(), state, command);
-          }
-        },
-        2);
-
-    expectStashCapacity(
-        new DurableStateBehaviorWithEnforcedReplies<StashCommand, Boolean>(
-            PersistenceId.ofUniqueId("custom-stash-replies"), null, 2) {
-          @Override
-          public Boolean emptyState() {
-            return false;
-          }
-
-          @Override
-          public CommandHandlerWithReply<StashCommand, Boolean> commandHandler() {
-            return (state, command) -> handleStashCommand(Effect(), state, command);
-          }
-        },
-        2);
+        new StashingBehaviorWithReplies("custom-stash-replies-explicit-backoff", null, 2), 2);
   }
 
   @Test
