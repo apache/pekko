@@ -89,6 +89,18 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       }
     }
 
+    for ((kind, bytes) <- List("empty" -> ByteString.empty, "nonempty" -> ByteString(1, 2, 3))) {
+      s"ignore another close after normal completion with $kind output" in {
+        val (outputStream, received) =
+          StreamConverters.asOutputStream().toMat(Sink.seq[ByteString])(Keep.both).run()
+        if (bytes.nonEmpty) outputStream.write(bytes.toArray)
+
+        outputStream.close()
+        received.futureValue.foldLeft(ByteString.empty)(_ ++ _) shouldBe bytes
+        outputStream.close()
+      }
+    }
+
     "not block flushes when buffer is empty" in {
       val (outputStream, probe) = StreamConverters.asOutputStream().toMat(TestSink[ByteString]())(Keep.both).run()
       val s = probe.expectSubscription()
