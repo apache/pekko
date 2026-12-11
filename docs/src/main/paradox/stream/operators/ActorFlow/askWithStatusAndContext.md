@@ -28,7 +28,7 @@ This operator is included in:
 
 ## Signature
 
-@apidoc[ActorFlow.askWithStatusAndContext](ActorFlow$) { scala="#askWithStatusAndContext[I,Q,A,Ctx](parallelism:Int)(ref:org.apache.pekko.actor.typed.ActorRef[Q])(makeMessage:(I,org.apache.pekko.actor.typed.ActorRef[org.apache.pekko.pattern.StatusReply[A]])=&gt;Q)(implicittimeout:org.apache.pekko.util.Timeout):org.apache.pekko.stream.scaladsl.Flow[(I,Ctx),(A,Ctx),org.apache.pekko.NotUsed]" java ="#askWithStatusAndContext[I,Q,A,Ctx](parallelism:Int,ref:org.apache.pekko.actor.typed.ActorRef[Q],timeout:java.time.Duration,makeMessage:org.apache.pekko.japi.function.Function2[I,org.apache.pekko.actor.typed.ActorRef[org.apache.pekko.pattern.StatusReply[A]],Q])" }
+@apidoc[ActorFlow.askWithStatusAndContext](ActorFlow$) { scala="#askWithStatusAndContext%5BI,Q,A,Ctx%5D(parallelism:Int)(ref:org.apache.pekko.actor.typed.ActorRef%5BQ%5D)(makeMessage:(I,org.apache.pekko.actor.typed.ActorRef%5Borg.apache.pekko.pattern.StatusReply%5BA%5D%5D)=%3EQ)(implicittimeout:org.apache.pekko.util.Timeout):org.apache.pekko.stream.scaladsl.Flow%5B(I,Ctx),(A,Ctx),org.apache.pekko.NotUsed%5D" java="#askWithStatusAndContext(org.apache.pekko.actor.typed.ActorRef,java.time.Duration,org.apache.pekko.japi.function.Function2)" }
 
 ## Description
 
@@ -43,6 +43,22 @@ The `ask` operator requires
 * a `makeMessage` function to create the message sent to the actor from the incoming element, and the actor ref accepting the actor's reply message 
 * a timeout.
 
+### Configure parallelism in Java
+
+The Java `askWithStatusAndContext` method uses a parallelism of two. To choose a different limit for in-flight requests, use
+@ref:[`askWithContext`](askWithContext.md) with your limit and unwrap each `StatusReply` afterward. In this example,
+`Ask` takes a `String` and an `ActorRef<StatusReply<String>>`; the context is an `Integer`.
+
+Java
+:   ```java
+    Flow<Pair<String, Integer>, Pair<StatusReply<String>, Integer>, NotUsed> pending =
+        ActorFlow.askWithContext(4, actorRef, timeout, Ask::new);
+    Flow<Pair<String, Integer>, Pair<String, Integer>, NotUsed> askFlow =
+        pending.map(reply -> Pair.create(reply.first().getValue(), reply.second()));
+    ```
+
+The flow keeps the original context and emits replies in input order. `getValue()` throws the failure in an error reply.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
@@ -53,7 +69,7 @@ The `ask` operator requires
 
 **completes** when upstream completes and all futures have been completed and all elements have been emitted
 
-**fails** when the passed-in actor terminates, or when any of the `ask`s exceed a timeout
+**fails** when the target actor terminates, or under the default supervision strategy when an ask times out or the actor replies with `StatusReply.error`
 
 **cancels** when downstream cancels
 
