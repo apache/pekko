@@ -72,3 +72,7 @@ jobs:
           scala_2_13="$(sed -n 's/.*val scala213Version = "\(.*\)".*/\1/p' project/Dependencies.scala)"
           scala_3="$(sed -n 's/.*val scala3Version = "\(.*\)".*/\1/p' project/Dependencies.scala)"
           sbt "++${scala_2_13}!" mimaReportBinaryIssues "++${scala_3}!" mimaReportBinaryIssues
+
+      - name: Check correct MiMa filter directories
+        run: |
+          sbt checkMimaFilterDirectories
