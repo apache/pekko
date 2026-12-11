@@ -327,6 +327,8 @@ object Sink {
    * Creates a sink that materializes into a sequential Java [[java.util.stream.Stream]].
    *
    * Traversing the Java stream may block the calling thread while waiting for elements from upstream.
+   * Wait for materialization to return before traversing the Java stream. Do not traverse it in a
+   * `mapMaterializedValue` callback, which runs during materialization.
    * Do not consume it on a dispatcher that must also run the upstream. The sink stage uses the dispatcher
    * configured by `pekko.stream.materializer.blocking-io-dispatcher` by default, but this does not move
    * Java stream traversal to that dispatcher.
