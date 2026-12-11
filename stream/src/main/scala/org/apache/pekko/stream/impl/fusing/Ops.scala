@@ -1606,13 +1606,21 @@ private[stream] object Collect {
   override def initialAttributes = DefaultAttributes.watch
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    createWatchLogic(forAsk = false)
+
+  private def createWatchLogic(forAsk: Boolean): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
       override protected def logSource: Class[?] = classOf[Watch[?]]
 
       override def preStart(): Unit = {
         val self = getStageActor {
           case (_, Terminated(`targetRef`)) =>
-            failStage(new WatchedActorTerminatedException("Watch", targetRef))
+            val failure = new WatchedActorTerminatedException("Watch", targetRef)
+            if (forAsk) {
+              // Only the ask's own downstream diagnostic changes. Keep the upstream cancellation cause.
+              cancel(in, failure)
+              fail(out, new WatchedActorTerminatedException("ask()", targetRef))
+            } else failStage(failure)
           case (_, _) => // keep the compiler happy (stage actor receive is total)
         }
         self.watch(targetRef)
@@ -1626,6 +1634,25 @@ private[stream] object Collect {
 
       setHandlers(in, out, this)
     }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object Watch {
+  def forAsk[T](targetRef: ActorRef): GraphStage[FlowShape[T, T]] =
+    new AskWatch(Watch[T](targetRef))
+
+  private final class AskWatch[T](watch: Watch[T]) extends GraphStage[FlowShape[T, T]] {
+    override val shape: FlowShape[T, T] = watch.shape
+
+    override protected def initialAttributes: Attributes = watch.initialAttributes
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      watch.createWatchLogic(forAsk = true)
+
+    override def toString: String = watch.toString
+  }
 }
 
 /**

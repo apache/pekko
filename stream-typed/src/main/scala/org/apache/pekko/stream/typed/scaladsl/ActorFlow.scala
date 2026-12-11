@@ -22,6 +22,7 @@ import pekko.NotUsed
 import pekko.actor.typed.ActorRef
 import pekko.pattern.{ AskTimeoutException, StatusReply }
 import pekko.stream._
+import pekko.stream.impl.fusing.Watch
 import pekko.stream.scaladsl._
 import pekko.util.Timeout
 
@@ -39,7 +40,7 @@ object ActorFlow {
     val classicRef = ref.toClassic
 
     val askFlow = Flow[I]
-      .watch(classicRef)
+      .via(Watch.forAsk[I](classicRef))
       .mapAsync(parallelism) { el =>
         val res = pekko.pattern.extended.ask(classicRef, (replyTo: pekko.actor.ActorRef) => makeMessage(el, replyTo))
         // we need to cast manually (yet safely, by construction!) since otherwise we need a ClassTag,
@@ -51,11 +52,6 @@ object ActorFlow {
         case ex: AskTimeoutException =>
           // in Apache Pekko Typed we use the `TimeoutException` everywhere
           new java.util.concurrent.TimeoutException(ex.getMessage)
-
-        // the purpose of this recovery is to change the name of the stage in that exception
-        // we do so in order to help users find which stage caused the failure -- "the ask stage"
-        case ex: WatchedActorTerminatedException =>
-          new WatchedActorTerminatedException("ask()", ex.ref)
       }
       .named("ask")
 
