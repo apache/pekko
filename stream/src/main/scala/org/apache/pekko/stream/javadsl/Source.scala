@@ -4595,8 +4595,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -4611,8 +4611,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *

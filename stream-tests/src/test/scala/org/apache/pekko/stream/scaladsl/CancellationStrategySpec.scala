@@ -13,7 +13,7 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import java.util.concurrent.ConcurrentLinkedDeque
+import java.util.concurrent.{ ConcurrentLinkedDeque, RejectedExecutionException }
 
 import scala.concurrent.duration._
 
@@ -33,6 +33,7 @@ import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.UniformFanOutShape
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
 import pekko.stream.impl.fusing.NoMaterializer
+import pekko.stream.snapshot.ConnectionSnapshot
 import pekko.stream.snapshot.MaterializerState
 import pekko.stream.stage.GraphStage
 import pekko.stream.stage.GraphStageLogic
@@ -93,12 +94,18 @@ class CancellationStrategySpec extends StreamSpec("""pekko.loglevel = DEBUG
         "schedule only the first cancellation of an open inlet" in {
           val test = new DelayedInlet(completeAfterCancel = true)
           val upstream = TestPublisher.probe[Int]()
-          val completed = Source.fromPublisher(upstream).via(test.flow).runWith(Sink.ignore)
+          val name = "pending-delayed-inlet"
+          val completed = Source.fromPublisher(upstream).via(test.flow.named(name)).runWith(Sink.ignore)
           upstream.sendNext(1)
           completed.futureValue
 
-          // A pending cancellation is not a new port state for snapshots.
-          MaterializerState.streamSnapshots(system).futureValue should not be empty
+          // Grabbing the element leaves the inlet ready to pull, even while its cancellation is pending.
+          val snapshots = MaterializerState.streamSnapshots(system).futureValue
+          val connections = snapshots.flatMap(_.activeInterpreters).flatMap(_.connections)
+          connections.collect {
+            case connection if connection.in.attributes.get[Attributes.Name].contains(Attributes.Name(name)) =>
+              connection.state
+          } shouldBe Seq(ConnectionSnapshot.ShouldPull)
 
           val registrations = test.timers.size()
           test.deliverTimersInReverse()
@@ -146,6 +153,30 @@ class CancellationStrategySpec extends StreamSpec("""pekko.loglevel = DEBUG
           test.timers.size() shouldBe 1
           test.deliverTimersInReverse()
           upstream.expectCancellationWithCause(rejected)
+        }
+
+        "keep the original inlet handler when a rejected cancellation is caught" in {
+          val stage = new SimpleLinearGraphStage[Int] {
+            override def createLogic(attributes: Attributes): GraphStageLogic =
+              new GraphStageLogic(shape) with InHandler with OutHandler {
+                override protected val materializer: Materializer = new NoMaterializer(system) {
+                  override def scheduleOnce(delay: FiniteDuration, task: Runnable): Cancellable =
+                    throw new RejectedExecutionException("timer rejected")
+                }
+
+                override def preStart(): Unit =
+                  try cancel(in)
+                  catch { case _: RejectedExecutionException => () }
+
+                override def onPull(): Unit = pull(in)
+                override def onPush(): Unit = push(out, grab(in))
+                setHandlers(in, out, this)
+              }
+          }
+
+          val delayed = Attributes(CancellationStrategy(CancellationStrategy.AfterDelay(1.second, FailStage)))
+          Source.single(42).via(Flow.fromGraph(stage).addAttributes(delayed)).runWith(Sink.seq).futureValue shouldBe
+          Seq(42)
         }
 
         "apply given strategy after delay" in new TestSetup(CancellationStrategy.AfterDelay(500.millis, FailStage)) {
