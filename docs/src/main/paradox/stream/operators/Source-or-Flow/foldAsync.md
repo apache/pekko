@@ -45,11 +45,11 @@ Java
 
 @@@div { .callout }
 
-**emits** when upstream completes and the last @scala[`Future`] @java[`CompletionStage`] is resolved
+**emits** the final accumulator once downstream requests it, upstream has completed and any pending fold step has finished. For an empty stream, this is the `zero` value.
 
 **backpressures** when downstream backpressures
 
-**completes** when upstream completes and the last @scala[`Future`] @java[`CompletionStage`] is resolved
+**completes** after emitting the final accumulator
 
 @@@
 

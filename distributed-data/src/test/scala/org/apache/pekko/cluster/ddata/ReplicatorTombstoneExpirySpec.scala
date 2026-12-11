@@ -25,16 +25,36 @@ import pekko.cluster.Cluster
 import pekko.testkit.PekkoSpec
 import pekko.testkit.TestProbe
 
-class ReplicatorTombstoneExpirySpec extends PekkoSpec(ReplicatorReadRenewalSpec.config) {
+object ReplicatorTombstoneExpirySpec {
+  val config = """
+    pekko.actor.provider = cluster
+    pekko.remote.classic.netty.tcp.hostname = "127.0.0.1"
+    pekko.remote.classic.netty.tcp.port = 0
+    pekko.remote.artery.canonical.hostname = "127.0.0.1"
+    pekko.remote.artery.canonical.port = 0
+    pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+
+    pekko.cluster.distributed-data {
+      delta-crdt.enabled = off
+      gossip-interval = 250 ms
+      notify-subscribers-interval = 100 ms
+      expire-keys-after-inactivity {
+        "expiry-tombstone" = 6 seconds
+      }
+    }
+    """
+}
+
+class ReplicatorTombstoneExpirySpec extends PekkoSpec(ReplicatorTombstoneExpirySpec.config) {
   import Replicator._
 
-  // This key uses the expiring prefix in the shared cluster config.
-  private val tombstoneKey = GCounterKey("renewal-tombstone")
+  private val expiringKey = GCounterKey("expiry-tombstone")
+  private val retainedKey = GCounterKey("retained-tombstone")
   private val timeout = 12.seconds
 
-  private def increment(replica: DistributedData, client: TestProbe, amount: Long): Unit = {
+  private def increment(replica: DistributedData, client: TestProbe, key: GCounterKey, amount: Long): Unit = {
     implicit val node: SelfUniqueAddress = replica.selfUniqueAddress
-    client.send(replica.replicator, Update(tombstoneKey, GCounter.empty, WriteLocal)(_ :+ amount))
+    client.send(replica.replicator, Update(key, GCounter.empty, WriteLocal)(_ :+ amount))
   }
 
   "A replicated deletion" must {
@@ -59,34 +79,39 @@ class ReplicatorTombstoneExpirySpec extends PekkoSpec(ReplicatorReadRenewalSpec.
             timeout)
         }
 
-        val firstEvents = TestProbe()
-        val secondEvents = TestProbe()(peer)
-        firstEvents.send(first.replicator, Subscribe(tombstoneKey, firstEvents.ref))
-        secondEvents.send(second.replicator, Subscribe(tombstoneKey, secondEvents.ref))
-        val subscriptions = List(firstEvents, secondEvents)
+        def subscribeAndDelete(key: GCounterKey): List[TestProbe] = {
+          val firstEvents = TestProbe()
+          val secondEvents = TestProbe()(peer)
+          firstEvents.send(first.replicator, Subscribe(key, firstEvents.ref))
+          secondEvents.send(second.replicator, Subscribe(key, secondEvents.ref))
+          val subscriptions = List(firstEvents, secondEvents)
 
-        increment(first, firstClient, 11)
-        firstClient.expectMsg(UpdateSuccess(tombstoneKey, None))
-        subscriptions.foreach { probe =>
-          probe.expectMsgType[Changed[GCounter]](timeout).get(tombstoneKey).value should ===(BigInt(11))
+          increment(first, firstClient, key, 11)
+          firstClient.expectMsg(UpdateSuccess(key, None))
+          subscriptions.foreach { probe =>
+            probe.expectMsgType[Changed[GCounter]](timeout).get(key).value should ===(BigInt(11))
+          }
+          firstClient.send(first.replicator, Delete(key, WriteLocal))
+          firstClient.expectMsg(DeleteSuccess(key, None))
+          subscriptions.foreach(_.expectMsg(timeout, Deleted(key)))
+          subscriptions
         }
 
-        firstClient.send(first.replicator, Delete(tombstoneKey, WriteLocal))
-        firstClient.expectMsg(DeleteSuccess(tombstoneKey, None))
-        subscriptions.foreach(_.expectMsg(timeout, Deleted(tombstoneKey)))
-
-        // A rejected update confirms that the tombstone is still there without renewing its expiry.
+        // Verify rejection on both replicas without having to act before an expiry deadline.
+        val _ = subscribeAndDelete(retainedKey)
         replicas.foreach { case (replica, client) =>
-          increment(replica, client, 40)
-          client.expectMsg(UpdateDataDeleted(tombstoneKey, None))
+          increment(replica, client, retainedKey, 40)
+          client.expectMsg(UpdateDataDeleted(retainedKey, None))
         }
-        subscriptions.foreach(_.expectMsg(timeout, Expired(tombstoneKey)))
 
-        // Reuse the expired key from the peer. Its former value must not be merged into the new counter.
-        increment(second, secondClient, 3)
-        secondClient.expectMsg(UpdateSuccess(tombstoneKey, None))
-        subscriptions.foreach { probe =>
-          probe.expectMsgType[Changed[GCounter]](timeout).get(tombstoneKey).value should ===(BigInt(3))
+        val expiringSubscriptions = subscribeAndDelete(expiringKey)
+        expiringSubscriptions.foreach(_.expectMsg(timeout, Expired(expiringKey)))
+
+        // Reuse the expired key from the peer. Neither replica should retain its previous value.
+        increment(second, secondClient, expiringKey, 3)
+        secondClient.expectMsg(UpdateSuccess(expiringKey, None))
+        expiringSubscriptions.foreach { probe =>
+          probe.expectMsgType[Changed[GCounter]](timeout).get(expiringKey).value should ===(BigInt(3))
         }
       } finally {
         shutdown(peer)

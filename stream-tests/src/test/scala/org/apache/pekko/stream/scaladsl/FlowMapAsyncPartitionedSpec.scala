@@ -15,6 +15,7 @@ package org.apache.pekko.stream.scaladsl
 
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.locks.LockSupport
 
 import scala.concurrent.Await
@@ -391,6 +392,133 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       sub.request(10)
       c.expectError().getMessage shouldBe "BOOM TRE!"
       latch.countDown()
+    }
+
+    for {
+      (mode, ordered) <- List("ordered" -> true, "unordered" -> false)
+      directive <- List(Supervision.Stop, Supervision.Resume, Supervision.Restart)
+    } {
+      def supervised(
+          partitioner: Int => Int,
+          f: (Int, Int) => Future[Int],
+          cause: Throwable,
+          decisions: AtomicInteger): Flow[Int, Int, pekko.NotUsed] = {
+        val flow =
+          if (ordered) Flow[Int].mapAsyncPartitioned(3)(partitioner)(f)
+          else Flow[Int].mapAsyncPartitionedUnordered(3)(partitioner)(f)
+        flow.withAttributes(ActorAttributes.supervisionStrategy { ex =>
+          (ex should be).theSameInstanceAs(cause)
+          decisions.incrementAndGet()
+          directive
+        })
+      }
+
+      s"apply $directive to a synchronous failure starting a fresh $mode partition" in {
+        val cause = TE("synchronous failure")
+        val calls = new AtomicInteger
+        val decisions = new AtomicInteger
+        val flow = supervised(identity,
+          (_, _) => {
+            calls.incrementAndGet()
+            throw cause
+          }, cause, decisions)
+        val result = Source.single(1).via(flow).runWith(Sink.seq)
+
+        if (directive == Supervision.Stop) (result.failed.futureValue should be).theSameInstanceAs(cause)
+        else result.futureValue shouldBe Seq.empty
+        calls.get() shouldBe 1
+        decisions.get() shouldBe 1
+      }
+
+      s"apply $directive to a synchronous failure starting a queued $mode element" in {
+        val cause = TE("synchronous failure")
+        val first = Promise[Int]()
+        val partitioned = Promise[Done]()
+        val calls = new AtomicIntegerArray(4)
+        val decisions = new AtomicInteger
+        val flow = supervised(
+          elem => {
+            if (elem == 3) partitioned.success(Done)
+            0
+          },
+          (elem, _) => {
+            calls.incrementAndGet(elem)
+            if (elem == 1) first.future
+            else if (elem == 2) throw cause
+            else Future.successful(elem)
+          },
+          cause,
+          decisions)
+        val result = Source(1 to 3).via(flow).runWith(Sink.seq)
+
+        // All elements use the same partition; the last two must be waiting on the first Future.
+        partitioned.future.futureValue shouldBe Done
+        first.success(1)
+
+        if (directive == Supervision.Stop) {
+          (result.failed.futureValue should be).theSameInstanceAs(cause)
+          calls.get(3) shouldBe 0
+        } else {
+          result.futureValue shouldBe Seq(1, 3)
+          calls.get(3) shouldBe 1
+        }
+        calls.get(1) shouldBe 1
+        calls.get(2) shouldBe 1
+        decisions.get() shouldBe 1
+      }
+    }
+
+    for (ordered <- List(true, false)) {
+      val mode = if (ordered) "ordered" else "unordered"
+      s"not start a synchronously failed $mode element again when another partition completes" in {
+        val first = Promise[Int]()
+        val threw = Promise[Done]()
+        val attempts = new AtomicInteger
+        val f: (Int, Int) => Future[Int] = (elem, _) => {
+          if (elem == 1) first.future
+          else if (elem == 2 && attempts.incrementAndGet() == 1) {
+            threw.success(Done)
+            throw TE("synchronous failure")
+          } else Future.successful(elem)
+        }
+        val source = Source(1 to 3)
+        val flow =
+          if (ordered) source.mapAsyncPartitioned(3)(identity)(f)
+          else source.mapAsyncPartitionedUnordered(3)(identity)(f)
+        val result = flow.withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+          .runWith(Sink.seq)
+
+        threw.future.futureValue shouldBe Done
+        first.success(1)
+        val emitted = result.futureValue
+        if (ordered) emitted shouldBe Seq(1, 3)
+        else emitted should contain theSameElementsAs Seq(1, 3)
+        attempts.get() shouldBe 1
+      }
+    }
+
+    "drain a run of queued synchronous failures without consuming output demand" in {
+      val first = Promise[Int]()
+      val last = 1024
+      val partitioned = Promise[Done]()
+      val cause = TE("synchronous failure")
+      val result = Source(0 to last)
+        .mapAsyncPartitioned(last + 1) { elem =>
+          if (elem == last) partitioned.success(Done)
+          0
+        } { (elem, _) =>
+          if (elem == 0) first.future
+          else if (elem == last) Future.successful(last)
+          else throw cause
+        }
+        .withAttributes(
+          ActorAttributes.supervisionStrategy(Supervision.resumingDecider) and
+          Attributes.logLevels(onFailure = Attributes.LogLevels.Off))
+        .runWith(Sink.seq)
+
+      partitioned.future.futureValue shouldBe Done
+      first.failure(cause)
+      result.futureValue shouldBe Seq(last)
     }
 
     "resume after failed future if resume supervision is in place" in {

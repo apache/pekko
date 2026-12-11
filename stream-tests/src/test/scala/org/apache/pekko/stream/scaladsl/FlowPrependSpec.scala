@@ -14,6 +14,8 @@
 package org.apache.pekko.stream.scaladsl
 
 import org.apache.pekko
+import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.scaladsl.TestSource
 import pekko.testkit.PekkoSpec
 
 import scala.annotation.nowarn
@@ -26,6 +28,21 @@ class FlowPrependSpec extends PekkoSpec {
 //#prepend
 
   "An Prepend flow" should {
+
+    "keep both materialized values without pulling the original source until the prefix completes" in {
+      val tail = Source.lazySource(() => Source.single(2).mapMaterializedValue(_ => "tail"))
+      val ((tailMat, prefix), out) =
+        tail.prependLazyMat(TestSource[Int]())(Keep.both).toMat(TestSink[Int]())(Keep.both).run()
+
+      out.request(2)
+      prefix.sendNext(1)
+      out.expectNext(1)
+      tailMat.isCompleted shouldBe false
+
+      prefix.sendComplete()
+      out.expectNext(2).expectComplete()
+      tailMat.futureValue shouldBe "tail"
+    }
 
     "work in entrance example" in {
       // #prepend

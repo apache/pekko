@@ -23,10 +23,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   generate-doc-check:
     name: Generate doc check
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     if: github.repository == 'apache/pekko'
     steps:
       - name: Checkout
