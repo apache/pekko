@@ -29,6 +29,9 @@ attempt to recover at all. A negative `attempts` number is interpreted as "infin
 Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
 This operators can recover the failure signal, but not the skipped elements, which will be dropped.
 
+If the alternative comes from @ref[`fromJavaStream`](../Source/fromJavaStream.md), its Java stream is closed when the
+alternative source completes.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

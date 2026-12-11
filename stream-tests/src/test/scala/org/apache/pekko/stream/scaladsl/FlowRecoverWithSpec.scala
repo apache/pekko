@@ -142,6 +142,36 @@ class FlowRecoverWithSpec
         .expectComplete()
     }
 
+    "close the Java recovery stream after consuming its elements" in {
+      val closes = new AtomicInteger(0)
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream.of(1, 2, 3).onClose(() => {
+          val _ = closes.incrementAndGet()
+        }))
+      val probe = Source.failed[Int](ex)
+        .recoverWith { case `ex` => replacement }
+        .runWith(TestSink[Int]())
+
+      probe.request(1).expectNext(1)
+      closes.get() shouldBe 0
+      probe.request(3).expectNextN(2 to 3).expectComplete()
+      awaitAssert(closes.get() shouldBe 1)
+    }
+
+    "close the Java recovery stream when it is empty" in {
+      val closes = new AtomicInteger(0)
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream.empty[Int]().onClose(() => {
+          val _ = closes.incrementAndGet()
+        }))
+
+      Source.failed[Int](ex)
+        .recoverWithRetries(1, { case `ex` => replacement })
+        .runWith(Sink.seq)
+        .futureValue shouldBe Seq.empty
+      awaitAssert(closes.get() shouldBe 1)
+    }
+
     "recover with single source" in {
       Source(1 to 4)
         .map { a =>
