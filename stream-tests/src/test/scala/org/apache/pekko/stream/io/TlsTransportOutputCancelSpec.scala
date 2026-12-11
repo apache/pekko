@@ -19,6 +19,7 @@ package org.apache.pekko.stream.io
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLEngineResult.HandshakeStatus._
 import javax.net.ssl.{ SSLContext, SSLEngine, SSLEngineResult, SSLSession }
 
@@ -31,6 +32,7 @@ import pekko.stream.TLSProtocol._
 import pekko.stream._
 import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.stream.scaladsl._
+import pekko.stream.stage._
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
@@ -101,6 +103,8 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
     }
 
     def cancelCipherOut(): Unit = cipherOut.cancel()
+
+    def finishCipherIn(): Unit = cipherIn.sendComplete()
 
     def assertNoCiphertextDemand(): Unit = outstandingDemand shouldBe 0L
 
@@ -203,12 +207,44 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
       val plainOut: TestSubscriber.Probe[SslTlsInbound],
       val peer: Peer)
 
+  /** A duplex transport that can push one final record, then cancel its read side on the next pull. */
+  private final class CancelReadAfterWrite(nextIsLast: AtomicBoolean)
+      extends GraphStage[BidiShape[ByteString, ByteString, ByteString, ByteString]] {
+    private val peerIn = Inlet[ByteString]("peerIn")
+    private val toTls = Outlet[ByteString]("toTls")
+    private val fromTls = Inlet[ByteString]("fromTls")
+    private val peerOut = Outlet[ByteString]("peerOut")
+    override val shape = BidiShape(peerIn, toTls, fromTls, peerOut)
+
+    override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+      private var cancelOnPull = false
+      setHandler(peerIn,
+        new InHandler {
+          override def onPush(): Unit = {
+            cancelOnPull = nextIsLast.getAndSet(false)
+            push(toTls, grab(peerIn))
+          }
+        })
+      setHandler(toTls,
+        new OutHandler {
+          override def onPull(): Unit = {
+            // Keep toTls open: completing it would also flush the boundary.
+            if (cancelOnPull) cancel(fromTls)
+            else pull(peerIn)
+          }
+        })
+      setHandler(fromTls, new InHandler { override def onPush(): Unit = push(peerOut, grab(fromTls)) })
+      setHandler(peerOut, new OutHandler { override def onPull(): Unit = pull(fromTls) })
+    }
+  }
+
   private def newHarness(
       protocol: String,
       useLegacyActor: Boolean,
       closing: TLSClosing = IgnoreComplete,
       handshake: Boolean = true,
-      initialCiphertextDemand: Long = 32): Harness = {
+      initialCiphertextDemand: Long = 32,
+      cancelReadAfterWrite: Option[AtomicBoolean] = None): Harness = {
     val context = TlsSpec.initSslContext(protocol)
     val probes = RunnableGraph
       .fromGraph(GraphDSL.createGraph(
@@ -218,9 +254,18 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
         TestSink[ByteString]())(Tuple4.apply) { implicit b => (plainIn, plainOut, cipherIn, cipherOut) =>
         import GraphDSL.Implicits._
         val tls = b.add(tlsBidi(context, Server, closing, useLegacyActor))
-        plainIn  ~> tls.in1
-        tls.out1 ~> cipherOut
-        cipherIn ~> tls.in2
+        plainIn ~> tls.in1
+        cancelReadAfterWrite match {
+          case Some(nextIsLast) =>
+            val transport = b.add(new CancelReadAfterWrite(nextIsLast))
+            cipherIn       ~> transport.in1
+            transport.out1 ~> tls.in2
+            tls.out1       ~> transport.in2
+            transport.out2 ~> cipherOut
+          case None =>
+            tls.out1 ~> cipherOut
+            cipherIn ~> tls.in2
+        }
         tls.out2 ~> plainOut
         ClosedShape
       })
@@ -253,6 +298,106 @@ class TlsTransportOutputCancelSpec extends StreamSpec(TlsSpec.configOverrides) w
   private def expectSessionBytes(inbound: SslTlsInbound, text: String): Unit = inbound match {
     case SessionBytes(_, bytes) => bytes shouldBe ByteString(text, StandardCharsets.US_ASCII)
     case other                  => fail(s"expected SessionBytes($text) but got $other")
+  }
+
+  "A TLS graph stage with a custom duplex transport" must {
+    Protocols.foreach { protocol =>
+      s"deliver the last peer record pushed before the transport cancels its read side ($protocol)" in {
+        assertAllStagesStopped {
+          val nextIsLast = new AtomicBoolean(false)
+          val harness = newHarness(protocol, useLegacyActor = false, cancelReadAfterWrite = Some(nextIsLast))
+          establishIdleSession(harness)
+          harness.plainOut.request(2)
+          nextIsLast.set(true)
+          harness.peer.sendText("last normal payload")
+          harness.plainIn.expectCancellation()
+          expectSessionBytes(harness.plainOut.expectNext(), "last normal payload")
+          harness.plainOut.expectNext(SessionTruncated)
+          harness.plainOut.expectComplete()
+        }
+      }
+    }
+  }
+
+  "A TLS graph stage whose plaintext input completes" must {
+    for (protocol <- Protocols) {
+      s"complete on peer EOF after handing off its own close_notify ($protocol)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(protocol, useLegacyActor = false, closing = EagerClose)
+          establishIdleSession(harness)
+          harness.plainIn.sendComplete()
+          harness.peer.receiveCloseNotify()
+          harness.peer.finishCipherIn()
+
+          harness.plainOut.request(1)
+          harness.plainOut.expectComplete()
+        }
+      }
+
+      s"deliver remaining plaintext then report peer EOF when completion is ignored ($protocol)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(protocol, useLegacyActor = false, closing = IgnoreComplete)
+          establishIdleSession(harness)
+          harness.plainIn.sendComplete()
+          harness.peer.sendText("last")
+          harness.peer.finishCipherIn()
+
+          harness.plainOut.request(2)
+          expectSessionBytes(harness.plainOut.expectNext(), "last")
+          harness.plainOut.expectNext(SessionTruncated)
+          harness.plainOut.expectComplete()
+        }
+      }
+    }
+  }
+
+  "A TLS graph stage with an orderly peer close" must {
+    for (protocol <- Protocols) {
+      s"stop accepting plaintext while the close reply waits for demand ($protocol)" in {
+        assertAllStagesStopped {
+          val harness =
+            newHarness(protocol, useLegacyActor = false, closing = EagerClose, initialCiphertextDemand = 1)
+          establishIdleSession(harness)
+          harness.peer.assertNoCiphertextDemand()
+
+          harness.plainOut.request(1)
+          harness.peer.sendCloseNotify()
+          harness.plainIn.expectCancellation()
+          harness.peer.receiveDemand(1)
+          harness.peer.receiveCloseNotify()
+          harness.plainOut.expectComplete()
+        }
+      }
+
+      s"deliver pending peer data on later demand and complete without truncation ($protocol)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(protocol, useLegacyActor = false, closing = EagerClose)
+          establishIdleSession(harness) // consumes the application's only request
+
+          harness.peer.sendText("first")
+          harness.peer.sendText("last")
+          harness.peer.sendCloseNotify()
+          harness.peer.finishCipherIn()
+
+          // Only the ordered bytes matter, not where the provider or the stage splits them.
+          val expected = ByteString("firstlast")
+          var received = ByteString.empty
+          while (received.size < expected.size) {
+            harness.plainOut.request(1)
+            harness.plainOut.expectNext() match {
+              case SessionBytes(_, bytes) => received ++= bytes
+              case SessionTruncated       => fail("unexpected truncation after an orderly peer close")
+            }
+          }
+          received shouldBe expected
+
+          harness.plainIn.sendComplete()
+          harness.plainOut.request(1)
+          harness.plainOut.expectComplete()
+          harness.peer.receiveCloseNotify()
+        }
+      }
+    }
   }
 
   "A TLS stage whose transport output is cancelled" must {

@@ -18,6 +18,7 @@
 package org.apache.pekko.stream.io
 
 import java.nio.ByteBuffer
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ThreadFactory
 import javax.net.ssl.SSLEngineResult.HandshakeStatus.{ FINISHED, NEED_UNWRAP, NEED_WRAP, NOT_HANDSHAKING }
 import javax.net.ssl.SSLEngineResult.Status.{ BUFFER_OVERFLOW, BUFFER_UNDERFLOW, CLOSED, OK }
@@ -38,6 +39,7 @@ import pekko.stream._
 import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.stream.scaladsl.GraphDSL.Implicits._
 import pekko.stream.scaladsl._
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
@@ -146,6 +148,55 @@ class TlsGraphStageIsolatedSpec extends StreamSpec(TlsSpec.configOverrides) with
       val pub = TestPublisher.probe()
       pub.subscribe(sub)
       pub.expectSubscription().expectCancellation()
+    }
+
+    "fail a coupled transport before cancelling its input on a local application failure" in {
+      assertAllStagesStopped {
+        val ex = new RuntimeException("local application failed")
+        val transportPulled = Promise[Unit]()
+        val firstTransportSignal = Promise[Either[Throwable, Throwable]]()
+        val transport = new GraphStage[FlowShape[ByteString, ByteString]] {
+          private val fromTls = Inlet[ByteString]("transport.fromTls")
+          private val toTls = Outlet[ByteString]("transport.toTls")
+
+          override val shape: FlowShape[ByteString, ByteString] = FlowShape(fromTls, toTls)
+
+          override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+            setHandler(fromTls,
+              new InHandler {
+                override def onPush(): Unit = ()
+                override def onUpstreamFailure(failure: Throwable): Unit = {
+                  firstTransportSignal.trySuccess(Right(failure))
+                  super.onUpstreamFailure(failure)
+                }
+              })
+            setHandler(toTls,
+              new OutHandler {
+                override def onPull(): Unit = {
+                  transportPulled.success(())
+                }
+                override def onDownstreamFinish(cause: Throwable): Unit = {
+                  firstTransportSignal.trySuccess(Left(cause))
+                  super.onDownstreamFinish(cause)
+                }
+              })
+          }
+        }
+        // Fuse the transport with TLS to observe actual port delivery order without a scheduling race.
+        val client = stageFlow(initSslContext("TLSv1.2"), TLS12Ciphers, clientMode = true, EagerClose,
+          asyncBoundary = false)
+        val (application, completion) = TestSource[SslTlsOutbound]()
+          .via(client.join(transport))
+          .toMat(Sink.ignore)(Keep.both)
+          // This check exercises the production FIFO interpreter, not randomized event order.
+          .withAttributes(ActorAttributes.fuzzingMode(false))
+          .run()
+
+        Await.result(transportPulled.future, remainingOrDefault)
+        application.sendError(ex)
+        Await.result(firstTransportSignal.future, remainingOrDefault) shouldBe Right(ex)
+        the[RuntimeException] thrownBy Await.result(completion, remainingOrDefault) should be(ex)
+      }
     }
 
     "reliably cancel subscriptions when plainIn (UserIn) fails early" in {
@@ -259,7 +310,9 @@ class TlsGraphStageSmallBufferSpec
       s"round-trip $protocol records larger than the TCP pool buffers" in {
         assertAllStagesStopped {
           val context = TlsSpec.initSslContext(protocol)
-          def tls(client: Boolean) =
+          val clientSessions = new CopyOnWriteArrayList[SSLSession]
+          val serverSessions = new CopyOnWriteArrayList[SSLSession]
+          def tls(client: Boolean, verified: CopyOnWriteArrayList[SSLSession]) =
             BidiFlow.fromGraph(new TlsGraphStage(
               () => {
                 val engine = context.createSSLEngine()
@@ -267,19 +320,32 @@ class TlsGraphStageSmallBufferSpec
                 engine.setEnabledProtocols(Array(protocol))
                 engine
               },
-              _ => Success(()),
+              session => {
+                verified.add(session)
+                Success(())
+              },
               IgnoreComplete)).withAttributes(TlsGraphStage.StreamTlsAttributes)
 
           val payload = ByteString.fromArray(Array.tabulate[Byte](32768)(_.toByte))
-          val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+          val echo = Flow[SslTlsInbound].collect { case SessionBytes(session, bytes) =>
+            serverSessions.stream().anyMatch(_ eq session) shouldBe true
+            SendBytes(bytes)
+          }
           val received = Source.single[SslTlsOutbound](SendBytes(payload))
-            .via(tls(client = true).atop(tls(client = false).reversed).join(echo))
-            .collect { case SessionBytes(_, bytes) => bytes }
+            .via(tls(client = true, clientSessions).atop(tls(client = false, serverSessions).reversed).join(echo))
+            .collect { case SessionBytes(session, bytes) =>
+              clientSessions.stream().anyMatch(_ eq session) shouldBe true
+              bytes
+            }
             .scan(ByteString.empty)(_ ++ _)
             .filter(_.size >= payload.size)
             .runWith(Sink.head)
 
           Await.result(received, remainingOrDefault) shouldBe payload
+          if (protocol == "TLSv1.2") {
+            clientSessions.size() shouldBe 1
+            serverSessions.size() shouldBe 1
+          }
         }
 
         // TLS fallback buffers must not enter the shared, fixed-size TCP pool.
@@ -317,12 +383,26 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     private var inboundDone = false
     @volatile private var outboundDone = false
     private var handshakePending = true
+    private var outboundClosePending = false
+
+    @volatile var wrapOnCloseOutbound = false
+    @volatile var closeWrapFailure: SSLException = _
+    @volatile var nextWrapFailure: SSLException = _
+    @volatile var wrapCalls = 0
 
     @volatile var applicationWraps = 0
     @volatile var applicationBytes = 0
     @volatile var handshakesStarted = 0
     @volatile var closeInboundCalls = 0
     @volatile var unwrapFailure: SSLException = _
+    @volatile var wrapOnLocalFailure = false
+    @volatile var taskBeforeTerminalWrap = false
+    @volatile var terminalTasksRun = 0
+    @volatile var pendingDelegatedTasks = 0
+    @volatile var delegatedTasksPerUnwrap = 0
+    @volatile var delegatedTasksRun = 0
+    private val countDelegatedTask: Runnable = () => delegatedTasksRun += 1
+    private var terminalTask: Runnable = _
     @volatile var failedUnwraps = 0
     @volatile var overflowWraps = 0
     @volatile var largestOutputCapacity = 0
@@ -330,11 +410,15 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var outputArray: Array[Byte] = _
     @volatile var underflowUnwraps = 0
     @volatile var overflowUnwraps = 0
+    @volatile var overflowNextUnwrap = false
+    @volatile var handshakeRecordSize = Int.MaxValue
+    @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
     private var reportedPacketSize = 8192
     private var reportedApplicationSize = 4096
     private var consecutiveBufferRetries = 0
     @volatile var sessionQueries = 0
+    @volatile var handshakeSessionReads = 0
     private lazy val reportedSession = java.lang.reflect.Proxy.newProxyInstance(
       classOf[SSLSession].getClassLoader,
       Array[Class[?]](classOf[SSLSession]),
@@ -353,11 +437,35 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
     override def getHandshakeStatus: SSLEngineResult.HandshakeStatus = handshakeStatus
 
+    private def throwLocalFailure(failure: SSLException): Nothing = {
+      if (wrapOnLocalFailure) {
+        outboundClosePending = true
+        handshakeStatus = NEED_WRAP
+      }
+      throw failure
+    }
+
     override def wrap(
         srcs: Array[ByteBuffer],
         offset: Int,
         length: Int,
         dst: ByteBuffer): SSLEngineResult = {
+      wrapCalls += 1
+      if (nextWrapFailure ne null) {
+        val failure = nextWrapFailure
+        nextWrapFailure = null
+        throwLocalFailure(failure)
+      }
+      if (outboundClosePending && (closeWrapFailure ne null)) throw closeWrapFailure
+      if (outboundClosePending && taskBeforeTerminalWrap) {
+        taskBeforeTerminalWrap = false
+        handshakeStatus = SSLEngineResult.HandshakeStatus.NEED_TASK
+        terminalTask = () => {
+          terminalTasksRun += 1
+          handshakeStatus = NEED_WRAP
+        }
+        return new SSLEngineResult(OK, SSLEngineResult.HandshakeStatus.NEED_TASK, 0, 0)
+      }
       largestOutputCapacity = math.max(largestOutputCapacity, dst.capacity())
       if (dst.hasArray) outputArray = dst.array()
       if (dst.remaining() < requiredOutputSpace) {
@@ -387,9 +495,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         index += 1
       }
 
-      val closeWrap = wrapOnCloseInbound && inboundDone && handshakeStatus == NEED_WRAP
+      val closeWrap = outboundClosePending || (wrapOnCloseInbound && inboundDone && handshakeStatus == NEED_WRAP)
       val produced =
         if (closeWrap) {
+          outboundClosePending = false
           dst.put(CloseCiphertext.head)
           outboundDone = true
           1
@@ -410,9 +519,15 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         dsts: Array[ByteBuffer],
         offset: Int,
         length: Int): SSLEngineResult = {
+      if (delegatedTasksPerUnwrap > 0) pendingDelegatedTasks = delegatedTasksPerUnwrap
       if (unwrapFailure ne null) {
         failedUnwraps += 1
-        throw unwrapFailure
+        throwLocalFailure(unwrapFailure)
+      }
+      if (overflowNextUnwrap) {
+        overflowNextUnwrap = false
+        overflowUnwraps += 1
+        return new SSLEngineResult(BUFFER_OVERFLOW, handshakeStatus, 0, 0)
       }
       if (src.hasArray) inputArray = src.array()
       if (!handshakePending && negotiatedPacketSize > 0) {
@@ -430,8 +545,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         }
       }
       consecutiveBufferRetries = 0
-      val consumed = src.remaining()
-      src.position(src.limit())
+      val consumed = if (handshakePending) math.min(src.remaining(), handshakeRecordSize) else src.remaining()
+      if (!handshakePending && handshakeRecordSize != Int.MaxValue)
+        replayedInput = ByteString(src.asReadOnlyBuffer())
+      src.position(src.position() + consumed)
       unwrapCount += 1
 
       if (handshakePending) {
@@ -458,17 +575,35 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     }
 
     override def closeOutbound(): Unit = {
-      outboundDone = true
-      handshakeStatus = NOT_HANDSHAKING
+      if (wrapOnCloseOutbound && !outboundDone) {
+        outboundClosePending = true
+        handshakeStatus = NEED_WRAP
+      } else {
+        outboundDone = true
+        handshakeStatus = NOT_HANDSHAKING
+      }
     }
 
     override def isInboundDone: Boolean = inboundDone
     override def isOutboundDone: Boolean = outboundDone
-    override def getDelegatedTask: Runnable = null
+    override def getDelegatedTask: Runnable =
+      if (pendingDelegatedTasks > 0) {
+        pendingDelegatedTasks -= 1
+        countDelegatedTask
+      } else {
+        val task = terminalTask
+        terminalTask = null
+        task
+      }
     override def getSession: SSLSession = {
       sessionQueries += 1
       if (negotiatedPacketSize > 0 || (sessionProtocol ne null)) reportedSession else delegate.getSession
     }
+    override def getHandshakeSession: SSLSession =
+      if (handshakePending && (sessionProtocol ne null)) {
+        handshakeSessionReads += 1
+        reportedSession
+      } else super.getHandshakeSession
     override def getSupportedCipherSuites: Array[String] = delegate.getSupportedCipherSuites
     override def getEnabledCipherSuites: Array[String] = delegate.getEnabledCipherSuites
     override def setEnabledCipherSuites(suites: Array[String]): Unit = delegate.setEnabledCipherSuites(suites)
@@ -516,21 +651,27 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
       sessionVerified.trySuccess(())
       Success(())
     }
+    val probeBuffer = Attributes.inputBuffer(1, 1)
+    def probeInput[T]() = {
+      val source = TestSource[T]()
+      // A request from the probe acknowledges one element entering the fused graph. Do not also
+      // limit the TLS stage's retained plaintext to one: these tests exercise a pending batch.
+      if (useLegacyActor) source else source.via(Flow[T].map(identity).withAttributes(probeBuffer))
+    }
     val tlsFlow =
       if (useLegacyActor)
-        BidiFlow.fromGraph(TlsModule(Attributes.none, () => engine, verifySession, closing))
+        BidiFlow.fromGraph(TlsModule(probeBuffer, () => engine, verifySession, closing))
       else
         BidiFlow.fromGraph(new TlsGraphStage(() => engine, verifySession, closing))
     val probes =
       RunnableGraph
         .fromGraph(
           GraphDSL.createGraph(
-            TestSource[SslTlsOutbound](),
-            TestSource[ByteString](),
+            probeInput[SslTlsOutbound](),
+            probeInput[ByteString](),
             TestSink[ByteString](),
             TestSink[SslTlsInbound]())(Tuple4.apply) { implicit b => (plainIn, cipherIn, cipherOut, plainOut) =>
-            val tls = b.add(
-              tlsFlow.withAttributes(Attributes.inputBuffer(1, 1).and(extraAttributes)))
+            val tls = b.add(tlsFlow.addAttributes(extraAttributes))
             plainIn                                          ~> tls.in1
             tls.out1                                         ~> cipherOut
             cipherIn                                         ~> tls.in2
@@ -566,7 +707,97 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
 
   "TlsGraphStage deferred close handling" must {
 
+    "reset the delegated task budget between pumps" in {
+      assertAllStagesStopped {
+        val harness = newHarness(requestWrapOnSubsequentUnwrap = false)
+        harness.engine.pendingDelegatedTasks = 1024
+        finishInitialHandshake(harness)
+        harness.engine.delegatedTasksRun shouldBe 1024
+
+        harness.engine.pendingDelegatedTasks = 1024
+        harness.cipherIn.sendNext(TlsRecord)
+        awaitAssert(harness.engine.delegatedTasksRun shouldBe 2048)
+        harness.engine.unwrapCount shouldBe 2
+
+        harness.plainOut.cancel()
+        harness.plainIn.expectCancellation()
+        harness.cipherIn.expectCancellation()
+        harness.cipherOut.expectComplete()
+      }
+    }
+
+    "fail without executing a delegated task beyond the pump limit" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        harness.engine.pendingDelegatedTasks = 1025
+        harness.plainOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        val failure = harness.plainOut.expectError()
+        failure shouldBe a[IllegalStateException]
+        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherIn.expectCancellationWithCause(failure)
+        harness.engine.delegatedTasksRun shouldBe 1024
+        harness.engine.wrapCalls shouldBe 0
+      }
+    }
+
+    "count delegated tasks across consecutive engine operations in the same pump" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        harness.engine.handshakeRecordSize = TlsRecord.size
+        harness.engine.delegatedTasksPerUnwrap = 600
+        harness.plainOut.request(1)
+        // One upstream element, replayed within the same pump after the first unwrap finishes the handshake.
+        harness.cipherIn.sendNext(TlsRecord ++ TlsRecord)
+
+        val failure = harness.plainOut.expectError()
+        failure shouldBe a[IllegalStateException]
+        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherIn.expectCancellationWithCause(failure)
+        harness.engine.unwrapCount shouldBe 2
+        harness.engine.delegatedTasksRun shouldBe 1024
+      }
+    }
+
+    "preserve the original provider failure when delegated tasks exceed the terminal output budget" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        finishInitialHandshake(harness)
+        val failure = new SSLException("original provider failure")
+        harness.engine.unwrapFailure = failure
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.pendingDelegatedTasks = 1025
+        harness.plainOut.request(1)
+        harness.cipherOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectComplete()
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherIn.expectCancellationWithCause(failure)
+        harness.engine.delegatedTasksRun shouldBe 1024
+        harness.engine.wrapCalls shouldBe 0
+      }
+    }
+
     for (closing <- Seq(IgnoreComplete, EagerClose)) {
+      s"close on initial plaintext output cancellation without transport demand with $closing" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = closing)
+          harness.plainOut.cancel()
+
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+          harness.cipherOut.expectComplete()
+          harness.engine.isOutboundDone shouldBe true
+        }
+      }
+
       s"flush accepted plaintext on output cancellation with $closing before the batch timer fires" in {
         val harness = newHarness(closing = closing)
         finishInitialHandshake(harness)
@@ -639,6 +870,219 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.cipherOut.expectComplete()
         harness.cipherIn.expectCancellation()
         harness.engine.applicationBytes shouldBe payload.size
+      }
+    }
+
+    "propagate the original closing failure when flushing after plaintext output cancellation" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local close wrap failed")
+        harness.engine.wrapOnCloseOutbound = true
+        harness.engine.closeWrapFailure = failure
+
+        harness.plainOut.cancel()
+        harness.cipherOut.request(1)
+
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.wrapCalls shouldBe 1
+      }
+    }
+
+    "propagate the original closing failure when wrapping after plaintext input completion" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local close wrap failed")
+        harness.engine.wrapOnCloseOutbound = true
+        harness.engine.closeWrapFailure = failure
+
+        harness.plainIn.sendComplete()
+        harness.cipherOut.request(1)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.wrapCalls shouldBe 1
+      }
+    }
+
+    "cancel the application inlet with the original upstream failure" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local transport failed")
+
+        harness.cipherIn.sendError(failure)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+      }
+    }
+
+    "handle a post-handshake wrap failure after IgnoreComplete leaves the TLS write side open" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = IgnoreComplete, sessionProtocol = "TLSv1.3")
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(2)
+        harness.plainIn.sendNext(SendBytes(ByteString("a")))
+        harness.plainIn.expectRequest()
+        harness.plainIn.sendComplete()
+        // No batch timer is advanced. Receiving the small write acknowledges that plaintext completion flushed it.
+        harness.cipherOut.expectNext(ApplicationCiphertext)
+        harness.engine.isOutboundDone shouldBe false
+
+        val failure = new SSLException("local post-handshake wrap failed")
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.nextWrapFailure = failure
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        // One application wrap, the failed post-handshake wrap, and the provider's terminal output.
+        harness.engine.wrapCalls shouldBe 3
+      }
+    }
+
+    "honor existing ciphertext demand after a local failure during the initial wrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closeOnInitialWrap = true)
+        val failure = new SSLException("local provider could not start")
+        harness.engine.nextWrapFailure = failure
+
+        harness.cipherOut.request(1)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherOut.expectNoMessage(100.millis)
+
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        harness.engine.wrapCalls shouldBe 2
+      }
+    }
+
+    "cancel a scheduled ciphertext flush when an input fails under AfterDelay" in {
+      assertAllStagesStopped {
+        val scheduler = system.scheduler.asInstanceOf[DeferredZeroTimerScheduler]
+        val harness = newHarness(extraAttributes = Attributes(
+          Attributes.CancellationStrategy(
+            Attributes.CancellationStrategy.AfterDelay(1.second, Attributes.CancellationStrategy.PropagateFailure))))
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(1)
+        val previous = scheduler.lastZeroDelay
+        harness.plainIn.sendNext(SendBytes(ByteString("a")))
+        awaitAssert(scheduler.lastZeroDelay should not be theSameInstanceAs(previous))
+        val batchTimer = scheduler.lastZeroDelay
+        scheduler.timePasses(1.millis)
+        awaitAssert(scheduler.lastZeroDelay should not be theSameInstanceAs(batchTimer))
+        val flushTimer = scheduler.lastZeroDelay
+
+        val failure = new IllegalStateException("local transport stopped")
+        harness.cipherIn.sendError(failure)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        awaitAssert(flushTimer.isCancelled shouldBe true)
+        scheduler.timePasses(1.second)
+        harness.plainIn.expectCancellationWithCause(failure)
+      }
+    }
+
+    "write terminal output after a provider task and one buffer growth" in {
+      assertAllStagesStopped {
+        val harness = newHarness()
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local provider stopped")
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.taskBeforeTerminalWrap = true
+        harness.engine.requiredOutputSpace = pekko.io.Tcp(system).Settings.DirectBufferSize + 1
+        harness.engine.unwrapFailure = failure
+
+        harness.cipherIn.sendNext(TlsRecord)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellationWithCause(failure)
+        harness.cipherOut.request(1)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        harness.engine.terminalTasksRun shouldBe 1
+        harness.engine.overflowWraps shouldBe 1
+        harness.engine.wrapCalls shouldBe 3
+      }
+    }
+
+    "keep terminal output queued when application input completes during delayed cancellation" in {
+      assertAllStagesStopped {
+        val harness = newHarness(extraAttributes = Attributes(
+          Attributes.CancellationStrategy(
+            Attributes.CancellationStrategy.AfterDelay(1.second, Attributes.CancellationStrategy.PropagateFailure))))
+        finishInitialHandshake(harness)
+        val failure = new SSLException("local provider stopped")
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.unwrapFailure = failure
+
+        harness.cipherIn.sendNext(TlsRecord)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.sendComplete()
+        harness.cipherOut.expectNoMessage(100.millis)
+        harness.cipherOut.request(1)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+      }
+    }
+
+    for (requestInTime <- Seq(true, false)) {
+      s"bound terminal output after a local provider failure (requestInTime=$requestInTime)" in {
+        assertAllStagesStopped {
+          val harness = newHarness()
+          finishInitialHandshake(harness)
+          val failure = new SSLException("local provider stopped")
+          harness.engine.wrapOnLocalFailure = true
+          harness.engine.unwrapFailure = failure
+
+          // The input is the normal scripted record; the failure comes from the local provider.
+          harness.cipherIn.sendNext(TlsRecord)
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          harness.plainIn.expectCancellationWithCause(failure)
+          harness.engine.wrapCalls shouldBe 1
+
+          if (requestInTime) {
+            harness.cipherOut.request(1)
+            harness.cipherOut.expectNext(CloseCiphertext)
+            harness.cipherOut.expectComplete()
+            harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          } else {
+            system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(4.seconds)
+            harness.cipherOut.expectComplete()
+            harness.cipherIn.expectCancellationWithCause(failure)
+          }
+        }
+      }
+    }
+
+    "propagate the original closing failure while waiting for the peer after sending our close" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose)
+        finishInitialHandshake(harness)
+        harness.engine.wrapOnCloseOutbound = true
+        harness.plainIn.sendComplete()
+        harness.cipherOut.request(2)
+        harness.cipherOut.expectNext(CloseCiphertext)
+
+        val failure = new SSLException("local close unwrap failed")
+        harness.engine.unwrapFailure = failure
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.failedUnwraps shouldBe 1
+        harness.engine.wrapCalls shouldBe 1 // only the successful close wrap above
+        harness.cipherIn.expectCancellationWithCause(failure)
       }
     }
 
@@ -736,6 +1180,21 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       harness.plainOut.expectNext(SessionTruncated)
       harness.plainOut.expectComplete()
       harness.engine.closeInboundCalls shouldBe 0
+    }
+
+    "deliver a deferred initial close before completing the transport output" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closeOnInitialWrap = true)
+        harness.cipherOut.request(1)
+        awaitAssert(harness.engine.isOutboundDone shouldBe true)
+        harness.cipherIn.sendComplete()
+        harness.plainIn.expectCancellation()
+        harness.plainOut.expectComplete()
+
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+      }
     }
 
     "complete when transport output cancels before a deferred initial close is pushed" in {
@@ -911,6 +1370,25 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       harness.engine.applicationWraps shouldBe 0
     }
 
+    "leave a queued session change unstarted once cancellation closes outbound" in {
+      val harness = newHarness(requestHandshakeAfterApplication = true)
+      finishInitialHandshake(harness)
+      // The provider needs peer input after the write; another session is not ready to start.
+      val payload = ByteString("a" * (TlsGraphStage.MaxBatchedApplicationBytes + 1))
+      harness.cipherOut.request(2)
+      harness.plainIn.sendNext(SendBytes(payload))
+      harness.cipherOut.expectNext(ApplicationCiphertext)
+      harness.plainIn.expectRequest()
+      harness.plainIn.sendNext(NegotiateNewSession)
+      harness.plainIn.expectRequest()
+
+      harness.plainOut.cancel()
+      harness.plainIn.expectCancellation()
+      harness.cipherIn.expectCancellation()
+      harness.cipherOut.expectComplete()
+      harness.engine.handshakesStarted shouldBe 1
+    }
+
     "drain only the current session before a queued renegotiation on output cancellation" in {
       val harness = newHarness()
       finishInitialHandshake(harness)
@@ -964,6 +1442,20 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       harness.cipherOut.expectComplete()
       harness.plainOut.expectComplete()
       harness.plainIn.expectCancellation()
+    }
+
+    "complete without waiting for ciphertext demand when the transport has ended" in {
+      assertAllStagesStopped {
+        val harness = newHarness(wrapOnCloseInbound = true)
+        finishInitialHandshake(harness)
+
+        harness.cipherIn.sendComplete()
+
+        harness.plainOut.expectComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        harness.engine.wrapCalls shouldBe 0
+      }
     }
 
     "wrap pending engine output before completing after inbound close" in {
@@ -1075,20 +1567,73 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
   }
 }
 
+class TlsGraphStageUnreadBufferSpec
+    extends TlsGraphStageBufferTestBase(
+      ConfigFactory.parseString("pekko.io.tcp.direct-buffer-size = 128 KiB")
+        .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
+
+  "TlsGraphStage unread transport buffer" must {
+    "leave the third pooled buffer available when the handshake leaves no unread bytes" in {
+      assertUnreadBufferOwnership(replay = false)
+    }
+
+    "preserve the remaining record after FINISHED and return the lazily borrowed buffer" in {
+      assertUnreadBufferOwnership(replay = true)
+    }
+
+    def assertUnreadBufferOwnership(replay: Boolean): Unit = {
+      val pool = pekko.io.Tcp(system).bufferPool
+      val seeded = Vector.fill(3)(pool.acquire())
+      seeded.foreach(pool.release)
+
+      val thirdAvailable = assertAllStagesStopped {
+        val harness = newHarness(requestWrapOnSubsequentUnwrap = false, sessionProtocol = "TLSv1.2")
+        if (replay) {
+          // The scripted provider consumes one modeled record at FINISHED. The next has one application byte.
+          val following = TlsRecord.dropRight(1) ++ ByteString(1.toByte, 'x'.toByte)
+          harness.engine.handshakeRecordSize = TlsRecord.size
+          harness.plainOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord ++ following)
+          harness.cipherIn.expectRequest()
+          awaitAssert(harness.engine.unwrapCount shouldBe 2)
+          harness.engine.replayedInput shouldBe following
+        } else finishInitialHandshake(harness)
+
+        // The pool hands out the seeded buffers in reverse order. The first two remain in use by the stage.
+        val available = pool.acquire()
+        val unused =
+          try available eq seeded.head
+          finally pool.release(available)
+
+        harness.cipherIn.sendComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        unused
+      }
+      thirdAvailable shouldBe !replay
+
+      val returned = Vector.fill(3)(pool.acquire())
+      try seeded.forall(buffer => returned.exists(_ eq buffer)) shouldBe true
+      finally returned.foreach(pool.release)
+    }
+  }
+}
+
 class TlsGraphStageHeapBufferSpec
     extends TlsGraphStageBufferTestBase(
       ConfigFactory.parseString("pekko.io.tcp.direct-buffer-size = 4096")
         .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
 
   "TlsGraphStage heap buffers" must {
-    "share one allocation between the three initial transport buffers" in {
+    "share one allocation between the two initial transport buffers" in {
       val harness = newHarness(negotiatedPacketSize = 32768)
       finishInitialHandshake(harness)
       harness.plainIn.sendNext(SendBytes(ByteString.fromArray(Array.fill[Byte](2048)(1))))
       harness.cipherOut.request(1)
       harness.cipherOut.expectNext(ApplicationCiphertext)
 
-      harness.engine.inputArray.length shouldBe 8192 * 3
+      harness.engine.inputArray.length shouldBe 8192 * 2
       (harness.engine.inputArray eq harness.engine.outputArray) shouldBe true
       harness.cipherIn.sendComplete()
       harness.cipherOut.expectComplete()
@@ -1104,6 +1649,29 @@ class TlsGraphStageBufferGrowthSpec
         .withFallback(TlsGraphStageDeferredCloseSpec.config)) {
 
   "TlsGraphStage buffer growth" must {
+    for (duringHandshake <- Seq(false, true)) {
+      val phase = if (duringHandshake) "during the handshake" else "after the handshake"
+      s"fail both outputs on empty-buffer overflow when the size estimate is unchanged $phase" in {
+        assertAllStagesStopped {
+          val harness = newHarness(sessionProtocol = "TLSv1.3")
+          if (duringHandshake) harness.plainOut.request(1) else finishInitialHandshake(harness)
+          // The active handshake session reports the same size; after the handshake there is no other estimate.
+          harness.engine.overflowNextUnwrap = true
+          harness.cipherIn.sendNext(TlsRecord)
+
+          val failure = harness.plainOut.expectError()
+          failure shouldBe a[IllegalStateException]
+          failure.getMessage should startWith("SSLEngine needs more plaintext output space")
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          harness.plainIn.expectCancellationWithCause(failure)
+          harness.cipherIn.expectCancellationWithCause(failure)
+          harness.engine.handshakeSessionReads shouldBe (if (duringHandshake) 1 else 0)
+          harness.engine.overflowUnwraps shouldBe 1
+          harness.engine.unwrapCount shouldBe (if (duringHandshake) 0 else 1)
+        }
+      }
+    }
+
     "avoid querying session sizes for an ordinary partial record" in {
       val harness = newHarness(negotiatedPacketSize = 32768)
       finishInitialHandshake(harness)
@@ -1160,9 +1728,15 @@ class TlsGraphStageBufferGrowthSpec
 class DeferredZeroTimerScheduler(config: Config, log: LoggingAdapter, threadFactory: ThreadFactory)
     extends ExplicitlyTriggeredScheduler(config, log, threadFactory) {
 
+  @volatile var lastZeroDelay: Cancellable = _
+
   override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(implicit
       executor: ExecutionContext): Cancellable =
-    super.scheduleOnce(if (delay <= Duration.Zero) 1.millis else delay, runnable)
+    if (delay <= Duration.Zero) {
+      val cancellable = super.scheduleOnce(1.millis, runnable)
+      lastZeroDelay = cancellable
+      cancellable
+    } else super.scheduleOnce(delay, runnable)
 }
 
 object TlsGraphStageDeferredCloseSpec {
