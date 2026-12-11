@@ -39,6 +39,27 @@ object MaterializerState {
 
   /**
    * Dump stream snapshots of all streams of the default system materializer.
+   *
+   * With a typed actor system in Scala, pass its classic system:
+   * {{{
+   * import org.apache.pekko.stream.snapshot.MaterializerState
+   *
+   * val snapshots = MaterializerState.streamSnapshots(system.classicSystem)
+   * }}}
+   *
+   * In Java, use the standard Scala converters to obtain a `CompletionStage` of a Java `List`:
+   * {{{
+   * import java.util.List;
+   * import java.util.concurrent.CompletionStage;
+   * import org.apache.pekko.stream.snapshot.MaterializerState;
+   * import org.apache.pekko.stream.snapshot.StreamSnapshot;
+   * import scala.jdk.javaapi.CollectionConverters;
+   * import scala.jdk.javaapi.FutureConverters;
+   *
+   * CompletionStage<List<StreamSnapshot>> snapshots =
+   *     FutureConverters.asJava(MaterializerState.streamSnapshots(system.classicSystem()))
+   *         .thenApply(CollectionConverters::asJava);
+   * }}}
    */
   def streamSnapshots(system: ActorSystem): Future[Seq[StreamSnapshot]] = {
     SystemMaterializer(system).materializer match {
