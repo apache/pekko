@@ -37,14 +37,16 @@ object WatchTermination {
       FileIO.toPath(Paths.get("target/watch-termination.txt"))
 
     // In addition to the IOResult of the file sink, materialize a Future[Done]
-    // that only completes once the file has been fully written and closed.
-    val (ioResult, terminated): (Future[IOResult], Future[Done]) =
+    // that observes when the sink itself has stopped.
+    val result: (Future[IOResult], Future[Done]) =
       Source
         .single(ByteString("Hello, world!"))
         .runWith(fileSink.watchTermination(Keep.both))
 
-    // Once `terminated` completes the sink has stopped, including its postStop
-    // cleanup, so the file is guaranteed to be closed at this point.
+    val (ioResult, terminated) = result
+
+    // Use the IOResult to check write and close success. Use terminated to wait for
+    // the sink lifecycle, including postStop and internal cleanup.
     // #watchTermination
   }
 }

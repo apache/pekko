@@ -265,7 +265,7 @@ object PekkoBuild {
         .toBoolean,
     Test / logBuffered := System.getProperty("pekko.logBufferedTests", "false").toBoolean,
     // show full stack traces and test case durations
-    Test / testOptions += Tests.Argument("-oDF"),
+    Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-oDF"),
     mavenLocalResolverSettings,
     docLintingSettings,
     // a workaround for https://github.com/akka/akka/issues/27661

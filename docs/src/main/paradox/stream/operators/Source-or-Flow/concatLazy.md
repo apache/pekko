@@ -27,7 +27,7 @@ Both streams will be materialized together, however, the given stream will be pu
 
 To defer the materialization of the given source (or to completely avoid its materialization if the original upstream fails or cancels), wrap it into @ref:[`Source.lazySource`](../Source/lazySource.md).
 
-If materialized values needs to be collected `concatLazyMat` is available.
+Use `concatLazyMat` to combine the materialized values without changing when the second source is pulled.
 
 ## Example
 Scala

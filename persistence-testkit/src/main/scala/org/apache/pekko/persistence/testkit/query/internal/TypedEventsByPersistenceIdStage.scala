@@ -13,15 +13,10 @@
 
 package org.apache.pekko.persistence.testkit.query.internal
 
-import java.time.Instant
-import java.time.temporal.ChronoUnit
-
 import org.apache.pekko
 import pekko.actor.ActorRef
 import pekko.annotation.InternalApi
 import pekko.persistence.Persistence
-import pekko.persistence.journal.Tagged
-import pekko.persistence.query.TimestampOffset
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.testkit.{ EventStorage, PersistenceTestKitPlugin }
 import pekko.persistence.typed.PersistenceId
@@ -68,30 +63,9 @@ final private[pekko] class TypedEventsByPersistenceIdStage[Event](
           log.debug("tryPush available. Query for {} {} result {}", currentSequenceNr, currentSequenceNr, event)
           event.headOption match {
             case Some(pr) =>
-              val timestamp = Instant.ofEpochMilli(pr.timestamp)
-              val readTimestamp = Instant.now().truncatedTo(ChronoUnit.MICROS)
               val slice = persistence.sliceForPersistenceId(persistenceId)
               val entityType = PersistenceId.extractEntityType(persistenceId)
-              val tags = pr.payload match {
-                case Tagged(_, t) => t
-                case _            => Set.empty[String]
-              }
-              val payload = pr.payload match {
-                case Tagged(p, _) => p
-                case p            => p
-              }
-              push(out,
-                EventEnvelope(
-                  TimestampOffset(timestamp, readTimestamp, Map(pr.persistenceId -> pr.sequenceNr)),
-                  pr.persistenceId,
-                  pr.sequenceNr,
-                  payload.asInstanceOf[Event],
-                  pr.timestamp,
-                  entityType,
-                  slice,
-                  filtered = false,
-                  source = "",
-                  tags = tags))
+              push(out, TypedEventEnvelopes.envelopeFor[Event](pr, entityType, slice))
               if (currentSequenceNr == toSequenceNr) {
                 completeStage()
               } else {

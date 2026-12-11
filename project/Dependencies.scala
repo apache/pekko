@@ -22,20 +22,20 @@ object Dependencies {
     // https://protobuf.dev/support/version-support/
     // The protoc version can be inferred from the Protobuf Java minor version number.
     // Example: Protobuf Java version 3.25.x uses protoc version 25.x.
-    val protobufJavaVersion = "4.36.2"
-    val protocVersion = "36.0"
+    val protobufJavaVersion = "4.37.0"
+    val protocVersion = "37.0"
   }
 
   val junitVersion = "4.13.2"
   val junit6Version = "6.1.3"
   val slf4jVersion = "2.0.20"
   // also update agrona version when updating aeron:
-  val aeronVersion = "1.54.2"
+  val aeronVersion = "1.54.4"
   // Use the major+minor agrona versions matching aeron at
   // https://github.com/aeron-io/aeron/blob/1.x.y/gradle/libs.versions.toml
   // (remember to also update the scala-steward pin)
   val agronaVersion = "2.7.2"
-  val nettyVersion = "4.2.21.Final"
+  val nettyVersion = "4.2.22.Final"
   val logbackVersion = "1.6.8"
 
   val jacksonAnnotationsVersion = "2.23"
@@ -49,7 +49,11 @@ object Dependencies {
 
   val reactiveStreamsVersion = "1.0.4"
 
-  val zstdJniVersion = "1.5.7-28"
+  val zstdJniVersion = "1.6.0-1"
+
+  // for the ML-KEM key exchange examples in the docs, which run as tests
+  val bouncyCastleVersion = "1.87"
+  val conscryptVersion = "2.10.0"
 
   val scalaTestVersion = "3.2.20"
   val scalaTestScalaCheckVersion = "1-19"
@@ -90,7 +94,7 @@ object Dependencies {
     // Added explicitly for when artery tcp is used
     val agrona = "org.agrona" % "agrona" % agronaVersion
 
-    val asnOne = ("com.hierynomus" % "asn-one" % "0.6.0").exclude("org.slf4j", "slf4j-api")
+    val asnOne = ("com.hierynomus" % "asn-one" % "0.8.0").exclude("org.slf4j", "slf4j-api")
 
     val jacksonCore = "com.fasterxml.jackson.core" % "jackson-core" % jacksonVersion2
     val jacksonAnnotations = "com.fasterxml.jackson.core" % "jackson-annotations" % jacksonAnnotationsVersion
@@ -108,7 +112,7 @@ object Dependencies {
       .excludeAll(ExclusionRule(organization = "org.scala-lang"))
     val jacksonCbor3 = "tools.jackson.dataformat" % "jackson-dataformat-cbor" % jacksonVersion3
 
-    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.14.1"
+    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.15.0"
 
     val zstdJni = "com.github.luben" % "zstd-jni" % zstdJniVersion
 
@@ -119,6 +123,11 @@ object Dependencies {
     object Docs {
       val sprayJson = "io.spray" %% "spray-json" % "1.3.6" % Test
       val gson = "com.google.code.gson" % "gson" % "2.15.0" % Test
+
+      // for the ML-KEM key exchange examples, which run as tests
+      val bcprov = "org.bouncycastle" % "bcprov-jdk18on" % bouncyCastleVersion % Test
+      val bctls = "org.bouncycastle" % "bctls-jdk18on" % bouncyCastleVersion % Test
+      val conscrypt = "org.conscrypt" % "conscrypt-openjdk-uber" % conscryptVersion % Test
     }
 
     object TestDependencies {
@@ -381,6 +390,9 @@ object Dependencies {
     TestDependencies.junit,
     Docs.sprayJson,
     Docs.gson,
+    Docs.bcprov,
+    Docs.bctls,
+    Docs.conscrypt,
     Provided.levelDB)
 
   lazy val benchJmh = l ++= Seq(logback, Provided.levelDB, Provided.levelDBNative, Compile.jctools, zstdJni)

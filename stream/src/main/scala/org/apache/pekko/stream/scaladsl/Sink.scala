@@ -85,8 +85,8 @@ final class Sink[-In, +Mat](override val traversalBuilder: LinearTraversalBuilde
   /**
    * Wraps this sink so that in addition to the original materialized value a `Future[Done]` is materialized
    * that completes when this sink has fully terminated: it completes with success after this sink's `postStop`
-   * lifecycle hook has run, or fails if a stage in the wrapped sink fails. Unlike
-   * [[Flow.watchTermination]], which only observes termination before the sink, this allows waiting for any
+   * lifecycle hook and internal cleanup run, or fails if a stage in the wrapped sink fails. Unlike
+   * [[Flow#watchTermination]], which only observes termination before the sink, this allows waiting for any
    * cleanup or final commits performed by the sink itself.
    *
    * Supports sinks built from GraphStages, including composite sinks such as `Sink.foreach`, `Sink.fold`,
@@ -96,6 +96,8 @@ final class Sink[-In, +Mat](override val traversalBuilder: LinearTraversalBuilde
    * The termination future fails if a stage fails, including failures in `postStop`, or if the stream
    * is abruptly terminated. An upstream failure handled by the wrapped sink does not fail this future.
    * Cancellation with a non-failure cause completes it successfully; cancellation with a failure cause fails it.
+   * The original materialized value remains the way to observe results and errors handled by the sink itself.
+   *
    * It observes only stages already present in this sink's graph. Sinks created later by `Sink.lazySink`,
    * `Sink.fromMaterializer`, or substream operators are not observed, even when they run in the same actor.
    * Apply `watchTermination` inside the factory to observe a dynamically created sink. Independently
@@ -780,7 +782,8 @@ object Sink {
    *
    * Unlike [[futureSink]] and [[lazyFutureSink]], this operator materializes the inner sink as soon as the future
    * completes, even if no elements have arrived yet. This means empty streams complete normally rather than failing
-   * with [[NeverMaterializedException]]. At most one element that arrives before the future completes is buffered.
+   * with [[NeverMaterializedException]]. At most one element is prefetched before the inner sink requests it.
+   * If upstream completes with an element buffered, that element is delivered on demand before completion.
    *
    * The materialized future value is completed with the materialized value of the inner sink once it has been
    * materialized, or failed if the future itself fails or if materialization of the inner sink fails. Upstream

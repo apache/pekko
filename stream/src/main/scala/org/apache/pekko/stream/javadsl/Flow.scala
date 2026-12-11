@@ -3174,7 +3174,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def concatLazyMat[M, M2](
       that: Graph[? <: SourceShape[? <: Out], M],
       matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.concatMat(sourceGraph(that))(combinerToScala(matF)))
+    new Flow(delegate.concatLazyMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
@@ -3221,17 +3221,17 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def prependLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.prepend(sourceGraph(that)))
+    new Flow(delegate.prependLazy(sourceGraph(that)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that this Flow will be materialized together with the [[Source]] and just kept
-   * from producing elements by asserting back-pressure until its time comes.
+   * Both inputs are materialized together. This operator eagerly requests one element
+   * from each input and buffers it until downstream needs it.
    *
-   * When needing a prepend operator that is not detached use [[#prependLazyMat]]
+   * For a prepend operator that does not prefetch, use [[#prependLazyMat]].
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3248,11 +3248,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that the [[Source]] is materialized together with this Flow.
-   *
-   * This flow will then be kept from producing elements by asserting back-pressure until its time comes.
-   *
-   * When needing a prepend operator that is detached use [[#prependMat]]
+   * Both inputs are materialized together, but this operator does not pull this Flow
+   * until the prepended [[Source]] completes. Use [[#prependMat]] to prefetch from both inputs.
    *
    * @see [[#prependLazy]].
    *
@@ -4076,8 +4073,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -4092,8 +4089,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *

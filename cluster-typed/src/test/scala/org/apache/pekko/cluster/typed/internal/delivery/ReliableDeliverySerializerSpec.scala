@@ -72,6 +72,30 @@ class ReliableDeliverySerializerSpec extends ScalaTestWithActorTestKit with AnyW
       "SequencedMessage-chunked-2" ->
       ConsumerController.SequencedMessage
         .fromChunked("prod-1", 1L, ChunkedMessage(ByteString(1, 2, 3), true, false, 123456, "A"), false, false, ref),
+      // a chunk of a larger message is a slice that does not cover its backing array
+      "SequencedMessage-chunked-slice" ->
+      ConsumerController.SequencedMessage
+        .fromChunked(
+          "prod-1",
+          2L,
+          ChunkedMessage(ByteString.fromString("abcdefghij").slice(3, 7), false, false, 20, ""),
+          false,
+          false,
+          ref),
+      "SequencedMessage-chunked-fragmented" ->
+      ConsumerController.SequencedMessage
+        .fromChunked(
+          "prod-1",
+          3L,
+          ChunkedMessage(
+            ByteString.fromString("abcdef").drop(2) ++ ByteString.fromString("ghijkl").take(3),
+            false,
+            true,
+            20,
+            ""),
+          false,
+          false,
+          ref),
       "DurableProducerQueue.MessageSent-chunked" -> DurableProducerQueue.MessageSent.fromChunked(
         3L,
         ChunkedMessage(ByteString.fromString("abc"), true, true, 20, ""),

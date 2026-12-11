@@ -39,7 +39,7 @@ public class WatchTermination {
         FileIO.toPath(Paths.get("target/watch-termination.txt"));
 
     // In addition to the IOResult of the file sink, materialize a CompletionStage<Done>
-    // that only completes once the file has been fully written and closed.
+    // that observes when the sink itself has stopped.
     final Pair<CompletionStage<IOResult>, CompletionStage<Done>> result =
         Source.single(ByteString.fromString("Hello, world!"))
             .runWith(fileSink.watchTermination(Keep.both()), system);
@@ -47,8 +47,8 @@ public class WatchTermination {
     final CompletionStage<IOResult> ioResult = result.first();
     final CompletionStage<Done> terminated = result.second();
 
-    // Once `terminated` completes the sink has stopped, including its postStop
-    // cleanup, so the file is guaranteed to be closed at this point.
+    // Use the IOResult to check write and close success. Use terminated to wait for
+    // the sink lifecycle, including postStop and internal cleanup.
     // #watchTermination
   }
 }

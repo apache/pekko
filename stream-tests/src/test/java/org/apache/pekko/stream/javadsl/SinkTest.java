@@ -434,6 +434,21 @@ public class SinkTest extends StreamTestJupiter {
   }
 
   @Test
+  public void watchTerminationAcceptsACombinerWithWiderInputTypes() throws Exception {
+    final Function2<Object, Object, CompletableFuture<Done>> observe =
+        (mat, done) -> {
+          assertTrue(mat instanceof CompletionStage<?>);
+          assertTrue(done instanceof CompletionStage<?>);
+          return ((CompletionStage<?>) done).thenApply(Done.class::cast).toCompletableFuture();
+        };
+    final Sink<Integer, CompletionStage<Done>> watched =
+        Sink.<Integer>head().watchTermination(observe);
+    assertEquals(
+        Done.done(),
+        Source.single(1).runWith(watched, system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void watchTerminationMustWorkWithCompositeSinks() throws Exception {
     final CompletionStage<Done> done =
         Source.range(1, 4)

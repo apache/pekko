@@ -211,7 +211,7 @@ import org.apache.pekko.util.OptionVal
       case watched: TerminationReporterLogic => watched.reportTermination()
       case _                                 =>
     }
-    tracker.stageStopped(failure)
+    if (tracker ne null) tracker.stageStopped(failure)
   }
 
   override def toString: String = s"WatchedSink($inner)"

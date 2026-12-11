@@ -688,10 +688,7 @@ import pekko.stream.stage._
         activeStage = connection.inOwner
         completeConnection(connection.inOwner.stageId)
         if ((connection.portState & InFailed) == 0) connection.inHandler.onUpstreamFinish()
-        else {
-          val failure = connection.slot.asInstanceOf[Failed].ex
-          connection.inHandler.onUpstreamFailure(failure)
-        }
+        else connection.inHandler.onUpstreamFailure(connection.slot.asInstanceOf[Failed].ex)
       } else {
         // Push is pending, first process push, then re-enqueue closing event
         processPush(connection)
@@ -867,33 +864,29 @@ import pekko.stream.stage._
     }
 
   @InternalStableApi
-  private[stream] def finalizeStage(logic: GraphStageLogic): Unit =
-    logic match {
-      case watched: TerminationReporterLogic =>
-        if (!isStageCompleted(watched)) watched.recordFailure(new AbruptStageTerminationException(watched))
-        try {
-          watched.postStop()
-        } catch {
-          case NonFatal(e) =>
-            watched.recordFailure(e)
-            log.error(e, s"Error during postStop in [{}]: {}", logic.toString, e.getMessage)
-        }
-        try {
-          watched.afterPostStop()
-        } catch {
-          case NonFatal(e) =>
-            watched.recordFailure(e)
-            log.error(e, s"Error during afterPostStop in [{}]: {}", logic.toString, e.getMessage)
-        } finally watched.reportTermination()
-      case _ =>
-        try {
-          logic.postStop()
-          logic.afterPostStop()
-        } catch {
-          case NonFatal(e) =>
-            log.error(e, s"Error during postStop in [{}]: {}", logic.toString, e.getMessage)
-        }
+  private[stream] def finalizeStage(logic: GraphStageLogic): Unit = {
+    val watched = logic match {
+      case reporter: TerminationReporterLogic => reporter
+      case _                                  => null
     }
+    if ((watched ne null) && !isStageCompleted(logic))
+      watched.recordFailure(new AbruptStageTerminationException(logic))
+
+    try logic.postStop()
+    catch {
+      case NonFatal(e) =>
+        if (watched ne null) watched.recordFailure(e)
+        log.error(e, "Error during postStop in [{}]: {}", logic.toString, e.getMessage)
+    }
+
+    // A non-fatal failure in the stage's postStop must not skip the internal cleanup.
+    try logic.afterPostStop()
+    catch {
+      case NonFatal(e) =>
+        if (watched ne null) watched.recordFailure(e)
+        log.error(e, "Error during cleanup after postStop in [{}]: {}", logic.toString, e.getMessage)
+    } finally if (watched ne null) watched.reportTermination()
+  }
 
   private[stream] def recordStageFailure(logic: GraphStageLogic, cause: Throwable): Unit =
     logics(logic.stageId) match {
@@ -996,9 +989,9 @@ import pekko.stream.stage._
         safeLogicSnapshot(connectionInStageId(connection)),
         safeLogicSnapshot(connectionOutStageId(connection)),
         connection.portState match {
-          case InReady | Pushing                                           => ConnectionSnapshot.ShouldPull
-          case OutReady | Pulling                                          => ConnectionSnapshot.ShouldPush
-          case x if (x & (InClosed | OutClosed)) == (InClosed | OutClosed) =>
+          case InReady | Pushing                      => ConnectionSnapshot.ShouldPull
+          case OutReady | Pulling                     => ConnectionSnapshot.ShouldPush
+          case x if (x & (InClosed | OutClosed)) != 0 =>
             // At least one side of the connection is closed: we show it as closed
             ConnectionSnapshot.Closed
           case _ =>

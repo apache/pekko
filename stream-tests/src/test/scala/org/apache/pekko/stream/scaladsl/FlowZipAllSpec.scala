@@ -15,7 +15,7 @@ package org.apache.pekko.stream.scaladsl
 
 import org.apache.pekko
 import pekko.stream.testkit.scaladsl.StreamTestKit._
-import pekko.stream.testkit.{ BaseTwoStreamsSetup, TestSubscriber }
+import pekko.stream.testkit.{ BaseTwoStreamsSetup, TestPublisher, TestSubscriber }
 
 import org.reactivestreams.Publisher
 
@@ -24,11 +24,59 @@ class FlowZipAllSpec extends BaseTwoStreamsSetup {
 
   override def setup(p1: Publisher[Int], p2: Publisher[Int]) = {
     val subscriber = TestSubscriber.probe[Outputs]()
-    Source.fromPublisher(p1).zip(Source.fromPublisher(p2)).runWith(Sink.fromSubscriber(subscriber))
+    Source.fromPublisher(p1)
+      .zipAll(Source.fromPublisher(p2), -1, -2)
+      .runWith(Sink.fromSubscriber(subscriber))
     subscriber
   }
 
   "A zipAll for Flow" must {
+    commonTests()
+
+    "pad an immediately completed left publisher" in assertAllStagesStopped {
+      val subscriber = setup(completedPublisher, nonemptyPublisher(List(1, 2)))
+      subscriber.request(3).expectNext((-1, 1), (-1, 2)).expectComplete()
+    }
+
+    "pad a delayed completed right publisher" in assertAllStagesStopped {
+      val subscriber = setup(nonemptyPublisher(List(1, 2)), soonToCompletePublisher)
+      subscriber.request(3).expectNext((1, -2), (2, -2)).expectComplete()
+    }
+
+    "propagate an immediate failure from either publisher" in assertAllStagesStopped {
+      setup(failedPublisher, nonemptyPublisher(List(1, 2))).expectSubscriptionAndError(TestException)
+      setup(nonemptyPublisher(List(1, 2)), failedPublisher).expectSubscriptionAndError(TestException)
+    }
+
+    "propagate a delayed failure from either publisher" in assertAllStagesStopped {
+      setup(soonToFailPublisher, nonemptyPublisher(List(1, 2))).expectSubscriptionAndError(TestException)
+      setup(nonemptyPublisher(List(1, 2)), soonToFailPublisher).expectSubscriptionAndError(TestException)
+    }
+
+    "cancel both publishers when downstream cancels" in assertAllStagesStopped {
+      val left = TestPublisher.probe[Int]()
+      val right = TestPublisher.probe[Int]()
+      val subscriber = setup(left, right)
+      subscriber.request(1)
+      left.sendNext(1)
+      right.sendNext(2)
+      subscriber.expectNext((1, 2))
+      subscriber.cancel()
+      left.expectCancellation()
+      right.expectCancellation()
+    }
+
+    "combine both materialized values with zipAllMat" in assertAllStagesStopped {
+      val ((leftMat, rightMat), result) = Source(List(1, 2))
+        .mapMaterializedValue(_ => "left")
+        .zipAllMat(Source.single("A").mapMaterializedValue(_ => 42), -1, "MISSING")(Keep.both)
+        .toMat(Sink.seq)(Keep.both)
+        .run()
+
+      (leftMat, rightMat) shouldBe (("left", 42))
+      result.futureValue shouldBe Seq((1, "A"), (2, "MISSING"))
+    }
+
     "work for shorter left side" in assertAllStagesStopped {
       val probe = TestSubscriber.manualProbe[(Int, String)]()
       Source(1 to 4)

@@ -110,9 +110,7 @@ final private[pekko] class EventsBySliceStage[Event](
 
           maybeNextEvent.foreach { pr =>
             val slice = persistence.sliceForPersistenceId(pr.persistenceId)
-            push(out,
-              new typed.EventEnvelope[Event](TimestampOffsets.offsetFor(pr), pr.persistenceId, pr.sequenceNr,
-                Some(pr.payload.asInstanceOf[Event]), pr.timestamp, pr.metadata, entityType, slice))
+            push(out, TypedEventEnvelopes.envelopeFor[Event](pr, entityType, slice))
 
             state = Some(State(pr.timestamp, pr.sequenceNr))
           }

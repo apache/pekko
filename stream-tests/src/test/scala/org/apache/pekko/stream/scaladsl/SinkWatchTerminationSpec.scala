@@ -70,9 +70,8 @@ class SinkWatchTerminationSpec extends StreamSpec {
     }
 
     for (asyncStop <- List(false, true); watched <- List(false, true)) {
-      s"only run cleanup for a watched sink when postStop throws (async self-stop: $asyncStop, watched: $watched)" in {
+      s"run cleanup when postStop throws (async self-stop: $asyncStop, watched: $watched)" in {
         val ex = new RuntimeException("postStop failed") with NoStackTrace
-        val postStopStarted = Promise[Done]()
         val cleanedUp = Promise[Done]()
         val stage = new GraphStage[SinkShape[Int]] {
           val in = Inlet[Int]("postStopFailure.in")
@@ -83,10 +82,7 @@ class SinkWatchTerminationSpec extends StreamSpec {
                 if (asyncStop) getAsyncCallback[Unit](_ => completeStage()).invoke(())
                 else pull(in)
               override def onPush(): Unit = pull(in)
-              override def postStop(): Unit = {
-                postStopStarted.success(Done)
-                throw ex
-              }
+              override def postStop(): Unit = throw ex
               override protected[stream] def afterPostStop(): Unit = {
                 super.afterPostStop()
                 cleanedUp.success(Done)
@@ -97,12 +93,13 @@ class SinkWatchTerminationSpec extends StreamSpec {
         val source = if (asyncStop) Source.maybe[Int] else Source.empty[Int]
         val sink = Sink.fromGraph(stage)
         if (watched) {
-          source.runWith(sink.watchTermination(Keep.right)).failed.futureValue shouldBe ex
-          cleanedUp.future.futureValue shouldBe Done
+          val cleanupAtTermination = source.runWith(sink.watchTermination { (_, terminated) =>
+            terminated.failed.map(failure => (failure, cleanedUp.isCompleted))(ExecutionContext.parasitic)
+          })
+          cleanupAtTermination.futureValue shouldBe ((ex, true))
         } else {
           source.runWith(sink)
-          postStopStarted.future.futureValue shouldBe Done
-          intercept[java.util.concurrent.TimeoutException](Await.result(cleanedUp.future, 200.millis))
+          cleanedUp.future.futureValue shouldBe Done
         }
       }
     }
@@ -397,6 +394,16 @@ class SinkWatchTerminationSpec extends StreamSpec {
       val (head, done) = Source(1 to 4).runWith(Sink.head[Int].watchTermination(Keep.both))
       head.futureValue should ===(1)
       done.futureValue should ===(Done)
+    }
+
+    "preserve a separately reported sink result without treating it as a lifecycle failure" in {
+      val resultFailure = new IllegalStateException("sink result unavailable") with NoStackTrace
+      val sink = Sink.ignore.mapMaterializedValue(_.flatMap(_ => Future.failed[Done](resultFailure))(
+        ExecutionContext.parasitic))
+
+      val (result, termination) = Source.single(1).runWith(sink.watchTermination(Keep.both))
+      (result.failed.futureValue should be).theSameInstanceAs(resultFailure)
+      termination.futureValue shouldBe Done
     }
 
     "keep materialized value transformations of the wrapped sink" in {

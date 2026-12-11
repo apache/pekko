@@ -1,3 +1,20 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements. See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License. You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
 # Sink.watchTermination
 
 Wraps a sink so that in addition to the original materialized value a @scala[`Future[Done]`] @java[`CompletionStage<Done>`] is materialized that only completes after the wrapped sink has fully terminated, including its `postStop` lifecycle hook.
@@ -13,12 +30,14 @@ Wraps a sink so that in addition to the original materialized value a @scala[`Fu
 
 Wraps a sink so that in addition to the original materialized value a @scala[`Future[Done]`] @java[`CompletionStage<Done>`] is materialized
 that completes when the wrapped sink has fully terminated: it completes with success after the wrapped sink's `postStop`
-lifecycle hook has run, or fails with the upstream failure when the stream failed.
+lifecycle hook and internal cleanup run, or fails if a stage in the wrapped sink fails.
 
 This differs from @ref[watchTermination](../Source-or-Flow/watchTermination.md), which is placed *before* the sink and
 therefore only signals when the upstream of the sink has terminated. Because `Sink.watchTermination` wraps the sink
-itself, the materialized @scala[`Future`] @java[`CompletionStage`] can be used to wait for any cleanup or final
-commits the sink performs in `postStop`, for example a file sink closing the file it was writing to.
+itself, the materialized @scala[`Future`] @java[`CompletionStage`] waits for synchronous cleanup such as
+a final commit in `postStop`. It does not replace the sink's own materialized result. In the file example,
+check the original `IOResult` as well as termination: an I/O error reported only in that result is not
+a stage lifecycle failure.
 
 Supports sinks built from GraphStages, including composite sinks such as `Sink.foreach`, `Sink.fold`,
 `Sink.combine` and GraphDSL graphs. The future completes only after every stage in the wrapped graph
@@ -39,8 +58,8 @@ To observe a dynamically created sink, apply `watchTermination` to that sink ins
 Independently materialized streams and asynchronous work started by a lifecycle hook are not awaited
 after that hook returns.
 
-For watched stages, the interpreter still attempts internal cleanup if `postStop` throws,
-and reports the failure after the cleanup attempt. Unwatched stages retain their existing behavior.
+The interpreter still attempts internal cleanup if `postStop` throws a non-fatal exception, and
+reports the failure after the cleanup attempt.
 
 ## Examples
 

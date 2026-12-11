@@ -31,6 +31,7 @@ import pekko.util.Timeout
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
+import org.slf4j.MarkerFactory
 import org.slf4j.event.Level
 
 object BehaviorTestKitSpec {
@@ -274,6 +275,19 @@ class BehaviorTestKitSpec extends AnyWordSpec with Matchers with LogCapturing {
       val testkit = BehaviorTestKit[Parent.Command](Parent.init)
       testkit.run(Log(what))
       testkit.logEntries() shouldBe Seq(CapturedLogEvent(Level.INFO, what))
+    }
+
+    "capture a marker on a formatted log message" in {
+      val marker = MarkerFactory.getDetachedMarker("order-processing")
+      val behavior = Behaviors.setup[String] { context =>
+        Behaviors.receiveMessage[String] { orderId =>
+          context.log.info(marker, "Processed order [{}]", orderId)
+          Behaviors.same
+        }
+      }
+      val testkit = BehaviorTestKit(behavior)
+      testkit.run("42")
+      testkit.logEntries() shouldBe Seq(CapturedLogEvent(Level.INFO, "Processed order [42]", None, Some(marker)))
     }
 
     "allow clearing log messages issued by behavior" in {
