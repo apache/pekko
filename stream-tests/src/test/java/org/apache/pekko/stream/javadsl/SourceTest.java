@@ -101,6 +101,27 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustKeepRightWhenCompositeSourceIsFollowedByIdentityFlow() throws Exception {
+    final Source<Integer, Object> composite =
+        Source.fromGraph(
+            GraphDSL.create(
+                Source.single(1).<Object>mapMaterializedValue(unused -> "source"),
+                (builder, first) -> {
+                  final var increment = builder.add(Flow.of(Integer.class).map(value -> value + 1));
+                  builder.from(first).via(increment);
+                  return SourceShape.of(increment.out());
+                }));
+    final var result =
+        composite
+            .viaMat(Flow.of(Integer.class), Keep.<Object, Object>right())
+            .toMat(Sink.seq(), Keep.both())
+            .run(system);
+
+    assertEquals(List.of(2), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertSame(NotUsed.getInstance(), result.first());
+  }
+
+  @Test
   public void mustBeAbleToUseSimpleOperators() {
     final TestKit probe = new TestKit(system);
     final String[] lookup = {"a", "b", "c", "d", "e", "f"};
