@@ -65,12 +65,14 @@ These two overloads are deprecated since 2.0.0. See the [migration table](#migra
 
 Materialize a `SourceQueue` onto which elements can be pushed for emitting from the source. The queue contains
 a buffer, if elements are pushed onto the queue faster than the source is consumed the overflow will be handled with
-a strategy specified by the user. Functionality for tracking when an element has been emitted is available through
-`SourceQueue.offer`.
+a strategy specified by the user. `SourceQueue.offer` reports whether an element was accepted. `Enqueued` acknowledges
+acceptance into the buffer or emission when demand is already available; it does not confirm downstream processing.
 
-Using `Source.queue` you can push elements to the queue and they will be emitted to the stream if there is
-demand from downstream, otherwise they will be buffered until request for demand is received. Elements in the buffer
-will be discarded if downstream is terminated.
+`complete()` drains buffered elements and accepted pending offers in order as downstream demand allows. If downstream
+cancels instead, pending offers are resolved with `QueueOfferResult.QueueClosed`. If the queue is failed explicitly or
+by the overflow strategy, they resolve with `QueueOfferResult.Failure` carrying the failure cause. Abrupt materializer
+shutdown fails their @scala[`Future`]@java[`CompletionStage`] with `StreamDetachedException`. Elements already acknowledged
+as `Enqueued` can still be discarded on cancellation or failure.
 
 In combination with the queue, the @ref[`throttle`](./../Source-or-Flow/throttle.md) operator can be used to control the processing to a given limit, e.g. `5 elements` per `3 seconds`.
 
@@ -88,7 +90,7 @@ Java
 
 **emits** when there is demand and the queue contains elements
 
-**completes** when the queue is completed (via `complete()` on the materialized queue) and all buffered elements have been emitted
+**completes** after `complete()` on the materialized queue once buffered elements and accepted pending offers have been emitted
 
 @@@
 
