@@ -16,17 +16,20 @@ package org.apache.pekko.stream.scaladsl
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContextExecutor
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.ActorAttributes.supervisionStrategy
+import pekko.stream.Supervision
 import pekko.stream.Supervision.restartingDecider
 import pekko.stream.Supervision.resumingDecider
 import pekko.stream.impl.ReactiveStreamsCompliance
 import pekko.stream.testkit.Utils._
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.testkit.LongRunningTest
 
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
@@ -307,6 +310,76 @@ class FlowFoldAsyncSpec extends StreamSpec {
       sub.expectSubscription().cancel()
 
       upstream.expectCancellation()
+    }
+
+    "wait for demand before emitting zero when upstream completes empty" in {
+      val folded = Source.empty[Int].foldAsync(7)((acc, n) => Future.successful(acc + n))
+      // concatLazy does not pull the folded source until the prefix completes.
+      val (prefix, out) = TestSource[Int]().concatLazy(folded).toMat(TestSink[Int]())(Keep.both).run()
+      out.request(2)
+      prefix.sendNext(1)
+      out.expectNext(1)
+      prefix.sendComplete()
+      out.expectNext(7).expectComplete()
+    }
+
+    "supervise a null seed on empty input even without demand" in {
+      val sub = TestSubscriber.manualProbe[String]()
+      val handled = Promise[Throwable]()
+      Source.empty[String]
+        .foldAsync(null: String)((_, x) => Future.successful(x))
+        .withAttributes(supervisionStrategy { ex =>
+          handled.success(ex)
+          Supervision.Resume
+        })
+        .runWith(Sink.fromSubscriber(sub))
+      sub.expectSubscription()
+      sub.expectError() shouldBe handled.future.futureValue(timeout)
+      handled.future.futureValue(timeout).getMessage shouldBe ReactiveStreamsCompliance.ElementMustNotBeNullMsg
+    }
+
+    "wait for the final fold step when upstream has already completed" in {
+      val pending = Promise[Int]()
+      val (finished, result) = Source.single(1)
+        .watchTermination(Keep.right)
+        .foldAsync(0)((_, _) => pending.future)
+        .toMat(Sink.head)(Keep.both)
+        .run()
+      finished.futureValue(timeout)
+      pending.success(42)
+      result.futureValue(timeout) shouldBe 42
+    }
+
+    "emit zero after restarting on a synchronous failure in the final step" in {
+      Source(List(1, 2))
+        .foldAsync(0)((acc, n) => if (n == 2) throw TE("last step") else Future.successful(acc + n))
+        .withAttributes(supervisionStrategy(restartingDecider))
+        .runWith(Sink.head)
+        .futureValue(timeout) shouldBe 0
+    }
+
+    "not supervise a failed future again on upstream completion" in {
+      val error = TE("failed step")
+      val handled = Promise[Throwable]()
+      val (in, result) = TestSource[Int]()
+        .foldAsync(7)((_, _) => Future.failed(error))
+        .withAttributes(supervisionStrategy { ex =>
+          if (handled.trySuccess(ex)) Supervision.Resume else Supervision.Stop
+        })
+        .toMat(Sink.head)(Keep.both)
+        .run()
+      in.sendNext(1)
+      handled.future.futureValue(timeout) shouldBe error
+      in.sendComplete()
+      result.futureValue(timeout) shouldBe 7
+    }
+
+    "keep the accumulator when resuming after the final step returns a null future" in {
+      Source(List(1, 2))
+        .foldAsync(0)((acc, n) => if (n == 2) null else Future.successful(acc + n))
+        .withAttributes(supervisionStrategy(resumingDecider))
+        .runWith(Sink.head)
+        .futureValue(timeout) shouldBe 1
     }
 
     "complete future and return zero given an empty stream" in {

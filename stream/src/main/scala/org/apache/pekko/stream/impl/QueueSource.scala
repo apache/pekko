@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl
 
 import scala.concurrent.{ Future, Promise }
+import scala.util.{ Success, Try }
 
 import org.apache.pekko
 import pekko.Done
@@ -69,8 +70,21 @@ import pekko.stream.stage._
         pendingOffers = Buffer(maxConcurrentOffers, inheritedAttributes)
       }
       override def postStop(): Unit = {
-        val exception = new StreamDetachedException()
-        completion.tryFailure(exception)
+        if (!completion.isCompleted) {
+          val detached = scala.util.Failure(new StreamDetachedException())
+          // preStart may not have initialized the pending-offer buffer.
+          if (pendingOffers ne null) finishPendingOffers(detached)
+          completion.tryComplete(detached)
+        }
+      }
+
+      private def finishPendingOffers(result: Try[QueueOfferResult]): Unit =
+        while (pendingOffers.nonEmpty) pendingOffers.dequeue().promise.tryComplete(result)
+
+      private def failQueue(ex: Throwable): Unit = {
+        finishPendingOffers(Success(QueueOfferResult.Failure(ex)))
+        completion.failure(ex)
+        failStage(ex)
       }
 
       private def enqueueAndSuccess(offer: Offer[T]): Unit = {
@@ -108,8 +122,7 @@ import pekko.stream.stage._
               log.log(s.logLevel, "Failing because buffer is full and overflowStrategy is: [Fail] in stream [{}]", name)
               val bufferOverflowException = BufferOverflowException(s"Buffer overflow (max capacity was: $maxBuffer)!")
               offer.promise.success(QueueOfferResult.Failure(bufferOverflowException))
-              completion.failure(bufferOverflowException)
-              failStage(bufferOverflowException)
+              failQueue(bufferOverflowException)
             case s: Backpressure =>
               log.log(
                 s.logLevel,
@@ -162,8 +175,7 @@ import pekko.stream.stage._
                 val bufferOverflowException =
                   BufferOverflowException(s"Buffer overflow (max capacity was: $maxBuffer)!")
                 promise.success(QueueOfferResult.Failure(bufferOverflowException))
-                completion.failure(bufferOverflowException)
-                failStage(bufferOverflowException)
+                failQueue(bufferOverflowException)
               case s: Backpressure =>
                 log.log(
                   s.logLevel,
@@ -181,15 +193,13 @@ import pekko.stream.stage._
             completeStage()
           }
 
-        case Failure(ex) =>
-          completion.failure(ex)
-          failStage(ex)
+        case Failure(ex) => failQueue(ex)
       }
 
       setHandler(out, this)
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
-        while (pendingOffers.nonEmpty) pendingOffers.dequeue().promise.success(QueueOfferResult.QueueClosed)
+        finishPendingOffers(Success(QueueOfferResult.QueueClosed))
         completion.success(Done)
         completeStage()
       }
@@ -200,7 +210,7 @@ import pekko.stream.stage._
             val offer = pendingOffers.dequeue()
             push(out, offer.elem)
             offer.promise.success(QueueOfferResult.Enqueued)
-            if (terminating) {
+            if (terminating && pendingOffers.isEmpty) {
               completion.success(Done)
               completeStage()
             }

@@ -24,13 +24,18 @@ import pekko.actor.typed.scaladsl.Behaviors
 import pekko.cluster.MemberStatus
 import pekko.cluster.ddata.typed.scaladsl.DistributedData
 import pekko.cluster.ddata.typed.scaladsl.Replicator
+import pekko.cluster.sharding.typed.ChangeNumberOfProcesses
 import pekko.cluster.sharding.typed.ClusterShardingSettings
+import pekko.cluster.sharding.typed.GetNumberOfProcesses
+import pekko.cluster.sharding.typed.NumberOfProcesses
+import pekko.cluster.sharding.typed.ShardedDaemonProcessContext
 import pekko.cluster.sharding.typed.ShardedDaemonProcessSettings
 import pekko.cluster.sharding.typed.internal.ShardedDaemonProcessCoordinator
 import pekko.cluster.sharding.typed.internal.ShardedDaemonProcessState
 import pekko.cluster.sharding.typed.internal.ShardedDaemonProcessStateKey
 import pekko.cluster.typed.Cluster
 import pekko.cluster.typed.Join
+import pekko.pattern.StatusReply
 
 import org.scalatest.wordspec.AnyWordSpecLike
 
@@ -73,6 +78,44 @@ object ShardedDaemonProcessSpec {
 
   }
 
+  private object RescaleWorker {
+    sealed trait Command
+    case object PrepareToStop extends Command
+    final case class ArmStop(replyTo: ActorRef[ActorRef[Command]]) extends Command
+    case object ReleaseStop extends Command
+
+    final case class Started(id: Int, total: Int, revision: Long, ref: ActorRef[Command])
+
+    def apply(
+        process: ShardedDaemonProcessContext,
+        started: ActorRef[Started],
+        stopRequests: ActorRef[ActorRef[Command]]): Behavior[Command] =
+      Behaviors.setup { ctx =>
+        started ! Started(process.processNumber, process.totalProcesses, process.revision, ctx.self)
+        val waitingForRelease: Behavior[Command] =
+          Behaviors.receiveMessage {
+            case ReleaseStop => Behaviors.stopped
+            case _           => Behaviors.same
+          }
+
+        def running(holdStop: Boolean): Behavior[Command] =
+          Behaviors.receiveMessage {
+            case ArmStop(replyTo) =>
+              replyTo ! ctx.self
+              running(holdStop = true)
+            case PrepareToStop if holdStop =>
+              stopRequests ! ctx.self
+              waitingForRelease
+            case PrepareToStop =>
+              Behaviors.stopped
+            case ReleaseStop =>
+              running(holdStop = false)
+          }
+
+        running(holdStop = false)
+      }
+  }
+
 }
 
 class ShardedDaemonProcessSpec
@@ -110,6 +153,76 @@ class ShardedDaemonProcessSpec
 
       // periodic ping every 1s makes it restart
       (1 to 2).map(_ => probe.expectMessageType[MyActor.Started](3.seconds))
+    }
+
+    "stop the previous worker revision before acknowledging a rescale" in {
+      val timeout = 10.seconds
+      val cluster = Cluster(system)
+      if (cluster.selfMember.status != MemberStatus.Up)
+        cluster.manager ! Join(cluster.selfMember.address)
+      val _ = createTestProbe[Any]().awaitAssert(cluster.selfMember.status should ===(MemberStatus.Up), timeout)
+
+      val started = createTestProbe[RescaleWorker.Started]()
+      val stopRequests = createTestProbe[ActorRef[RescaleWorker.Command]]()
+      val terminated = createTestProbe[Any]()
+      val state = createTestProbe[NumberOfProcesses]()
+      val daemon = ShardedDaemonProcess(system).initWithContext[RescaleWorker.Command](
+        "observed-rescale",
+        2,
+        process => RescaleWorker(process, started.ref, stopRequests.ref),
+        ShardedDaemonProcessSettings(system),
+        RescaleWorker.PrepareToStop)
+
+      def expectWorkers(count: Int, revision: Long): Seq[RescaleWorker.Started] = {
+        val workers = started.receiveMessages(count, timeout)
+        workers.map(_.id).toSet should ===((0 until count).toSet)
+        workers.map(_.total).toSet should ===(Set(count))
+        workers.map(_.revision).toSet should ===(Set(revision))
+        workers.map(_.ref).toSet.size should ===(count)
+        workers
+      }
+
+      def expectStableSize(count: Int, revision: Long): Unit = {
+        val _ = state.awaitAssert({
+            daemon ! GetNumberOfProcesses(state.ref)
+            val current = state.receiveMessage(timeout)
+            current.rescaleInProgress should ===(false)
+            current.numberOfProcesses should ===(count)
+            current.revision should ===(revision)
+          }, timeout)
+      }
+
+      def rescale(previous: Seq[RescaleWorker.Started], count: Int, revision: Long): Seq[RescaleWorker.Started] = {
+        val replies = createTestProbe[Any]()
+        val armed = createTestProbe[ActorRef[RescaleWorker.Command]]()
+        val previousRefs = previous.map(_.ref).toSet
+
+        try {
+          previousRefs.foreach(_ ! RescaleWorker.ArmStop(armed.ref))
+          armed.receiveMessages(previousRefs.size, timeout).toSet should ===(previousRefs)
+
+          daemon ! ChangeNumberOfProcesses(count, replies.ref)
+          stopRequests.receiveMessages(previousRefs.size, timeout).toSet should ===(previousRefs)
+          // Both responses come from the coordinator to the same probe. A premature Ack would arrive first.
+          daemon ! GetNumberOfProcesses(replies.ref)
+          val inProgress = replies.expectMessageType[NumberOfProcesses](timeout)
+          inProgress.rescaleInProgress should ===(true)
+        } finally {
+          previousRefs.foreach(_ ! RescaleWorker.ReleaseStop)
+        }
+
+        replies.expectMessage(timeout, StatusReply.Ack)
+        previousRefs.foreach(ref => terminated.expectTerminated(ref, timeout))
+        val current = expectWorkers(count, revision)
+        current.map(_.ref).toSet.intersect(previousRefs).isEmpty should ===(true)
+        expectStableSize(count, revision)
+        current
+      }
+
+      val initial = expectWorkers(2, 0L)
+      expectStableSize(2, 0L)
+      val increased = rescale(initial, 3, 1L)
+      rescale(increased, 1, 2L).size should ===(1)
     }
 
     "not run if the role does not match node role" in {
