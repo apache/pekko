@@ -76,29 +76,10 @@ If the dictionary is stored in a larger byte array, pass a valid `offset` and `l
 `ZstdDictionary` for both settings, without specifying another range or a dictionary-specific level.
 
 Scala
-
-```scala
-import org.apache.pekko.stream.{ZstdCompressionSettings, ZstdDecompressionSettings}
-import org.apache.pekko.stream.scaladsl.compression.ZstdDictionary
-import org.apache.pekko.util.ByteString
-
-val dictionary = ZstdDictionary(ByteString.fromArray(bytes, offset, length))
-val compressionSettings = ZstdCompressionSettings().withDictionary(dictionary)
-val decompressionSettings = ZstdDecompressionSettings().withDictionary(dictionary)
-```
+:   @@snip [ZstdDictionaryDocSpec.scala](/docs/src/test/scala/docs/stream/operators/compression/ZstdDictionaryDocSpec.scala) { #zstd-dictionary-slice }
 
 Java
-
-```java
-import org.apache.pekko.stream.ZstdCompressionSettings;
-import org.apache.pekko.stream.ZstdDecompressionSettings;
-import org.apache.pekko.stream.javadsl.compression.ZstdDictionary;
-import org.apache.pekko.util.ByteString;
-
-var dictionary = new ZstdDictionary(ByteString.fromArray(bytes, offset, length));
-var compressionSettings = ZstdCompressionSettings.create().withDictionary(dictionary);
-var decompressionSettings = ZstdDecompressionSettings.create().withDictionary(dictionary);
-```
+:   @@snip [ZstdDictionaryDocTest.java](/docs/src/test/java/jdocs/stream/operators/compression/ZstdDictionaryDocTest.java) { #zstd-dictionary-imports #zstd-dictionary-slice }
 
 ## Reactive Streams semantics
 
