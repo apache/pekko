@@ -20,8 +20,12 @@ Stream the values from a Java 8 `Stream`, requesting the next value when there i
 
 ## Description
 
-Stream the values from a Java 8 `Stream`, requesting the next value when there is demand. The iterator will be created anew
-for each materialization, which is the reason the @scala[`method`] @java[`factory`] takes a @scala[`function`] @java[`Creator`] rather than an `Stream` directly.
+Stream the values from a Java `Stream`, requesting the next value when there is demand. The Java stream is created anew for
+each materialization, so the @scala[`method`] @java[`factory`] takes a @scala[`function`] @java[`Creator`] rather than a `Stream`.
+
+This source also advances only on demand when appended using @ref:[`concatLazy`](../Source-or-Flow/concatLazy.md).
+An initially empty stream can complete without demand if it reports a known size of zero. For a stream of unknown size,
+the next pull after the last element can be needed to discover that the stream has ended.
 
 You can use `Source.async` to create asynchronous boundaries between synchronous java stream and the rest of flow.
 
@@ -38,9 +42,9 @@ Java
 
 @@@div { .callout }
 
-**emits** the next value returned from the iterator
+**emits** the next value from the Java stream
 
-**completes** when the iterator reaches its end
+**completes** when the end of the Java stream is discovered
 
 @@@
 
