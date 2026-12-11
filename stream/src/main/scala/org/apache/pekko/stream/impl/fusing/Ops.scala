@@ -446,8 +446,9 @@ private[stream] object Collect {
 
       override def onPush(): Unit = {
         try {
-          aggregator = f(aggregator, grab(in))
-          push(out, aggregator)
+          val next = f(aggregator, grab(in))
+          push(out, next)
+          aggregator = next
         } catch {
           case NonFatal(ex) =>
             decider(ex) match {
