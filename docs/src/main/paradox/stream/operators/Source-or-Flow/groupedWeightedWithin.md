@@ -40,7 +40,6 @@ See also:
 
 **emits** with downstream demand when the group reaches its weight or element limit, when the next element does not fit,
 or when the time window elapses for a non-empty group. A group started by a buffered element follows the same limits.
-An element heavier than the weight limit forms a group on its own.
 
 **backpressures** when downstream backpressures, and buffered group (+ pending element) weighs more than *maxWeight*
 
