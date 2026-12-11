@@ -23,8 +23,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.*;
+import java.util.Collections;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -508,6 +508,37 @@ public class SourceTest extends StreamTestJupiter {
     List<Integer> result = future.toCompletableFuture().get(3, TimeUnit.SECONDS);
 
     assertEquals(List.of(1, 2, 3, 4, 5), result);
+  }
+
+  @Test
+  public void mustPreservePendingCompletionStagesInFlatMapConcat() throws Exception {
+    for (boolean fail : List.of(false, true)) {
+      final var pending = new CompletableFuture<Integer>();
+      final var mappedTail = new CompletableFuture<Void>();
+      final var output =
+          Source.from(List.of(1, 2))
+              .flatMapConcat(
+                  2,
+                  n -> {
+                    if (n == 1) return Source.completionStage(pending);
+                    mappedTail.complete(null);
+                    return Source.single(n);
+                  })
+              .runWith(Sink.seq(), system)
+              .toCompletableFuture();
+
+      mappedTail.get(3, TimeUnit.SECONDS);
+      if (fail) {
+        final var cause = new IllegalStateException("inner source failed");
+        pending.completeExceptionally(cause);
+        final var thrown =
+            assertThrows(ExecutionException.class, () -> output.get(3, TimeUnit.SECONDS));
+        assertSame(cause, thrown.getCause());
+      } else {
+        pending.complete(1);
+        assertEquals(List.of(1, 2), output.get(3, TimeUnit.SECONDS));
+      }
+    }
   }
 
   @Test

@@ -22,8 +22,9 @@ import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.switch
-import scala.concurrent.Future
+import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration.DurationInt
+import scala.util.{ Failure, Success }
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
@@ -147,6 +148,31 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
         .onErrorComplete[BoomException]()
         .runWith(toSeq)
         .futureValue should ===(1 to 4)
+    }
+
+    for ((label, outcome) <- List("a value" -> Success(1), "a failure" -> Failure(new BoomException))) {
+      s"preserve $label from a pending future inner source" in {
+        val pending = Promise[Int]()
+        val mappedTail = Promise[Unit]()
+        val output = Source(List(1, 2))
+          .flatMapConcat(
+            2,
+            n =>
+              if (n == 1) Source.future(pending.future)
+              else {
+                mappedTail.success(())
+                Source.single(n)
+              })
+          .runWith(Sink.seq)
+
+        // The second input can be mapped once the first inner source has been accepted.
+        mappedTail.future.futureValue
+        pending.complete(outcome)
+        outcome match {
+          case Success(_)     => output.futureValue shouldBe Seq(1, 2)
+          case Failure(cause) => (output.failed.futureValue should be).theSameInstanceAs(cause)
+        }
+      }
     }
 
     "treat Success(null) future inner sources as completion-without-element" in {
