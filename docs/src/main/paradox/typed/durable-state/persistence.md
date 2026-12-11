@@ -257,12 +257,10 @@ The limit applies separately to the stash used while recovering or persisting an
 stashed explicitly by the command handler. Override it for a single behavior with a positive capacity:
 
 Scala
-: Use `withStashCapacity(capacity)` on the behavior.
+:  @@snip [DurableStatePersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorCompileOnly.scala) { #custom-stash-buffer }
 
 Java
-: In a `DurableStateBehavior` or `DurableStateBehaviorWithEnforcedReplies` subclass, use
-  `super(persistenceId, capacity)` for default persistence failure supervision, or
-  `super(persistenceId, backoffSupervisorStrategy, capacity)` to also set a backoff strategy.
+:  @@snip [DurableStatePersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #custom-stash-buffer }
 
 Setting a custom capacity does not change the configured stash overflow strategy.
 

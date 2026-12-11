@@ -32,7 +32,6 @@ import org.apache.pekko.actor.testkit.typed.javadsl.LogCapturingExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestKitJUnitJupiterExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
 import org.apache.pekko.actor.typed.ActorRef;
-import org.apache.pekko.actor.typed.BackoffSupervisorStrategy;
 import org.apache.pekko.actor.typed.Behavior;
 import org.apache.pekko.actor.typed.javadsl.Adapter;
 import org.apache.pekko.japi.function.Function;
@@ -208,13 +207,18 @@ public class DurableStateReplyEffectTest {
     }
   }
 
-  private static final class StashingBehavior extends DurableStateBehavior<StashCommand, Boolean> {
-    private StashingBehavior(String id, int capacity) {
-      super(PersistenceId.ofUniqueId(id), capacity);
+  private static final class StashingBehavior extends DurableStateBehavior<StashCommand, Boolean>
+      implements DurableStateBehavior.WithStashCapacity {
+    private final Optional<Integer> capacity;
+
+    private StashingBehavior(String id, Optional<Integer> capacity) {
+      super(PersistenceId.ofUniqueId(id));
+      this.capacity = capacity;
     }
 
-    private StashingBehavior(String id, BackoffSupervisorStrategy backoff, int capacity) {
-      super(PersistenceId.ofUniqueId(id), backoff, capacity);
+    @Override
+    public Optional<Integer> stashCapacity() {
+      return capacity;
     }
 
     @Override
@@ -229,14 +233,15 @@ public class DurableStateReplyEffectTest {
   }
 
   private static final class StashingBehaviorWithReplies
-      extends DurableStateBehaviorWithEnforcedReplies<StashCommand, Boolean> {
-    private StashingBehaviorWithReplies(String id, int capacity) {
-      super(PersistenceId.ofUniqueId(id), capacity);
+      extends DurableStateBehaviorWithEnforcedReplies<StashCommand, Boolean>
+      implements DurableStateBehavior.WithStashCapacity {
+    private StashingBehaviorWithReplies(String id) {
+      super(PersistenceId.ofUniqueId(id));
     }
 
-    private StashingBehaviorWithReplies(
-        String id, BackoffSupervisorStrategy backoff, int capacity) {
-      super(PersistenceId.ofUniqueId(id), backoff, capacity);
+    @Override
+    public Optional<Integer> stashCapacity() {
+      return Optional.of(2);
     }
 
     @Override
@@ -252,11 +257,13 @@ public class DurableStateReplyEffectTest {
 
   @Test
   public void overrideStashCapacityOnBothJavaBehaviorClasses() {
-    expectStashCapacity(new StashingBehavior("custom-stash", 2), 2);
-    expectStashCapacity(new StashingBehaviorWithReplies("custom-stash-replies", 2), 2);
-    expectStashCapacity(new StashingBehavior("custom-stash-explicit-backoff", null, 2), 2);
-    expectStashCapacity(
-        new StashingBehaviorWithReplies("custom-stash-replies-explicit-backoff", null, 2), 2);
+    expectStashCapacity(new StashingBehavior("custom-stash", Optional.of(2)), 2);
+    expectStashCapacity(new StashingBehaviorWithReplies("custom-stash-replies"), 2);
+  }
+
+  @Test
+  public void useConfiguredCapacityWhenAnOptedInBehaviorReturnsEmpty() {
+    expectStashCapacity(new StashingBehavior("configured-default-stash", Optional.empty()), 3);
   }
 
   @Test

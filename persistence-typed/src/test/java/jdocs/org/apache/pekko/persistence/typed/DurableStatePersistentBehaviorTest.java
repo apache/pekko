@@ -30,6 +30,7 @@ import org.apache.pekko.Done;
 // #effects
 
 import java.time.Duration;
+import java.util.Optional;
 
 public class DurableStatePersistentBehaviorTest {
 
@@ -162,6 +163,22 @@ public class DurableStatePersistentBehaviorTest {
     // #behavior
 
   }
+
+  // #custom-stash-buffer
+  abstract static class LimitedStashBehavior<Command, State>
+      extends DurableStateBehavior<Command, State>
+      implements DurableStateBehavior.WithStashCapacity {
+    protected LimitedStashBehavior(PersistenceId id) {
+      super(id);
+    }
+
+    @Override
+    public Optional<Integer> stashCapacity() {
+      return Optional.of(100);
+    }
+  }
+
+  // #custom-stash-buffer
 
   interface SecondExample {
     public class MyPersistentCounterWithReplies
