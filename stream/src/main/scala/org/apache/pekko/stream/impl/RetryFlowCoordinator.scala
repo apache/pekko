@@ -50,6 +50,8 @@ import pekko.util.OptionVal
     decideRetry: (In, Out) => Option[In])
     extends GraphStage[BidiShape[In, In, Out, Out]] {
 
+  require(maxRetries >= 0, "maxRetries must be non-negative")
+
   private val externalIn = Inlet[In]("RetryFlow.externalIn")
   private val externalOut = Outlet[Out]("RetryFlow.externalOut")
 

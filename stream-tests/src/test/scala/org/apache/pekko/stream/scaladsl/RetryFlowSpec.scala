@@ -71,6 +71,20 @@ class RetryFlowSpec extends StreamSpec("""
       }
     }
 
+    "reject a negative maxRetries before materialization" in {
+      intercept[IllegalArgumentException] {
+        RetryFlow.withBackoff(1.millis, 1.second, 0d, maxRetries = -1, Flow[Int])((_, _) => None)
+      }.getMessage should include("maxRetries")
+    }
+
+    "emit the initial or last result at the configured retry limit" in {
+      for ((maxRetries, expected) <- List(0 -> 7, 1 -> 8, 3 -> 10)) {
+        val retryFlow =
+          RetryFlow.withBackoff(1.millis, 1.second, 0d, maxRetries, Flow[Int])((in, _) => Some(in + 1))
+        Source.single(7).via(retryFlow).runWith(Sink.seq).futureValue shouldBe Seq(expected)
+      }
+    }
+
     "send elements through" in {
       val sink =
         Source(List(13, 17, 19, 23, 27))
@@ -143,6 +157,14 @@ class RetryFlowSpec extends StreamSpec("""
   }
 
   "RetryFlow.withBackoffAndContext" should {
+
+    "reject a negative maxRetries before materialization" in {
+      intercept[IllegalArgumentException] {
+        RetryFlow.withBackoffAndContext(1.millis, 1.second, 0d, maxRetries = -1, FlowWithContext[Int, String]) {
+          (_, _) => None
+        }
+      }.getMessage should include("maxRetries")
+    }
 
     "send elements through" in {
       val sink =
