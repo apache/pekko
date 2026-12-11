@@ -32,6 +32,11 @@ private[tcp] class SSLEngineConfig(config: Config) {
   private[tcp] val SSLProtocol: String = config.getString("protocol")
   private[tcp] val SSLEnabledAlgorithms: Set[String] =
     config.getStringList("enabled-algorithms").asScala.toSet
+  private[tcp] val SSLNamedGroups: Seq[String] =
+    if (config.hasPath("named-groups"))
+      config.getStringList("named-groups").asScala.toSeq
+    else
+      Seq.empty
   private[tcp] val SSLRequireMutualAuthentication: Boolean = {
     if (config.hasPath("require-mutual-authentication"))
       config.getBoolean("require-mutual-authentication")

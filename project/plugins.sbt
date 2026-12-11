@@ -17,27 +17,27 @@ addSbtPlugin("ch.epfl.scala" % "sbt-scalafix" % "0.14.10")
 addSbtPlugin("com.github.sbt" % "sbt-osgi" % "0.10.0")
 addSbtPlugin("com.typesafe" % "sbt-mima-plugin" % "1.2.1")
 addSbtPlugin("com.github.sbt" % "sbt-unidoc" % "0.6.1")
-addSbtPlugin("com.thoughtworks.sbt-api-mappings" % "sbt-api-mappings" % "3.1.0")
+addSbtPlugin("com.thoughtworks.sbt-api-mappings" % "sbt-api-mappings" % "3.1.1")
 addSbtPlugin("com.github.sbt" % "sbt-jmh" % "0.4.9")
 addSbtPlugin("com.github.sbt" % "sbt-boilerplate" % "0.8.1")
 
 addSbtPlugin("com.github.sbt" % "sbt-header" % "5.11.0")
 addSbtPlugin("com.github.sbt" % "sbt-pull-request-validator" % "2.0.0")
-addSbtPlugin("net.bzzt" % "sbt-reproducible-builds" % "0.35")
+addSbtPlugin("net.bzzt" % "sbt-reproducible-builds" % "0.37")
 
 addSbtPlugin("com.github.sbt" % "sbt-dynver" % "5.2.0")
 addSbtPlugin("com.github.pjfanning" % "sbt-source-dist" % "0.2.0")
-addSbtPlugin("com.github.pjfanning" % "sbt-pekko-build" % "0.5.0")
+addSbtPlugin("com.github.pjfanning" % "sbt-pekko-build" % "0.6.0")
 addSbtPlugin("com.github.reibitto" % "sbt-welcome" % "0.6.0")
 addSbtPlugin("com.github.sbt" % "sbt-license-report" % "1.10.0")
 addSbtPlugin("io.github.roiocam" % "sbt-depend-walker" % "0.1.1")
 addSbtPlugin("com.github.sbt" % "sbt-sbom" % "0.7.0")
 
-addSbtPlugin("org.apache.pekko" % "pekko-sbt-paradox" % "1.0.1")
+addSbtPlugin("org.apache.pekko" % "pekko-sbt-paradox" % "2.0.0")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox-theme" % "0.11.1")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox" % "0.11.1")
 
-addSbtPlugin("com.gradle" % "sbt-develocity" % "1.4.5")
+addSbtPlugin("com.gradle" % "sbt-develocity" % "1.4.6")
 addSbtPlugin("com.gradle" % "sbt-develocity-common-custom-user-data" % "1.5.0")
 
 // https://eed3si9n.com/reducing-scaladoc-file-size-with-sbt-salad-days/

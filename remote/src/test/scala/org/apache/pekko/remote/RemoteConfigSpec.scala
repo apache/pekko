@@ -145,6 +145,7 @@ class RemoteConfigSpec extends PekkoSpec("""
       sslSettings.SSLEnabledAlgorithms should ===(
         Set("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"))
       sslSettings.SSLRandomNumberGenerator should ===("")
+      sslSettings.SSLNamedGroups should ===(Nil)
     }
 
     "have debug logging of the failure injector turned off in reference.conf" in {

@@ -138,6 +138,7 @@ class ActorSystemSpec extends PekkoSpec(ActorSystemSpec.config) with ImplicitSen
     "reject common invalid names" in {
       val invalidNamesCombos =
         Table(
+          "invalid actor system name",
           "-hallowelt",
           "_hallowelt",
           "hallo welt",

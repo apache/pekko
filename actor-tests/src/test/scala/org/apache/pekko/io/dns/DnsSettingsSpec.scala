@@ -65,15 +65,34 @@ class DnsSettingsSpec extends PekkoSpec {
     }
 
     "use host search domains if set to default" in {
-      val dnsSettings = new DnsSettings(
-        eas,
-        defaultConfig.withFallback(ConfigFactory.parseString("""
-          nameservers = "127.0.0.1"
-          search-domains = "default"
-        """)))
+      val config = ConfigFactory.parseString("search-domains = \"default\"").withFallback(defaultConfig)
+      val hostConfig = ResolvConfParser.parseLines(Iterator("search host.example other.example"))
+      var hostReads = 0
 
-      // Will differ based on name OS DNS servers so just validating it does not throw
-      dnsSettings.SearchDomains shouldNot equal(List("default"))
+      val searchDomains = DnsSettings.configuredSearchDomains(config, {
+          hostReads += 1
+          hostConfig.search
+        })
+
+      searchDomains shouldEqual List("host.example", "other.example")
+      hostReads shouldEqual 1
+    }
+
+    "not evaluate host search domains when explicit suffixes are configured" in {
+      var hostReads = 0
+      def hostSearchDomains: List[String] = {
+        hostReads += 1
+        List("host.example")
+      }
+      val single = ConfigFactory.parseString("search-domains = \".first.example\"").withFallback(defaultConfig)
+      val multiple =
+        ConfigFactory.parseString("""search-domains = [".first.example", "second.example."]""").withFallback(
+          defaultConfig)
+
+      DnsSettings.configuredSearchDomains(single, hostSearchDomains) shouldEqual List("first.example")
+      DnsSettings.configuredSearchDomains(multiple, hostSearchDomains) shouldEqual
+      List("first.example", "second.example.")
+      hostReads shouldEqual 0
     }
 
     "parse a single search domain" in {

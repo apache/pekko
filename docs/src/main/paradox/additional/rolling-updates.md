@@ -91,8 +91,12 @@ it is recommended to upgrade the oldest node last. This way cluster singletons a
 Otherwise, in the worst case cluster singletons may be migrated from node to node which requires coordination and initialization 
 overhead several times.
 
-[Kubernetes Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/) with `RollingUpdate`
-strategy will roll out updates in this preferred order, from newest to oldest. 
+When a [Kubernetes Deployment](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/)
+uses `RollingUpdate`, it scales up the new ReplicaSet and scales down the old ReplicaSets. The strategy alone does not
+guarantee that newer pods are deleted before older ones. To favor retaining older Pekko members, enable the
+@extref:[Pod Deletion Cost extension](pekko-management:rolling-updates.html#kubernetes-rolling-updates)
+from Pekko Management. Kubernetes treats the deletion cost as a best-effort preference when choosing which pods
+in the same ReplicaSet to delete during scale-down. It cannot keep a pod in a ReplicaSet that is scaled down to zero.
 
 ## Cluster Shutdown
  

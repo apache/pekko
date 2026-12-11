@@ -158,7 +158,11 @@ private[dns] final class DnsSettings(system: ExtendedActorSystem, c: Config) {
 
 object DnsSettings {
 
-  private[dns] def configuredSearchDomains(config: Config, hostSearchDomains: => List[String]): List[String] = {
+  /**
+   * INTERNAL API
+   */
+  @InternalApi private[dns] def configuredSearchDomains(config: Config, hostSearchDomains: => List[String])
+      : List[String] = {
     val configured = config.getValue("search-domains").valueType() match {
       case ConfigValueType.STRING =>
         config.getString("search-domains") match {

@@ -23,10 +23,15 @@ on:
   pull_request:
     branches: ['**']
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Code is formatted
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     steps:
       - name: Checkout current branch (full)
         uses: actions/checkout@v7.0.1

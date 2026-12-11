@@ -53,33 +53,36 @@ private[pekko] final class MapConcat[In, Out](f: In => IterableOnce[Out])
       override def onPush(): Unit =
         try {
           currentIterator = f(grab(in)).iterator
-          tryPushAndPull()
+          pushOrPull()
         } catch handleException
 
-      private def tryPushAndPull(): Unit =
-        try {
-          if (hasNext) {
-            push(out, currentIterator.next())
-            if (!hasNext && isClosed(in)) {
-              completeStage()
-            }
-          } else if (isClosed(in)) completeStage()
-          else pull(in)
-        } catch handleException
+      private def pushOrPull(): Unit =
+        if (hasNext) {
+          push(out, currentIterator.next())
+          // With an open inlet, don't advance a lazy iterator until the next pull or upstream completion.
+          if (isClosed(in) && !hasNext) completeStage()
+        } else if (isClosed(in)) completeStage()
+        else pull(in)
 
       private def handleException: Catcher[Unit] = {
         case NonFatal(ex) =>
           decider(ex) match {
             case Supervision.Stop => failStage(ex)
             case _                =>
+              currentIterator = null
               if (isClosed(in)) completeStage()
-              else if (!hasBeenPulled(in)) pull(in)
+              else if (isAvailable(out) && !hasBeenPulled(in)) pull(in)
           }
       }
 
-      override def onPull(): Unit = tryPushAndPull()
+      override def onPull(): Unit =
+        try pushOrPull()
+        catch handleException
 
-      override def onUpstreamFinish(): Unit = if (!hasNext) completeStage()
+      override def onUpstreamFinish(): Unit =
+        try {
+          if (!hasNext) completeStage()
+        } catch handleException
 
       setHandlers(in, out, this)
     }
