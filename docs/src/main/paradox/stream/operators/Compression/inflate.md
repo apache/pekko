@@ -15,11 +15,15 @@ Creates a flow that deflate-decompresses a stream of ByteStrings.
 
 ## Signature
 
+@apidoc[Compression.inflate](stream.*.Compression$) { scala="#inflate(maxBytesPerChunk:Int):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#inflate(int)" }
 @apidoc[Compression.inflate](stream.*.Compression$) { scala="#inflate(maxBytesPerChunk:Int,nowrap:Boolean):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#inflate(int,boolean)" }
 
 ## Description
 
 Creates a flow that deflate-decompresses a stream of ByteStrings.
+
+In Scala, `Compression.inflate()` uses a maximum output chunk size of 64 KiB.
+In Java, `Compression.inflate(64 * 1024)` uses the same size. Both calls read zlib-wrapped DEFLATE data.
 
 ## Reactive Streams semantics
 
