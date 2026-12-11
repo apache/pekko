@@ -1718,8 +1718,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
   }
 
   /**
-   * Merge the given [[Source]] to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -1733,8 +1733,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.merge(sourceGraph(that)))
 
   /**
-   * Merge the given [[Source]] to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -1748,8 +1748,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.merge(sourceGraph(that), eagerComplete))
 
   /**
-   * Merge the given [[Source]] to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -1761,8 +1761,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.mergeMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
-   * Merge the given [[Source]] to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -1776,8 +1776,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.mergeMat(sourceGraph(that), eagerComplete)(combinerToScala(matF)))
 
   /**
-   * Merge the given [[Source]]s to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *

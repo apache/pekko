@@ -28,8 +28,8 @@ import pekko.stream.scaladsl.GenericGraph
 import pekko.util.ConstantFun
 
 /**
- * Merge several streams, taking elements as they arrive from input streams
- * (picking randomly when several have elements ready).
+ * Merge several streams, emitting available elements from the inputs.
+ * The relative order of elements from different inputs is not guaranteed.
  *
  * '''Emits when''' one of the inputs has an element available
  *

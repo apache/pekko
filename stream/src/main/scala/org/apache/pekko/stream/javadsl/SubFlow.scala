@@ -2415,8 +2415,8 @@ final class SubFlow[In, Out, Mat](
     new SubFlow(delegate.wireTap(sinkGraph(that)))
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -2430,8 +2430,8 @@ final class SubFlow[In, Out, Mat](
     new SubFlow(delegate.merge(sourceGraph(that)))
 
   /**
-   * Merge the given [[Source]]s to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
