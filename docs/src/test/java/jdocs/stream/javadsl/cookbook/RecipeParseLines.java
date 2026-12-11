@@ -59,6 +59,6 @@ public class RecipeParseLines extends RecipeTest {
             .via(Framing.delimiter(ByteString.fromString("\r\n"), 100, FramingTruncation.ALLOW))
             .map(b -> b.utf8String());
     // #parse-lines
-    lines.limit(10).runWith(Sink.seq(), system).toCompletableFuture().get(1, TimeUnit.SECONDS);
+    lines.limit(10L).runWith(Sink.seq(), system).toCompletableFuture().get(1, TimeUnit.SECONDS);
   }
 }

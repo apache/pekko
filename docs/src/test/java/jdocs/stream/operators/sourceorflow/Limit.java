@@ -27,7 +27,7 @@ public class Limit {
     Source<String, NotUsed> untrustedSource = Source.repeat("element");
 
     CompletionStage<List<String>> elements =
-        untrustedSource.limit(10000).runWith(Sink.seq(), system);
+        untrustedSource.limit(10000L).runWith(Sink.seq(), system);
     // #simple
   }
 }
