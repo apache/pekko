@@ -27,7 +27,8 @@ a new substream is opened and subsequently fed with all elements belonging to th
 
 If the stream of substreams is cancelled, substreams that have already been emitted can continue consuming
 elements for their keys. The operator does not open new groups, and discards elements that do not belong
-to an active substream.
+to an active substream. When the last active group times out after the stream of substreams
+has been cancelled, the operator cancels upstream as well.
 
 Note: If `allowClosedSubstreamRecreation` is set to `true` substream completion and incoming
 elements are subject to race-conditions. If elements arrive for a stream that is in the process

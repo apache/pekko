@@ -30,7 +30,9 @@ import pekko.stream.Attributes._
 import pekko.stream.Supervision.resumingDecider
 import pekko.stream._
 import pekko.stream.impl.SinkModule
+import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
 import pekko.stream.impl.fusing.GroupBy
+import pekko.stream.stage.{ GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.Utils._
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.TestSink
@@ -900,6 +902,95 @@ class GroupByParkedDemandSpec extends StreamSpec("""
         if (subscription != "before EOF with one demand") lateA.expectNext("a1")
         lateA.expectNext("a2").expectComplete()
       }
+    }
+
+    for (materializeBeforeEof <- List(false, true)) {
+      s"claim an accepted tail once when the subscriber takes one element (materialized before EOF: $materializeBeforeEof)" in {
+        val (up, master) = TestSource[String]()
+          .via(new GroupBy[String, Char](2,
+            elem => {
+              if (elem == "a2") testActor ! elem
+              elem.head
+            })).toMat(TestSink())(Keep.both).run()
+        master.request(2)
+        up.sendNext("a1").sendNext("b1")
+        val a = master.expectNext()
+        val b = master.expectNext().runWith(TestSink())
+        b.request(2).expectNext("b1")
+        up.sendNext("a2")
+        expectMsg("a2")
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+
+        val early = if (materializeBeforeEof) {
+          // An async callback in the same island acknowledges startup without pulling the first element.
+          val started = Promise[Unit]()
+          val barrier = new SimpleLinearGraphStage[String] {
+            override def createLogic(attributes: Attributes): GraphStageLogic =
+              new GraphStageLogic(shape) with InHandler with OutHandler {
+                override def preStart(): Unit = getAsyncCallback[Unit](_ => {
+                  val _ = started.trySuccess(())
+                }).invoke(())
+                override def onPush(): Unit = push(out, grab(in))
+                override def onPull(): Unit = pull(in)
+                setHandlers(in, out, this)
+              }
+          }
+          val sub = a.via(barrier).runWith(TestSink()).ensureSubscription()
+          started.future.futureValue
+          Some(sub)
+        } else None
+
+        up.sendComplete()
+        b.expectComplete()
+        master.expectComplete()
+        val claimant = early.getOrElse(a.runWith(TestSink()))
+        claimant.request(1).expectNext("a1")
+        claimant.cancel()
+        a.runWith(TestSink()).request(2).expectError() shouldBe an[IllegalStateException]
+      }
+    }
+
+    "finish the master and deliver a retired group's accepted elements on later demand" in {
+      val (up, master) = TestSource[String]()
+        .via(new GroupBy[String, Char](2, _.head))
+        .toMat(TestSink())(Keep.both).run()
+      master.request(2)
+      up.sendNext("a1").sendNext("b1")
+      val a = master.expectNext()
+      val b = master.expectNext().runWith(TestSink())
+      b.request(2).expectNext("b1")
+      up.sendComplete()
+      // The drained peer observes EOF before the timer is advanced.
+      b.expectComplete()
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      master.expectComplete()
+      a.runWith(TestSink()).request(1).expectNext("a1").expectComplete()
+      a.runWith(TestSink()).request(1).expectError() shouldBe an[IllegalStateException]
+    }
+
+    "propagate the master's cancellation cause if the remaining group retires" in {
+      val (up, master) = TestSource[String]()
+        .via(new GroupBy[String, Char](2, _.head)).toMat(TestSink())(Keep.both).run()
+      master.request(1)
+      up.sendNext("a1")
+      master.expectNext()
+      val cause = TE("master cancelled")
+      master.cancel(cause)
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      up.expectCancellationWithCause(cause)
+    }
+
+    "cancel upstream when the last published group's subscription window ends after master cancellation" in {
+      val (up, master) = TestSource[String]()
+        .via(new GroupBy[String, Char](2, _.head))
+        .take(1)
+        .toMat(TestSink())(Keep.both).run()
+      master.request(1)
+      up.sendNext("a1")
+      master.expectNext()
+      master.expectComplete()
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      up.expectCancellation()
     }
 
     "still finish when every group was already retired before EOF" in {
