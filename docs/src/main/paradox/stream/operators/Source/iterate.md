@@ -29,7 +29,8 @@ Creates a sequential `Source` by iterating with the given predicate, function an
 ## Description
 
 Creates a sequential Source by iterating with the given predicate `p` and function `f`,
-starting with the given seed value. If the predicate `p` returns false for the seed, the Source completes with empty.
+starting with the given seed value. Each value is tested before it is emitted. The first value
+for which `p` returns false is excluded. If that value is the seed, the source is empty.
 
 @@@ warning
 
@@ -52,9 +53,9 @@ Java
 
 @@@div { .callout }
 
-**emits** when there is demand and the `f` function returns.
+**emits** when downstream requests an element and the next candidate satisfies `p`.
 
-**completes** when the `p` predicate returns false.
+**completes** when a requested candidate fails `p`. The next candidate is not computed without demand.
 
 @@@
 

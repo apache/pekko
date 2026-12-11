@@ -1885,6 +1885,18 @@ public class SourceTest extends StreamTestJupiter {
             .toCompletableFuture()
             .join();
     assertTrue(emptyList.isEmpty());
+    assertEquals(
+        List.of(0, 1),
+        Source.iterate(0, i -> i < 2, i -> i + 1)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(0),
+        Source.iterate(0, i -> i == 0, i -> i + 1)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 
   @Test

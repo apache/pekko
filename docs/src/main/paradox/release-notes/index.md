@@ -19,6 +19,13 @@
 
 @@toc { depth=1 }
 
+## 2.1.0 (Unreleased)
+
+* Streams: The bounded `Source.iterate` no longer emits the first value rejected by its predicate.
+  For example, `Source.iterate(0)(_ < 2, _ + 1)` now emits `0, 1` instead of `0, 1, 2`.
+  If the seed is rejected, the source is empty. The unbounded Java DSL overload is unchanged.
+  ([PR3918](https://github.com/apache/pekko/pull/3918))
+
 @@@ index
 
 * [2.0 Milestone Releases](releases-2.0.md)
