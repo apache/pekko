@@ -103,12 +103,18 @@ exceptions are handled by default:
  * `Exception` will restart the failing child actor
  * Other types of `Throwable` will be escalated to parent actor
 
-An `InterruptedException` during initial creation, including in `preStart`, is reported as an
-`ActorInitializationException` with the original interruption as its cause. When a custom strategy
-retries that failure, Pekko creates a fresh instance rather than restarting the incomplete one.
-
 If the exception escalates all the way up to the root guardian it will handle it
 in the same way as the default strategy defined above.
+
+@@@ note
+
+If an `InterruptedException` reaches the actor cell directly during initial creation, for example from
+a `Props` creator or `preStart`, Pekko reports an `ActorInitializationException` with the original
+interruption as its cause. If a custom strategy
+chooses `Resume`, or chooses `Restart` and allows another attempt, Pekko tries a fresh creation:
+if construction succeeds it calls `preStart`, not `preRestart` or `postRestart`.
+
+@@@
 
 @@@ div { .group-scala }
 
