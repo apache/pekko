@@ -1892,6 +1892,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Emits when''' the grouping key changes or the configured weight limit requires a split
    * based on the accumulated weight.
+   * On normal upstream completion, the final nonempty chunk is emitted when downstream has demand.
    *
    * '''Backpressures when''' a chunk has been assembled and downstream backpressures
    *

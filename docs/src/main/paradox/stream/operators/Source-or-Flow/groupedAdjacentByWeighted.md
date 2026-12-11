@@ -51,7 +51,8 @@ Java
 @@@div { .callout }
 
 **emits** a chunk when the grouping key changes or when the configured weight limit requires a split based on
-the accumulated weight.
+the accumulated weight. On normal upstream completion, the final nonempty chunk is emitted when
+downstream has demand.
 
 **backpressures** when a chunk has been assembled and downstream backpressures
 
