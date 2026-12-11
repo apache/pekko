@@ -122,6 +122,12 @@ This sequence, while might look odd at first, ensures proper startup order. Once
 we can use it as many times as wanted. Everything that is fed to it will be delivered to the consumer we attached
 previously until it cancels.
 
+To drain a MergeHub, create it with
+@scala[@scaladoc[MergeHub.sourceWithDraining](pekko.stream.scaladsl.MergeHub$#sourceWithDraining[T]():org.apache.pekko.stream.scaladsl.Source[T,(org.apache.pekko.stream.scaladsl.Sink[T,org.apache.pekko.NotUsed],org.apache.pekko.stream.scaladsl.MergeHub.DrainingControl)])]@java[@javadoc[MergeHub.withDraining](pekko.stream.javadsl.MergeHub#withDraining(java.lang.Class))].
+The materialized value includes a `DrainingControl` alongside the producer `Sink`. Call `drainAndComplete()` to
+start draining. The hub completes after the already-connected producers finish and their queued elements have been
+delivered downstream.
+
 ### Using the BroadcastHub
 
 A @apidoc[stream.*.BroadcastHub$] can be used to consume elements from a common producer by a dynamic set of consumers. The
