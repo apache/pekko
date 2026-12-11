@@ -23,8 +23,8 @@ If the time between the emission of an element and the following downstream dema
 ## Description
 
 If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-the stream is failed with a `TimeoutException`. The timeout is checked periodically, so the resolution of the
-check is one period (equals to timeout value).
+the stream is failed with a `TimeoutException`. Checks run periodically. The timeout sets the threshold, not the
+check interval; detection can occur after the threshold is reached.
 
 ## Reactive Streams semantics
 
