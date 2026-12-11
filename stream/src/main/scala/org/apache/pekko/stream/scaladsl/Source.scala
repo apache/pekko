@@ -223,10 +223,10 @@ final class Source[+Out, +Mat](
     new Source(traversalBuilder.setAttributes(attr), shape)
 
   /**
-   * Add the given attributes to this Source. If the specific attribute was already on this source
-   * it will replace the previous value. If this Source is a composite
-   * of multiple graphs, the added attributes will be on the composite and therefore less specific than attributes
-   * set directly on the individual graphs of the composite.
+   * Add the given attributes to this [[Source]], retaining its existing attributes.
+   * An added attribute is more specific than an existing attribute of the same type on this Source.
+   * If this Source is a composite of multiple graphs, added attributes on the composite are less specific
+   * than attributes set directly on the individual graphs.
    */
   override def addAttributes(attr: Attributes): Repr[Out] = withAttributes(traversalBuilder.attributes and attr)
 
