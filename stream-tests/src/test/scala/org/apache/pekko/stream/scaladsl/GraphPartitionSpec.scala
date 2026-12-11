@@ -26,7 +26,7 @@ import pekko.stream.testkit._
 
 class GraphPartitionSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
-  """) {
+  """) with pekko.stream.impl.fusing.GraphInterpreterSpecKit {
 
   "A partition" must {
     import GraphDSL.Implicits._
@@ -195,6 +195,32 @@ class GraphPartitionSpec extends StreamSpec("""
       c2.expectNext("c")
       c2.cancel()
       c1.expectComplete()
+    }
+
+    "complete the other outlet when a cancelled outlet held the final element" in new TestSetup {
+      val partition = Partition[Int](2, identity)
+      val source = new UpstreamProbe[Int]("source")
+      val sibling = new DownstreamProbe[Int]("sibling")
+      class Target extends DownstreamProbe[Int]("target") {
+        def cancelWithCause(cause: Throwable): Unit = cancel(in, cause)
+      }
+      val target = new Target
+
+      builder(partition)
+        .connect(source, partition.in)
+        .connect(partition.out(0), sibling)
+        .connect(partition.out(1), target)
+        .init()
+
+      sibling.requestOne()
+      lastEvents() shouldBe Set(RequestOne(source))
+      source.onNext(1)
+      source.onComplete()
+      lastEvents() shouldBe empty
+
+      target.cancelWithCause(TE("branch cancelled"))
+      stepAll()
+      lastEvents() shouldBe Set(OnComplete(sibling))
     }
 
     "handle upstream completes and downstream pulls" in {
