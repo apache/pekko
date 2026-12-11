@@ -161,11 +161,12 @@ class SupervisorMiscSpec extends PekkoSpec(SupervisorMiscSpec.config) with Defau
       }
     }
 
-    "have access to the failing child’s reference in supervisorStrategy" in {
+    "expose the failing child as sender during supervision but not after the failure is handled" in {
       val parent = system.actorOf(Props(new Actor {
         override val supervisorStrategy = OneForOneStrategy() {
           case _: Exception => testActor ! sender(); SupervisorStrategy.Stop
         }
+        override def postStop(): Unit = testActor ! sender()
         def receive = {
           case "doit" => context.actorOf(Props.empty, "child") ! Kill
         }
@@ -176,6 +177,41 @@ class SupervisorMiscSpec extends PekkoSpec(SupervisorMiscSpec.config) with Defau
       val p = expectMsgType[ActorRef].path
       p.parent should ===(parent.path)
       p.name should ===("child")
+
+      // Stopping the parent is a system message: no intervening user message replaces its current sender.
+      system.stop(parent)
+      expectMsg(system.deadLetters)
+    }
+
+    "retain the failing child as sender in preRestart after escalation" in {
+      val grandparent = system.actorOf(Props(new Supervisor(OneForOneStrategy(loggingEnabled = false) {
+        case _: ActorKilledException => SupervisorStrategy.Restart
+      })))
+      try {
+        val parentProps = Props(new Actor {
+          override val supervisorStrategy = OneForOneStrategy(loggingEnabled = false) {
+            case _: ActorKilledException => SupervisorStrategy.Escalate
+          }
+          override def preRestart(reason: Throwable, message: Option[Any]): Unit = {
+            testActor ! sender()
+            super.preRestart(reason, message)
+          }
+          def receive: Receive = {
+            case "child" => sender() ! context.actorOf(Props.empty)
+            case "ping"  => sender() ! "pong"
+          }
+        })
+        grandparent.tell(parentProps, testActor)
+        val parent = expectMsgType[ActorRef]
+        parent.tell("child", testActor)
+        val child = expectMsgType[ActorRef]
+        child ! Kill
+
+        // No intervening user message supplies this sender: it comes from the escalated failure.
+        expectMsg(child)
+        parent.tell("ping", testActor)
+        expectMsg("pong")
+      } finally system.stop(grandparent)
     }
   }
 }

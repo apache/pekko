@@ -325,6 +325,8 @@ private[pekko] trait FaultHandling { this: ActorCell =>
         publish(
           Debug(self.path.toString, clazz(actor), "dropping Failed(" + f.cause + ") from unknown child " + f.child))
     }
+    // Clear only on normal return. On escalation handleInvokeFailure still needs the failing child's identity.
+    currentMessage = null
   }
 
   final protected def handleChildTerminated(child: ActorRef): Unit = {

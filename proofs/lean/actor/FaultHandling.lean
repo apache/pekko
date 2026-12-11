@@ -46,6 +46,11 @@ Source map:
   the replacement. Its fatal marker is retired separately, after both postRestart
   and receive-timeout setup return normally. An inherited hold is not ours to release.
 * A later ordinary faultResume leaves the current generation in place.
+* FaultHandling.handleFailure installs a child envelope before the decision.
+  Normal return clears it; on escalation systemInvoke passes the failure to
+  handleInvokeFailure while the child is still the sender. SupervisorMiscSpec
+  checks the sender in the decider, at stop after normal return, and in
+  preRestart after escalation.
 
 The effects list only the relevant local actions, not every JVM side effect.
 Child suspend and resume effects describe requests, not the children's actual
@@ -67,9 +72,6 @@ Open obligations, not results or assertions about reachability:
   already marked. The target is to preserve that first report but not add a
   hold or notification for a cascade or during termination. This model does
   not establish that target or system-wide balance at quiescence.
-* #4026: model handleFailure's envelope lifetime on normal and exceptional
-  return. Keep a child envelope available for exceptional attribution as
-  needed; do not equate normal cleanup with the exceptional path.
 
 No proof here verifies the Scala code, dispatcher, or behavior of a scheduler
 under arbitrary interleavings.
@@ -874,5 +876,71 @@ theorem twoChildrenThenFreshResume (self left right : Ref) (distinct : left ≠ 
     .retryChild rfl (by rw [remaining]; exact .head _) (.finished ready _)
   exact ⟨_, _, _, w, rfl, next, remaining, last, .step (.step w next) last,
     successfulQuiescentRetryIsHealthy empty ready rfl rfl, rfl⟩
+
+/-- A child system message is distinct from a user invocation. The supervisor
+    first sees the child as sender, even if the entry envelope was nonempty. -/
+def beginChildFailure (cell : Cell) (child : Ref) : Cell :=
+  { cell with envelope := .failedChild child }
+
+inductive ChildFailureExit where
+  | returned
+  | raised
+
+/-- The caller consumes exceptional context. An ordinary return (including an
+    ignored notification) releases it instead of restoring an old sender.
+    The callback's other state changes are not rolled back. -/
+def finishChildFailure (cell : Cell) : ChildFailureExit → Cell
+  | .returned => { cell with envelope := .empty }
+  | .raised => cell
+
+theorem childIsSenderDuringDecision (cell : Cell) (child : Ref) :
+    (beginChildFailure cell child).envelope.failedChildRef = some child := rfl
+
+theorem normalChildFailureClearsEnvelope (cell : Cell) :
+    (finishChildFailure cell .returned).envelope = .empty := rfl
+
+-- A fresh, unrelated report must not exclude a previously handled child. The
+-- clear-marker premise matters: a report with an existing owner retains it.
+theorem subsequentReportHasNoChildExclusion (cell : Cell) (clear : cell.failure = .clear) :
+    let next := reporting (finishChildFailure cell .returned)
+    next.marker = .owned .self ∧ next.exceptChild = none := by
+  simp [reporting, finishChildFailure, clear, Failure.set, Envelope.owner, Envelope.failedChildRef]
+
+-- By contrast, exceptional exit before normal cleanup must keep the current
+-- child available to the same reporting decision, not a sender from entry.
+theorem escalatingReportRetainsCurrentChild (cell : Cell) (child : Ref) (clear : cell.failure = .clear) :
+    let next := reporting (finishChildFailure (beginChildFailure cell child) .raised)
+    next.marker = .owned (.child child) ∧ next.exceptChild = some child := by
+  simp [reporting, finishChildFailure, beginChildFailure, clear, Failure.set,
+    Envelope.owner, Envelope.failedChildRef]
+
+-- Project a sequence of successfully handled child notifications onto the
+-- shared cell. The callback is opaque: it may change other fields. Proving
+-- cleanup for any such callback does not claim every modeled state is reachable.
+def normalNoticeTrace (decide : Cell → Ref → Cell) (cell : Cell) : List Ref → Cell
+  | [] => cell
+  | child :: tail =>
+      let afterDecision := decide (beginChildFailure cell child) child
+      normalNoticeTrace decide (finishChildFailure afterDecision .returned) tail
+
+theorem nonemptyNormalTraceClearsEnvelope (decide : Cell → Ref → Cell)
+    (cell : Cell) (child : Ref) (tail : List Ref) :
+    (normalNoticeTrace decide cell (child :: tail)).envelope = .empty := by
+  induction tail generalizing cell child with
+  | nil => rfl
+  | cons next tail ih =>
+      exact ih (finishChildFailure (decide (beginChildFailure cell child) child) .returned) next
+
+-- This concerns only the local report plan without additional exclusions.
+-- It does not assert that a child processes the request or a parent restarts it.
+theorem escapingDecisionReportsAttributedEffects (cell : Cell) (child : Ref)
+    (cause : ReportedCause) (clear : cell.failure = .clear) :
+    let escaped := finishChildFailure (beginChildFailure cell child) .raised
+    let step := reportFailure escaped cause
+    step.cell.failure = .owned (.child child) ∧
+      step.effects = [.suspendMailbox (.child child), .suspendChildrenExcept (some child),
+        .notifyParentFailed cell.self cause] := by
+  simp [reportFailure, reporting, finishChildFailure, beginChildFailure, clear,
+    Failure.set, Envelope.owner, Envelope.failedChildRef]
 
 end Pekko.Actor.FaultHandling
