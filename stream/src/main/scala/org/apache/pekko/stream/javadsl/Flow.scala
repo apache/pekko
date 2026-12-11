@@ -3960,7 +3960,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    *   '''Backpressures when''' downstream backpressures
    *
-   *   '''Completes when''' any of the upstreams completes
+   *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+   *   completion ends the stream. If a combination is pending, it is emitted before completion.
    *
    *   '''Cancels when''' downstream cancels
    */
@@ -3982,7 +3983,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    *   '''Backpressures when''' downstream backpressures
    *
-   *   '''Completes when''' any upstream completes if `eagerComplete` is enabled or wait for all upstreams to complete
+   *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+   *   completion ends the stream if `eagerComplete` is true, or the last if it is false.
+   *   If a combination is pending, it is emitted before completion.
    *
    *   '''Cancels when''' downstream cancels
    */
