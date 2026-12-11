@@ -57,15 +57,15 @@ public class IntegrationDocTest extends AbstractJavaTest {
   public static void setup() {
     final Config config =
         ConfigFactory.parseString(
-            ""
-                + "blocking-dispatcher {                  \n"
+            "blocking-dispatcher {                  \n"
                 + "  executor = thread-pool-executor      \n"
                 + "  thread-pool-executor {               \n"
                 + "    core-pool-size-min = 10            \n"
                 + "    core-pool-size-max = 10            \n"
                 + "  }                                    \n"
                 + "}                                      \n"
-                + "pekko.actor.default-mailbox.mailbox-type = pekko.dispatch.UnboundedMailbox\n");
+                + "pekko.actor.default-mailbox.mailbox-type ="
+                + " org.apache.pekko.dispatch.UnboundedMailbox\n");
 
     system = ActorSystem.create("IntegrationDocTest", config);
     ref = system.actorOf(Props.create(Translator.class));

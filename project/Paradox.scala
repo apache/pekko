@@ -8,14 +8,16 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 import com.lightbend.paradox.sbt.ParadoxPlugin
 import com.lightbend.paradox.sbt.ParadoxPlugin.autoImport._
 import com.lightbend.paradox.apidoc.ApidocPlugin
 import com.lightbend.paradox.projectinfo.ParadoxProjectInfoPluginKeys.projectInfoVersion
-import org.apache.pekko.PekkoParadoxPlugin.autoImport._
+import org.apache.pekko
+import pekko.PekkoParadoxPlugin.autoImport._
+
 import sbt.Keys._
 import sbt._
 import sbtlicensereport.SbtLicenseReport.autoImportImpl.dumpLicenseReportAggregate
@@ -31,7 +33,7 @@ object Paradox {
       GitHub
         .url(version.value), // for links like this: @github[#1](#1) or @github[83986f9](83986f9)
       "extref.pekko.http.base_url" -> s"$pekkoBaseURL/docs/pekko-http/current/%s",
-      "extref.pekko-management.base_url" -> s"$pekkoBaseURL/docs/pekko-management/current/%s",
+      "extref.pekko-management.base_url" -> s"$pekkoBaseURL/docs/pekko-management/2.0/%s",
       "extref.pekko-management-snapshot.base_url" -> s"$pekkoBaseURL/docs/pekko-management/snapshot/%s",
       "extref.platform-guide.base_url" -> "https://developer.lightbend.com/docs/akka-platform-guide/%s",
       "extref.wikipedia.base_url" -> "https://en.wikipedia.org/wiki/%s",
@@ -71,12 +73,15 @@ object Paradox {
       "sigar_loader.version" -> "1.6.6-rev002",
       "aeron_version" -> Dependencies.aeronVersion,
       "netty_version" -> Dependencies.nettyVersion,
+      "zstd_jni_version" -> Dependencies.zstdJniVersion,
+      "bouncycastle_version" -> Dependencies.bouncyCastleVersion,
+      "conscrypt_version" -> Dependencies.conscryptVersion,
       "logback_version" -> Dependencies.logbackVersion))
 
   lazy val rootsSettings = Seq(
     paradoxRoots := List(
       "index.html",
-      // TODO page not linked to
+      // linked from fault-tolerance.md, not in the TOC
       "fault-tolerance-sample.html"))
 
   lazy val themeSettings = Seq(
@@ -92,7 +97,9 @@ object Paradox {
     (Compile / paradoxMarkdownToHtml / excludeFilter) := (Compile / paradoxMarkdownToHtml / excludeFilter).value ||
     ParadoxPlugin.InDirectoryFilter((Compile / paradox / sourceDirectory).value / "includes.html"))
 
-  lazy val groupsSettings = Seq(Compile / paradoxGroups := Map("Language" -> Seq("Scala", "Java")))
+  lazy val groupsSettings = Seq(Compile / paradoxGroups := Map(
+    "Language" -> Seq("Scala", "Java"),
+    "BuildTool" -> Seq("sbt", "Maven", "Gradle")))
 
   lazy val parsingSettings = Seq(Compile / paradoxParsingTimeout := 5.seconds)
 

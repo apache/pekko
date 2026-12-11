@@ -35,6 +35,7 @@ import pekko.actor.ActorSystem
 import pekko.event.LogMarker
 import pekko.event.Logging
 import pekko.event.MarkerLoggingAdapter
+import pekko.remote.artery.tcp.ssl.NamedGroupsSupport
 import pekko.remote.artery.tcp.ssl.SSLEngineConfig
 import pekko.stream.TLSRole
 
@@ -66,12 +67,24 @@ class ConfigSSLEngineProvider(protected val config: Config, protected val log: M
   val SSLRequireMutualAuthentication: Boolean = sslEngineConfig.SSLRequireMutualAuthentication
   val HostnameVerification: Boolean = sslEngineConfig.HostnameVerification
 
+  NamedGroupsSupport.validate(sslEngineConfig.SSLNamedGroups, "pekko.remote.artery.ssl.config-ssl-engine")
+
+  private val defaultPassword = "changeme"
+  // log default password warning once
+  if (SSLKeyStorePassword == defaultPassword || SSLKeyPassword == defaultPassword ||
+    SSLTrustStorePassword == defaultPassword)
+    log.warning(
+      LogMarker.Security,
+      "TLS/SSL is configured with default passwords. " +
+      "Set pekko.remote.artery.ssl.config-ssl-engine.key-store-password, " +
+      "key-password, and trust-store-password to secure values for production.")
+
   private val sslContext: SSLContext = {
     // log hostname verification warning once
     if (HostnameVerification)
       log.debug("TLS/SSL hostname verification is enabled.")
     else
-      log.info(
+      log.warning(
         LogMarker.Security,
         "TLS/SSL hostname verification is disabled. See Pekko reference documentation for more information.")
 
@@ -153,6 +166,7 @@ class ConfigSSLEngineProvider(protected val config: Config, protected val log: M
     engine.setUseClientMode(role == pekko.stream.Client)
     engine.setEnabledCipherSuites(SSLEnabledAlgorithms.toArray)
     engine.setEnabledProtocols(Array(SSLProtocol))
+    NamedGroupsSupport.configure(engine, sslEngineConfig.SSLNamedGroups)
 
     if ((role != pekko.stream.Client) && SSLRequireMutualAuthentication)
       engine.setNeedClientAuth(true)

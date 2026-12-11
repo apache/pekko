@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # FileIO.fromPath
 
 Emits the contents of a file from the given path.
@@ -12,7 +21,11 @@ Emits the contents of a file from the given path.
 ## Description
 
 Emits the contents of a file from the given path, as `ByteString`s, materializes into a @scala[`Future`] @java[`CompletionStage`] which will be completed with
-a `IOResult` upon reaching the end of the file or if there is a failure.
+an `IOResult` on end-of-file, cancellation, or failure. If the source opened the file, it attempts to close it before
+completing the materialized result.
+
+Emitted elements have the configured `chunkSize` in bytes, except that the final element may be smaller.
+A short read that returns some bytes does not by itself end the stream.
 
 ## Example
 

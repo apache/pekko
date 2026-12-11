@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # splitAfter
 
 End the current substream whenever a predicate returns `true`, starting a new substream for the next element.
@@ -33,7 +42,7 @@ An alternative way of implementing this is shown in @ref:[splitWhen example](spl
 
 @@@div { .callout }
 
-**emits** when an element passes through. When the provided predicate is true it emits the element * and opens a new substream for subsequent element
+**emits** when an element passes through. When the provided predicate is true it emits the element and opens a new substream for subsequent element
 
 **backpressures** when there is an element pending for the next substream, but the previous is not fully consumed yet, or the substream backpressures
 

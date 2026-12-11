@@ -19,8 +19,8 @@ import scala.runtime.BoxedUnit
 import org.apache.pekko
 import pekko.actor._
 import pekko.japi.function.Procedure
-import pekko.testkit.{ EventFilter, ImplicitSender }
 import pekko.testkit.TestEvent.Mute
+import pekko.testkit.{ EventFilter, ImplicitSender }
 
 import com.typesafe.config.ConfigFactory
 
@@ -109,6 +109,12 @@ class TimerPersistentActorSpec extends PersistenceSpec(ConfigFactory.parseString
       val pa = system.actorOf(testJavaProps("p2"))
       pa ! "msg2"
       expectMsg("msg2")
+    }
+
+    "not discard timer msg due to stashing for a Java subclass of AbstractPersistentActorWithTimers" in {
+      val pa = system.actorOf(Props(classOf[JavaTimerPersistentActor], "p4"))
+      pa ! "msg4"
+      expectMsg("msg4")
     }
 
     "reject wrong order of traits, PersistentActor with Timer" in {

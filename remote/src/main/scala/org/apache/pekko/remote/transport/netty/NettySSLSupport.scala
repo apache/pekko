@@ -18,12 +18,14 @@ import java.net.SocketAddress
 import scala.annotation.nowarn
 import scala.jdk.CollectionConverters._
 
+import org.apache.pekko
+import pekko.event.MarkerLoggingAdapter
+
 import io.netty.channel.Channel
 import io.netty.handler.ssl.SslHandler
 import io.netty.util.concurrent.Future
 
 import com.typesafe.config.Config
-import org.apache.pekko.event.MarkerLoggingAdapter
 
 /**
  * INTERNAL API
@@ -44,6 +46,10 @@ private[pekko] class SSLSettings(config: Config) {
   val SSLEnabledAlgorithms = getStringList("enabled-algorithms").asScala.toSet
 
   val SSLProtocol = getString("protocol")
+
+  val SSLNamedGroups: Seq[String] =
+    if (config.hasPath("named-groups")) getStringList("named-groups").asScala.toSeq
+    else Seq.empty
 
   val SSLRandomNumberGenerator = getString("random-number-generator")
 

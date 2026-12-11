@@ -16,30 +16,31 @@ package org.apache.pekko.remote
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeoutException
 
 import scala.annotation.nowarn
 import scala.collection.immutable
-import scala.collection.immutable.{ HashMap, Seq }
-import scala.concurrent.{ Await, Future, Promise }
+import scala.collection.immutable.HashMap
 import scala.concurrent.duration._
-import scala.util.{ Failure, Success }
+import scala.concurrent.{ Await, Future, Promise }
 import scala.util.control.NonFatal
+import scala.util.{ Failure, Success }
 
 import org.apache.pekko
 import pekko.Done
-import pekko.actor._
 import pekko.actor.SupervisorStrategy._
+import pekko.actor._
 import pekko.annotation.InternalStableApi
-import pekko.dispatch.{ RequiresMessageQueue, UnboundedMessageQueueSemantics }
 import pekko.dispatch.MessageDispatcher
+import pekko.dispatch.{ RequiresMessageQueue, UnboundedMessageQueueSemantics }
 import pekko.event.{ Logging, LoggingAdapter }
 import pekko.pattern.{ ask, gracefulStop, pipe }
 import pekko.remote.EndpointManager._
 import pekko.remote.Remoting.TransportSupervisor
-import pekko.remote.transport._
 import pekko.remote.transport.PekkoPduCodec.Message
 import pekko.remote.transport.Transport.{ ActorAssociationEventListener, AssociationEventListener, InboundAssociation }
+import pekko.remote.transport._
 import pekko.util.OptionVal
 
 import com.typesafe.config.Config
@@ -163,6 +164,9 @@ private[remote] class Remoting(_system: ExtendedActorSystem, _provider: RemoteAc
 
   override def localAddressForRemote(remote: Address): Address =
     Remoting.localAddressForRemote(transportMapping, remote)
+
+  // classic remoting only uses the lower 32 bits of the uid, see AddressUidExtension
+  override val systemUid: Long = ThreadLocalRandom.current.nextLong()
 
   val log: LoggingAdapter = Logging(system.eventStream, classOf[Remoting])
   val eventPublisher = new EventPublisher(system, log, RemoteLifecycleEventsLogLevel)
@@ -325,6 +329,16 @@ private[remote] object EndpointManager {
   final case class Listen(addressesPromise: Promise[Seq[(PekkoProtocolTransport, Address)]]) extends RemotingCommand
   case object StartupFinished extends RemotingCommand
   case object ShutdownAndFlush extends RemotingCommand
+
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this class so avoid changing it. The agent captures the
+   *   sender's context in the constructor and carries it over in the four-argument `copy`, which is the one
+   *   used to add a sequence number.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/pull/19823
   @InternalStableApi
   final case class Send(
       message: Any,
@@ -538,6 +552,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
 
   var pendingReadHandoffs = Map[ActorRef, PekkoProtocolHandle]()
   private var readOnlyReaderResumptions = Map[ActorRef, ResumableReader]()
+  private var readOnlyEndpointHandles = Map[ActorRef, PekkoProtocolHandle]()
   var stashedInbound = Map[ActorRef, Vector[InboundAssociation]]()
 
   def handleStashedInbound(endpoint: ActorRef, writerIsIdle: Boolean): Unit = {
@@ -677,7 +692,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
 
   val accepting: Receive = {
     case ManagementCommand(cmd) =>
-      val allStatuses: immutable.Seq[Future[Boolean]] =
+      val allStatuses: Seq[Future[Boolean]] =
         transportMapping.values.iterator.map(transport => transport.managementCommand(cmd)).to(immutable.IndexedSeq)
       Future.foldLeft(allStatuses)(true)(_ && _).map(ManagementCommandAck.apply).pipeTo(sender())
 
@@ -850,6 +865,10 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
           pendingReadHandoffs
             .get(endpoint)
             .foreach(_.disassociate("the existing readOnly association was replaced by a new incoming one", log))
+          readOnlyEndpointHandles.get(endpoint).foreach { previousHandle =>
+            handle.inboundMessageDispatched = previousHandle.inboundMessageDispatched
+            readOnlyEndpointHandles += endpoint -> handle
+          }
           pendingReadHandoffs += endpoint -> handle
           endpoint ! EndpointWriter.TakeOver(handle, self)
           endpoints.writableEndpointWithPolicyFor(handle.remoteAddress) match {
@@ -971,6 +990,11 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
       pendingReadHandoffs -= takingOverFrom
       eventPublisher.notifyListeners(AssociatedEvent(handle.localAddress, handle.remoteAddress, inbound = true))
 
+      val inheritedResumableReader = readOnlyReaderResumptions.get(takingOverFrom).filter(
+        resumableReaderMatchesHandle(_, readOnlyEndpoint = takingOverFrom, handle = handle))
+      val resumableReader = resumeReadingFrom
+        .map(writer => ResumableReader(writer, handle.remoteAddress, handle.handshakeInfo.uid))
+        .orElse(inheritedResumableReader)
       val endpoint = createEndpoint(
         handle.remoteAddress,
         handle.localAddress,
@@ -979,15 +1003,12 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
         Some(handle),
         writing = false)
       endpoints.registerReadOnlyEndpoint(handle.remoteAddress, endpoint, handle.handshakeInfo.uid)
-      val inheritedResumableReader = readOnlyReaderResumptions.get(takingOverFrom).filter(
-        resumableReaderMatchesHandle(_, readOnlyEndpoint = takingOverFrom, handle = handle))
-      val resumableReader = resumeReadingFrom
-        .map(writer => ResumableReader(writer, handle.remoteAddress, handle.handshakeInfo.uid))
-        .orElse(inheritedResumableReader)
       readOnlyReaderResumptions -= takingOverFrom
+      readOnlyEndpointHandles -= takingOverFrom
       resumableReader.foreach {
-        case ResumableReader(writer, remoteAddress, uid) =>
-          readOnlyReaderResumptions += endpoint -> ResumableReader(writer, remoteAddress, uid)
+        case resumableReader @ ResumableReader(writer, remoteAddress, uid) =>
+          readOnlyReaderResumptions += endpoint -> resumableReader
+          readOnlyEndpointHandles += endpoint -> handle
           log.debug(
             "Registered passive read handoff fallback for [{}] with UID [{}] from writable endpoint [{}] to read-only endpoint [{}]",
             remoteAddress,
@@ -1004,13 +1025,24 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
       case ResumableReader(writer, remoteAddress, uid) =>
         endpoints.writableEndpointWithPolicyFor(remoteAddress) match {
           case Some(Pass(`writer`, Some(`uid`))) =>
-            log.info(
-              "Resuming outbound reader [{}] for [{}] with UID [{}] after passive read-only endpoint [{}] stopped",
-              writer,
-              remoteAddress,
-              uid,
-              readOnlyEndpoint)
-            writer ! EndpointWriter.ResumeReading
+            if (readOnlyEndpointHandles.get(readOnlyEndpoint).forall(_.inboundMessageDispatched.get())) {
+              log.warning(
+                "Reconnecting outbound endpoint [{}] for [{}] with UID [{}] after passive read-only endpoint [{}] " +
+                "dispatched messages and then stopped, because resuming the original reader could violate message ordering",
+                writer,
+                remoteAddress,
+                uid,
+                readOnlyEndpoint)
+              writer ! ReliableDeliverySupervisor.Reconnect
+            } else {
+              log.info(
+                "Resuming outbound reader [{}] for [{}] with UID [{}] after passive read-only endpoint [{}] stopped",
+                writer,
+                remoteAddress,
+                uid,
+                readOnlyEndpoint)
+              writer ! EndpointWriter.ResumeReading
+            }
           case currentPolicy =>
             log.debug(
               "Not resuming outbound reader [{}] for [{}] with UID [{}] after passive read-only endpoint [{}] stopped",
@@ -1025,6 +1057,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
         }
     }
     readOnlyReaderResumptions -= readOnlyEndpoint
+    readOnlyEndpointHandles -= readOnlyEndpoint
   }
 
   private def resumableReaderMatchesHandle(
@@ -1047,8 +1080,10 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
       endpoints.registerReadOnlyEndpoint(withHandle.remoteAddress, takingOverFrom, withHandle.handshakeInfo.uid)
       if (!readOnlyReaderResumptions
           .get(takingOverFrom)
-          .forall(resumableReaderMatchesHandle(_, readOnlyEndpoint = takingOverFrom, handle = withHandle)))
+          .forall(resumableReaderMatchesHandle(_, readOnlyEndpoint = takingOverFrom, handle = withHandle))) {
         readOnlyReaderResumptions -= takingOverFrom
+        readOnlyEndpointHandles -= takingOverFrom
+      }
     }
   }
 

@@ -1,6 +1,15 @@
 ---
 project.description: Apache Pekko dispatchers and how to choose the right ones.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Dispatchers
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Dispatchers](../dispatchers.md).
@@ -24,6 +33,9 @@ page describes how to use dispatchers with `pekko-actor-typed`, which has depend
 A Pekko `MessageDispatcher` is what makes Pekko Actors "tick", it is the engine of the machine so to speak.
 All `MessageDispatcher` implementations are also an @scala[`ExecutionContext`]@java[`Executor`], which means that they can be used
 to execute arbitrary code, for instance @scala[`Future`s]@java[`CompletableFuture`s].
+On fork-join dispatchers, a worker waiting for fork/join subtasks can help execute other tasks submitted to the same dispatcher.
+This nested execution is supported, but work that blocks on external resources should still use a dedicated dispatcher as described
+in @ref:[Blocking Needs Careful Management](#blocking-needs-careful-management).
 
 ## Default dispatcher
 
@@ -99,7 +111,7 @@ There are 2 different types of message dispatchers:
     * Use cases: Default dispatcher, Bulkheading
     * Driven by: `java.util.concurrent.ExecutorService`.
       Specify using "executor" using "fork-join-executor", "thread-pool-executor" or the fully-qualified
-      class name of an `org.apache.pekko.dispatcher.ExecutorServiceConfigurator` implementation.
+      class name of an `org.apache.pekko.dispatch.ExecutorServiceConfigurator` implementation.
 
 * **PinnedDispatcher**
 
@@ -125,9 +137,9 @@ section and the `default-dispatcher` section of the @ref:[configuration](../gene
 The `parallelism-max` for the `fork-join-executor` does not set the upper bound on the total number of threads
 allocated by the ForkJoinPool. It is a setting specifically talking about the number of *hot*
 threads the pool will keep running in order to reduce the latency of handling a new incoming task.
-You can read more about parallelism in the JDK's [ForkJoinPool documentation](https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/ForkJoinPool.html).
+You can read more about parallelism in the JDK's [ForkJoinPool documentation](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ForkJoinPool.html).
 
-When Running on Java 9+, you can use `maximum-pool-size` to set the upper bound on the total number of threads allocated by the ForkJoinPool.
+You can use `maximum-pool-size` to set the upper bound on the total number of threads allocated by the ForkJoinPool.
 
 When running on Java 25+, the `minimum-runnable` setting for the `fork-join-executor` defaults to a JDK-aware value
 (`min(8, max(1, parallelism / 2))`) instead of the historical `1`. This raises the number of compensation threads the
@@ -158,7 +170,7 @@ default; use an explicit application or test configuration when opting in.
 @@@ note
 
 The `thread-pool-executor` dispatcher is implemented using by a `java.util.concurrent.ThreadPoolExecutor`.
-You can read more about it in the JDK's [ThreadPoolExecutor documentation](https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/ThreadPoolExecutor.html).
+You can read more about it in the JDK's [ThreadPoolExecutor documentation](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html).
 
 @@@
 
@@ -234,7 +246,7 @@ Java
 
 Here the app is sending 100 messages to `BlockingActor`s and `PrintActor`s and large numbers
 of `pekko.actor.default-dispatcher` threads are handling requests. When you run the above code,
-you will likely to see the entire application gets stuck somewhere like this:
+you will likely see the entire application gets stuck somewhere like this:
 
 ```
 >　PrintActor: 44
@@ -391,7 +403,7 @@ Configuring a dispatcher with virtual threads, requires Java 21 or above:
 
 @@snip [DispatcherDocSpec.scala](/docs/src/test/scala/docs/dispatcher/DispatcherDocSpec.scala) { #virtual-thread-dispatcher-config }
 
-With this, an actor will run in a virtual thread, so you may want to configure it further with :
+With this, an actor will run in a virtual thread, so you may want to configure it further with
 dispatcher pool settings such as `parallelism-min` and `parallelism-max`, and with `jdk.unparker.maxPoolSize` if the
 shared unparker becomes a bottleneck.
 You can enable the same setting from the command line with a system property such as

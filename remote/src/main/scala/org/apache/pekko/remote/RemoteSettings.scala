@@ -14,7 +14,6 @@
 package org.apache.pekko.remote
 
 import scala.annotation.nowarn
-import scala.collection.immutable
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -25,7 +24,7 @@ import pekko.event.Logging
 import pekko.event.Logging.LogLevel
 import pekko.japi.Util._
 import pekko.remote.artery.ArterySettings
-import pekko.util.Helpers.{ toRootLowerCase, ConfigOps, Requiring }
+import pekko.util.Helpers.{ ConfigOps, Requiring, toRootLowerCase }
 import pekko.util.Timeout
 
 import com.typesafe.config.Config
@@ -111,6 +110,11 @@ final class RemoteSettings(val config: Config) {
   val UsePassiveConnections: Boolean = getBoolean("pekko.remote.classic.use-passive-connections")
 
   @deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+  val PassiveConnectionBufferSize: Int = {
+    getInt("pekko.remote.classic.passive-connection-buffer-size")
+  }.requiring(_ >= 0, "passive-connection-buffer-size must be >= 0")
+
+  @deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
   val BackoffPeriod: FiniteDuration = {
     config.getMillisDuration("pekko.remote.classic.backoff-interval")
   }.requiring(_ > Duration.Zero, "backoff-interval must be > 0")
@@ -188,7 +192,7 @@ final class RemoteSettings(val config: Config) {
     WatchFailureDetectorConfig.getMillisDuration("expected-response-after")
   }.requiring(_ > Duration.Zero, "watch-failure-detector.expected-response-after > 0")
 
-  val Transports: immutable.Seq[(String, immutable.Seq[String], Config)] = transportNames.map { name =>
+  val Transports: Seq[(String, Seq[String], Config)] = transportNames.map { name =>
     val transportConfig = transportConfigFor(name)
     (
       transportConfig.getString("transport-class"),
@@ -224,7 +228,7 @@ final class RemoteSettings(val config: Config) {
     set
   }
 
-  private def transportNames: immutable.Seq[String] =
+  private def transportNames: Seq[String] =
     immutableSeq(getStringList("pekko.remote.classic.enabled-transports"))
 
   private def transportConfigFor(transportName: String): Config = getConfig(transportName)

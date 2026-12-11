@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # conflateWithSeed
 
 Allow for a slower downstream by passing incoming elements and a summary into an aggregate function as long as there is backpressure.
@@ -28,7 +37,7 @@ Java
 If downstream is slower, the "seed" function is called which is able to change the type of the to be conflated
 elements if needed (it can also be an identity function, in which case this `conflateWithSeed` is equivalent to 
 a plain `conflate`). Next, the conflating function is applied while there is back-pressure from the downstream,
-such that the upstream can produce elements at an rate independent of the downstream.
+such that the upstream can produce elements at a rate independent of the downstream.
 
 You may want to use this operation for example to apply an average operation on the upstream elements,
 while the downstream backpressures. This allows us to keep processing upstream elements, and give an average

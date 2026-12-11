@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # delayWith
 
 Delay every element passed through with a duration that can be controlled dynamically.
@@ -19,11 +28,11 @@ This operator adheres to the ActorAttributes.SupervisionStrategy attribute. On `
 
 @@@div { .callout }
 
-**emits** there is a pending element in the buffer and configured time for this element elapsed
+**emits** when there is a pending element in the buffer and configured time for this element elapsed
 
-**backpressures** differs, depends on `OverflowStrategy` set
+**backpressures** differs, depends on `DelayOverflowStrategy` set
 
-**completes** when upstream completes and buffered elements has been drained
+**completes** when upstream completes and buffered elements have been drained
 
 
 @@@

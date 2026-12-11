@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 ## Synchronous behavior testing
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Testing](../testing.md).
@@ -114,7 +123,7 @@ Java
 
 ### Testing other effects
 
-The @apidoc[BehaviorTestKit] keeps track other effects you can verify, look at the sub-classes of @apidoc[actor.testkit.typed.Effect]
+The @apidoc[BehaviorTestKit] keeps track of other effects you can verify, look at the sub-classes of @apidoc[actor.testkit.typed.Effect]
 
  * SpawnedAdapter
  * Stopped

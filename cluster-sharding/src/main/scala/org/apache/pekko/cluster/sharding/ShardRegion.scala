@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2009-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.cluster.sharding
@@ -18,8 +18,8 @@ import java.nio.charset.StandardCharsets
 
 import scala.annotation.tailrec
 import scala.collection.immutable
-import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Future, Promise }
 import scala.reflect.ClassTag
 import scala.runtime.AbstractFunction1
 import scala.util.{ Failure, Success }
@@ -27,7 +27,7 @@ import scala.util.{ Failure, Success }
 import org.apache.pekko
 import pekko.Done
 import pekko.actor._
-import pekko.annotation.{ InternalApi, InternalStableApi }
+import pekko.annotation.{ DoNotInherit, InternalApi, InternalStableApi }
 import pekko.cluster.Cluster
 import pekko.cluster.ClusterEvent._
 import pekko.cluster.ClusterSettings
@@ -194,7 +194,8 @@ object ShardRegion {
     }
   }
 
-  sealed trait ShardRegionCommand
+  /** Not for user extension */
+  @DoNotInherit sealed trait ShardRegionCommand
 
   /**
    * If the state of the entities are persistent you may stop entities that are not used to
@@ -235,7 +236,8 @@ object ShardRegion {
    */
   final case class ShardInitialized(shardId: ShardId)
 
-  sealed trait ShardRegionQuery
+  /** Not for user extension */
+  @DoNotInherit sealed trait ShardRegionQuery
 
   /**
    * Send this message to the `ShardRegion` actor to request for [[CurrentRegions]],
@@ -532,8 +534,9 @@ object ShardRegion {
     import HandOffStopper._
     import ShardCoordinator.Internal.ShardStopped
 
+    val entityHandOffTimeout = (handoffTimeout - 5.seconds).max(1.seconds)
     timers.startSingleTimer(StopTimeoutWarning, StopTimeoutWarning, StopTimeoutWarningAfter)
-    timers.startSingleTimer(StopTimeout, StopTimeout, handoffTimeout)
+    timers.startSingleTimer(StopTimeout, StopTimeout, entityHandOffTimeout)
 
     entities.foreach { a =>
       context.watch(a)
@@ -560,7 +563,7 @@ object ShardRegion {
           if (CoordinatedShutdown(context.system).getShutdownReason().isPresent)
             "" // the region will be shutdown earlier so would be confusing to say more
           else
-            s"Waiting additional [${handoffTimeout.toCoarsest}] before stopping the remaining entities.")
+            s"Waiting additional [${(entityHandOffTimeout - StopTimeoutWarningAfter).toCoarsest}] before stopping the remaining entities.")
 
       case StopTimeout =>
         log.warning(
@@ -568,8 +571,9 @@ object ShardRegion {
           "stopping the remaining [{}] entities.",
           stopMessage.getClass.getName,
           shard,
-          handoffTimeout.toCoarsest,
+          entityHandOffTimeout.toCoarsest,
           remaining.size)
+        timers.cancel(StopTimeoutWarning)
 
         remaining.foreach { ref =>
           context.stop(ref)
@@ -1023,6 +1027,12 @@ private[pekko] class ShardRegion(
       if (handingOff.contains(ref)) {
         handingOff = handingOff - ref
         log.debug("{}: Shard [{}] handoff complete", typeName, shardId)
+        // The shard may have been allocated to this region again while the old incarnation was still
+        // stopping (e.g. waiting for lease cleanup). Start the replacement now instead of waiting for
+        // the next retry tick to re-request the home of the buffered messages.
+        if (!gracefulShutdownInProgress && regionByShard.get(shardId).contains(self) &&
+          shardBuffers.contains(shardId))
+          getShard(shardId)
       } else {
         // if persist fails it will stop
         log.debug("{}: Shard [{}]  terminated while not being handed off", typeName, shardId)
@@ -1084,7 +1094,7 @@ private[pekko] class ShardRegion(
    *
    * Logs a warning if any of the group timed out.
    *
-   * To check subset unresponsive: {{{ queryShards[T](shards.filterKeys(u.contains), shardQuery) }}}
+   * To check subset unresponsive: {{{ queryShards[T](shards.filter { case (id, _) => u.contains(id) }, shardQuery) }}}
    */
   def queryShards[T: ClassTag](shards: Map[ShardId, ActorRef], msg: Any): Future[ShardsQueryResult[T]] = {
     implicit val timeout: Timeout = settings.shardRegionQueryTimeout

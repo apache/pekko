@@ -8,11 +8,13 @@
  */
 
 /*
- * Copyright (C) 2016-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2016-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.serialization.jackson
 
+import java.io.ByteArrayOutputStream
+import java.io.NotSerializableException
 import java.lang
 import java.nio.charset.StandardCharsets
 import java.time.Duration
@@ -26,9 +28,8 @@ import java.util.UUID
 import java.util.logging.FileHandler
 
 import scala.annotation.nowarn
-import scala.collection.immutable
-import scala.concurrent.duration._
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration._
 
 import com.fasterxml.jackson.annotation.JsonIgnore
 import com.fasterxml.jackson.annotation.JsonSubTypes
@@ -53,6 +54,8 @@ import com.fasterxml.jackson.databind.json.JsonMapper
 import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.scala.JsonScalaEnumeration
+import com.github.luben.zstd.{ Zstd, ZstdOutputStream }
+import net.jpountz.lz4.LZ4Factory
 
 import org.apache.pekko
 import pekko.actor.ActorRef
@@ -172,6 +175,11 @@ object ScalaTestMessages {
       extends TestMessage
 }
 
+object PredefinedMarkerMessages {
+  final case class JsonMarked(name: String) extends JsonSerializable
+  final case class CborMarked(name: String) extends CborSerializable
+}
+
 class JacksonCborSerializerSpec extends JacksonSerializerSpec("jackson-cbor") {
   "have compression disabled by default" in {
     val conf = JacksonObjectMapperProvider.configForBinding("jackson-cbor", system.settings.config)
@@ -198,6 +206,31 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
   }
 
   "JacksonJsonSerializer" must {
+
+    "bind the predefined JsonSerializable and CborSerializable markers in reference.conf" in {
+      import PredefinedMarkerMessages._
+      // only the reference.conf files, no test specific serialization-bindings
+      val sys = ActorSystem("PredefinedMarkers", ConfigFactory.defaultReference())
+      try {
+        val ser = SerializationExtension(sys)
+        ser.serializerFor(classOf[JsonMarked]).getClass should ===(classOf[JacksonJsonSerializer])
+        ser.serializerFor(classOf[CborMarked]).getClass should ===(classOf[JacksonCborSerializer])
+
+        val jsonMsg = JsonMarked("json")
+        val jsonSerializer = ser.findSerializerFor(jsonMsg).asInstanceOf[SerializerWithStringManifest]
+        ser.deserialize(
+          jsonSerializer.toBinary(jsonMsg),
+          jsonSerializer.identifier,
+          jsonSerializer.manifest(jsonMsg)).get should ===(jsonMsg)
+
+        val cborMsg = CborMarked("cbor")
+        val cborSerializer = ser.findSerializerFor(cborMsg).asInstanceOf[SerializerWithStringManifest]
+        ser.deserialize(
+          cborSerializer.toBinary(cborMsg),
+          cborSerializer.identifier,
+          cborSerializer.manifest(cborMsg)).get should ===(cborMsg)
+      } finally shutdown(sys)
+    }
 
     "support lookup of same ObjectMapper via JacksonObjectMapperProvider" in {
       val mapper = serialization()
@@ -516,8 +549,8 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
 
         override def overrideConfiguredSerializationFeatures(
             bindingName: String,
-            configuredFeatures: immutable.Seq[(SerializationFeature, Boolean)])
-            : immutable.Seq[(SerializationFeature, Boolean)] = {
+            configuredFeatures: Seq[(SerializationFeature, Boolean)])
+            : Seq[(SerializationFeature, Boolean)] = {
           if (bindingName == "jackson-json")
             configuredFeatures :+ (SerializationFeature.INDENT_OUTPUT -> true)
           else
@@ -526,7 +559,7 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
 
         override def overrideConfiguredModules(
             bindingName: String,
-            configuredModules: immutable.Seq[Module]): immutable.Seq[Module] =
+            configuredModules: Seq[Module]): Seq[Module] =
           if (bindingName == "jackson-json")
             configuredModules.filterNot(_.isInstanceOf[JavaTimeModule]) :+ customJavaTimeModule
           else
@@ -534,7 +567,7 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
 
         override def overrideConfiguredMapperFeatures(
             bindingName: String,
-            configuredFeatures: immutable.Seq[(MapperFeature, Boolean)]): immutable.Seq[(MapperFeature, Boolean)] =
+            configuredFeatures: Seq[(MapperFeature, Boolean)]): Seq[(MapperFeature, Boolean)] =
           if (bindingName == "jackson-json")
             configuredFeatures :+ (MapperFeature.SORT_PROPERTIES_ALPHABETICALLY -> true)
           else
@@ -542,8 +575,8 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
 
         override def overrideConfiguredJsonParserFeatures(
             bindingName: String,
-            configuredFeatures: immutable.Seq[(JsonParser.Feature, Boolean)])
-            : immutable.Seq[(JsonParser.Feature, Boolean)] =
+            configuredFeatures: Seq[(JsonParser.Feature, Boolean)])
+            : Seq[(JsonParser.Feature, Boolean)] =
           if (bindingName == "jackson-json")
             configuredFeatures :+ (JsonParser.Feature.ALLOW_SINGLE_QUOTES -> true)
           else
@@ -551,8 +584,8 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
 
         override def overrideConfiguredJsonGeneratorFeatures(
             bindingName: String,
-            configuredFeatures: immutable.Seq[(JsonGenerator.Feature, Boolean)])
-            : immutable.Seq[(JsonGenerator.Feature, Boolean)] =
+            configuredFeatures: Seq[(JsonGenerator.Feature, Boolean)])
+            : Seq[(JsonGenerator.Feature, Boolean)] =
           if (bindingName == "jackson-json")
             configuredFeatures :+ (JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN -> true)
           else
@@ -636,6 +669,24 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
       check(SimpleCommand("0" * (compressLargerThan + 1).toInt), true)
     }
 
+    "write lz4 payloads in the LZ4Meta header + lz4 block format" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = lz4
+          compress-larger-than = 0 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val blob = serializeToBinary(msg, sys)
+      val json = withSystem("""
+          pekko.serialization.jackson.jackson-json.compression.algorithm = off
+        """) { plainSys =>
+        serializeToBinary(msg, plainSys)
+      }
+      val expected =
+        JacksonSerializer.LZ4Meta(json).prependTo(LZ4Factory.fastestInstance().fastCompressor().compress(json))
+      blob.toSeq should ===(expected.toSeq)
+    }
+
     "not compress small payload with lz4" in withSystem("""
         pekko.serialization.jackson.jackson-json.compression {
           algorithm = lz4
@@ -652,6 +703,216 @@ class JacksonJsonSerializerSpec extends JacksonSerializerSpec("jackson-json") {
       }
       check(SimpleCommand("Bob"), false)
       check(new SimpleCommandNotCaseClass("Bob"), false)
+    }
+
+    "reject a gzip payload that decompresses beyond max-decompressed-size" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = gzip
+          compress-larger-than = 0 KiB
+          max-decompressed-size = 1 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg, sys)
+      val blob = serializeToBinary(msg, sys)
+      JacksonSerializer.isGZipped(blob) should ===(true)
+      val ex = intercept[IllegalArgumentException] {
+        deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg), sys)
+      }
+      ex.getMessage should include("max-decompressed-size")
+    }
+
+    "reject an lz4 payload that declares a size beyond max-decompressed-size" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = lz4
+          compress-larger-than = 0 KiB
+          max-decompressed-size = 1 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg, sys)
+      val blob = serializeToBinary(msg, sys)
+      JacksonSerializer.isLZ4(blob) should ===(true)
+      val ex = intercept[IllegalArgumentException] {
+        deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg), sys)
+      }
+      ex.getMessage should include("max-decompressed-size")
+    }
+
+    "apply no gzip decompression limit when max-decompressed-size is -1" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = gzip
+          compress-larger-than = 0 KiB
+          max-decompressed-size = -1
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      JacksonSerializer.isGZipped(serializeToBinary(msg, sys)) should ===(true)
+      checkSerialization(msg, sys)
+    }
+
+    "apply no lz4 decompression limit when max-decompressed-size is -1" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = lz4
+          compress-larger-than = 0 KiB
+          max-decompressed-size = -1
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      JacksonSerializer.isLZ4(serializeToBinary(msg, sys)) should ===(true)
+      checkSerialization(msg, sys)
+    }
+
+    "apply no decompression limit when max-decompressed-size is unlimited" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = gzip
+          compress-larger-than = 0 KiB
+          max-decompressed-size = unlimited
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      JacksonSerializer.isGZipped(serializeToBinary(msg, sys)) should ===(true)
+      checkSerialization(msg, sys)
+    }
+
+    "compress large payload with zstd" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = zstd
+          compress-larger-than = 32 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (33 * 1024))
+      val bytes = serializeToBinary(msg, sys)
+      JacksonSerializer.isZstd(bytes) should ===(true)
+      bytes.length should be < 32 * 1024
+      checkSerialization(msg, sys)
+    }
+
+    "not compress small payload with zstd" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = zstd
+          compress-larger-than = 32 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("Bob")
+      JacksonSerializer.isZstd(serializeToBinary(msg, sys)) should ===(false)
+      checkSerialization(msg, sys)
+    }
+
+    "use the configured zstd-level" in {
+      def compressedSize(level: Int): Int =
+        withSystem(s"""
+          pekko.serialization.jackson.jackson-json.compression {
+            algorithm = zstd
+            compress-larger-than = 0 KiB
+            zstd-level = $level
+          }
+        """) { sys =>
+          serializeToBinary(SimpleCommand((1 to 5000).map(i => s"item-$i").mkString(",")), sys).length
+        }
+      compressedSize(19) should be < compressedSize(-5)
+    }
+
+    "reject an invalid zstd-level" in {
+      val ex = intercept[IllegalArgumentException] {
+        withSystem("""
+          pekko.serialization.jackson.jackson-json.compression {
+            algorithm = zstd
+            zstd-level = 100
+          }
+        """) { sys =>
+          serializeToBinary(SimpleCommand("Bob"), sys)
+        }
+      }
+      ex.getMessage should include("Invalid zstd compression level [100]")
+    }
+
+    "deserialize a zstd payload when zstd is not the configured algorithm" in {
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg)
+      val blob = withSystem("""
+          pekko.serialization.jackson.jackson-json.compression {
+            algorithm = zstd
+            compress-larger-than = 0 KiB
+          }
+        """) { sys =>
+        serializeToBinary(msg, sys)
+      }
+      JacksonSerializer.isZstd(blob) should ===(true)
+      deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg)) should ===(msg)
+    }
+
+    "reject a zstd payload that declares a size beyond max-decompressed-size" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = zstd
+          compress-larger-than = 0 KiB
+          max-decompressed-size = 1 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg, sys)
+      val blob = serializeToBinary(msg, sys)
+      JacksonSerializer.isZstd(blob) should ===(true)
+      Zstd.getFrameContentSize(blob) should be > 1024L
+      val ex = intercept[IllegalArgumentException] {
+        deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg), sys)
+      }
+      ex.getMessage should include("max-decompressed-size")
+    }
+
+    "reject a zstd payload without declared size that decompresses beyond max-decompressed-size" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          max-decompressed-size = 1 KiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg, sys)
+      val blob = zstdStream(serializeToBinary(msg, sys))
+      JacksonSerializer.isZstd(blob) should ===(true)
+      Zstd.getFrameContentSize(blob) should be <= 0L
+      val ex = intercept[IllegalArgumentException] {
+        deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg), sys)
+      }
+      ex.getMessage should include("max-decompressed-size")
+    }
+
+    "deserialize a zstd payload without declared size within max-decompressed-size" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          max-decompressed-size = 1 MiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg, sys)
+      val blob = zstdStream(serializeToBinary(msg, sys))
+      deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg), sys) should ===(msg)
+    }
+
+    "reject a zstd payload that produces more than its declared size" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          max-decompressed-size = 1 MiB
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      val serializer = serializerFor(msg, sys)
+      val json = serializeToBinary(msg, sys)
+      // the first frame declares a small size, the frame appended to it decompresses to much more
+      val blob = Zstd.compress(json.take(10)) ++ Zstd.compress(json.drop(10))
+      Zstd.getFrameContentSize(blob) should ===(10L)
+      an[Exception] should be thrownBy {
+        deserializeFromBinary(blob, serializer.identifier, serializer.manifest(msg), sys)
+      }
+    }
+
+    "apply no zstd decompression limit when max-decompressed-size is -1" in withSystem("""
+        pekko.serialization.jackson.jackson-json.compression {
+          algorithm = zstd
+          compress-larger-than = 0 KiB
+          max-decompressed-size = -1
+        }
+      """) { sys =>
+      val msg = SimpleCommand("0" * (8 * 1024))
+      JacksonSerializer.isZstd(serializeToBinary(msg, sys)) should ===(true)
+      checkSerialization(msg, sys)
     }
   }
 
@@ -797,7 +1058,7 @@ abstract class JacksonSerializerSpec(serializerName: String)
     if (blob.length > 0) {
       serializer match {
         case _: JacksonJsonSerializer =>
-          if (!JacksonSerializer.isGZipped(blob) && !JacksonSerializer.isLZ4(blob))
+          if (!JacksonSerializer.isGZipped(blob) && !JacksonSerializer.isLZ4(blob) && !JacksonSerializer.isZstd(blob))
             new String(blob.take(1), StandardCharsets.UTF_8) should ===("{")
         case _: JacksonCborSerializer =>
           new String(blob.take(1), StandardCharsets.UTF_8) should !==("{")
@@ -808,6 +1069,15 @@ abstract class JacksonSerializerSpec(serializerName: String)
 
     val deserialized = deserializeFromBinary(blob, serializerId, manifest, sys)
     deserialized should ===(obj)
+  }
+
+  // zstd compress with the streaming API, so the frame does not declare its decompressed size
+  def zstdStream(bytes: Array[Byte]): Array[Byte] = {
+    val bos = new ByteArrayOutputStream()
+    val out = new ZstdOutputStream(bos)
+    try out.write(bytes)
+    finally out.close()
+    bos.toByteArray
   }
 
   def serializeToBinary(obj: AnyRef, sys: ActorSystem = system): Array[Byte] =
@@ -822,12 +1092,72 @@ abstract class JacksonSerializerSpec(serializerName: String)
     serialization(sys).deserialize(blob, serializerId, manifest).get
   }
 
+  // referenced by name only: mentioning the object in code would initialize it
+  val NotAllowedCaseObjectName = "org.apache.pekko.serialization.jackson.NotAllowedCaseObject$"
+
   def serializerFor(obj: AnyRef, sys: ActorSystem = system): JacksonSerializer =
     serialization(sys).findSerializerFor(obj) match {
       case serializer: JacksonSerializer => serializer
       case s                             =>
         throw new IllegalStateException(s"Wrong serializer ${s.getClass} for ${obj.getClass}")
     }
+
+  "Manifest-less serialization with predefined markers" must {
+    import ScalaTestMessages._
+
+    def withBindings(bindings: String, deserializationType: String = "")(test: ActorSystem => Unit): Unit = {
+      val config = ConfigFactory.parseString(s"""
+        pekko.actor.serialization-bindings { $bindings }
+        pekko.serialization.jackson.$serializerName {
+          type-in-manifest = off
+          deserialization-type = "$deserializationType"
+        }
+        """).withFallback(ConfigFactory.defaultReference())
+      val sys = ActorSystem("ManifestlessPredefinedMarkers", config)
+      try test(sys)
+      finally shutdown(sys)
+    }
+
+    val firstType = classOf[SimpleCommand].getName
+    val secondType = classOf[SimpleCommand2].getName
+    val oneBinding = s"\"$firstType\" = $serializerName"
+    val twoBindings = s"$oneBinding, \"$secondType\" = $serializerName"
+
+    "infer the single application binding with the default marker enabled" in {
+      withBindings(oneBinding) { sys =>
+        val message = SimpleCommand("one binding")
+        serializerFor(message, sys).manifest(message) should ===("")
+        checkSerialization(message, sys)
+      }
+    }
+
+    "honor an explicit deserialization type with multiple application bindings" in {
+      withBindings(twoBindings, firstType) { sys =>
+        val message = SimpleCommand("explicit type")
+        serializerFor(message, sys).manifest(message) should ===("")
+        checkSerialization(message, sys)
+      }
+    }
+
+    "reject multiple application bindings without an explicit deserialization type" in {
+      withBindings(twoBindings) { sys =>
+        val message = SimpleCommand("ambiguous")
+        intercept[IllegalArgumentException] {
+          serializerFor(message, sys).manifest(message)
+        }.getMessage should include("multiple bindings")
+      }
+    }
+
+    "reject a predefined marker as the only inferred deserialization type" in {
+      withBindings("") { sys =>
+        val serializer = serialization(sys).serializerByIdentity(if (serializerName == "jackson-json") 31 else 33)
+          .asInstanceOf[SerializerWithStringManifest]
+        intercept[IllegalArgumentException] {
+          serializer.manifest(SimpleCommand("no application binding"))
+        }.getMessage should include("none were configured")
+      }
+    }
+  }
 
   "JacksonSerializer with Java message classes" must {
     import JavaTestMessages._
@@ -1275,6 +1605,50 @@ abstract class JacksonSerializerSpec(serializerName: String)
           serializer.fromBinary(blob, classOf[Status.Success].getName)
         }.getMessage.toLowerCase should include("allowed-class-prefix")
       }
+    }
+
+    "not allow deserialization of a case object that is not in serialization-bindings" in {
+      withTransportInformation() { () =>
+        val msg = SimpleCommand("ok")
+        val serializer = serializerFor(msg)
+        val blob = serializer.toBinary(msg)
+        intercept[IllegalArgumentException] {
+          // maliciously changing manifest to a case object
+          serializer.fromBinary(blob, NotAllowedCaseObjectName)
+        }.getMessage.toLowerCase should include("allowed-class-prefix")
+      }
+    }
+
+    "not initialize a case object class it goes on to reject" in {
+      withTransportInformation() { () =>
+        val msg = SimpleCommand("ok")
+        val serializer = serializerFor(msg)
+        val blob = serializer.toBinary(msg)
+        CaseObjectInitializationProbe.initialized should ===(false)
+        intercept[IllegalArgumentException] {
+          serializer.fromBinary(blob, NotAllowedCaseObjectName)
+        }
+        // reading MODULE$ would have run the object's body
+        CaseObjectInitializationProbe.initialized should ===(false)
+      }
+    }
+
+    "reject a manifest whose version is not a number" in {
+      withTransportInformation() { () =>
+        val msg = SimpleCommand("ok")
+        val serializer = serializerFor(msg)
+        val blob = serializer.toBinary(msg)
+        intercept[NotSerializableException] {
+          serializer.fromBinary(blob, classOf[SimpleCommand].getName + "#not-a-number")
+        }.getMessage should include("numeric version")
+      }
+    }
+
+    "not underflow on a payload that is only as long as the LZ4 magic" in {
+      // the LZ4 header is the magic plus a 4 byte length, so 4 bytes cannot be an LZ4 payload
+      JacksonSerializer.isLZ4(Array(0x87, 0xD9, 0x6D, 0xF6).map(_.toByte)) should ===(false)
+      JacksonSerializer.isLZ4(JacksonSerializer.LZ4Meta(Array.emptyByteArray).prependTo(Array.emptyByteArray)) should
+      ===(true)
     }
 
     "not allow serialization-bindings of open-ended types" in {

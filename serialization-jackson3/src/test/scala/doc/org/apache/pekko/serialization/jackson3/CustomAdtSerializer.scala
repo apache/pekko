@@ -8,10 +8,12 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package doc.org.apache.pekko.serialization.jackson3
+
+import org.apache.pekko.serialization.jackson3.JsonSerializable
 
 object CustomAdtSerializer {
 
@@ -63,6 +65,6 @@ object CustomAdtSerializer {
     }
   }
 
-  final case class Compass(currentDirection: Direction) extends MySerializable
+  final case class Compass(currentDirection: Direction) extends JsonSerializable
   // #adt-trait-object
 }

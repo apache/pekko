@@ -1,6 +1,15 @@
 ---
 project.description: The Actor model, managing internal state and changing behavior in Apache Pekko Actors.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Introduction to Actors
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Actors](../actors.md).
@@ -162,14 +171,6 @@ The console output may look like this:
 ```
 
 You will also need to add a @ref:[logging dependency](logging.md) to see that output when running.
-
-@@@ div { .group-scala }
-
-#### Here is another example:
-
-@@snip [IntroSpec.scala](/actor-typed-tests/src/test/scala/docs/org/apache/pekko/typed/IntroSpec.scala) { #hello-world-main }
-
-@@@
 
 
 ## A More Complex Example
@@ -415,8 +416,8 @@ problematic, so passing an @scala[`ActorRef[PublishSessionMessage]`]@java[`Actor
 #### AbstractMatchingBehavior API
 
 The `AbstractBehavior` API makes use of a builder on receipt of the first message by the actor.  The `Receive` built
-by this builder performs `instanceof` checks and casts "behind the scenes".  Pattern-matching features introduced in Java
-17 and refined in subsequent versions improve the ergonomics of expressing this logic directly in code.  Users of other
+by this builder performs `instanceof` checks and casts "behind the scenes".  Pattern matching for `instanceof`
+(Java 16+) and pattern matching for `switch` (Java 21+) improve the ergonomics of expressing this logic directly in code.  Users of other
 JVM languages (such as Kotlin) may also prefer to not use a builder while using the Java DSL (note that the Scala DSL's
 `AbstractBehavior` does not make use of builders).
 

@@ -30,12 +30,15 @@ class QuerySerializerSpec extends PekkoSpec {
 
   private val serialization = SerializationExtension(system)
 
-  def verifySerialization(obj: AnyRef): Unit = {
+  private def roundTrip(obj: AnyRef): AnyRef = {
     val serializer = serialization.findSerializerFor(obj).asInstanceOf[SerializerWithStringManifest]
     val manifest = serializer.manifest(obj)
     val bytes = serialization.serialize(obj).get
-    val deserialized = serialization.deserialize(bytes, serializer.identifier, manifest).get
-    deserialized shouldBe obj
+    serialization.deserialize(bytes, serializer.identifier, manifest).get
+  }
+
+  def verifySerialization(obj: AnyRef): Unit = {
+    roundTrip(obj) shouldBe obj
   }
 
   "Query serializer" should {
@@ -67,6 +70,32 @@ class QuerySerializerSpec extends PekkoSpec {
           System.currentTimeMillis(),
           "TestEntity",
           5))
+    }
+
+    "preserve the offset read timestamp and envelope source across serialization" in {
+      val timestamp = Instant.parse("2023-10-23T00:00:00.123456Z")
+      val readTimestamp = Instant.parse("2023-10-23T00:00:00.123789Z")
+      val offset = TimestampOffset(timestamp, readTimestamp, Map("Cart|1" -> 7L))
+      val envelope = EventEnvelope(
+        offset,
+        "Cart|1",
+        7L,
+        "cart-state",
+        timestamp.toEpochMilli,
+        "Cart",
+        17,
+        filtered = false,
+        source = "SN")
+
+      val restoredOffset = roundTrip(offset).asInstanceOf[TimestampOffset]
+      restoredOffset.timestamp shouldBe timestamp
+      restoredOffset.readTimestamp shouldBe readTimestamp
+
+      val restoredEnvelope = roundTrip(envelope).asInstanceOf[EventEnvelope[String]]
+      restoredEnvelope.source shouldBe "SN"
+      val envelopeOffset = restoredEnvelope.offset.asInstanceOf[TimestampOffset]
+      envelopeOffset.timestamp shouldBe timestamp
+      envelopeOffset.readTimestamp shouldBe readTimestamp
     }
 
     "serialize EventEnvelope with TimeBasedUUID Offset" in {

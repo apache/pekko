@@ -76,35 +76,39 @@ class StreamTypePollutionBenchmark {
       }
     }
     val leftPayloads: Vector[Left] = payloads
+    val keepPayload = new KeepPayload
+    val keepLeft = new KeepLeft
+    val toRight = new ToRight
+    val toLeft = new ToLeft
 
     concreteGraph =
       Source(payloads)
-        .map(KeepPayload)
-        .map(KeepPayload)
-        .map(KeepPayload)
-        .map(KeepPayload)
-        .map(KeepPayload)
-        .map(KeepPayload)
+        .map(keepPayload)
+        .map(keepPayload)
+        .map(keepPayload)
+        .map(keepPayload)
+        .map(keepPayload)
+        .map(keepPayload)
         .toMat(Sink.ignore)(Keep.right)
 
     singleInterfaceGraph =
       Source(leftPayloads)
-        .map(KeepLeft)
-        .map(KeepLeft)
-        .map(KeepLeft)
-        .map(KeepLeft)
-        .map(KeepLeft)
-        .map(KeepLeft)
+        .map(keepLeft)
+        .map(keepLeft)
+        .map(keepLeft)
+        .map(keepLeft)
+        .map(keepLeft)
+        .map(keepLeft)
         .toMat(Sink.ignore)(Keep.right)
 
     alternatingInterfacesGraph =
       Source(leftPayloads)
-        .map(ToRight)
-        .map(ToLeft)
-        .map(ToRight)
-        .map(ToLeft)
-        .map(ToRight)
-        .map(ToLeft)
+        .map(toRight)
+        .map(toLeft)
+        .map(toRight)
+        .map(toLeft)
+        .map(toRight)
+        .map(toLeft)
         .toMat(Sink.ignore)(Keep.right)
   }
 
@@ -149,22 +153,24 @@ object StreamTypePollutionBenchmark {
   final class Payload2 extends Payload
   final class Payload3 extends Payload
 
-  object KeepPayload extends (Payload => Payload) {
+  // JMH's reflection generator collapses these nested Scala singleton names to one compiler-hint target.
+  // Ordinary classes ensure the generated DONT_INLINE hints match the apply bridges.
+  final class KeepPayload extends (Payload => Payload) {
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     override def apply(payload: Payload): Payload = payload
   }
 
-  object KeepLeft extends (Left => Left) {
+  final class KeepLeft extends (Left => Left) {
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     override def apply(payload: Left): Left = payload
   }
 
-  object ToRight extends (Left => Right) {
+  final class ToRight extends (Left => Right) {
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     override def apply(payload: Left): Right = payload.toRight
   }
 
-  object ToLeft extends (Right => Left) {
+  final class ToLeft extends (Right => Left) {
     @CompilerControl(CompilerControl.Mode.DONT_INLINE)
     override def apply(payload: Right): Left = payload.toLeft
   }

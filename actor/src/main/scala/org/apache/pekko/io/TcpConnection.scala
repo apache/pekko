@@ -16,11 +16,10 @@ package org.apache.pekko.io
 import java.io.IOException
 import java.net.{ InetSocketAddress, SocketException }
 import java.nio.ByteBuffer
-import java.nio.channels.{ FileChannel, SocketChannel }
 import java.nio.channels.SelectionKey._
+import java.nio.channels.{ FileChannel, SocketChannel }
 import java.nio.file.Path
 
-import scala.annotation.nowarn
 import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.concurrent.duration._
@@ -56,6 +55,10 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
   private var closedMessage: Option[CloseInformation] = None // for ConnectionClosed message in postStop
   private var watchedActor: ActorRef = context.system.deadLetters
   private var registration: Option[ChannelRegistration] = None
+  // senders of further close commands received while already closing; notified with the final event
+  private var additionalCloseCommanders: Set[ActorRef] = Set.empty
+  // a close command is waiting for a pending write to drain, so a peer EOF must not replace it
+  private var drainingRequestedClose = false
 
   def setRegistration(registration: ChannelRegistration): Unit = this.registration = Some(registration)
   protected def signDeathPact(actor: ActorRef): Unit = {
@@ -100,7 +103,7 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
       val info = ConnectionInfo(registration, commander, keepOpenOnPeerClosed = false, useResumeWriting = false)
       handleClose(info, Some(sender()), cmd.event)
 
-    case ReceiveTimeout =>
+    case _: ReceiveTimeout =>
       // after sending `Register` user should watch this actor to make sure
       // it didn't die because of the timeout
       log.debug("Configured registration timeout of [{}] expired, stopping", RegisterTimeout)
@@ -145,16 +148,29 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
 
     case WriteFileFailed(e) => handleError(info.handler, e) // rethrow exception from dispatcher task
 
-    case Abort => handleClose(info, Some(sender()), Aborted)
+    case cmd: CloseCommand =>
+      additionalCloseCommanders += sender()
+      cmd match {
+        case Abort                                   => handleClose(info, closeCommander, Aborted)
+        case Close if closedEvent == ConfirmedClosed =>
+          // stop waiting for the peer's FIN, but still flush the pending write first
+          context.become(closingWithPendingWrite(info, closeCommander, Closed))
+        case _ => // keep draining; the requested close completes when the write finishes
+      }
   }
 
   /** connection is closed on our side and we're waiting from confirmation from the other side */
   def closing(info: ConnectionInfo, closeCommander: Option[ActorRef]): Receive = {
-    case SuspendReading  => suspendReading(info)
-    case ResumeReading   => resumeReading(info, closeCommander)
-    case ChannelReadable => doRead(info, closeCommander)
-    case Close           => doCloseConnection(info.handler, closeCommander, Close.event)
-    case Abort           => handleClose(info, Some(sender()), Aborted)
+    case SuspendReading    => suspendReading(info)
+    case ResumeReading     => resumeReading(info, closeCommander)
+    case ChannelReadable   => doRead(info, closeCommander)
+    case cmd: CloseCommand =>
+      additionalCloseCommanders += sender()
+      cmd match {
+        case Close          => doCloseConnection(info.handler, closeCommander, Close.event)
+        case Abort          => handleClose(info, closeCommander, Aborted)
+        case ConfirmedClose => // already waiting for the peer to confirm
+      }
   }
 
   def handleWriteMessages(info: ConnectionInfo): Receive = {
@@ -219,11 +235,10 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
   // AUXILIARIES and IMPLEMENTATION
 
   /** used in subclasses to start the common machinery above once a channel is connected */
-  @nowarn("msg=deprecated")
   def completeConnect(
       registration: ChannelRegistration,
       commander: ActorRef,
-      options: immutable.Traversable[SocketOption]): Unit = {
+      options: immutable.Iterable[SocketOption]): Unit = {
     this.registration = Some(registration)
 
     // Turn off Nagle's algorithm by default
@@ -319,6 +334,11 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
       case Aborted =>
         if (TraceLogging) log.debug("Got Abort command. Resetting connection.")
         doCloseConnection(info.handler, closeCommander, closedEvent)
+      case PeerClosed if drainingRequestedClose =>
+        // peer EOF while a requested close is still flushing its write: remember it, so that a
+        // confirmed close completes without waiting, and keep the requested close and its commander
+        if (TraceLogging) log.debug("Read returned end-of-stream while finishing a pending write before closing")
+        peerClosed = true
       case PeerClosed if info.keepOpenOnPeerClosed =>
         // report that peer closed the connection
         info.handler ! PeerClosed
@@ -329,6 +349,7 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
         // Our registered actor is now free to terminate cleanly
         unsignDeathPact()
         if (TraceLogging) log.debug("Got Close command but write is still pending.")
+        if (closedEvent != PeerClosed) drainingRequestedClose = true
         context.become(closingWithPendingWrite(info, closeCommander, closedEvent))
       case ConfirmedClosed => // shutdown output and wait for confirmation
         if (TraceLogging) log.debug("Got ConfirmedClose command, sending FIN.")
@@ -346,7 +367,7 @@ private[io] abstract class TcpConnection(val tcp: TcpExt, val channel: SocketCha
     }
 
   def doCloseConnection(handler: ActorRef, closeCommander: Option[ActorRef], closedEvent: ConnectionClosed): Unit = {
-    stopWith(CloseInformation(Set(handler) ++ closeCommander, closedEvent))
+    stopWith(CloseInformation(Set(handler) ++ closeCommander ++ additionalCloseCommanders, closedEvent))
   }
 
   def handleError(handler: ActorRef, exception: IOException): Unit = {

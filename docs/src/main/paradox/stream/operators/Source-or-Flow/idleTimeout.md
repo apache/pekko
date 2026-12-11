@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # idleTimeout
 
 If the time between two processed elements exceeds the provided timeout, the stream is failed with a `TimeoutException`.
@@ -12,8 +21,8 @@ If the time between two processed elements exceeds the provided timeout, the str
 ## Description
 
 If the time between two processed elements exceeds the provided timeout, the stream is failed
-with a `TimeoutException`. The timeout is checked periodically, so the resolution of the
-check is one period (equals to timeout value).
+with a `TimeoutException`. Checks run periodically. The timeout sets the threshold, not the
+check interval; detection can occur after the threshold is reached.
 
 ## Reactive Streams semantics
 

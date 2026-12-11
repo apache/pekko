@@ -14,18 +14,18 @@
 package org.apache.pekko.cluster.ddata
 
 import java.security.MessageDigest
-import java.util.{ Locale, Optional }
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.function.{ Function => JFunction }
+import java.util.{ Locale, Optional }
 
 import scala.annotation.nowarn
 import scala.annotation.varargs
 import scala.collection.immutable
 import scala.collection.immutable.TreeSet
 import scala.collection.mutable
-import scala.concurrent.duration._
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration._
 import scala.jdk.DurationConverters._
 import scala.util.Failure
 import scala.util.Success
@@ -51,10 +51,11 @@ import pekko.actor.Props
 import pekko.actor.ReceiveTimeout
 import pekko.actor.SupervisorStrategy
 import pekko.actor.Terminated
+import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.cluster.Cluster
-import pekko.cluster.ClusterEvent._
 import pekko.cluster.ClusterEvent.InitialStateAsEvents
+import pekko.cluster.ClusterEvent._
 import pekko.cluster.Member
 import pekko.cluster.MemberStatus
 import pekko.cluster.UniqueAddress
@@ -370,7 +371,8 @@ object Replicator {
 
   val DefaultMajorityMinCap: Int = 0
 
-  sealed trait ReadConsistency {
+  /** Not for user extension */
+  @DoNotInherit sealed trait ReadConsistency {
     def timeout: FiniteDuration
   }
   case object ReadLocal extends ReadConsistency {
@@ -414,7 +416,8 @@ object Replicator {
     def this(timeout: java.time.Duration) = this(timeout.toScala)
   }
 
-  sealed trait WriteConsistency {
+  /** Not for user extension */
+  @DoNotInherit sealed trait WriteConsistency {
     def timeout: FiniteDuration
   }
   case object WriteLocal extends WriteConsistency {
@@ -488,7 +491,8 @@ object Replicator {
     }
   }
 
-  sealed trait Command[A <: ReplicatedData] {
+  /** Not for user extension */
+  @DoNotInherit sealed trait Command[A <: ReplicatedData] {
     def key: Key[A]
   }
 
@@ -516,7 +520,9 @@ object Replicator {
       this(key, consistency, Option(request.orElse(null)))
 
   }
-  sealed abstract class GetResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
+
+  /** Not for user extension */
+  @DoNotInherit sealed abstract class GetResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
     def key: Key[A]
     def request: Option[Any]
 
@@ -594,8 +600,10 @@ object Replicator {
 
   /**
    * @see [[Replicator.Subscribe]]
+   *
+   * Not for user extension
    */
-  sealed trait SubscribeResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
+  @DoNotInherit sealed trait SubscribeResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
     def key: Key[A]
   }
 
@@ -712,7 +720,8 @@ object Replicator {
 
   }
 
-  sealed abstract class UpdateResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
+  /** Not for user extension */
+  @DoNotInherit sealed abstract class UpdateResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
     def key: Key[A]
     def request: Option[Any]
 
@@ -722,7 +731,9 @@ object Replicator {
   final case class UpdateSuccess[A <: ReplicatedData](key: Key[A], request: Option[Any])
       extends UpdateResponse[A]
       with DeadLetterSuppression
-  sealed abstract class UpdateFailure[A <: ReplicatedData] extends UpdateResponse[A]
+
+  /** Not for user extension */
+  @DoNotInherit sealed abstract class UpdateFailure[A <: ReplicatedData] extends UpdateResponse[A]
 
   /**
    * The direct replication of the [[Update]] could not be fulfill according to
@@ -789,7 +800,8 @@ object Replicator {
       this(key, consistency, Option(request.orElse(null)))
   }
 
-  sealed trait DeleteResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
+  /** Not for user extension */
+  @DoNotInherit sealed trait DeleteResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
     def key: Key[A]
     def request: Option[Any]
 
@@ -1388,11 +1400,14 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
   // cluster exiting nodes, doesn't contain selfAddress
   var exitingNodes: immutable.SortedSet[UniqueAddress] = immutable.SortedSet.empty
 
+  // Membership for incoming Read/Write/DeltaPropagation, independent of quorum and gossip targets.
+  // Down members intentionally remain known until removed, just as when first observed as Up.
+  private var knownSenderNodes = immutable.HashSet(selfUniqueAddress)
+
   // up and weaklyUp nodes, doesn't contain joining and not selfAddress
   private def allNodes: immutable.SortedSet[UniqueAddress] = nodes.union(weaklyUpNodes)
 
-  private def isKnownNode(node: UniqueAddress): Boolean =
-    nodes(node) || weaklyUpNodes(node) || joiningNodes(node) || selfUniqueAddress == node
+  private def isKnownNode(node: UniqueAddress): Boolean = knownSenderNodes(node)
 
   var removedNodes: Map[UniqueAddress, Long] = Map.empty
   // all nodes sorted with the leader first
@@ -1601,13 +1616,8 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
     case Subscribe(key, subscriber)    => receiveSubscribe(key, subscriber)
     case Unsubscribe(key, subscriber)  => receiveUnsubscribe(key, subscriber)
     case Terminated(ref)               => receiveTerminated(ref)
-    case MemberJoined(m)               => receiveMemberJoining(m)
-    case MemberWeaklyUp(m)             => receiveMemberWeaklyUp(m)
-    case MemberUp(m)                   => receiveMemberUp(m)
-    case MemberExited(m)               => receiveMemberExiting(m)
-    case MemberRemoved(m, _)           => receiveMemberRemoved(m)
+    case evt: MemberEvent              => receiveMemberEvent(evt)
     case ClusterShuttingDown           => receiveMemberRemoved(cluster.selfMember)
-    case evt: MemberEvent              => receiveOtherMemberEvent(evt.member)
     case UnreachableMember(m)          => receiveUnreachable(m)
     case ReachableMember(m)            => receiveReachable(m)
     case GetKeyIds                     => receiveGetKeyIds()
@@ -2427,6 +2437,21 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
     }
   }
 
+  private def receiveMemberEvent(event: MemberEvent): Unit = event match {
+    case MemberRemoved(m, _) => receiveMemberRemoved(m)
+    case _                   =>
+      val m = event.member
+      if (matchingRole(m) && m.address != selfAddress)
+        knownSenderNodes += m.uniqueAddress
+      event match {
+        case MemberJoined(m)   => receiveMemberJoining(m)
+        case MemberWeaklyUp(m) => receiveMemberWeaklyUp(m)
+        case MemberUp(m)       => receiveMemberUp(m)
+        case MemberExited(m)   => receiveMemberExiting(m)
+        case _                 => receiveOtherMemberEvent(m)
+      }
+  }
+
   def receiveMemberJoining(m: Member): Unit =
     if (matchingRole(m) && m.address != selfAddress)
       joiningNodes += m.uniqueAddress
@@ -2464,6 +2489,7 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
       weaklyUpNodes -= m.uniqueAddress
       joiningNodes -= m.uniqueAddress
       exitingNodes -= m.uniqueAddress
+      knownSenderNodes -= m.uniqueAddress
       removedNodes = removedNodes.updated(m.uniqueAddress, allReachableClockTime)
       unreachable -= m.uniqueAddress
       if (settings.preferOldest)
@@ -2627,7 +2653,7 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
 
   import context.dispatcher
   private val sendToSecondarySchedule = context.system.scheduler.scheduleOnce(timeout / 5, self, SendToSecondary)
-  private val timeoutSchedule = context.system.scheduler.scheduleOnce(timeout, self, ReceiveTimeout)
+  private val timeoutSchedule = context.system.scheduler.scheduleOnce(timeout, self, ReceiveTimeout(timeout))
 
   var remaining = nodes.iterator.map(_.address).toSet
 
@@ -2789,7 +2815,7 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         }
       }
       secondaryNodes.foreach { replica(_) ! writeMsg }
-    case ReceiveTimeout =>
+    case _: ReceiveTimeout =>
       reply(isTimeout = true)
   }
 
@@ -2908,7 +2934,7 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         reply(ok = true)
     case SendToSecondary =>
       secondaryNodes.foreach { replica(_) ! readMsg }
-    case ReceiveTimeout => reply(ok = false)
+    case _: ReceiveTimeout => reply(ok = false)
   }
 
   def reply(ok: Boolean): Unit =
@@ -2935,7 +2961,7 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
     case _: ReadResult =>
       // collect late replies
       remaining -= sender().path.address
-    case SendToSecondary =>
-    case ReceiveTimeout  =>
+    case SendToSecondary   =>
+    case _: ReceiveTimeout =>
   }
 }

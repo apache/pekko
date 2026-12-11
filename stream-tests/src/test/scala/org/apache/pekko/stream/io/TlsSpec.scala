@@ -19,17 +19,15 @@ import java.security.cert.CertificateException
 import java.util.concurrent.TimeoutException
 import javax.net.ssl._
 
-import scala.collection.immutable
 import scala.concurrent.Await
-import scala.concurrent.Future
 import scala.concurrent.duration._
-import scala.util.{ Random, Success }
+import scala.concurrent.{ Future, Promise }
+import scala.util.{ Failure, Random, Success }
 
 import org.apache.pekko
-import pekko.NotUsed
 import pekko.pattern.{ after => later }
-import pekko.stream._
 import pekko.stream.TLSProtocol._
+import pekko.stream._
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
 import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.stream.scaladsl._
@@ -38,6 +36,7 @@ import pekko.stream.testkit._
 import pekko.testkit.TestDuration
 import pekko.testkit.WithLogCapturing
 import pekko.util.ByteString
+import pekko.{ Done, NotUsed }
 
 object TlsSpec {
 
@@ -53,11 +52,16 @@ object TlsSpec {
   def initWithTrust(trustPath: String, protocol: String): SSLContext = {
     val password = "changeme"
 
+    // KeyStore.load does not close the stream it is given
     val keyStore = KeyStore.getInstance(KeyStore.getDefaultType)
-    keyStore.load(getClass.getResourceAsStream("/keystore"), password.toCharArray)
+    val keyStoreStream = getClass.getResourceAsStream("/keystore")
+    try keyStore.load(keyStoreStream, password.toCharArray)
+    finally if (keyStoreStream ne null) keyStoreStream.close()
 
     val trustStore = KeyStore.getInstance(KeyStore.getDefaultType)
-    trustStore.load(getClass.getResourceAsStream(trustPath), password.toCharArray)
+    val trustStoreStream = getClass.getResourceAsStream(trustPath)
+    try trustStore.load(trustStoreStream, password.toCharArray)
+    finally if (trustStoreStream ne null) trustStoreStream.close()
 
     val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm)
     keyManagerFactory.init(keyStore, password.toCharArray)
@@ -278,7 +282,7 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
         def leftClosing: TLSClosing = IgnoreComplete
         def rightClosing: TLSClosing = IgnoreComplete
 
-        def inputs: immutable.Seq[SslTlsOutbound]
+        def inputs: Seq[SslTlsOutbound]
         def output: ByteString
 
         protected def send(str: String) = SendBytes(ByteString(str))
@@ -320,7 +324,7 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
       }
 
       object CompletedImmediately extends PayloadScenario {
-        override def inputs: immutable.Seq[SslTlsOutbound] = Nil
+        override def inputs: Seq[SslTlsOutbound] = Nil
         override def output = ByteString.empty
 
         override def leftClosing: TLSClosing = EagerClose
@@ -494,13 +498,37 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
 
         val clientErr = simple
           .join(badClientTls(IgnoreBoth))
-          .join(Tcp(system).outgoingConnection(Await.result(server, 1.second).localAddress))
+          .join(Tcp(system).outgoingConnection(Await.result(server, 3.seconds.dilated).localAddress))
           .run()
 
-        Await.result(serverErr, 1.second).getMessage should include("certificate_unknown")
+        Await.result(serverErr, 3.seconds.dilated).getMessage should include("certificate_unknown")
 
-        val clientErrText = Await.result(clientErr, 1.second).getMessage
+        val clientErrText = Await.result(clientErr, 3.seconds.dilated).getMessage
         clientErrText should include("unable to find valid certification path to requested target")
+      }
+
+      "abort the transport when session verification fails" in {
+        val verificationFailure = new SSLException("session verification failed")
+        val rejectingClientTls = tlsBidi(
+          () => createSSLEngine(sslContext, Client),
+          verifySession = _ => Failure(verificationFailure),
+          closing = IgnoreBoth)
+        val clientToServerDone = Promise[Done]()
+        val clientToServer = Flow[ByteString].watchTermination { (_, done) =>
+          done.onComplete(clientToServerDone.tryComplete)
+          NotUsed
+        }
+        val transport = BidiFlow.fromFlows(clientToServer, Flow[ByteString])
+        val serverApplication: Flow[SslTlsInbound, SslTlsOutbound, NotUsed] =
+          Flow.fromSinkAndSource(Sink.ignore, Source.maybe[SslTlsOutbound])
+
+        Source
+          .maybe[SslTlsOutbound]
+          .via(rejectingClientTls.atop(transport).atop(serverTls(IgnoreBoth).reversed).join(serverApplication))
+          .runWith(Sink.ignore)
+
+        val failure = intercept[SSLException](Await.result(clientToServerDone.future, 3.seconds.dilated))
+        (failure should be).theSameInstanceAs(verificationFailure)
       }
 
       "reliably cancel subscriptions when TransportIn fails early" in {

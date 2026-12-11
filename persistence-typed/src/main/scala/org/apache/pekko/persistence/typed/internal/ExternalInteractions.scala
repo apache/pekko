@@ -14,7 +14,6 @@
 package org.apache.pekko.persistence.typed.internal
 
 import scala.annotation.nowarn
-import scala.collection.immutable
 
 import org.apache.pekko
 import pekko.actor.ActorRef
@@ -27,9 +26,9 @@ import pekko.actor.typed.scaladsl.Behaviors
 import pekko.actor.typed.scaladsl.LoggerOps
 import pekko.annotation.InternalApi
 import pekko.annotation.InternalStableApi
-import pekko.persistence._
 import pekko.persistence.JournalProtocol.ReplayMessages
 import pekko.persistence.SnapshotProtocol.LoadSnapshot
+import pekko.persistence._
 import pekko.util.OptionVal
 
 /** INTERNAL API */
@@ -96,7 +95,7 @@ private[pekko] trait JournalInteractions[C, E, S] {
       ctx: ActorContext[?],
       cmd: Any,
       state: Running.RunningState[S, C],
-      events: immutable.Seq[EventToPersist]): Running.RunningState[S, C] = {
+      events: Seq[EventToPersist]): Running.RunningState[S, C] = {
     if (events.nonEmpty) {
       var newState = state
 
@@ -131,10 +130,13 @@ private[pekko] trait JournalInteractions[C, E, S] {
   private[pekko] def onWritesInitiated(
       @nowarn("msg=never used") ctx: ActorContext[?],
       @nowarn("msg=never used") cmd: Any,
-      @nowarn("msg=never used") repr: immutable.Seq[PersistentRepr]): Unit = ()
+      @nowarn("msg=never used") repr: Seq[PersistentRepr]): Unit = ()
 
   protected def replayEvents(fromSeqNr: Long, toSeqNr: Long): Unit = {
     setup.internalLogger.debug2("Replaying events: from: {}, to: {}", fromSeqNr, toSeqNr)
+    setup.journal.tell(
+      JournalProtocol.ReplayMessagesWithBatching(setup.writerIdentity.instanceId),
+      setup.selfClassic)
     setup.journal.tell(
       ReplayMessages(fromSeqNr, toSeqNr, setup.recovery.replayMax, setup.persistenceId.id, setup.selfClassic),
       setup.selfClassic)

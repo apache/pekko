@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # foldAsync
 
 Just like `fold` but receives a function that results in a @scala[`Future`] @java[`CompletionStage`] to the next value.
@@ -36,11 +45,11 @@ Java
 
 @@@div { .callout }
 
-**emits** when upstream completes and the last @scala[`Future`] @java[`CompletionStage`] is resolved
+**emits** the final accumulator once downstream requests it, upstream has completed and any pending fold step has finished. For an empty stream, this is the `zero` value.
 
 **backpressures** when downstream backpressures
 
-**completes** when upstream completes and the last @scala[`Future`] @java[`CompletionStage`] is resolved
+**completes** after emitting the final accumulator
 
 @@@
 

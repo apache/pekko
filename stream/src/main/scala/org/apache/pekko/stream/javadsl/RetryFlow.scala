@@ -16,10 +16,8 @@ package org.apache.pekko.stream.javadsl
 import java.util.Optional
 
 import scala.jdk.DurationConverters._
-import scala.jdk.OptionConverters._
 
 import org.apache.pekko
-import pekko.annotation.ApiMayChange
 import pekko.japi.Pair
 import pekko.stream.scaladsl
 
@@ -46,18 +44,17 @@ object RetryFlow {
    * @param flow a flow to retry elements from
    * @param decideRetry retry condition decision function
    */
-  @ApiMayChange(issue = "https://github.com/akka/akka/issues/27960")
   def withBackoff[In, Out, Mat](
       minBackoff: java.time.Duration,
       maxBackoff: java.time.Duration,
       randomFactor: Double,
       maxRetries: Int,
       flow: Flow[In, Out, Mat],
-      decideRetry: pekko.japi.function.Function2[In, Out, Optional[In]]): Flow[In, Out, Mat] =
+      decideRetry: pekko.japi.function.Function2[? >: In, ? >: Out, ? <: Optional[? <: In]]): Flow[In, Out, Mat] =
     scaladsl.RetryFlow
       .withBackoff[In, Out, Mat](minBackoff.toScala, maxBackoff.toScala, randomFactor, maxRetries, flow.asScala) {
         (in, out) =>
-          decideRetry.apply(in, out).toScala
+          optionalToScala(decideRetry.apply(in, out))
       }
       .asJava
 
@@ -85,14 +82,14 @@ object RetryFlow {
    * @param flow a flow to retry elements from
    * @param decideRetry retry condition decision function
    */
-  @ApiMayChange(issue = "https://github.com/akka/akka/issues/27960")
   def withBackoffAndContext[In, InCtx, Out, OutCtx, Mat](
       minBackoff: java.time.Duration,
       maxBackoff: java.time.Duration,
       randomFactor: Double,
       maxRetries: Int,
       flow: FlowWithContext[In, InCtx, Out, OutCtx, Mat],
-      decideRetry: pekko.japi.function.Function2[Pair[In, InCtx], Pair[Out, OutCtx], Optional[Pair[In, InCtx]]])
+      decideRetry: pekko.japi.function.Function2[? >: Pair[In, InCtx], ? >: Pair[Out, OutCtx],
+        ? <: Optional[? <: Pair[In, InCtx]]])
       : FlowWithContext[In, InCtx, Out, OutCtx, Mat] =
     scaladsl.RetryFlow
       .withBackoffAndContext[In, InCtx, Out, OutCtx, Mat](
@@ -101,7 +98,7 @@ object RetryFlow {
         randomFactor,
         maxRetries,
         flow.asScala) { (in, out) =>
-        decideRetry.apply(Pair(in._1, in._2), Pair(out._1, out._2)).toScala.map(_.toScala)
+        optionalToScala(decideRetry.apply(Pair(in._1, in._2), Pair(out._1, out._2))).map(_.toScala)
       }
       .asJava[In, InCtx, Out, OutCtx, Mat]
 

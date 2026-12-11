@@ -1,8 +1,25 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements. See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License. You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
 # Release Notes (1.3.x)
 
 Apache Pekko 1.3.x releases support Java 8 and above.
 
-# 1.3.0
+## 1.3.0
 
 Pekko 1.3.0 has some bug fixes, new features, performance updates and dependency upgrades. See the [GitHub Milestone for 1.3.0](https://github.com/apache/pekko/milestone/21?closed=1) for a fuller list of changes.
 
@@ -23,8 +40,8 @@ This release includes a number of changes from Akka 2.7.0, which have recently b
 * ByteString: new indexOf overloaded method that allows from and to ([PR2272](https://github.com/apache/pekko/pull/2272))
 * JavaDSL TestKit: add shutdownActorSystem that takes Java Duration params ([PR2277](https://github.com/apache/pekko/pull/2277))
 * Add Flow#onErrorContinue operator ([PR2322](https://github.com/apache/pekko/pull/2322))
-* Add missing onErrorResume to SubFlow and SubSource ([PR2336](https://github.com/apache/pekko/pull/2336))
-* Add more recover operators for Java DSL ([PR2337](https://github.com/apache/pekko/pull/2337))
+* Add missing onErrorResume to SubFlow and SubSource ([PR2337](https://github.com/apache/pekko/pull/2337))
+* Add more recover operators for Java DSL ([PR2336](https://github.com/apache/pekko/pull/2336))
 * Add doOnFirst operator ([PR2363](https://github.com/apache/pekko/pull/2363))
 * Add doOnCancel operator ([PR2375](https://github.com/apache/pekko/pull/2375))
 * Add actor-typed Java DSL AbstractMatchingBehavior ([PR2379](https://github.com/apache/pekko/pull/2379))

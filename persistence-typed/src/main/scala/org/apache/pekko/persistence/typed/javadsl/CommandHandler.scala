@@ -53,7 +53,7 @@ final class CommandHandlerBuilder[Command, Event, State]() {
    *
    * @return A new, mutable, CommandHandlerBuilderByState
    */
-  def forState(statePredicate: Predicate[State]): CommandHandlerBuilderByState[Command, Event, State, State] = {
+  def forState(statePredicate: Predicate[? >: State]): CommandHandlerBuilderByState[Command, Event, State, State] = {
     val builder = CommandHandlerBuilderByState.builder[Command, Event, State](statePredicate)
     builders = builder :: builders
     builder
@@ -74,7 +74,7 @@ final class CommandHandlerBuilder[Command, Event, State]() {
    */
   def forState[S <: State](
       stateClass: Class[S],
-      statePredicate: Predicate[S]): CommandHandlerBuilderByState[Command, Event, S, State] = {
+      statePredicate: Predicate[? >: S]): CommandHandlerBuilderByState[Command, Event, S, State] = {
     val builder = new CommandHandlerBuilderByState[Command, Event, S, State](stateClass, statePredicate)
     builders = builder.asInstanceOf[CommandHandlerBuilderByState[Command, Event, State, State]] :: builders
     builder
@@ -166,9 +166,7 @@ final class CommandHandlerBuilder[Command, Event, State]() {
 
 object CommandHandlerBuilderByState {
 
-  private val _trueStatePredicate: Predicate[Any] = new Predicate[Any] {
-    override def test(t: Any): Boolean = true
-  }
+  private val _trueStatePredicate: Predicate[Any] = (_: Any) => true
 
   private def trueStatePredicate[S]: Predicate[S] = _trueStatePredicate.asInstanceOf[Predicate[S]]
 
@@ -186,7 +184,7 @@ object CommandHandlerBuilderByState {
    * @return A new, mutable, CommandHandlerBuilderByState
    */
   def builder[Command, Event, State](
-      statePredicate: Predicate[State]): CommandHandlerBuilderByState[Command, Event, State, State] =
+      statePredicate: Predicate[? >: State]): CommandHandlerBuilderByState[Command, Event, State, State] =
     new CommandHandlerBuilderByState(classOf[Any].asInstanceOf[Class[State]], statePredicate)
 
   /**
@@ -200,13 +198,14 @@ object CommandHandlerBuilderByState {
 
 final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @InternalApi private[pekko] (
     private val stateClass: Class[S],
-    private val statePredicate: Predicate[S]) {
+    private val statePredicate: Predicate[? >: S]) {
 
   import CommandHandlerBuilderByState.CommandHandlerCase
 
   private var cases: List[CommandHandlerCase[Command, Event, State]] = Nil
 
-  private def addCase(predicate: Command => Boolean, handler: BiFunction[S, Command, Effect[Event, State]]): Unit = {
+  private def addCase(predicate: Command => Boolean,
+      handler: BiFunction[? >: S, ? >: Command, ? <: Effect[Event, State]]): Unit = {
     cases = CommandHandlerCase[Command, Event, State](
       commandPredicate = predicate,
       statePredicate = state =>
@@ -224,8 +223,9 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    * otherwise you risk to 'shadow' part of your command handlers.
    */
   def onCommand(
-      predicate: Predicate[Command],
-      handler: BiFunction[S, Command, Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
+      predicate: Predicate[? >: Command],
+      handler: BiFunction[? >: S, ? >: Command, ? <: Effect[Event, State]])
+      : CommandHandlerBuilderByState[Command, Event, S, State] = {
     addCase(cmd => predicate.test(cmd), handler)
     this
   }
@@ -241,12 +241,11 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    * otherwise you risk to 'shadow' part of your command handlers.
    */
   def onCommand(
-      predicate: Predicate[Command],
-      handler: JFunction[Command, Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
+      predicate: Predicate[? >: Command],
+      handler: JFunction[? >: Command, ? <: Effect[Event, State]])
+      : CommandHandlerBuilderByState[Command, Event, S, State] = {
     addCase(cmd => predicate.test(cmd),
-      new BiFunction[S, Command, Effect[Event, State]] {
-        override def apply(state: S, cmd: Command): Effect[Event, State] = handler(cmd)
-      })
+      ((_: S, cmd: Command) => handler(cmd)): BiFunction[S, Command, Effect[Event, State]])
     this
   }
 
@@ -259,7 +258,8 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    */
   def onCommand[C <: Command](
       commandClass: Class[C],
-      handler: BiFunction[S, C, Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
+      handler: BiFunction[? >: S, ? >: C, ? <: Effect[Event, State]])
+      : CommandHandlerBuilderByState[Command, Event, S, State] = {
     addCase(
       cmd => commandClass.isAssignableFrom(cmd.getClass),
       handler.asInstanceOf[BiFunction[S, Command, Effect[Event, State]]])
@@ -278,11 +278,9 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    */
   def onCommand[C <: Command](
       commandClass: Class[C],
-      handler: JFunction[C, Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
+      handler: JFunction[? >: C, ? <: Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
     onCommand[C](commandClass,
-      new BiFunction[S, C, Effect[Event, State]] {
-        override def apply(state: S, cmd: C): Effect[Event, State] = handler(cmd)
-      })
+      ((_: S, cmd: C) => handler(cmd)): BiFunction[S, C, Effect[Event, State]])
   }
 
   /**
@@ -296,11 +294,9 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    */
   def onCommand[C <: Command](
       commandClass: Class[C],
-      handler: Supplier[Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
+      handler: Supplier[? <: Effect[Event, State]]): CommandHandlerBuilderByState[Command, Event, S, State] = {
     onCommand[C](commandClass,
-      new BiFunction[S, C, Effect[Event, State]] {
-        override def apply(state: S, cmd: C): Effect[Event, State] = handler.get()
-      })
+      ((_: S, _: C) => handler.get()): BiFunction[S, C, Effect[Event, State]])
   }
 
   /**
@@ -318,7 +314,8 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    *
    * @return A CommandHandler from the appended states.
    */
-  def onAnyCommand(handler: BiFunction[S, Command, Effect[Event, State]]): CommandHandler[Command, Event, State] = {
+  def onAnyCommand(
+      handler: BiFunction[? >: S, ? >: Command, ? <: Effect[Event, State]]): CommandHandler[Command, Event, State] = {
     addCase(_ => true, handler)
     build()
   }
@@ -340,11 +337,10 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    *
    * @return A CommandHandler from the appended states.
    */
-  def onAnyCommand(handler: JFunction[Command, Effect[Event, State]]): CommandHandler[Command, Event, State] = {
+  def onAnyCommand(
+      handler: JFunction[? >: Command, ? <: Effect[Event, State]]): CommandHandler[Command, Event, State] = {
     addCase(_ => true,
-      new BiFunction[S, Command, Effect[Event, State]] {
-        override def apply(state: S, cmd: Command): Effect[Event, State] = handler(cmd)
-      })
+      ((_: S, cmd: Command) => handler(cmd)): BiFunction[S, Command, Effect[Event, State]])
     build()
   }
 
@@ -365,11 +361,9 @@ final class CommandHandlerBuilderByState[Command, Event, S <: State, State] @Int
    *
    * @return A CommandHandler from the appended states.
    */
-  def onAnyCommand(handler: Supplier[Effect[Event, State]]): CommandHandler[Command, Event, State] = {
+  def onAnyCommand(handler: Supplier[? <: Effect[Event, State]]): CommandHandler[Command, Event, State] = {
     addCase(_ => true,
-      new BiFunction[S, Command, Effect[Event, State]] {
-        override def apply(state: S, cmd: Command): Effect[Event, State] = handler.get()
-      })
+      ((_: S, _: Command) => handler.get()): BiFunction[S, Command, Effect[Event, State]])
     build()
   }
 

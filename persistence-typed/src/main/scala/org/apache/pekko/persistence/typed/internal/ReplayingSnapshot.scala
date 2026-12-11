@@ -16,16 +16,16 @@ package org.apache.pekko.persistence.typed.internal
 import scala.annotation.nowarn
 
 import org.apache.pekko
-import pekko.actor.typed.Behavior
 import pekko.actor.typed.internal.PoisonPill
-import pekko.actor.typed.scaladsl.{ ActorContext, Behaviors }
 import pekko.actor.typed.scaladsl.LoggerOps
+import pekko.actor.typed.scaladsl.{ ActorContext, Behaviors }
+import pekko.actor.typed.{ Behavior, PostStop, PreRestart }
 import pekko.annotation.{ InternalApi, InternalStableApi }
-import pekko.persistence._
 import pekko.persistence.SnapshotProtocol.LoadSnapshotFailed
 import pekko.persistence.SnapshotProtocol.LoadSnapshotResult
-import pekko.persistence.typed.{ RecoveryFailed, ReplicaId }
+import pekko.persistence._
 import pekko.persistence.typed.internal.EventSourcedBehaviorImpl.{ GetSeenSequenceNr, GetState }
+import pekko.persistence.typed.{ RecoveryFailed, ReplicaId }
 
 /**
  * INTERNAL API
@@ -85,13 +85,21 @@ private[pekko] class ReplayingSnapshot[C, E, S](override val setup: BehaviorSetu
           case get: GetSeenSequenceNr      => stashInternal(get)
           case RecoveryPermitGranted       => Behaviors.unhandled // should not happen, we already have the permit
         }
-        .receiveSignal(returnPermitOnStop.orElse {
+        .receiveSignal {
           case (_, PoisonPill) =>
             stay(receivedPoisonPill = true)
+          case (_, PostStop) =>
+            tryReturnRecoveryPermit("PostStop")
+            setup.onSignal(setup.emptyState, PostStop, catchAndLog = true)
+            Behaviors.stopped
+          case (_, PreRestart) =>
+            tryReturnRecoveryPermit("PreRestart")
+            setup.onSignal(setup.emptyState, PreRestart, catchAndLog = true)
+            Behaviors.stopped
           case (_, signal) =>
             if (setup.onSignal(setup.emptyState, signal, catchAndLog = true)) Behaviors.same
             else Behaviors.unhandled
-        })
+        }
     }
     stay(receivedPoisonPillInPreviousPhase)
   }
