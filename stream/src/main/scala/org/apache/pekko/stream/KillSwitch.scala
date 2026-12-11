@@ -241,8 +241,9 @@ final class UniqueKillSwitch private[stream] (private val promise: Promise[Done]
  *
  * After calling [[SharedKillSwitch#shutdown]] all materialized, running instances of all [[Graph]]s provided by the
  * [[SharedKillSwitch]] will complete their downstreams and cancel their upstreams (unless if finished or failed already in which
- * case the command is ignored). Subsequent invocations of [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be
- * ignored.
+ * case the command is ignored). If shutdown is the first termination signal, it also stops flows materialized later.
+ * Use a new [[SharedKillSwitch]] for a new lifecycle. Subsequent invocations of [[SharedKillSwitch#shutdown]] and
+ * [[SharedKillSwitch#abort]] will be ignored.
  *
  * After calling [[SharedKillSwitch#abort]] all materialized, running instances of all [[Graph]]s provided by the
  * [[SharedKillSwitch]] will fail their downstreams with the provided exception and cancel their upstreams
@@ -261,8 +262,8 @@ final class SharedKillSwitch private[stream] (val name: String) extends KillSwit
   /**
    * After calling [[SharedKillSwitch#shutdown]] all materialized, running instances of all [[Graph]]s provided by the
    * [[SharedKillSwitch]] will complete their downstreams and cancel their upstreams (unless if finished or failed already in which
-   * case the command is ignored). Subsequent invocations of [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be
-   * ignored.
+   * case the command is ignored). If shutdown is the first termination signal, it also stops flows materialized later.
+   * Subsequent invocations of [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be ignored.
    */
   def shutdown(): Unit = terminationSignal.tryComplete(Success(Done))
 

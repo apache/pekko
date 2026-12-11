@@ -75,6 +75,9 @@ Refer to the below for usage examples.
 
  * **Shutdown**
 
+When `shutdown()` is the first termination signal, it also stops flows materialized later from that switch.
+Use a new switch for a new lifecycle.
+
 Scala
 :   @@snip [KillSwitchDocSpec.scala](/docs/src/test/scala/docs/stream/KillSwitchDocSpec.scala) { #shared-shutdown }
 
