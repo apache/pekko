@@ -891,10 +891,9 @@ import pekko.util.OptionVal
           copy(
             inPort = OptionVal.None,
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder
-                .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
-                .concat(traversalSoFar)),
+            traversalSoFar = beforeBuilder
+              .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
+              .concat(traversalSoFar),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
@@ -932,8 +931,9 @@ import pekko.util.OptionVal
         case OptionVal.Some(composite) =>
           copy(
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar))),
+            // The completed traversal wraps this builder's scope exactly once.
+            traversalSoFar =
+              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar)),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>

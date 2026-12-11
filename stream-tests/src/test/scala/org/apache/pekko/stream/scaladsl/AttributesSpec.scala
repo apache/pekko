@@ -16,6 +16,7 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.{ CompletionStage, TimeUnit }
 
 import scala.annotation.nowarn
+import scala.jdk.CollectionConverters._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
@@ -270,6 +271,23 @@ class AttributesSpec
       leastSpecificWhatever shouldBe None
     }
 
+    "apply each runnable graph attribute once" in {
+      val attributes =
+        Source
+          .fromMaterializer((_, inherited) => Source.single(inherited))
+          .withAttributes(Attributes.name("stage") and whateverAttribute("shared") and whateverAttribute("stage"))
+          .toMat(Sink.head)(Keep.right)
+          .withAttributes(Attributes.name("root") and whateverAttribute("shared") and whateverAttribute("root"))
+          .run()
+          .futureValue
+
+      val expected = List("stage", "shared", "root", "shared").map(WhateverAttribute.apply)
+      (attributes.nameLifted,
+        attributes.filtered[WhateverAttribute],
+        attributes.getAttributeList(classOf[WhateverAttribute]).asScala.toList) shouldBe
+      ((Some("root-stage"), expected, expected))
+    }
+
     "not replace stage specific attributes with attributes on surrounding composite source" in {
       val attributes = Source
         .fromGraph(new AttributesSource(Attributes.name("original-name")))
@@ -302,6 +320,27 @@ class AttributesSpec
 
       val leastSpecificName = attributes.getFirst[Name]
       leastSpecificName shouldBe Some(Name("whole-graph"))
+    }
+
+    "apply the attributes of an imported composite-backed source once" in {
+      val leaf = Source
+        .fromMaterializer((_, inherited) => Source.single(inherited))
+        .withAttributes(Attributes.name("leaf") and whateverAttribute("shared") and whateverAttribute("leaf"))
+      val composite = Source
+        .fromGraph(GraphDSL.create() { builder => builder.add(leaf) })
+        .withAttributes(Attributes.name("composite") and whateverAttribute("shared") and whateverAttribute("composite"))
+      val graph = RunnableGraph.fromGraph(GraphDSL.createGraph(Sink.head[Attributes]) { implicit builder => sink =>
+        import GraphDSL.Implicits._
+        builder.add(composite) ~> sink
+        ClosedShape
+      })
+      val attributes = graph.run().futureValue
+
+      val expected = List("leaf", "shared", "composite", "shared").map(WhateverAttribute.apply)
+      val javaValues =
+        attributes.getAttributeList(classOf[WhateverAttribute]).toArray(Array.empty[WhateverAttribute]).toList
+      (attributes.nameLifted, attributes.filtered[WhateverAttribute], javaValues) shouldBe
+      ((Some("composite-leaf"), expected, expected))
     }
 
     "use the initial attributes for dispatcher" in {
