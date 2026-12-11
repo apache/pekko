@@ -29,8 +29,16 @@ successfully. If the `CompletionStage` is completed with a failure the stream is
 
 Unlike @ref:[completionStageSink](completionStageSink.md) and @ref:[lazyCompletionStageSink](lazyCompletionStageSink.md), this operator materializes the inner sink as soon as the future
 completes, even if no elements have arrived yet. This means empty streams complete normally rather than failing
-with `NeverMaterializedException`. At most one element is prefetched before the inner sink requests it.
-If upstream completes with an element buffered, that element is delivered on demand before completion.
+with `NeverMaterializedException`.
+
+By default the operator requests one element at startup. If upstream then completes with an element buffered,
+the inner sink receives that element on demand before completion. Use `Sink.eagerCompletionStageSink(future, 0)`
+to request nothing until the selected sink signals demand. A sink that cancels immediately can then cancel
+without requesting an element from this operator's upstream. With zero prefetch, a source that detects it is empty
+only when pulled will not signal completion until the selected sink requests an element.
+This setting does not disable buffers elsewhere in the stream.
+Use the default if selecting the sink depends on the first upstream element being produced.
+The only supported prefetch values are `0` and `1`; other values throw `IllegalArgumentException`.
 
 The materialized future value is completed with the materialized value of the inner sink once it has been
 materialized, or failed if the `CompletionStage` itself fails or if materialization of the inner sink fails.
@@ -45,7 +53,7 @@ See also @ref:[completionStageSink](completionStageSink.md), @ref:[lazyCompletio
 
 **cancels** if the future fails or if the created sink cancels 
 
-**backpressures** after prefetching one element; subsequent elements are requested only when the inner sink signals demand
+**backpressures** until the inner sink signals demand, apart from the optional initial pull (one element by default)
 
 @@@
 

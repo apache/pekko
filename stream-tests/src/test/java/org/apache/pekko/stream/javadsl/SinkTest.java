@@ -200,6 +200,39 @@ public class SinkTest extends StreamTestJupiter {
   }
 
   @Test
+  public void eagerCompletionStageSinkCanCancelWithoutEvaluatingItsSource() throws Exception {
+    final CompletableFuture<Graph<SinkShape<Integer>, NotUsed>> selected =
+        new CompletableFuture<>();
+    final CompletableFuture<Integer> evaluated = new CompletableFuture<>();
+    final Source<Integer, CompletionStage<Done>> source =
+        Source.lazySingle(
+                () -> {
+                  evaluated.complete(1);
+                  return 1;
+                })
+            .watchTermination(Keep.right());
+    final Pair<CompletionStage<Done>, CompletionStage<NotUsed>> result =
+        source.toMat(Sink.eagerCompletionStageSink(selected, 0), Keep.both()).run(system);
+
+    selected.complete(Sink.cancelled());
+    assertEquals(
+        NotUsed.getInstance(), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Done.getInstance(), result.first().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertFalse(evaluated.isDone());
+  }
+
+  @Test
+  public void eagerCompletionStageSinkRejectsInvalidPrefetchBeforeObservingTheStage() {
+    for (int invalid : new int[] {-1, 2}) {
+      final CompletableFuture<Sink<Integer, NotUsed>> selected = new CompletableFuture<>();
+      assertThrows(
+          IllegalArgumentException.class, () -> Sink.eagerCompletionStageSink(selected, invalid));
+      // No other thread completes or observes this future.
+      assertEquals(0, selected.getNumberOfDependents());
+    }
+  }
+
+  @Test
   public void actorRefWithBackpressureMustAcceptWiderFailureFunction() {
     final TestKit probe = new TestKit(system);
     // a failure function over a supertype of Throwable must be accepted as is

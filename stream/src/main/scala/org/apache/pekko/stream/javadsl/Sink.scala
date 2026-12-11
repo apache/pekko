@@ -31,7 +31,7 @@ import pekko.actor.{ ActorRef, ClassicActorSystemProvider, Status }
 import pekko.japi.function
 import pekko.japi.function.Creator
 import pekko.stream._
-import pekko.stream.impl.LinearTraversalBuilder
+import pekko.stream.impl.{ EagerFutureSink, LinearTraversalBuilder }
 import pekko.stream.scaladsl.SinkToCompletionStage
 import pekko.util.ConstantFun.scalaAnyToUnit
 
@@ -550,9 +550,27 @@ object Sink {
    */
   def eagerCompletionStageSink[T, M](
       future: CompletionStage[? <: Graph[? <: SinkShape[? >: T], M]]): Sink[T, CompletionStage[M]] =
-    new Sink(scaladsl.Sink.eagerFutureSink(
-      future.asScala.map(g => scaladsl.Sink.fromGraph(sinkGraph(g)))(ExecutionContext.parasitic)))
-      .mapMaterializedValue(_.asJava)
+    eagerCompletionStageSinkImpl[T, M](future, prefetchFirstElement = true)
+
+  /**
+   * Materializes the inner sink as soon as the completion stage completes, without waiting for an element from upstream.
+   * With `prefetch` set to 0, this operator requests its first element only when the inner sink requests it.
+   * With `prefetch` set to 1, it requests one element at startup, as in the one-argument overload.
+   * No other values are supported. The prefetch setting does not affect buffering in other operators.
+   *
+   * @since 2.1.0
+   */
+  def eagerCompletionStageSink[T, M](
+      future: CompletionStage[? <: Graph[? <: SinkShape[? >: T], M]],
+      prefetch: Int): Sink[T, CompletionStage[M]] =
+    eagerCompletionStageSinkImpl[T, M](future, EagerFutureSink.prefetchFirstElement(prefetch))
+
+  private def eagerCompletionStageSinkImpl[T, M](
+      future: CompletionStage[? <: Graph[? <: SinkShape[? >: T], M]],
+      prefetchFirstElement: Boolean): Sink[T, CompletionStage[M]] = {
+    val inner = future.asScala.map(g => scaladsl.Sink.fromGraph(sinkGraph[T, M](g)))(ExecutionContext.parasitic)
+    new Sink(scaladsl.Sink.fromGraph(new EagerFutureSink(inner, prefetchFirstElement))).mapMaterializedValue(_.asJava)
+  }
 
   /**
    * Defers invoking the `create` function to create a sink until there is a first element passed from upstream.
