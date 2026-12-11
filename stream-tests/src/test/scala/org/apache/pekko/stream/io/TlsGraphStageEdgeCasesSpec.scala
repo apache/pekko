@@ -329,6 +329,42 @@ abstract class AbstractTlsGraphStageEdgeCasesSpec(protocol: String)
       finally probe.cancel()
     }
 
+    "deliver every byte through clean close under one-at-a-time plaintext demand" in assertAllStagesStopped {
+      val client = graphStageBidi(Client)
+      val server = graphStageBidi(Server, EagerClose)
+      val blocks =
+        Vector(ByteString("first:" + ("a" * 17000)), ByteString("second:" + ("b" * 18000)), ByteString(":end"))
+      val expected = blocks.foldLeft(ByteString.empty)(_ ++ _)
+      val application = Flow.fromSinkAndSource[SslTlsInbound, SslTlsOutbound](
+        Sink.ignore,
+        Source(blocks).map[SslTlsOutbound](SendBytes.apply))
+      val probe = Source
+        .single[SslTlsOutbound](SendBytes(ByteString("request")))
+        .via(client.atop(server.reversed).join(application))
+        .runWith(TestSink[SslTlsInbound]())
+
+      var completed = false
+      try within(30.seconds) {
+          var received = ByteString.empty
+          while (received.size < expected.size) {
+            probe.request(1)
+            probe.expectNext() match {
+              case SessionBytes(session, bytes) =>
+                session.getProtocol shouldBe protocol
+                bytes should not be empty
+                received ++= bytes
+              case other => fail(s"Expected plaintext before clean close, got $other")
+            }
+            received.size should be <= expected.size
+          }
+          received shouldBe expected
+          // Demand the terminal signal as well: neither an extra chunk nor truncation is valid.
+          probe.request(1).expectComplete()
+          completed = true
+        }
+      finally if (!completed) probe.cancel()
+    }
+
     "give each materialization its own SSLEngine (no shared state)" in {
       // Reusing a closed SSLEngine would make the second or third materialization fail.
       def round(payload: ByteString): ByteString = {
