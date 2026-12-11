@@ -13,8 +13,8 @@
 
 package org.apache.pekko.testkit
 
-import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Promise }
 
 import org.apache.pekko
 import pekko.actor._
@@ -103,7 +103,7 @@ object TestActorRefSpec {
   class ReceiveTimeoutActor(target: ActorRef) extends Actor {
     context.setReceiveTimeout(1.second)
     def receive = {
-      case ReceiveTimeout =>
+      case _: ReceiveTimeout =>
         target ! "timeout"
         context.stop(self)
     }

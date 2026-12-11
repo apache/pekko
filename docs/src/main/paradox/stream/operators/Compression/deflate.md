@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Compression.deflate
 
 Creates a flow that deflate-compresses a stream of ByteStrings. 
@@ -7,6 +16,8 @@ Creates a flow that deflate-compresses a stream of ByteStrings.
 ## Signature
 
 @apidoc[Compression.deflate](stream.*.Compression$) { scala="#deflate:org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#deflate()" }
+@apidoc[Compression.deflate](stream.*.Compression$) { scala="#deflate(level:Int,nowrap:Boolean):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#deflate(int,boolean)" }
+@apidoc[Compression.deflate](stream.*.Compression$) { scala="#deflate(level:Int,nowrap:Boolean,autoFlush:Boolean):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#deflate(int,boolean,boolean)" }
 
 ## Description
 
@@ -16,6 +27,11 @@ coming out of the flow can be fully decompressed without waiting for additional 
 come at a compression performance cost for very small chunks.
 
 Use the overload method with parameters to control the compression level and compatibility with GZip.  
+
+Since 1.3.0, an overload with an additional `autoFlush` parameter is also available. If `autoFlush` is `true` (the default
+for the other overloads), the compressor flushes after every single element in the stream. If it is `false`, the
+compressor only emits output when the compression algorithm produces it, which can improve the compression ratio for
+small chunks, but an emitted `ByteString` may not be fully decompressible until more data arrives.
 
 ## Reactive Streams semantics
 

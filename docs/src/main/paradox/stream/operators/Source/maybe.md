@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.maybe
 
 Create a source that emits once the materialized @scala[`Promise`] @java[`CompletableFuture`] is completed with a value.
@@ -23,10 +32,10 @@ after creation.
 * If the downstream of this source cancels or fails before the promise has been completed, then the promise will be completed
   with @scala[`None`]@java[empty `Optional`].
 
-`Source.maybe` has some similarities with @scala[@ref:[`Source.future`](future.md)]@java[@ref:[`Source.completionStageSource`](completionStageSource.md)].
+`Source.maybe` has some similarities with @scala[@ref:[`Source.future`](future.md)]@java[@ref:[`Source.completionStage`](completionStage.md)].
 One difference is that a new @scala[`Promise`]@java[`CompletableFuture`] is materialized from `Source.maybe` each time
 the stream is run while the @scala[`Future`]@java[`CompletionStage`] given to 
-@scala[`Source.future`]@java[`Source.completionStageSource`] can only be completed once.
+@scala[`Source.future`]@java[`Source.completionStage`] can only be completed once.
 
 @ref:[`Source.queue`](queue.md) is an alternative for emitting more than one element. 
 

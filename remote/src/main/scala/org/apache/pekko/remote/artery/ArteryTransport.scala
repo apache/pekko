@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2016-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2016-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.remote.artery
@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.nowarn
 import scala.annotation.tailrec
 import scala.concurrent.Await
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
@@ -36,28 +37,29 @@ import pekko.annotation.InternalStableApi
 import pekko.dispatch.Dispatchers
 import pekko.event.Logging
 import pekko.event.MarkerLoggingAdapter
-import pekko.remote.AddressUidExtension
-import pekko.remote.ContainerFormats
+import pekko.pattern.after
 import pekko.protobufv3.internal.CodedInputStream
+import pekko.remote.ContainerFormats
 import pekko.remote.RemoteActorRef
 import pekko.remote.RemoteActorRefProvider
 import pekko.remote.RemoteTransport
 import pekko.remote.UniqueAddress
+import pekko.remote.artery.Association.UidCollisionException
 import pekko.remote.artery.Decoder.InboundCompressionAccess
 import pekko.remote.artery.Encoder.OutboundCompressionAccess
 import pekko.remote.artery.InboundControlJunction.ControlMessageObserver
 import pekko.remote.artery.InboundControlJunction.ControlMessageSubject
 import pekko.remote.artery.OutboundControlJunction.OutboundControlIngress
-import pekko.remote.artery.compress._
 import pekko.remote.artery.compress.CompressionProtocol.CompressionMessage
+import pekko.remote.artery.compress._
 import pekko.remote.transport.ThrottlerTransportAdapter.Blackhole
 import pekko.remote.transport.ThrottlerTransportAdapter.SetThrottle
 import pekko.remote.transport.ThrottlerTransportAdapter.Unthrottled
+import pekko.serialization.SerializationExtension
 import pekko.stream._
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
-import pekko.serialization.SerializationExtension
 import pekko.util.OptionVal
 import pekko.util.WildcardIndex
 
@@ -327,6 +329,11 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
   override def addresses: Set[Address] = _addresses
   override def localAddressForRemote(remote: Address): Address = defaultAddress
 
+  /**
+   * Must not be accessed before `start()`, will throw NullPointerException otherwise.
+   */
+  override def systemUid: Long = _localAddress.uid
+
   protected val killSwitch: SharedKillSwitch = KillSwitches.shared("transportKillSwitch")
 
   // keyed by the streamId
@@ -404,14 +411,20 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
 
     val (port, boundPort) = bindInboundStreams()
 
+    val uid =
+      if (provider.settings.config.hasPath("pekko.test-only-uid"))
+        provider.settings.config.getLong("pekko.test-only-uid") // to be able to test uid collisions
+      else
+        generateSystemUid(settings.Bind.Hostname, port, provider.systemUidTimestamp1)
+
     _localAddress = UniqueAddress(
       Address(provider.remoteSettings.ProtocolName, system.name, settings.Canonical.Hostname, port),
-      AddressUidExtension(system).longAddressUid)
+      uid)
     _addresses = Set(_localAddress.address)
 
     _bindAddress = UniqueAddress(
       Address(provider.remoteSettings.ProtocolName, system.name, settings.Bind.Hostname, boundPort),
-      AddressUidExtension(system).longAddressUid)
+      uid)
 
     flightRecorder.transportUniqueAddressSet(_localAddress)
 
@@ -658,8 +671,30 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
 
     killSwitch.abort(ShutdownSignal)
     flightRecorder.transportKillSwitchPulled()
+    val streamsStopped = streamsCompleted.recover { case _ => Done }
+    val shutdownStreamsTimeout = settings.Advanced.ShutdownStreamsTimeout
+    val streamsStoppedOrTimedOut =
+      try {
+        val timeoutResult = scheduleShutdownStreamsTimeout(shutdownStreamsTimeout) {
+          if (streamsStopped.isCompleted) streamsStopped
+          else {
+            log.warning(
+              "Graceful shutdown of Artery streams timed out after [{}]. Proceeding with transport shutdown.",
+              shutdownStreamsTimeout.toCoarsest)
+            Future.successful(Done)
+          }
+        }
+        Future.firstCompletedOf(List(streamsStopped, timeoutResult))
+      } catch {
+        case _: IllegalStateException =>
+          log.warning(
+            "Could not schedule the graceful shutdown timeout for Artery streams because the system scheduler is " +
+            "shut down. Proceeding with transport shutdown.")
+          Future.successful(Done)
+      }
+
     for {
-      _ <- streamsCompleted.recover { case _ => Done }
+      _ <- streamsStoppedOrTimedOut
       _ <- shutdownTransport().recover { case _ => Done }
     } yield {
       // no need to explicitly shut down the contained access since it's lifecycle is bound to the Decoder
@@ -668,6 +703,10 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
       Done
     }
   }
+
+  protected def scheduleShutdownStreamsTimeout(timeout: FiniteDuration)(result: => Future[Done])(
+      implicit ec: ExecutionContext): Future[Done] =
+    after(timeout, system.scheduler)(result)
 
   protected def shutdownTransport(): Future[Done]
 
@@ -746,7 +785,17 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
     try {
       associationRegistry.setUID(peer).completeHandshake(peer)
     } catch {
-      case ShuttingDown => Future.successful(Done) // silence it
+      case ShuttingDown               => Future.successful(Done) // silence it
+      case exc: UidCollisionException =>
+        log.warning(exc.getMessage)
+        // Quarantining the peer here would be ignored since the handshake is not completed, and the
+        // uid belongs to the existing association. The envelope header only carries the origin uid, so
+        // messages from the colliding peer cannot be told apart from the existing association.
+        // Tell the colliding peer that it has been quarantined instead. Control messages are not held
+        // back by the outbound handshake.
+        log.info("Sending Quarantined to colliding peer [{}]", peer)
+        sendControl(peer.address, Quarantined(localAddress, peer))
+        Future.failed(exc)
     }
   }
 
@@ -812,7 +861,13 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
   }
 
   def outboundControl(
-      outboundContext: OutboundContext): Sink[OutboundEnvelope, (OutboundControlIngress, Future[Done])] = {
+      outboundContext: OutboundContext): Sink[OutboundEnvelope, (OutboundControlIngress, Future[Done])] =
+    outboundControl(outboundContext, (pending, _) => pending.foreach(system.deadLetters ! _))
+
+  private[artery] def outboundControl(
+      outboundContext: OutboundContext,
+      postStopAction: (Vector[OutboundEnvelope], Option[Long]) => Unit)
+      : Sink[OutboundEnvelope, (OutboundControlIngress, Future[Done])] = {
     val livenessProbeInterval = (settings.Advanced.QuarantineIdleOutboundAfter / 10).max(
       settings.Advanced.HandshakeRetryInterval)
     Flow
@@ -825,7 +880,8 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
           settings.Advanced.HandshakeTimeout,
           settings.Advanced.HandshakeRetryInterval,
           settings.Advanced.InjectHandshakeInterval,
-          livenessProbeInterval))
+          livenessProbeInterval,
+          postStopAction))
       .via(
         new SystemMessageDelivery(
           outboundContext,
@@ -1074,5 +1130,23 @@ private[remote] object ArteryTransport {
       case LargeStreamId   => "large message"
       case _               => "message"
     }
+
+  /**
+   * Generates the system uid from the bind hostname and port in combination with timestamps,
+   * which makes collisions between systems less likely than with a plain random number.
+   */
+  def generateSystemUid(hostname: String, port: Int, timestamp1: Long): Long = {
+    var hash1 = 23
+    hash1 = 31 * hash1 + hostname.hashCode
+    hash1 = 31 * hash1 + java.lang.Long.hashCode(timestamp1)
+    hash1 = 31 * hash1 + java.lang.Long.hashCode(System.currentTimeMillis())
+
+    var hash2 = 23
+    hash2 = 31 * hash2 + port
+    hash2 = 31 * hash2 + java.lang.Long.hashCode(System.nanoTime())
+    hash2 = 31 * hash2 + java.lang.Long.hashCode(System.currentTimeMillis())
+
+    (hash1.toLong << 32) | (hash2 & 0xFFFFFFFFL)
+  }
 
 }

@@ -334,7 +334,7 @@ final case class Give(thing: Any)
 
 //#receive-orElse
 
-import org.apache.pekko.actor.{ Actor, ActorRef, ActorSystem, PoisonPill, Props }
+import pekko.actor.{ Actor, ActorRef, ActorSystem, PoisonPill, Props }
 import scala.concurrent.duration._
 
 case object Ping
@@ -555,7 +555,7 @@ class ActorDocSpec extends PekkoSpec("""
         case "Hello" =>
           // To set in a response to a message
           context.setReceiveTimeout(100.milliseconds)
-        case ReceiveTimeout =>
+        case _: ReceiveTimeout =>
           // To turn it off
           context.setReceiveTimeout(Duration.Undefined)
           throw new RuntimeException("Receive timed out")

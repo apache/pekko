@@ -23,7 +23,6 @@ import scala.util.control.Exception.Catcher
 import scala.util.control.NonFatal
 
 import org.apache.pekko
-import pekko.{ actor => classic }
 import pekko.actor.ActorInitializationException
 import pekko.actor.ActorRefWithCell
 import pekko.actor.typed.internal.BehaviorImpl.DeferredBehavior
@@ -32,6 +31,7 @@ import pekko.actor.typed.internal.TimerSchedulerImpl.TimerMsg
 import pekko.actor.typed.internal.adapter.ActorAdapter.TypedActorFailedException
 import pekko.annotation.InternalApi
 import pekko.util.OptionVal
+import pekko.{ actor => classic }
 
 /**
  * INTERNAL API
@@ -99,7 +99,7 @@ import pekko.util.OptionVal
               ChildFailed(ActorRefAdapter(ref), ex)
             } else Terminated(ActorRefAdapter(ref))
           handleSignal(msg)
-        case classic.ReceiveTimeout =>
+        case _: classic.ReceiveTimeout =>
           // cancelReceiveTimeout() sets receiveTimeoutMsg to null, but a classic ReceiveTimeout
           // that was already enqueued in the mailbox before the cancel cannot be retracted.
           // Discard the stale timeout to avoid passing null into the typed behavior stack (#3084).

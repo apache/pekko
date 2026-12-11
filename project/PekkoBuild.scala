@@ -14,6 +14,7 @@
 import MultiJvmPlugin.autoImport.MultiJvm
 
 import com.lightbend.paradox.projectinfo.ParadoxProjectInfoPluginKeys._
+import com.typesafe.tools.mima.plugin.MimaKeys.mimaReportSignatureProblems
 import sbt.Def
 import sbt.Keys._
 import sbt._
@@ -108,7 +109,9 @@ object PekkoBuild {
         "-feature",
         "-unchecked",
         // 'blessed' since 2.13.1
-        "-language:higherKinds") ++
+        "-language:higherKinds",
+        // Required for OrganizeImports.removeUnused
+        "-Wunused:imports") ++
       (if (isScala38OrLater(scalaVersion.value)) Seq("-Wconf:any:s") else Seq.empty) ++
       (if (scalaVersion.value.startsWith("3.3.")) Seq("-Yfuture-lazy-vals") else Seq.empty)
     } else {
@@ -119,7 +122,9 @@ object PekkoBuild {
         "-unchecked",
         "-Xlog-reflective-calls",
         // 'blessed' since 2.13.1
-        "-language:higherKinds")
+        "-language:higherKinds",
+        // Required for OrganizeImports.removeUnused
+        "-Wunused:imports")
     }
   }
 
@@ -143,6 +148,9 @@ object PekkoBuild {
     Compile / javacOptions ++= (if (allWarnings) Seq("-Xlint:deprecation") else Nil),
     doc / javacOptions := Seq(),
     crossVersion := CrossVersion.binary,
+    // Scala 3 emits different generic signatures than Scala 2.13 so
+    // only report signature problems for Scala 2.13
+    mimaReportSignatureProblems := !scalaVersion.value.startsWith("3."),
     // Adds a `src/main/scala-2.13+` source directory for code shared
     // between Scala 2.13 and Scala 3
     Compile / unmanagedSourceDirectories ++= {
@@ -212,8 +220,11 @@ object PekkoBuild {
         "-XX:MaxGCPauseMillis=300",
         // nio direct memory limit for artery/aeron (probably)
         "-XX:MaxDirectMemorySize=256m",
-        // faster random source
-        "-Djava.security.egd=file:/dev/./urandom")
+        // Non-blocking seed source. Keep the plain path: `/dev/./urandom` does
+        // not match SunEntries.URL_DEV_URANDOM, which switches the default
+        // SecureRandom away from NativePRNG (to DRBG, or SHA1PRNG on JDK 8),
+        // so CI would stop exercising the algorithm users get.
+        "-Djava.security.egd=file:/dev/urandom")
 
       defaults ++
       CliOptions.runningOnCi
@@ -254,7 +265,7 @@ object PekkoBuild {
         .toBoolean,
     Test / logBuffered := System.getProperty("pekko.logBufferedTests", "false").toBoolean,
     // show full stack traces and test case durations
-    Test / testOptions += Tests.Argument("-oDF"),
+    Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-oDF"),
     mavenLocalResolverSettings,
     docLintingSettings,
     // a workaround for https://github.com/akka/akka/issues/27661
@@ -292,6 +303,7 @@ object PekkoBuild {
         UsefulTask("testQuick *.AnySpec",
           "Only run a selected test. When run multiple times will only run previously failing tests (shell mode only)"),
         UsefulTask("testQuickUntilPassed", "Runs all tests in a continuous loop until all tests pass"),
+        UsefulTask("testQuickUntilPassed *.AnySpec", "Only run a selected test in a continuous loop until it passes"),
         UsefulTask("publishLocal", "Publish current snapshot version to local ~/.ivy2 repo"),
         UsefulTask("verifyCodeStyle", "Verify code style"),
         UsefulTask("applyCodeStyle", "Apply code style"),

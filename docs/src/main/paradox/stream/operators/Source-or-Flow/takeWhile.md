@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # takeWhile
 
 Pass elements downstream as long as a predicate function returns true and then complete. 
@@ -6,14 +15,17 @@ Pass elements downstream as long as a predicate function returns true and then c
 
 ## Signature
 
-@apidoc[Source.takeWhile](Source) { scala="#takeWhile(p:Out=&gt;Boolean,inclusive:Boolean):FlowOps.this.Repr[Out]" java="#takeWhile(org.apache.pekko.japi.function.Predicate)" }
-@apidoc[Flow.takeWhile](Flow) { scala="#takeWhile(p:Out=&gt;Boolean,inclusive:Boolean):FlowOps.this.Repr[Out]" java="#takeWhile(org.apache.pekko.japi.function.Predicate)" }
+@apidoc[Source.takeWhile](Source) { scala="#takeWhile(p:Out=&gt;Boolean):FlowOps.this.Repr[Out]" java="#takeWhile(org.apache.pekko.japi.function.Predicate)" }
+@apidoc[Source.takeWhile](Source) { scala="#takeWhile(p:Out=&gt;Boolean,inclusive:Boolean):FlowOps.this.Repr[Out]" java="#takeWhile(org.apache.pekko.japi.function.Predicate,boolean)" }
+@apidoc[Flow.takeWhile](Flow) { scala="#takeWhile(p:Out=&gt;Boolean):FlowOps.this.Repr[Out]" java="#takeWhile(org.apache.pekko.japi.function.Predicate)" }
+@apidoc[Flow.takeWhile](Flow) { scala="#takeWhile(p:Out=&gt;Boolean,inclusive:Boolean):FlowOps.this.Repr[Out]" java="#takeWhile(org.apache.pekko.japi.function.Predicate,boolean)" }
 
 
 ## Description
 
 Pass elements downstream as long as a predicate function returns true and then complete. 
-The element for which the predicate returns false is not emitted. 
+The element for which the predicate returns false is not emitted, unless the overload with `inclusive` set to `true`
+is used, in which case that first failing element is also emitted before completing.
 
 ## Example
 

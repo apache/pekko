@@ -14,8 +14,9 @@
 package org.apache.pekko.remote
 
 import java.io.NotSerializableException
-import java.util.concurrent.{ ConcurrentHashMap, TimeoutException }
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
+import java.util.concurrent.{ ConcurrentHashMap, TimeoutException }
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
@@ -25,18 +26,16 @@ import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
 import org.apache.pekko
-import pekko.{ OnlyCauseStackTrace, PekkoException }
-import pekko.actor._
 import pekko.actor.OneForOneStrategy
 import pekko.actor.SupervisorStrategy._
 import pekko.actor.Terminated
+import pekko.actor._
 import pekko.dispatch.sysmsg.SystemMessage
 import pekko.event.{ LogMarker, Logging, MarkerLoggingAdapter }
 import pekko.pattern.pipe
 import pekko.remote.EndpointManager.{ Link, ResendState, Send }
 import pekko.remote.EndpointWriter.{ FlushAndStop, StoppedReading }
 import pekko.remote.WireFormats.SerializedMessage
-import pekko.remote.transport._
 import pekko.remote.transport.AssociationHandle.{
   ActorHandleEventListener,
   DisassociateInfo,
@@ -45,9 +44,11 @@ import pekko.remote.transport.AssociationHandle.{
 }
 import pekko.remote.transport.PekkoPduCodec.Message
 import pekko.remote.transport.Transport.InvalidAssociationException
+import pekko.remote.transport._
 import pekko.serialization.Serialization
 import pekko.util.ByteString
 import pekko.util.OptionVal
+import pekko.{ OnlyCauseStackTrace, PekkoException }
 
 /**
  * INTERNAL API
@@ -72,6 +73,16 @@ private[remote] class DefaultMessageDispatcher(
 
   private val remoteDaemon = provider.remoteDaemon
 
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this method so avoid changing it. The agent makes the
+   *   received context current while the message is delivered. `EndpointReader.dispatchMessage` reads like
+   *   the natural hook but is inlined away by the compiler, so this is the method that is matched.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/pull/19823
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   override def dispatch(
       recipient: InternalActorRef,
       recipientAddress: Address,
@@ -224,6 +235,7 @@ private[remote] class OversizedPayloadException(msg: String) extends EndpointExc
  */
 private[remote] object ReliableDeliverySupervisor {
   case object Ungate
+  case object Reconnect
   case object AttemptSysMsgRedelivery
   final case class GotUid(uid: Int, remoteAddres: Address)
   @nowarn("msg=deprecated")
@@ -308,6 +320,11 @@ private[remote] class ReliableDeliverySupervisor(
     bailoutAt = None
   }
 
+  private def prepareForReconnect(): Unit = {
+    currentHandle = None
+    uidConfirmed = false
+  }
+
   reset()
 
   def nextSeq(): SeqNo = {
@@ -387,6 +404,11 @@ private[remote] class ReliableDeliverySupervisor(
     case s: EndpointWriter.StopReading =>
       writer.forward(s)
 
+    case Reconnect =>
+      prepareForReconnect()
+      context.stop(writer)
+      context.become(gated(writerTerminated = false, earlyUngateRequested = true))
+
     case EndpointWriter.ResumeReading =>
       writer ! EndpointWriter.ResumeReading
 
@@ -436,6 +458,13 @@ private[remote] class ReliableDeliverySupervisor(
     case EndpointWriter.StopReading(w, replyTo) =>
       replyTo ! EndpointWriter.StoppedReading(w)
       sender() ! EndpointWriter.StoppedReading(w)
+    case Reconnect =>
+      prepareForReconnect()
+      if (writerTerminated) self ! Ungate
+      else {
+        context.stop(writer)
+        context.become(gated(writerTerminated = false, earlyUngateRequested = true))
+      }
   }
 
   def idle: Receive = {
@@ -465,6 +494,8 @@ private[remote] class ReliableDeliverySupervisor(
       goToActive()
     case EndpointWriter.StopReading(w, replyTo) =>
       replyTo ! EndpointWriter.StoppedReading(w)
+    case Reconnect =>
+      prepareForReconnect()
     case Ungate => // ok, not gated
   }
 
@@ -922,6 +953,16 @@ private[remote] class EndpointWriter(
       trySendPureAck()
   }
 
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this method so avoid changing it. The agent restores the
+   *   context captured by `EndpointManager.Send` while the message is serialized, which can happen much
+   *   later than the send when the endpoint buffers.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/pull/19823
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   def writeSend(s: Send): Boolean =
     try {
       handle match {
@@ -1069,7 +1110,8 @@ private[remote] class EndpointWriter(
                 inbound,
                 handle.handshakeInfo.uid,
                 reliableDeliverySupervisor,
-                receiveBuffers))
+                receiveBuffers,
+                handle.inboundMessageDispatched))
             .withDeploy(Deploy.local),
           "endpointReader-" + AddressUrlEncoder(remoteAddress) + "-" + readerId.next()))
     handle.readHandlerPromise.success(ActorHandleEventListener(newReader))
@@ -1104,6 +1146,31 @@ private[remote] object EndpointReader {
       uid: Int,
       reliableDeliverySupervisor: Option[ActorRef],
       receiveBuffers: ConcurrentHashMap[Link, ResendState]): Props =
+    props(
+      localAddress,
+      remoteAddress,
+      transport,
+      settings,
+      codec,
+      msgDispatch,
+      inbound,
+      uid,
+      reliableDeliverySupervisor,
+      receiveBuffers,
+      new AtomicBoolean(false))
+
+  def props(
+      localAddress: Address,
+      remoteAddress: Address,
+      transport: Transport,
+      settings: RemoteSettings,
+      codec: PekkoPduCodec,
+      msgDispatch: InboundMessageDispatcher,
+      inbound: Boolean,
+      uid: Int,
+      reliableDeliverySupervisor: Option[ActorRef],
+      receiveBuffers: ConcurrentHashMap[Link, ResendState],
+      inboundMessageDispatched: AtomicBoolean): Props =
     Props(
       classOf[EndpointReader],
       localAddress,
@@ -1115,7 +1182,8 @@ private[remote] object EndpointReader {
       inbound,
       uid,
       reliableDeliverySupervisor,
-      receiveBuffers)
+      receiveBuffers,
+      inboundMessageDispatched)
 
 }
 
@@ -1133,13 +1201,39 @@ private[remote] class EndpointReader(
     val inbound: Boolean,
     val uid: Int,
     val reliableDeliverySupervisor: Option[ActorRef],
-    val receiveBuffers: ConcurrentHashMap[Link, ResendState])
+    val receiveBuffers: ConcurrentHashMap[Link, ResendState],
+    val inboundMessageDispatched: AtomicBoolean)
     extends EndpointActor(localAddress, remoteAddress, transport, settings, codec) {
+
+  def this(
+      localAddress: Address,
+      remoteAddress: Address,
+      transport: Transport,
+      settings: RemoteSettings,
+      codec: PekkoPduCodec,
+      msgDispatch: InboundMessageDispatcher,
+      inbound: Boolean,
+      uid: Int,
+      reliableDeliverySupervisor: Option[ActorRef],
+      receiveBuffers: ConcurrentHashMap[Link, ResendState]) =
+    this(
+      localAddress,
+      remoteAddress,
+      transport,
+      settings,
+      codec,
+      msgDispatch,
+      inbound,
+      uid,
+      reliableDeliverySupervisor,
+      receiveBuffers,
+      new AtomicBoolean(false))
 
   import EndpointWriter.{ OutboundAck, ResumeReading, StopReading, StoppedReading }
 
   val provider = RARP(context.system).provider
   var ackedReceiveBuffer = new AckedReceiveBuffer[Message]
+  private var suspendedMessages = Vector.empty[Message]
 
   override def preStart(): Unit = {
     receiveBuffers.get(Link(localAddress, remoteAddress)) match {
@@ -1189,10 +1283,7 @@ private[remote] class EndpointReader(
             ackedReceiveBuffer = ackedReceiveBuffer.receive(msg)
             deliverAndAck()
           } else
-            try msgDispatch.dispatch(msg.recipient, msg.recipientAddress, msg.serializedMessage, msg.senderOption)
-            catch {
-              case NonFatal(e) => logTransientSerializationError(msg, e)
-            }
+            dispatchMessage(msg)
 
         case None =>
       }
@@ -1230,6 +1321,8 @@ private[remote] class EndpointReader(
       replyTo ! StoppedReading(writer)
 
     case ResumeReading =>
+      suspendedMessages.foreach(dispatchMessage)
+      suspendedMessages = Vector.empty
       context.become(receive)
 
     case InboundPayload(p) if p.length <= transport.maximumPayloadBytes =>
@@ -1237,13 +1330,21 @@ private[remote] class EndpointReader(
       for (ack <- ackOption; reliableDelivery <- reliableDeliverySupervisor)
         reliableDelivery ! ReliableDeliverySupervisor.AckFromReader(uid, ack)
 
-      if (log.isWarningEnabled)
-        log.warning(
-          "Discarding inbound message to [{}] in read-only association to [{}]. " +
-          "If this happens often you may consider using pekko.remote.classic.use-passive-connections=off " +
-          "or use Artery TCP.",
-          msgOption.map(_.recipient).getOrElse("unknown"),
-          remoteAddress)
+      msgOption.foreach { msg =>
+        if (!msg.reliableDeliveryEnabled) {
+          if (suspendedMessages.size < settings.PassiveConnectionBufferSize)
+            suspendedMessages :+= msg
+          else if (log.isWarningEnabled)
+            log.warning(
+              "Discarding inbound message to [{}] in read-only association to [{}] because the passive connection " +
+              "buffer of [{}] messages is full. If this happens often you may consider increasing " +
+              "pekko.remote.classic.passive-connection-buffer-size, setting " +
+              "pekko.remote.classic.use-passive-connections=off, or using Artery TCP.",
+              msg.recipient,
+              remoteAddress,
+              settings.PassiveConnectionBufferSize)
+        }
+      }
 
     case InboundPayload(oversized) =>
       log.error(
@@ -1279,13 +1380,16 @@ private[remote] class EndpointReader(
 
     // Notify writer that some messages can be acked
     context.parent ! OutboundAck(ack)
-    deliver.foreach { m =>
-      try msgDispatch.dispatch(m.recipient, m.recipientAddress, m.serializedMessage, m.senderOption)
-      catch {
-        case NonFatal(e) => logTransientSerializationError(m, e)
-      }
-    }
+    deliver.foreach(dispatchMessage)
   }
+
+  private def dispatchMessage(msg: Message): Unit =
+    try {
+      inboundMessageDispatched.set(true)
+      msgDispatch.dispatch(msg.recipient, msg.recipientAddress, msg.serializedMessage, msg.senderOption)
+    } catch {
+      case NonFatal(e) => logTransientSerializationError(msg, e)
+    }
 
   private def tryDecodeMessageAndAck(pdu: ByteString): (Option[Ack], Option[Message]) =
     try {

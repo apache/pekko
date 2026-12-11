@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # mergePrioritizedN
 
 Merge multiple sources with priorities.
@@ -6,7 +15,7 @@ Merge multiple sources with priorities.
 
 ## Signature
 
-@apidoc[Source.mergePrioritizedN](Source) { scala="#mergePrioritizedN[T](sourcesAndPriorities:immutable.Seq[(Source[T,_],Int)],eagerComplete:Boolean):Source[T,NotUsed]" java="#mergePrioritized[T](sourcesAndPriorities:java.util.List[Pair[Source[T,_%3C:Any],java.lang.Integer]],eagerComplete:Boolean):javadsl.Source[T,NotUsed]" }
+@apidoc[Source.mergePrioritizedN](Source$) { scala="#mergePrioritizedN[T](sourcesAndPriorities:Seq[(org.apache.pekko.stream.scaladsl.Source[T,_],Int)],eagerComplete:Boolean):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.NotUsed]" java="#mergePrioritizedN(java.util.List,boolean)" }
 
 ## Description
 

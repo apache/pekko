@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Persistence Query for LevelDB
 
 The LevelDB journal and query plugin is deprecated and it is not advised to build new applications with it.
@@ -63,8 +72,7 @@ stored events is provided by `currentEventsByPersistenceId`.
 
 The LevelDB write journal is notifying the query side as soon as events are persisted, but for
 efficiency reasons the query side retrieves the events in batches that sometimes can
-be delayed up to the configured `refresh-interval` or given `RefreshInterval`
-hint.
+be delayed up to the configured `refresh-interval`.
 
 The stream is completed with failure if there is a failure in executing the query in the
 backend journal.
@@ -145,8 +153,7 @@ stored events is provided by `currentEventsByTag`.
 
 The LevelDB write journal is notifying the query side as soon as tagged events are persisted, but for
 efficiency reasons the query side retrieves the events in batches that sometimes can
-be delayed up to the configured `refresh-interval` or given `RefreshInterval`
-hint.
+be delayed up to the configured `refresh-interval`.
 
 The stream is completed with failure if there is a failure in executing the query in the
 backend journal.

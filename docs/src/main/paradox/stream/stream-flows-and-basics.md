@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Basics and working with Flows
 
 ## Dependency
@@ -12,8 +21,6 @@ To use Pekko Streams, add the module to your project:
   artifact="pekko-stream_$scala.binary.version$"
   version=PekkoVersion
 }
-
-## Introduction
 
 ## Core concepts
 
@@ -115,11 +122,13 @@ both a `Source` and a `Sink` (in order to run a `Flow`, since it has neither att
 
 @@@ div { .group-java }
 
-After running (materializing) the @javadoc[RunnableGraph](pekko.stream.javadsl.RunnableGraph) we get a special container object, the `MaterializedMap`. Both
-sources and sinks are able to put specific objects into this map. Whether they put something in or not is implementation
-dependent. 
+After running (materializing) the `RunnableGraph<T>` we get back the materialized value of type T. Every stream
+operator can produce a materialized value, and it is the responsibility of the user to combine them to a new type.
+In the above example, we used `toMat` to indicate that we want to transform the materialized value of the source and
+sink, and we used the convenience function `Keep.right()` to say that we are only interested in the materialized value
+of the sink.
 
-For example, a @javadoc[Sink.fold](pekko.stream.javadsl.Sink$#fold(java.lang.Object,org.apache.pekko.japi.function.Function2)) will make a @javadoc[CompletionStage](java.util.concurrent.CompletionStage) available in this map which will represent the result
+In our example, the @javadoc[Sink.fold](pekko.stream.javadsl.Sink$#fold(java.lang.Object,org.apache.pekko.japi.function.Function2)) materializes a value of type @javadoc[CompletionStage](java.util.concurrent.CompletionStage) which will represent the result
 of the folding process over the stream.  In general, a stream can expose multiple materialized values,
 but it is quite common to be interested in only the value of the Source or the Sink in the stream. For this reason
 there is a convenience method called `runWith()` available for @javadoc[Sink](pekko.stream.javadsl.Sink), @javadoc[Source](pekko.stream.javadsl.Source) or @javadoc[Flow](pekko.stream.javadsl.Flow) requiring, respectively,
@@ -154,10 +163,10 @@ by providing named fan-out elements such as broadcast (signals all down-stream e
 In the above example we used the `runWith` method, which both materializes the stream and returns the materialized value
 of the given sink or source.
 
-Since a stream can be materialized multiple times, the @scala[materialized value will also be calculated anew] @java[`MaterializedMap` returned is different] for each such
+Since a stream can be materialized multiple times, the @scala[materialized value will also be calculated anew] @java[materialized value will also be calculated anew] for each such
 materialization, usually leading to different values being returned each time.
 In the example below, we create two running materialized instances of the stream that we described in the `runnable`
-variable. Both materializations give us a different @scala[@scaladoc[Future](scala.concurrent.Future)]@java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)] from the map even though we used the same `sink`
+variable. Both materializations give us a different @scala[@scaladoc[Future](scala.concurrent.Future)]@java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)] even though we used the same `sink`
 to refer to the future:
 
 Scala
@@ -189,12 +198,12 @@ Java
 
 In accordance to the Reactive Streams specification ([Rule 2.13](https://github.com/reactive-streams/reactive-streams-jvm#2.13))
 Pekko Streams do not allow `null` to be passed through the stream as an element. In case you want to model the concept
-of absence of a value we recommend using @scala[@scaladoc[scala.Option](scala.Option) or @scaladoc[scala.util.Either](scala.util.Either)]@java[@javadoc[java.util.Optional](java.util.Optional) which is available since Java 8].
+of absence of a value we recommend using @scala[@scaladoc[scala.Option](scala.Option) or @scaladoc[scala.util.Either](scala.util.Either)]@java[@javadoc[java.util.Optional](java.util.Optional)].
 
 ## Back-pressure explained
 
 Pekko Streams implement an asynchronous non-blocking back-pressure protocol standardised by the [Reactive Streams](https://www.reactive-streams.org/)
-specification, which Pekko is a founding member of.
+specification.
 
 The user of the library does not have to write any explicit back-pressure handling code — it is built in
 and dealt with automatically by all of the provided Pekko Streams operators. It is possible however to add
@@ -271,8 +280,11 @@ well-known sinks, such as @scala[`runForeach(el => ...)`]@java[`runForeach(el ->
 
 Materialization is performed synchronously on the materializing thread by an @apidoc[actor.ActorSystem] global @apidoc[stream.Materializer].
 The actual stream processing is handled by actors started up during the streams materialization,
-which will be running on the thread pools they have been configured to run on - which defaults to the dispatcher set in
-the `ActorSystem` config or provided as attributes on the stream that is getting materialized.
+which will be running on the thread pools they have been configured to run on. By default, the thread pool used is the
+dispatcher set in the `ActorSystem` config, but it is possible to select other thread pools by providing @apidoc[stream.Attributes] to
+
+  * the stream that is getting materialized
+  * a custom instance of @apidoc[stream.Materializer] created with `defaultAttributes`
 
 @@@ note
 
@@ -315,7 +327,7 @@ operators that have been added since then.
 
 @@@ warning
 
-Without fusing (i.e. up to version 2.0-M2) each stream operator had an implicit input buffer
+Without fusing (as was the case in very early versions of the streams implementation) each stream operator had an implicit input buffer
 that holds a few elements for efficiency reasons. If your flow graphs contain cycles then these buffers
 may have been crucial in order to avoid deadlocks. With fusing these implicit buffers are no longer
 there, data elements are passed without buffering between fused operators. In those cases where buffering
@@ -384,7 +396,7 @@ and emitting the "materialized value". An @apidoc[actor.ActorSystem] wide `Mater
 @apidoc[SystemMaterializer] by @scala[having an implicit `ActorSystem` in scope]@java[passing the `ActorSystem` to the 
 various `run` methods] this way there is no need to worry about the `Materializer` unless there are special requirements.
 
-The use case that may require a custom instance of `Materializer` is when all streams materialized in an actor should be tied to the Actor lifecycle and stop if the Actor stops or crashes. 
+One use case that may require a custom instance of `Materializer` is when all streams materialized in an actor should be tied to the Actor lifecycle and stop if the Actor stops or crashes.
 
 An important aspect of working with streams and actors is understanding a `Materializer`'s life-cycle.
 The materializer is bound to the lifecycle of the @apidoc[actor.ActorRefFactory] it is created from, which in practice will

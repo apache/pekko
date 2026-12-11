@@ -786,6 +786,90 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void concatLazyMatMustNotMaterializeTheLazyTailWhenCancelledBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var flow = Flow.of(Integer.class).mapMaterializedValue(ignored -> "flow");
+    final var run =
+        Source.repeat(1)
+            .viaMat(flow.concatLazyMat(tail, Keep.both()), Keep.right())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals("flow", run.first().first());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().second());
+  }
+
+  @Test
+  public void prependLazyMustNotMaterializeTheOriginalLazySourceWhenCancelledDuringThePrefix() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var run =
+        tail.via(Flow.of(Integer.class).prependLazy(Source.repeat(1)))
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first());
+  }
+
+  @Test
+  public void flowPrependLazyMatMustNotPullTheOriginalInputBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var prefix = Source.repeat(1).mapMaterializedValue(ignored -> "prefix");
+    final var flow =
+        Flow.of(Integer.class)
+            .mapMaterializedValue(ignored -> "flow")
+            .prependLazyMat(prefix, Keep.both());
+    final var run =
+        tail.viaMat(flow, Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals(Pair.create("flow", "prefix"), run.first().second());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().first());
+  }
+
+  @Test
+  public void sourcePrependLazyMatMustNotPullTheOriginalInputBeforeHandover() {
+    final var tail = Source.lazySource(() -> Source.single(2));
+    final var prefix = Source.repeat(1).mapMaterializedValue(ignored -> "prefix");
+    final var run =
+        tail.prependLazyMat(prefix, Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+
+    assertEquals("prefix", run.first().second());
+    run.second().requestNext(1).cancel();
+    assertNeverMaterialized(run.first().first());
+  }
+
+  @Test
+  public void subFlowPrependLazyMustNotMaterializeTheLazyTailDuringThePrefix() {
+    // SubFlow does not expose the materialized values of individual substreams.
+    final var tailMat = new CompletableFuture<CompletionStage<NotUsed>>();
+    final var tail =
+        Source.lazySource(() -> Source.single(2)).mapMaterializedValue(tailMat::complete);
+    final var flow =
+        Flow.of(Integer.class)
+            .groupBy(1, value -> 0)
+            .via(Flow.fromSinkAndSource(Sink.ignore(), tail))
+            .prependLazy(Source.repeat(1))
+            .mergeSubstreams();
+
+    final var out = Source.single(0).via(flow).runWith(TestSink.create(system), system);
+    out.requestNext(1).cancel();
+    assertNeverMaterialized(tailMat.thenCompose(mat -> mat));
+  }
+
+  private static void assertNeverMaterialized(CompletionStage<?> mat) {
+    final var failure =
+        assertThrows(
+            ExecutionException.class, () -> mat.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertInstanceOf(NeverMaterializedException.class, failure.getCause());
+  }
+
+  @Test
   public void mustBeAbleToUsePrefixAndTail() throws Exception {
     final TestKit probe = new TestKit(system);
     final Iterable<Integer> input = List.of(1, 2, 3, 4, 5, 6);
@@ -1966,6 +2050,185 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustAcceptConcreteIterableFunctionsInMapConcatAndStatefulMapConcat()
+      throws Exception {
+    // functions typed with a concrete Iterable subtype must be accepted as is
+    final Function<Integer, List<Integer>> duplicate = elem -> List.of(elem, elem);
+    final Creator<Function<Integer, List<Integer>>> duplicateCreator = () -> duplicate;
+
+    final List<Integer> flowResult =
+        Source.from(List.of(1, 2))
+            .via(Flow.of(Integer.class).mapConcat(duplicate).statefulMapConcat(duplicateCreator))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 1, 1, 1, 2, 2, 2, 2), flowResult);
+
+    final List<Integer> subFlowResult =
+        Source.from(List.of(1, 2))
+            .via(
+                Flow.of(Integer.class)
+                    .groupBy(1, elem -> 0)
+                    .mapConcat(duplicate)
+                    .statefulMapConcat(duplicateCreator)
+                    .mergeSubstreams())
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 1, 1, 1, 2, 2, 2, 2), subFlowResult);
+  }
+
+  // a partial function typed with a concrete Source result must be accepted as is
+  private static scala.PartialFunction<Throwable, Source<Integer, NotUsed>> recoverWithZero() {
+    return PFBuilder.<Throwable, Source<Integer, NotUsed>>create()
+        .match(RuntimeException.class, ex -> Source.single(0))
+        .build();
+  }
+
+  private static Integer failOnTwo(Integer elem) {
+    if (elem == 2) throw new RuntimeException("ex");
+    else return elem;
+  }
+
+  @Test
+  public void flowRecoverWithRetriesMustAcceptConcreteSourcePartialFunction() throws Exception {
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .via(
+                Flow.of(Integer.class)
+                    .map(FlowTest::failOnTwo)
+                    .recoverWithRetries(1, recoverWithZero()))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 0), result);
+  }
+
+  @Test
+  public void subFlowRecoverWithMustAcceptConcreteSourcePartialFunction() throws Exception {
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .via(
+                Flow.of(Integer.class)
+                    .groupBy(1, elem -> 0)
+                    .map(FlowTest::failOnTwo)
+                    .recoverWith(recoverWithZero())
+                    .mergeSubstreams())
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 0), result);
+  }
+
+  @Test
+  public void subFlowRecoverWithRetriesMustAcceptConcreteSourcePartialFunction() throws Exception {
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .via(
+                Flow.of(Integer.class)
+                    .groupBy(1, elem -> 0)
+                    .map(FlowTest::failOnTwo)
+                    .recoverWithRetries(1, recoverWithZero())
+                    .mergeSubstreams())
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 0), result);
+  }
+
+  @Test
+  public void mustAcceptNonListIterablesOfSourcesInFlowAndSubFlow() throws Exception {
+    // any Iterable of Source subtypes must be accepted, not only a List
+    final Deque<Source<Integer, NotUsed>> sources =
+        new ArrayDeque<>(List.of(Source.from(List.of(0, 1)), Source.from(List.of(2, 3))));
+
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .via(Flow.of(Integer.class).mergeAll(sources, false))
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .via(Flow.of(Integer.class).interleaveAll(sources, 1, false))
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .via(
+                Flow.of(Integer.class)
+                    .groupBy(1, elem -> 0)
+                    .mergeAll(sources, false)
+                    .mergeSubstreams())
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .via(
+                Flow.of(Integer.class)
+                    .groupBy(1, elem -> 0)
+                    .interleaveAll(sources, 1, false)
+                    .mergeSubstreams())
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptAnyFlowGraphInFlowFactories() throws Exception {
+    // any Graph can be supplied, not only a javadsl.Flow
+    final Graph<FlowShape<Integer, Integer>, NotUsed> doubler =
+        Flow.of(Integer.class).map(elem -> elem * 2);
+    final CompletionStage<Graph<FlowShape<Integer, Integer>, NotUsed>> futureGraph =
+        CompletableFuture.completedFuture(doubler);
+    final Function2<Materializer, Attributes, Graph<FlowShape<Integer, Integer>, NotUsed>> factory =
+        (mat, attr) -> doubler;
+
+    final List<Integer> result =
+        Source.from(List.of(1, 2))
+            .via(Flow.completionStageFlow(futureGraph))
+            .via(Flow.fromMaterializer(factory))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(4, 8), result);
+  }
+
+  @Test
+  public void flowRecoverWithMustAcceptConcreteSourceCreator() throws Exception {
+    // a creator typed with a concrete Source result must be accepted as is
+    final Creator<Source<Integer, NotUsed>> recover = () -> Source.single(0);
+
+    assertEquals(
+        List.of(1, 0),
+        Source.from(List.of(1, 2, 3))
+            .via(
+                Flow.of(Integer.class)
+                    .map(FlowTest::failOnTwo)
+                    .recoverWith(RuntimeException.class, recover))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(1, 0),
+        Source.from(List.of(1, 2, 3))
+            .via(
+                Flow.of(Integer.class)
+                    .map(FlowTest::failOnTwo)
+                    .recoverWithRetries(1, RuntimeException.class, recover))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void zipWithIndex() {
     final List<Integer> input = List.of(1, 2, 3);
     final List<Pair<Integer, Long>> expected =
@@ -2000,5 +2263,78 @@ public class FlowTest extends StreamTestJupiter {
                 Pair.create(2, 0L),
                 Pair.create(4, 1L))),
         resultSet);
+  }
+
+  @Test
+  public void mustAcceptFunctionsOverWiderAndNarrowerTypes() throws Exception {
+    // functions may accept a supertype of the element and return a subtype of the result
+    final Predicate<CharSequence> nonEmpty = s -> s.length() > 0;
+    final Function<Object, Integer> length = o -> o.toString().length();
+    final Function<Object, Boolean> isEven = o -> o.toString().length() % 2 == 0;
+    final Function2<Number, Number, Integer> sum = (acc, n) -> acc.intValue() + n.intValue();
+
+    final Flow<String, Number, NotUsed> lengths = Flow.fromFunction(length);
+    final Flow<String, Integer, NotUsed> flow =
+        Flow.of(String.class)
+            .filter(nonEmpty)
+            .groupBy(2, isEven)
+            .filter(nonEmpty)
+            .mergeSubstreams()
+            .via(lengths)
+            .fold(0, sum);
+
+    assertEquals(
+        6,
+        Source.from(List.of("a", "", "bb", "ccc"))
+            .via(flow)
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptFlowsEmittingASubtypeOfTheResultingElementType() throws Exception {
+    // flows emitting a subtype can be used where a wider output element type is expected
+    final Flow<Integer, Integer, NotUsed> doubled = Flow.of(Integer.class).map(i -> i * 2);
+    final Flow<String, String, NotUsed> shout = Flow.of(String.class).map(s -> s + "!");
+
+    final Flow<Integer, Number, NotUsed> numbers =
+        Flow.of(Integer.class).<Number, NotUsed>via(doubled);
+    final BidiFlow<Integer, Number, String, CharSequence, NotUsed> bidi =
+        BidiFlow.fromFlows(doubled, shout);
+    final Flow<Integer, Number, NotUsed> viaBuilder =
+        Flow.fromGraph(
+            GraphDSL.create(
+                builder -> {
+                  final FlowShape<Integer, Integer> in = builder.add(Flow.of(Integer.class));
+                  final Outlet<Number> out =
+                      builder.from(in).<Number>via(builder.add(doubled)).out();
+                  return new FlowShape<>(in.in(), out);
+                }));
+
+    assertEquals(
+        List.of(2, 4),
+        Source.from(List.of(1, 2))
+            .via(numbers)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(6),
+        Source.single(3)
+            .via(viaBuilder)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    final Flow<Integer, CharSequence, NotUsed> roundTrip =
+        bidi.atop(BidiFlow.fromFlows(Flow.of(Number.class), Flow.of(String.class)))
+            .join(Flow.<Number, String>fromFunction(Object::toString));
+    assertEquals(
+        List.of("8!"),
+        Source.single(4)
+            .via(roundTrip)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 }

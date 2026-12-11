@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # collectType 
 
 Transform this stream by testing the type of each of the elements on which the element is an instance of the provided type as they pass through this processing step.
@@ -12,7 +21,7 @@ Transform this stream by testing the type of each of the elements on which the e
 
 ## Description
 
-Filter elements that is of a given type.
+Filter elements that are of a given type.
 
 ## Example
 
@@ -41,7 +50,7 @@ Java
 
 **emits** when the element is of the given type
 
-**backpressures** the element is of the given type and downstream backpressures
+**backpressures** when the element is of the given type and downstream backpressures
 
 **completes** when upstream completes
 

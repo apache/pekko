@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2017-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2017-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.cluster.sharding.typed.scaladsl
@@ -314,18 +314,14 @@ class ClusterShardingSpec
 
       peterRef ! StopPlz()
 
-      // FIXME #26514: doesn't compile with Scala 2.13.0-M5
-      /*
       // make sure request with multiple parameters compile
       Behaviors.setup[TheReply] { ctx =>
-        ctx.ask(aliceRef)(WhoAreYou2(17, _)) {
+        ctx.ask[WhoAreYou2, String](peterRef, WhoAreYou2(17, _)) {
           case Success(name) => TheReply(name)
           case Failure(ex)   => TheReply(ex.getMessage)
         }
-
         Behaviors.empty
       }
-       */
     }
 
     "EntityRef - AskTimeoutException" in {

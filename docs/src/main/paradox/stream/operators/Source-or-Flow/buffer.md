@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # buffer
 
 Allow for a temporarily faster upstream events by buffering `size` elements.
@@ -28,7 +37,9 @@ handled according to the specified `OverflowStrategy`:
 
 **backpressures** when `OverflowStrategy` is `backpressure` and buffer is full
 
-**completes** when upstream completes and buffered elements has been drained, or when `OverflowStrategy` is `fail`, the buffer is full and a new element arrives
+**completes** when upstream completes and buffered elements has been drained
+
+**fails** when `OverflowStrategy` is `fail`, the buffer is full and a new element arrives
 
 @@@
 

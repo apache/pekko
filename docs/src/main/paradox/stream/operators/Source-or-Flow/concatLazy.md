@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # concatLazy
 
 After completion of the original upstream the elements of the given source will be emitted.
@@ -6,8 +15,8 @@ After completion of the original upstream the elements of the given source will 
 
 ## Signature
 
-@apidoc[Source.concat](Source) { scala="#concatLazy[U&gt;:Out,Mat2](that:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],Mat2]):FlowOps.this.Repr[U]" java="#concatLazy(org.apache.pekko.stream.Graph)" }
-@apidoc[Flow.concat](Flow) { scala="#concatLazy[U&gt;:Out,Mat2](that:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],Mat2]):FlowOps.this.Repr[U]" java="#concatLazy(org.apache.pekko.stream.Graph)" }
+@apidoc[Source.concatLazy](Source) { scala="#concatLazy[U&gt;:Out,Mat2](that:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],Mat2]):FlowOps.this.Repr[U]" java="#concatLazy(org.apache.pekko.stream.Graph)" }
+@apidoc[Flow.concatLazy](Flow) { scala="#concatLazy[U&gt;:Out,Mat2](that:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[U],Mat2]):FlowOps.this.Repr[U]" java="#concatLazy(org.apache.pekko.stream.Graph)" }
 
 
 ## Description
@@ -18,7 +27,7 @@ Both streams will be materialized together, however, the given stream will be pu
 
 To defer the materialization of the given source (or to completely avoid its materialization if the original upstream fails or cancels), wrap it into @ref:[`Source.lazySource`](../Source/lazySource.md).
 
-If materialized values needs to be collected `concatLazyMat` is available.
+Use `concatLazyMat` to combine the materialized values without changing when the second source is pulled.
 
 ## Example
 Scala

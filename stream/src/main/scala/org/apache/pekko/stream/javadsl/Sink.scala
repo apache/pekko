@@ -18,7 +18,6 @@ import java.util.concurrent.{ CompletableFuture, CompletionStage }
 import java.util.stream.Collector
 
 import scala.annotation.unchecked.uncheckedVariance
-import scala.collection.immutable
 import scala.concurrent.ExecutionContext
 import scala.jdk.FutureConverters._
 import scala.jdk.OptionConverters._
@@ -48,7 +47,7 @@ object Sink {
    * function evaluation when the input stream ends, or completed with `Failure`
    * if there is a failure is signaled in the stream.
    */
-  def fold[U, In](zero: U, f: function.Function2[U, In, U]): javadsl.Sink[In, CompletionStage[U]] =
+  def fold[U, In](zero: U, f: function.Function2[? >: U, ? >: In, ? <: U]): javadsl.Sink[In, CompletionStage[U]] =
     new Sink(scaladsl.Sink.fold[U, In](zero)(f.apply).toCompletionStage())
 
   /**
@@ -61,7 +60,8 @@ object Sink {
    * @since 1.1.0
    */
   def foldWhile[U, In](
-      zero: U, p: function.Predicate[U], f: function.Function2[U, In, U]): javadsl.Sink[In, CompletionStage[U]] =
+      zero: U, p: function.Predicate[? >: U], f: function.Function2[? >: U, ? >: In, ? <: U])
+      : javadsl.Sink[In, CompletionStage[U]] =
     new Sink(scaladsl.Sink.foldWhile[U, In](zero)(p.test)(f.apply).toCompletionStage())
 
   /**
@@ -73,8 +73,8 @@ object Sink {
    */
   def foldAsync[U, In](
       zero: U,
-      f: function.Function2[U, In, CompletionStage[U]]): javadsl.Sink[In, CompletionStage[U]] =
-    new Sink(scaladsl.Sink.foldAsync[U, In](zero)(f(_, _).asScala).toCompletionStage())
+      f: function.Function2[? >: U, ? >: In, ? <: CompletionStage[? <: U]]): javadsl.Sink[In, CompletionStage[U]] =
+    new Sink(scaladsl.Sink.foldAsync[U, In](zero)((a, b) => stageToScala(f(a, b))).toCompletionStage())
 
   /**
    * A `Sink` that will test the given predicate `p` for every received element and
@@ -95,7 +95,7 @@ object Sink {
    *
    * @since 1.1.0
    */
-  def forall[In](p: function.Predicate[In]): javadsl.Sink[In, CompletionStage[java.lang.Boolean]] = {
+  def forall[In](p: function.Predicate[? >: In]): javadsl.Sink[In, CompletionStage[java.lang.Boolean]] = {
     import scala.jdk.FutureConverters._
     new Sink(scaladsl.Sink.forall[In](p.test)
       .mapMaterializedValue(_.map(Boolean.box)(ExecutionContext.parasitic).asJava))
@@ -120,7 +120,7 @@ object Sink {
    *
    * @since 1.2.0
    */
-  def none[In](p: function.Predicate[In]): javadsl.Sink[In, CompletionStage[java.lang.Boolean]] = {
+  def none[In](p: function.Predicate[? >: In]): javadsl.Sink[In, CompletionStage[java.lang.Boolean]] = {
     import scala.jdk.FutureConverters._
     new Sink(scaladsl.Sink.none[In](p.test)
       .mapMaterializedValue(_.map(Boolean.box)(ExecutionContext.parasitic).asJava))
@@ -145,7 +145,7 @@ object Sink {
    *
    * @since 1.1.0
    */
-  def exists[In](p: function.Predicate[In]): javadsl.Sink[In, CompletionStage[java.lang.Boolean]] = {
+  def exists[In](p: function.Predicate[? >: In]): javadsl.Sink[In, CompletionStage[java.lang.Boolean]] = {
     import scala.jdk.FutureConverters._
     new Sink(scaladsl.Sink.exists[In](p.test)
       .mapMaterializedValue(_.map(Boolean.box)(ExecutionContext.parasitic).asJava))
@@ -173,7 +173,7 @@ object Sink {
    * which is semantically in-line with that Scala's standard library collections
    * do in such situations.
    */
-  def reduce[In](f: function.Function2[In, In, In]): Sink[In, CompletionStage[In]] =
+  def reduce[In](f: function.Function2[? >: In, ? >: In, ? <: In]): Sink[In, CompletionStage[In]] =
     new Sink(scaladsl.Sink.reduce[In](f.apply).toCompletionStage())
 
   /**
@@ -244,7 +244,7 @@ object Sink {
    * the stream.
    */
   def foreachAsync[T](parallelism: Int,
-      f: function.Function[T, CompletionStage[Void]]): Sink[T, CompletionStage[Done]] =
+      f: function.Function[? >: T, ? <: CompletionStage[Void]]): Sink[T, CompletionStage[Done]] =
     new Sink(
       scaladsl.Sink
         .foreachAsync(parallelism)((x: T) => f(x).asScala.map(scalaAnyToUnit)(ExecutionContext.parasitic))
@@ -386,7 +386,7 @@ object Sink {
       onInitMessage: Any,
       ackMessage: Any,
       onCompleteMessage: Any,
-      onFailureMessage: function.Function[Throwable, Any]): Sink[In, NotUsed] =
+      onFailureMessage: function.Function[? >: Throwable, ?]): Sink[In, NotUsed] =
     new Sink(
       scaladsl.Sink
         .actorRefWithBackpressure[In](ref, onInitMessage, ackMessage, onCompleteMessage, t => onFailureMessage(t)))
@@ -408,7 +408,7 @@ object Sink {
       ref: ActorRef,
       onInitMessage: Any,
       onCompleteMessage: Any,
-      onFailureMessage: function.Function[Throwable, Any]): Sink[In, NotUsed] =
+      onFailureMessage: function.Function[? >: Throwable, ?]): Sink[In, NotUsed] =
     new Sink(
       scaladsl.Sink.actorRefWithBackpressure[In](ref, onInitMessage, onCompleteMessage, t => onFailureMessage(t)))
 
@@ -416,10 +416,10 @@ object Sink {
    * A graph with the shape of a sink logically is a sink, this method makes
    * it so also in type.
    */
-  def fromGraph[T, M](g: Graph[SinkShape[T], M]): Sink[T, M] =
+  def fromGraph[T, M](g: Graph[? <: SinkShape[? >: T], M]): Sink[T, M] =
     g match {
       case s: Sink[T, M] @unchecked => s
-      case other                    => new Sink(scaladsl.Sink.fromGraph(other))
+      case other                    => new Sink(scaladsl.Sink.fromGraph(sinkGraph(other)))
     }
 
   /**
@@ -428,8 +428,12 @@ object Sink {
    * [[Attributes]] of the [[Sink]] returned by this method.
    */
   def fromMaterializer[T, M](
-      factory: function.Function2[Materializer, Attributes, Sink[T, M]]): Sink[T, CompletionStage[M]] =
-    scaladsl.Sink.fromMaterializer((mat, attr) => factory(mat, attr).asScala).mapMaterializedValue(_.asJava).asJava
+      factory: function.Function2[? >: Materializer, ? >: Attributes, ? <: Graph[? <: SinkShape[? >: T], M]])
+      : Sink[T, CompletionStage[M]] =
+    scaladsl.Sink
+      .fromMaterializer((mat, attr) => scaladsl.Sink.fromGraph(sinkGraph(factory(mat, attr))))
+      .mapMaterializedValue(_.asJava)
+      .asJava
 
   /**
    * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
@@ -437,11 +441,11 @@ object Sink {
   def combine[T, U](
       output1: Sink[U, ?],
       output2: Sink[U, ?],
-      @Nullable rest: java.util.List[Sink[U, ?]],
-      fanOutStrategy: function.Function[java.lang.Integer, Graph[UniformFanOutShape[T, U], NotUsed]])
+      @Nullable rest: java.lang.Iterable[? <: Graph[? <: SinkShape[? >: U], ?]],
+      fanOutStrategy: function.Function[? >: java.lang.Integer, ? <: Graph[UniformFanOutShape[T, U], NotUsed]])
       : Sink[T, NotUsed] = {
     import scala.jdk.CollectionConverters._
-    val seq = if (rest ne null) rest.asScala.map(_.asScala).toSeq else immutable.Seq()
+    val seq = if (rest ne null) rest.asScala.map(g => scaladsl.Sink.fromGraph(sinkGraph(g))).toSeq else Seq()
     new Sink(scaladsl.Sink.combine(output1.asScala, output2.asScala, seq: _*)(num => fanOutStrategy.apply(num)))
   }
 
@@ -452,8 +456,8 @@ object Sink {
   def combineMat[T, U, M1, M2, M](
       first: Sink[U, M1],
       second: Sink[U, M2],
-      fanOutStrategy: function.Function[java.lang.Integer, Graph[UniformFanOutShape[T, U], NotUsed]],
-      matF: function.Function2[M1, M2, M]): Sink[T, M] = {
+      fanOutStrategy: function.Function[? >: java.lang.Integer, ? <: Graph[UniformFanOutShape[T, U], NotUsed]],
+      matF: function.Function2[? >: M1, ? >: M2, ? <: M]): Sink[T, M] = {
     new Sink(
       scaladsl.Sink.combineMat(first.asScala, second.asScala)(size => fanOutStrategy(size))(combinerToScala(matF)))
   }
@@ -464,15 +468,15 @@ object Sink {
    * @since 1.1.0
    */
   def combine[T, U, M](
-      @Nullable sinks: java.util.List[? <: Graph[SinkShape[U], M]],
-      fanOutStrategy: function.Function[java.lang.Integer, Graph[UniformFanOutShape[T, U], NotUsed]])
+      @Nullable sinks: java.lang.Iterable[? <: Graph[? <: SinkShape[? >: U], M]],
+      fanOutStrategy: function.Function[? >: java.lang.Integer, ? <: Graph[UniformFanOutShape[T, U], NotUsed]])
       : Sink[T, java.util.List[M]] = {
     import pekko.util.Collections._
     val seq = if (sinks ne null) sinks.collectToImmutableSeq {
       case sink: Sink[U @unchecked, M @unchecked] => sink.asScala
-      case other                                  => other
+      case other                                  => sinkGraph(other)
     }
-    else immutable.Seq()
+    else Seq()
     import scala.jdk.CollectionConverters._
     new Sink(scaladsl.Sink.combine(seq)(size => fanOutStrategy(size)).mapMaterializedValue(_.asJava))
   }
@@ -524,8 +528,9 @@ object Sink {
    * The materialized future value is completed with the materialized value of the future sink or failed with a
    * [[NeverMaterializedException]] if upstream fails or downstream cancels before the future has completed.
    */
-  def completionStageSink[T, M](future: CompletionStage[Sink[T, M]]): Sink[T, CompletionStage[M]] =
-    lazyCompletionStageSink[T, M](() => future)
+  def completionStageSink[T, M](
+      future: CompletionStage[? <: Graph[? <: SinkShape[? >: T], M]]): Sink[T, CompletionStage[M]] =
+    lazyCompletionStageSink[T, M](() => future.thenApply[Sink[T, M]](g => Sink.fromGraph(g)))
 
   /**
    * Turn a `CompletionStage[Sink]` into a Sink that will consume the values of the source when the future completes
@@ -533,8 +538,8 @@ object Sink {
    *
    * Unlike [[completionStageSink]] and [[lazyCompletionStageSink]], this operator materializes the inner sink as
    * soon as the future completes, even if no elements have arrived yet. This means empty streams complete normally
-   * rather than failing with [[NeverMaterializedException]]. At most one element that arrives before the future
-   * completes is buffered.
+   * rather than failing with [[NeverMaterializedException]]. At most one element is prefetched before the inner sink
+   * requests it. If upstream completes with an element buffered, that element is delivered on demand before completion.
    *
    * The materialized future value is completed with the materialized value of the inner sink once it has been
    * materialized, or failed if the `CompletionStage` itself fails or if materialization of the inner sink fails.
@@ -543,8 +548,10 @@ object Sink {
    *
    * @since 1.5.0
    */
-  def eagerCompletionStageSink[T, M](future: CompletionStage[Sink[T, M]]): Sink[T, CompletionStage[M]] =
-    new Sink(scaladsl.Sink.eagerFutureSink(future.asScala.map(_.asScala)(ExecutionContext.parasitic)))
+  def eagerCompletionStageSink[T, M](
+      future: CompletionStage[? <: Graph[? <: SinkShape[? >: T], M]]): Sink[T, CompletionStage[M]] =
+    new Sink(scaladsl.Sink.eagerFutureSink(
+      future.asScala.map(g => scaladsl.Sink.fromGraph(sinkGraph(g)))(ExecutionContext.parasitic)))
       .mapMaterializedValue(_.asJava)
 
   /**
@@ -556,7 +563,7 @@ object Sink {
    * If the `create` function throws or returns or the stream fails to materialize, in this
    * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
    */
-  def lazySink[T, M](create: Creator[Sink[T, M]]): Sink[T, CompletionStage[M]] =
+  def lazySink[T, M](create: Creator[? <: Sink[T, M]]): Sink[T, CompletionStage[M]] =
     lazyCompletionStageSink(() => CompletableFuture.completedFuture(create.create()))
 
   /**
@@ -568,9 +575,10 @@ object Sink {
    * If the `create` function throws or returns a future that is failed, or the stream fails to materialize, in this
    * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
    */
-  def lazyCompletionStageSink[T, M](create: Creator[CompletionStage[Sink[T, M]]]): Sink[T, CompletionStage[M]] =
+  def lazyCompletionStageSink[T, M](
+      create: Creator[? <: CompletionStage[? <: Sink[T, M]]]): Sink[T, CompletionStage[M]] =
     new Sink(scaladsl.Sink.lazyFutureSink { () =>
-      create.create().asScala.map(_.asScala)(ExecutionContext.parasitic)
+      stageToScala(create.create()).map(_.asScala)(ExecutionContext.parasitic)
     }).mapMaterializedValue(_.asJava)
 }
 
@@ -597,14 +605,14 @@ final class Sink[In, Mat](delegate: scaladsl.Sink[In, Mat]) extends Graph[SinkSh
    *
    * Note that the `ActorSystem` can be used as the `systemProvider` parameter.
    */
-  def runWith[M](source: Graph[SourceShape[In], M], systemProvider: ClassicActorSystemProvider): M =
-    asScala.runWith(source)(SystemMaterializer(systemProvider.classicSystem).materializer)
+  def runWith[M](source: Graph[? <: SourceShape[? <: In], M], systemProvider: ClassicActorSystemProvider): M =
+    asScala.runWith(sourceGraph(source))(SystemMaterializer(systemProvider.classicSystem).materializer)
 
   /**
    * Connect this `Sink` to a `Source` and run it.
    */
-  def runWith[M](source: Graph[SourceShape[In], M], materializer: Materializer): M =
-    asScala.runWith(source)(materializer)
+  def runWith[M](source: Graph[? <: SourceShape[? <: In], M], materializer: Materializer): M =
+    asScala.runWith(sourceGraph(source))(materializer)
 
   /**
    * Transform this Sink by applying a function to each *incoming* upstream element before
@@ -615,13 +623,13 @@ final class Sink[In, Mat](delegate: scaladsl.Sink[In, Mat]) extends Graph[SinkSh
    * '''Cancels when''' original [[Sink]] backpressures
    * @since 1.1.0
    */
-  def contramap[In2](f: function.Function[In2, In]): Sink[In2, Mat] =
-    javadsl.Flow.fromFunction(f).toMat(this, Keep.right[NotUsed, Mat])
+  def contramap[In2](f: function.Function[? >: In2, ? <: In]): Sink[In2, Mat] =
+    javadsl.Flow.fromFunction[In2, In](f).toMat(this, Keep.right[NotUsed, Mat])
 
   /**
    * Transform only the materialized value of this Sink, leaving all other properties as they were.
    */
-  def mapMaterializedValue[Mat2](f: function.Function[Mat, Mat2]): Sink[In, Mat2] =
+  def mapMaterializedValue[Mat2](f: function.Function[? >: Mat, ? <: Mat2]): Sink[In, Mat2] =
     new Sink(delegate.mapMaterializedValue(f.apply _))
 
   /**

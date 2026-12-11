@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Classic Mailboxes
 
 @@include[includes.md](includes.md) { #actor-api }
@@ -198,7 +207,7 @@ Scala
     ```scala
     val props: Props = ...
     // this actor uses MyCustomMailbox, which is assumed to be a singleton
-    system.actorOf(props.withDispatcher("myCustomMailbox")) ! "bang"
+    system.actorOf(props.withMailbox("myCustomMailbox")) ! "bang"
     assert(MyCustomMailbox.instance.getLastEnqueuedMessage == "bang")
     ```
     @@@
@@ -208,8 +217,8 @@ Java
     ```java
     final Props props = ...
     // this actor uses MyCustomMailbox, which is assumed to be a singleton
-    system.actorOf(props.withDispatcher("myCustomMailbox").tell("bang", sender);
-    assert(MyCustomMailbox.getInstance().getLastEnqueued().equals("bang"));
+    system.actorOf(props.withMailbox("myCustomMailbox")).tell("bang", sender);
+    assert(MyCustomMailbox.getInstance().getLastEnqueuedMessage().equals("bang"));
     ```
     @@@
 

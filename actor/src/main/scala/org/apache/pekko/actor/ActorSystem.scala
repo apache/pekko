@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2009-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.actor
@@ -19,16 +19,15 @@ import java.util.concurrent._
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.tailrec
-import scala.collection.immutable
-import scala.concurrent.{ Await, ExecutionContext, ExecutionContextExecutor, Future, Promise }
 import scala.concurrent.blocking
 import scala.concurrent.duration.Duration
+import scala.concurrent.{ Await, ExecutionContext, ExecutionContextExecutor, Future, Promise }
 import scala.jdk.CollectionConverters._
 import scala.jdk.DurationConverters._
 import scala.jdk.FutureConverters._
 import scala.jdk.OptionConverters._
-import scala.util.{ Failure, Success, Try }
 import scala.util.control.{ ControlThrowable, NonFatal }
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.ConfigurationException
@@ -37,12 +36,12 @@ import pekko.actor.setup.{ ActorSystemSetup, Setup }
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.dispatch._
-import pekko.event._
 import pekko.event.Logging.DefaultLogger
+import pekko.event._
 import pekko.japi.Util.immutableSeq
 import pekko.serialization.SerializationExtension
-import pekko.util._
 import pekko.util.Helpers.toRootLowerCase
+import pekko.util._
 
 import com.typesafe.config.{ Config, ConfigFactory }
 
@@ -433,7 +432,7 @@ object ActorSystem {
 
     final val LogLevel: String = getString("pekko.loglevel")
     final val StdoutLogLevel: String = getString("pekko.stdout-loglevel")
-    final val Loggers: immutable.Seq[String] = immutableSeq(getStringList("pekko.loggers"))
+    final val Loggers: Seq[String] = immutableSeq(getStringList("pekko.loggers"))
     final val LoggersDispatcher: String = getString("pekko.loggers-dispatcher")
     final val LoggingFilter: String = getString("pekko.logging-filter")
     final val LoggerStartTimeout: Timeout = Timeout(config.getMillisDuration("pekko.logger-startup-timeout"))
@@ -835,8 +834,6 @@ private[pekko] class ActorSystemImpl(
     setup: ActorSystemSetup)
     extends ExtendedActorSystem {
 
-  val uid: Long = ThreadLocalRandom.current.nextLong()
-
   if (!name.matches("""^[a-zA-Z0-9][a-zA-Z0-9-_]*$"""))
     throw new IllegalArgumentException(
       "invalid ActorSystem name [" + name +
@@ -860,6 +857,19 @@ private[pekko] class ActorSystemImpl(
       applicationConfig.withFallback(ConfigFactory.defaultReference(classLoader)),
       _dynamicAccess)
     new Settings(classLoader, config, name, setup)
+  }
+
+  override def uid: Long = {
+    try {
+      provider.systemUid
+    } catch {
+      case NonFatal(exc) =>
+        // could be NPE in RemoteActorRefProvider if the transport is not initialized yet
+        throw new IllegalStateException(
+          "uid accessed before provider has been initialized. " +
+          "This is a bug, please report at https://github.com/apache/pekko/issues",
+          exc)
+    }
   }
 
   protected def uncaughtExceptionHandler: Thread.UncaughtExceptionHandler =
@@ -1102,7 +1112,7 @@ private[pekko] class ActorSystemImpl(
     }
 
   def start(): this.type = _start
-  def registerOnTermination[T](code: => T): Unit = { registerOnTermination(new Runnable { def run() = code }) }
+  def registerOnTermination[T](code: => T): Unit = { registerOnTermination((() => code): Runnable) }
   def registerOnTermination(code: Runnable): Unit = { terminationCallbacks.add(code) }
 
   @volatile private var terminating = false
@@ -1168,7 +1178,7 @@ private[pekko] class ActorSystemImpl(
     dynamicAccess
       .createInstanceFor[Scheduler](
         settings.SchedulerClass,
-        immutable.Seq(
+        Seq(
           classOf[Config] -> settings.config,
           classOf[LoggingAdapter] -> log,
           classOf[ThreadFactory] -> threadFactory.withName(threadFactory.name + "-scheduler")))

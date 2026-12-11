@@ -1,6 +1,15 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Broadcast
 
-Emit each incoming element each of `n` outputs.
+Emit each incoming element to each of `n` outputs.
 
 @ref[Fan-out operators](index.md#fan-out-operators)
 
@@ -10,7 +19,7 @@ Emit each incoming element each of `n` outputs.
 
 ## Description
 
-Emit each incoming element each of `n` outputs.
+Emit each incoming element to each of `n` outputs.
 
 ## Example
 

@@ -16,13 +16,13 @@ package org.apache.pekko.remote.artery
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import org.apache.pekko.actor.ActorIdentity
-import org.apache.pekko.actor.Identify
+import pekko.actor.ActorIdentity
+import pekko.actor.Identify
 import pekko.remote.EndpointDisassociatedException
 import pekko.serialization.jackson.CborSerializable
-import pekko.testkit.{ EventFilter, ImplicitSender, TestActors, TestEvent }
 import pekko.testkit.DeadLettersFilter
 import pekko.testkit.TestEvent.Mute
+import pekko.testkit.{ EventFilter, ImplicitSender, TestActors, TestEvent }
 
 object RemoteFailureSpec {
   final case class Ping(s: String) extends CborSerializable

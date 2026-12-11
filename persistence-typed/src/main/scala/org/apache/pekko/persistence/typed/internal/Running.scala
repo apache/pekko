@@ -21,14 +21,13 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
-import scala.collection.immutable
 
 import org.apache.pekko
 import pekko.actor.UnhandledMessage
-import pekko.actor.typed.{ Behavior, Signal }
 import pekko.actor.typed.eventstream.EventStream
 import pekko.actor.typed.internal.PoisonPill
 import pekko.actor.typed.scaladsl.{ AbstractBehavior, ActorContext, Behaviors, LoggerOps }
+import pekko.actor.typed.{ Behavior, Signal }
 import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
 import pekko.persistence.DeleteMessagesFailure
@@ -44,8 +43,15 @@ import pekko.persistence.SaveSnapshotFailure
 import pekko.persistence.SaveSnapshotSuccess
 import pekko.persistence.SnapshotProtocol
 import pekko.persistence.journal.Tagged
-import pekko.persistence.query.{ EventEnvelope, PersistenceQuery }
 import pekko.persistence.query.scaladsl.EventsByPersistenceIdQuery
+import pekko.persistence.query.{ EventEnvelope, PersistenceQuery }
+import pekko.persistence.typed.ReplicaId
+import pekko.persistence.typed.ReplicationId
+import pekko.persistence.typed.internal.EventSourcedBehaviorImpl.{ GetSeenSequenceNr, GetState, GetStateReply }
+import pekko.persistence.typed.internal.InternalProtocol.ReplicatedEventEnvelope
+import pekko.persistence.typed.internal.JournalInteractions.EventToPersist
+import pekko.persistence.typed.internal.Running.WithSeqNrAccessible
+import pekko.persistence.typed.scaladsl.Effect
 import pekko.persistence.typed.{
   DeleteEventsCompleted,
   DeleteEventsFailed,
@@ -61,18 +67,11 @@ import pekko.persistence.typed.{
   SnapshotMetadata,
   SnapshotSelectionCriteria
 }
-import pekko.persistence.typed.ReplicaId
-import pekko.persistence.typed.ReplicationId
-import pekko.persistence.typed.internal.EventSourcedBehaviorImpl.{ GetSeenSequenceNr, GetState, GetStateReply }
-import pekko.persistence.typed.internal.InternalProtocol.ReplicatedEventEnvelope
-import pekko.persistence.typed.internal.JournalInteractions.EventToPersist
-import pekko.persistence.typed.internal.Running.WithSeqNrAccessible
-import pekko.persistence.typed.scaladsl.Effect
-import pekko.stream.{ RestartSettings, SystemMaterializer, WatchedActorTerminatedException }
-import pekko.stream.scaladsl.{ RestartSource, Sink }
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Source
+import pekko.stream.scaladsl.{ RestartSource, Sink }
 import pekko.stream.typed.scaladsl.ActorFlow
+import pekko.stream.{ RestartSettings, SystemMaterializer, WatchedActorTerminatedException }
 import pekko.util.OptionVal
 import pekko.util.Timeout
 
@@ -523,26 +522,10 @@ private[pekko] object Running {
         OptionVal.Some(
           ReplicatedEventMetadata(event.originReplica, event.originSequenceNr, updatedVersion, isConcurrent)))
       val shouldSnapshotAfterPersist = setup.shouldSnapshot(newState2.state, event.event, newState2.seqNr)
-
-      // Sequence number validation (resolves https://github.com/akka/akka/issues/29259):
-      // Callers are responsible for filtering duplicates and handling gaps:
-      //   - onPublishedEvent: rejects duplicates and gaps, only exact-match seqNr passes through
-      //   - onReplicatedEvent: filters duplicates via alreadySeen(), but gaps may pass through
-      //     if the replication source delivers events out of order
-      // We add a defensive warning for unexpected sequence numbers to aid diagnosis.
-      // The event is still persisted for backward compatibility; rejecting it could stall replication.
-      val expectedSeqNr = newState2.seenPerReplica.getOrElse(event.originReplica, 0L) + 1
-      if (event.originSequenceNr != expectedSeqNr) {
-        setup.internalLogger.warnN(
-          "Unexpected replication sequence number [{}] from replica [{}], expected [{}]. " +
-          "This may indicate event loss or out-of-order delivery in the replication stream. " +
-          "Advancing seenPerReplica to [{}]; earlier events from this replica may be skipped.",
-          event.originSequenceNr,
-          event.originReplica,
-          expectedSeqNr,
-          event.originSequenceNr)
-      }
-
+      // The origin sequence number is a position in the origin replica's journal.
+      // The replication stream filters out events that the queried replica received from its peers.
+      // Both input paths filter duplicates, but only the lossy published event path requires the next
+      // consecutive sequence number. Skipped numbers can be normal for accepted events.
       val updatedSeen = newState2.seenPerReplica.updated(event.originReplica, event.originSequenceNr)
       persistingEvents(
         newState2.copy(seenPerReplica = updatedSeen, version = updatedVersion),
@@ -556,7 +539,7 @@ private[pekko] object Running {
     private def handleEventPersist(
         event: E,
         cmd: Any,
-        sideEffects: immutable.Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
+        sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
       try {
         // apply the event before persist so that validation exception is handled before persisting
         // the invalid event, in case such validation is implemented in the event handler.
@@ -612,9 +595,9 @@ private[pekko] object Running {
     }
 
     private def handleEventPersistAll(
-        events: immutable.Seq[E],
+        events: Seq[E],
         cmd: Any,
-        sideEffects: immutable.Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
+        sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
       if (events.nonEmpty) {
         try {
           // apply the event before persist so that validation exception is handled before persisting
@@ -683,10 +666,10 @@ private[pekko] object Running {
         msg: Any,
         state: RunningState[S, C],
         effect: Effect[E, S],
-        sideEffects: immutable.Seq[SideEffect[S]] = Nil): (Behavior[InternalProtocol], Boolean) = {
+        sideEffects: Seq[SideEffect[S]] = Nil): (Behavior[InternalProtocol], Boolean) = {
       if (setup.internalLogger.isDebugEnabled && !effect.isInstanceOf[CompositeEffect[?, ?]])
         setup.internalLogger.debugN(
-          s"Handled command [{}], resulting effect: [{}], side effects: [{}]",
+          "Handled command [{}], resulting effect: [{}], side effects: [{}]",
           msg.getClass.getName,
           effect,
           sideEffects.size)
@@ -742,7 +725,7 @@ private[pekko] object Running {
       numberOfEvents: Int,
       shouldSnapshotAfterPersist: SnapshotAfterPersist,
       shouldPublish: Boolean,
-      sideEffects: immutable.Seq[SideEffect[S]]): Behavior[InternalProtocol] = {
+      sideEffects: Seq[SideEffect[S]]): Behavior[InternalProtocol] = {
     setup.setMdcPhase(PersistenceMdc.PersistingEvents)
     new PersistingEvents(state, visibleState, numberOfEvents, shouldSnapshotAfterPersist, shouldPublish, sideEffects)
   }
@@ -754,7 +737,7 @@ private[pekko] object Running {
       numberOfEvents: Int,
       shouldSnapshotAfterPersist: SnapshotAfterPersist,
       shouldPublish: Boolean,
-      var sideEffects: immutable.Seq[SideEffect[S]],
+      var sideEffects: Seq[SideEffect[S]],
       persistStartTime: Long = System.nanoTime())
       extends AbstractBehavior[InternalProtocol](setup.context)
       with WithSeqNrAccessible {
@@ -919,7 +902,7 @@ private[pekko] object Running {
   /** INTERNAL API */
   @InternalApi private[pekko] class StoringSnapshot(
       state: RunningState[S, C],
-      sideEffects: immutable.Seq[SideEffect[S]],
+      sideEffects: Seq[SideEffect[S]],
       snapshotReason: SnapshotAfterPersist)
       extends AbstractBehavior[InternalProtocol](setup.context)
       with WithSeqNrAccessible {
@@ -938,7 +921,7 @@ private[pekko] object Running {
     def onSaveSnapshotResponse(response: SnapshotProtocol.Response): Unit = {
       val signal = response match {
         case SaveSnapshotSuccess(meta) =>
-          setup.internalLogger.debug(s"Persistent snapshot [{}] saved successfully", meta)
+          setup.internalLogger.debug("Persistent snapshot [{}] saved successfully", meta)
           if (snapshotReason == SnapshotWithRetention) {
             // deletion of old events and snapshots are triggered by the SaveSnapshotSuccess
             setup.retention match {
@@ -1026,7 +1009,7 @@ private[pekko] object Running {
 
   // --------------------------
 
-  def applySideEffects(effects: immutable.Seq[SideEffect[S]], state: RunningState[S, C]): Behavior[InternalProtocol] = {
+  def applySideEffects(effects: Seq[SideEffect[S]], state: RunningState[S, C]): Behavior[InternalProtocol] = {
     var behavior: Behavior[InternalProtocol] = new HandlingCommands(state)
     val it = effects.iterator
 

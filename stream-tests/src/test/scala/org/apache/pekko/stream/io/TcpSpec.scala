@@ -41,10 +41,10 @@ import pekko.io.SimpleDnsCache
 import pekko.io.Tcp._
 import pekko.io.dns.DnsProtocol
 import pekko.stream._
-import pekko.stream.scaladsl._
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Tcp.IncomingConnection
 import pekko.stream.scaladsl.Tcp.ServerBinding
+import pekko.stream.scaladsl._
 import pekko.stream.testkit._
 import pekko.testkit.EventFilter
 import pekko.testkit.SocketUtil.{ temporaryServerAddress, temporaryServerHostnameAndPort }
@@ -84,7 +84,7 @@ class FailingDnsResolver extends DnsProvider {
         request: DnsProtocol.Resolve,
         system: ActorSystem,
         sender: ActorRef): Option[DnsProtocol.Resolved] = {
-      sender ! DnsProtocol.Resolved(request.name, immutable.Seq.empty, immutable.Seq.empty)
+      sender ! DnsProtocol.Resolved(request.name, Seq.empty, Seq.empty)
       None
     }
   }
@@ -204,6 +204,46 @@ class TcpSpec extends StreamSpec("""
 
       serverConnection.expectClosed(ConfirmedClosed)
       serverConnection.expectTerminated()
+    }
+
+    "deliver a reply when downstream first requests it after the peer has closed its write side" in {
+      val binding = TestProbe()
+      val peer = TestProbe()
+      try {
+        binding.send(pekko.io.IO(pekko.io.Tcp), Bind(peer.ref, new InetSocketAddress("127.0.0.1", 0)))
+        val address = binding.expectMsgType[Bound].localAddress
+        val listener = binding.lastSender
+        try {
+          val reply = ByteString("reply")
+          val tcpWriteProbe = new TcpWriteProbe()
+          val tcpReadProbe = new TcpReadProbe()
+          Source
+            .fromPublisher(tcpWriteProbe.publisherProbe)
+            .via(Tcp().outgoingConnection(address, halfClose = true))
+            .to(Sink.fromSubscriber(tcpReadProbe.subscriberProbe))
+            .run()
+          val readSubscription = tcpReadProbe.tcpReadSubscription
+          try {
+            peer.expectMsgType[Connected]
+            val connection = peer.lastSender
+            peer.send(connection, Register(peer.ref, keepOpenOnPeerClosed = true))
+            tcpWriteProbe.close()
+            peer.expectMsg(PeerClosed)
+
+            peer.send(connection, Write(reply, TcpHelper.WriteAck))
+            peer.expectMsg(TcpHelper.WriteAck)
+            peer.send(connection, ConfirmedClose)
+            peer.expectMsg(ConfirmedClosed)
+
+            // This is the first downstream request, after the peer's write-side closure was confirmed.
+            tcpReadProbe.read(reply.size) shouldBe reply
+            tcpReadProbe.subscriberProbe.expectComplete()
+          } finally readSubscription.cancel()
+        } finally {
+          binding.send(listener, Unbind)
+          binding.expectMsg(Unbound)
+        }
+      } finally system.stop(peer.ref)
     }
 
     "work when remote closes write, then client closes write" in {
@@ -962,7 +1002,10 @@ class TcpSpec extends StreamSpec("""
 
       // trust store and keys in one keystore
       val keyStore = KeyStore.getInstance("PKCS12")
-      keyStore.load(getClass.getResourceAsStream("/tcp-spec-keystore.p12"), password)
+      // KeyStore.load does not close the stream it is given
+      val keyStoreStream = getClass.getResourceAsStream("/tcp-spec-keystore.p12")
+      try keyStore.load(keyStoreStream, password)
+      finally if (keyStoreStream ne null) keyStoreStream.close()
 
       val trustManagerFactory = TrustManagerFactory.getInstance("SunX509")
       trustManagerFactory.init(keyStore)

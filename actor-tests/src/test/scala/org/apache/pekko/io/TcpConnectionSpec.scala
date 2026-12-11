@@ -14,17 +14,16 @@
 package org.apache.pekko.io
 
 import java.io.IOException
-import java.net.{ InetSocketAddress, ServerSocket }
 import java.net.SocketTimeoutException
+import java.net.{ InetSocketAddress, ServerSocket }
 import java.nio.ByteBuffer
-import java.nio.channels._
 import java.nio.channels.SelectionKey._
+import java.nio.channels._
 import java.nio.channels.spi.SelectorProvider
 import java.nio.file.Files
 import java.util.Random
 
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -36,9 +35,9 @@ import pekko.actor._
 import pekko.io.Inet.SocketOption
 import pekko.io.SelectionHandler._
 import pekko.io.Tcp._
-import pekko.testkit.{ EventFilter, PekkoSpec, SocketUtil, TestActorRef, TestProbe }
 import pekko.testkit.SocketUtil.temporaryServerAddress
 import pekko.testkit.WithLogCapturing
+import pekko.testkit.{ EventFilter, PekkoSpec, SocketUtil, TestActorRef, TestProbe }
 import pekko.util.{ ByteString, Helpers }
 
 import org.scalatest.matchers._
@@ -395,15 +394,18 @@ class TcpConnectionSpec extends PekkoSpec("""
           val maxBufferSize = 1 * 1024
           val ts = "t" * maxBufferSize
           val us = "u" * (maxBufferSize / 2)
+          val tsAndUs = ts ++ us
 
           // send a batch that is bigger than the default buffer to make sure we don't recurse and
           // send more than one Received messages
-          serverSideChannel.write(ByteBuffer.wrap((ts ++ us).getBytes("ASCII")))
+          serverSideChannel.write(ByteBuffer.wrap(tsAndUs.getBytes("ASCII"))) should ===(tsAndUs.length)
+          clientSelectionKey should be(selectedAs(OP_READ, remainingOrDefault))
           connectionHandler.expectNoMessage(100.millis)
 
           connectionActor ! ResumeReading
           connectionHandler.expectMsgType[Received].data.decodeString("ASCII") should ===(ts)
 
+          clientSelectionKey should be(selectedAs(OP_READ, remainingOrDefault))
           connectionHandler.expectNoMessage(100.millis)
 
           connectionActor ! ResumeReading
@@ -412,7 +414,8 @@ class TcpConnectionSpec extends PekkoSpec("""
           connectionHandler.expectNoMessage(100.millis)
 
           val vs = "v" * (maxBufferSize / 2)
-          serverSideChannel.write(ByteBuffer.wrap(vs.getBytes("ASCII")))
+          serverSideChannel.write(ByteBuffer.wrap(vs.getBytes("ASCII"))) should ===(vs.length)
+          clientSelectionKey should be(selectedAs(OP_READ, remainingOrDefault))
 
           connectionActor ! ResumeReading
 
@@ -548,6 +551,141 @@ class TcpConnectionSpec extends PekkoSpec("""
         selector.send(connectionActor, ChannelReadable)
         connectionHandler.expectMsg(ConfirmedClosed)
 
+        assertThisConnectionActorTerminated()
+      }
+    }
+
+    "finish a confirmed close without waiting for the peer when Close arrives during a pending write" in
+    new EstablishedConnectionTest() with SmallRcvBuffer {
+      run {
+        ignoreIfWindows()
+        clientSideChannel.socket.setSendBufferSize(1024)
+
+        connectionHandler.send(connectionActor, writeCmd(Ack))
+        connectionActor.underlyingActor.writePending should ===(true)
+        val confirmedCloseCommander = TestProbe()
+        val closeCommander = TestProbe()
+        confirmedCloseCommander.send(connectionActor, ConfirmedClose)
+        closeCommander.send(connectionActor, Close)
+
+        // No writable notification is delivered until both close commands have been processed.
+        pullFromServerSide(TestSize)
+        connectionHandler.expectMsg(Ack)
+        // The peer never closes its side, so receiving Closed shows Close did not wait for its FIN.
+        connectionHandler.expectMsg(Closed)
+        confirmedCloseCommander.expectMsg(Closed)
+        closeCommander.expectMsg(Closed)
+        assertThisConnectionActorTerminated()
+
+        serverSelectionKey should be(selectedAs(OP_READ, 2.seconds))
+        serverSideChannel.read(ByteBuffer.allocate(1)) should ===(-1)
+      }
+    }
+
+    "reply to every close commander when Abort arrives during a pending write" in
+    new EstablishedConnectionTest() with SmallRcvBuffer {
+      run {
+        ignoreIfWindows()
+        clientSideChannel.socket.setSendBufferSize(1024)
+
+        connectionHandler.send(connectionActor, writeCmd(Ack))
+        connectionActor.underlyingActor.writePending should ===(true)
+        val confirmedCloseCommander = TestProbe()
+        val secondCommander = TestProbe()
+        val abortCommander = TestProbe()
+        confirmedCloseCommander.send(connectionActor, ConfirmedClose)
+        secondCommander.send(connectionActor, ConfirmedClose)
+        abortCommander.send(connectionActor, Abort)
+
+        connectionHandler.expectMsg(Aborted)
+        confirmedCloseCommander.expectMsg(Aborted)
+        secondCommander.expectMsg(Aborted)
+        abortCommander.expectMsg(Aborted)
+        assertThisConnectionActorTerminated()
+      }
+    }
+
+    "reply to a repeated Close during a pending write once the write has finished" in
+    new EstablishedConnectionTest() with SmallRcvBuffer {
+      run {
+        ignoreIfWindows()
+        clientSideChannel.socket.setSendBufferSize(1024)
+
+        connectionHandler.send(connectionActor, writeCmd(Ack))
+        connectionActor.underlyingActor.writePending should ===(true)
+        val secondCommander = TestProbe()
+        connectionHandler.send(connectionActor, Close)
+        secondCommander.send(connectionActor, Close)
+
+        pullFromServerSide(TestSize)
+        connectionHandler.expectMsg(Ack)
+        connectionHandler.expectMsg(Closed)
+        secondCommander.expectMsg(Closed)
+        assertThisConnectionActorTerminated()
+      }
+    }
+
+    List(false, true).foreach { keepOpen =>
+      s"keep a requested Close when the peer sends EOF during a pending write (keepOpenOnPeerClosed = $keepOpen)" in
+      new EstablishedConnectionTest(keepOpenOnPeerClosed = keepOpen) with SmallRcvBuffer {
+        run {
+          ignoreIfWindows()
+          clientSideChannel.socket.setSendBufferSize(1024)
+
+          connectionHandler.send(connectionActor, writeCmd(Ack))
+          connectionActor.underlyingActor.writePending should ===(true)
+          val closeCommander = TestProbe()
+          closeCommander.send(connectionActor, Close)
+
+          closeServerSideAndWaitForClientReadable(fullClose = false)
+          selector.send(connectionActor, ChannelReadable)
+          connectionHandler.expectNoMessage(100.millis)
+
+          pullFromServerSide(TestSize)
+          connectionHandler.expectMsg(Ack)
+          connectionHandler.expectMsg(Closed)
+          closeCommander.expectMsg(Closed)
+          assertThisConnectionActorTerminated()
+        }
+      }
+
+      s"complete a ConfirmedClose when the peer sends EOF during a pending write (keepOpenOnPeerClosed = $keepOpen)" in
+      new EstablishedConnectionTest(keepOpenOnPeerClosed = keepOpen) with SmallRcvBuffer {
+        run {
+          ignoreIfWindows()
+          clientSideChannel.socket.setSendBufferSize(1024)
+
+          connectionHandler.send(connectionActor, writeCmd(Ack))
+          connectionActor.underlyingActor.writePending should ===(true)
+          val closeCommander = TestProbe()
+          closeCommander.send(connectionActor, ConfirmedClose)
+
+          closeServerSideAndWaitForClientReadable(fullClose = false)
+          selector.send(connectionActor, ChannelReadable)
+          connectionHandler.expectNoMessage(100.millis)
+
+          // the peer already sent its FIN, so the confirmed close completes once the write has drained
+          pullFromServerSide(TestSize)
+          connectionHandler.expectMsg(Ack)
+          connectionHandler.expectMsg(ConfirmedClosed)
+          closeCommander.expectMsg(ConfirmedClosed)
+          assertThisConnectionActorTerminated()
+        }
+      }
+    }
+
+    "reply to a Close from another actor while waiting for the peer to confirm a close" in
+    new EstablishedConnectionTest() {
+      run {
+        connectionHandler.send(connectionActor, ConfirmedClose)
+        clientSideChannel.socket.isOutputShutdown should ===(true)
+        val closeCommander = TestProbe()
+        val repeatedCommander = TestProbe()
+        repeatedCommander.send(connectionActor, ConfirmedClose)
+        closeCommander.send(connectionActor, Close)
+        connectionHandler.expectMsg(Closed)
+        repeatedCommander.expectMsg(Closed)
+        closeCommander.expectMsg(Closed)
         assertThisConnectionActorTerminated()
       }
     }
@@ -958,7 +1096,7 @@ class TcpConnectionSpec extends PekkoSpec("""
 
     def createConnectionActor(
         serverAddress: InetSocketAddress = serverAddress,
-        options: immutable.Seq[SocketOption] = Nil,
+        options: Seq[SocketOption] = Nil,
         timeout: Option[FiniteDuration] = None,
         pullMode: Boolean = false): TestActorRef[TcpOutgoingConnection] = {
       val ref = createConnectionActorWithoutRegistration(serverAddress, options, timeout, pullMode)
@@ -977,7 +1115,7 @@ class TcpConnectionSpec extends PekkoSpec("""
 
     def createConnectionActorWithoutRegistration(
         serverAddress: InetSocketAddress = serverAddress,
-        options: immutable.Seq[SocketOption] = Nil,
+        options: Seq[SocketOption] = Nil,
         timeout: Option[FiniteDuration] = None,
         pullMode: Boolean = false): TestActorRef[TcpOutgoingConnection] =
       TestActorRef(

@@ -13,15 +13,16 @@
 
 package org.apache.pekko.persistence.query
 
-import java.time.{ Duration => JDuration }
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.{ Duration => JDuration }
 
 import scala.concurrent.duration.FiniteDuration
 
-import org.apache.pekko.annotation.InternalApi
+import org.apache.pekko
+import pekko.annotation.InternalApi
 
 /**
  * INTERNAL API

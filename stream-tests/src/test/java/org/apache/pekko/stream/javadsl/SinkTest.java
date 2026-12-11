@@ -15,7 +15,9 @@ package org.apache.pekko.stream.javadsl;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.*;
 import java.util.stream.Collectors;
@@ -23,8 +25,11 @@ import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.function.Function;
+import org.apache.pekko.japi.function.Function2;
 import org.apache.pekko.stream.Attributes;
 import org.apache.pekko.stream.Graph;
+import org.apache.pekko.stream.Materializer;
+import org.apache.pekko.stream.SinkShape;
 import org.apache.pekko.stream.StreamTestJupiter;
 import org.apache.pekko.stream.UniformFanOutShape;
 import org.apache.pekko.stream.testkit.TestSubscriber;
@@ -108,6 +113,131 @@ public class SinkTest extends StreamTestJupiter {
         Source.from(list).runWith(Sink.collect(Collectors.toList()), system);
     // #collect-to-list
     assertEquals(list, result.toCompletableFuture().get(1, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptConcreteFanOutStrategyInCombine() throws Exception {
+    final TestKit probe1 = new TestKit(system);
+    final TestKit probe2 = new TestKit(system);
+    // a fan-out strategy typed with a concrete Graph subtype must be accepted as is
+    final Function<Integer, org.apache.pekko.stream.scaladsl.Broadcast<Integer>> broadcast =
+        width -> new org.apache.pekko.stream.scaladsl.Broadcast<>(width, false);
+
+    final Sink<Integer, NotUsed> sink1 = Sink.actorRef(probe1.getRef(), "done1");
+    final Sink<Integer, NotUsed> sink2 = Sink.actorRef(probe2.getRef(), "done2");
+
+    Source.single(0).runWith(Sink.combine(sink1, sink2, List.of(), broadcast), system);
+    Source.single(1).runWith(Sink.combineMat(sink1, sink2, broadcast, Keep.left()), system);
+    final List<CompletionStage<Integer>> heads =
+        Source.single(2)
+            .runWith(Sink.combine(List.of(Sink.<Integer>head(), Sink.head()), broadcast), system);
+
+    probe1.expectMsgAllOf(0, "done1", 1, "done1");
+    probe2.expectMsgAllOf(0, "done2", 1, "done2");
+    for (CompletionStage<Integer> head : heads) {
+      assertEquals(2, head.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  public void mustAcceptNonListIterablesOfSinks() throws Exception {
+    final TestKit probe1 = new TestKit(system);
+    final TestKit probe2 = new TestKit(system);
+    final TestKit probe3 = new TestKit(system);
+    // any Iterable of Sink subtypes must be accepted, not only a List
+    final Deque<Sink<Integer, NotUsed>> rest =
+        new ArrayDeque<>(List.of(Sink.actorRef(probe3.getRef(), "done3")));
+    final Deque<Sink<Integer, CompletionStage<Integer>>> heads =
+        new ArrayDeque<>(List.of(Sink.head(), Sink.head()));
+
+    Source.single(0)
+        .runWith(
+            Sink.combine(
+                Sink.actorRef(probe1.getRef(), "done1"),
+                Sink.actorRef(probe2.getRef(), "done2"),
+                rest,
+                Broadcast::create),
+            system);
+    final List<CompletionStage<Integer>> results =
+        Source.single(1).runWith(Sink.combine(heads, Broadcast::create), system);
+
+    probe1.expectMsgAllOf(0, "done1");
+    probe2.expectMsgAllOf(0, "done2");
+    probe3.expectMsgAllOf(0, "done3");
+    for (CompletionStage<Integer> result : results) {
+      assertEquals(1, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  public void mustAcceptAnySinkGraphInSinkFactories() throws Exception {
+    // any Graph can be supplied, not only a javadsl.Sink
+    final Graph<SinkShape<Integer>, CompletionStage<Integer>> head = Sink.head();
+    final Function2<Materializer, Attributes, Graph<SinkShape<Integer>, CompletionStage<Integer>>>
+        factory = (mat, attr) -> head;
+
+    assertEquals(
+        1,
+        Source.single(1)
+            .runWith(Sink.fromMaterializer(factory), system)
+            .thenCompose(m -> m)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        2,
+        Source.single(2)
+            .runWith(Sink.completionStageSink(CompletableFuture.completedFuture(head)), system)
+            .thenCompose(m -> m)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        3,
+        Source.single(3)
+            .runWith(Sink.eagerCompletionStageSink(CompletableFuture.completedFuture(head)), system)
+            .thenCompose(m -> m)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void actorRefWithBackpressureMustAcceptWiderFailureFunction() {
+    final TestKit probe = new TestKit(system);
+    // a failure function over a supertype of Throwable must be accepted as is
+    final Function<Object, String> onFailure = Object::toString;
+
+    Source.single(1)
+        .runWith(
+            Sink.actorRefWithBackpressure(probe.getRef(), "init", "ack", "done", onFailure),
+            system);
+
+    probe.expectMsgEquals("init");
+    probe.reply("ack");
+    probe.expectMsgEquals(1);
+    probe.reply("ack");
+    probe.expectMsgEquals("done");
+  }
+
+  @Test
+  public void mustBeAbleToCombineRestWithConcreteSinkList() throws Exception {
+    final TestKit probe1 = new TestKit(system);
+    final TestKit probe2 = new TestKit(system);
+    final TestKit probe3 = new TestKit(system);
+
+    final Sink<Integer, NotUsed> sink1 = Sink.actorRef(probe1.getRef(), "done1");
+    final Sink<Integer, NotUsed> sink2 = Sink.actorRef(probe2.getRef(), "done2");
+    // a list typed with the concrete materialized value must be accepted as is
+    final List<Sink<Integer, NotUsed>> rest = List.of(Sink.actorRef(probe3.getRef(), "done3"));
+
+    final Sink<Integer, NotUsed> sink = Sink.combine(sink1, sink2, rest, Broadcast::create);
+
+    Source.single(0).runWith(sink, system);
+
+    probe1.expectMsgEquals(0);
+    probe2.expectMsgEquals(0);
+    probe3.expectMsgEquals(0);
+    probe1.expectMsgEquals("done1");
+    probe2.expectMsgEquals("done2");
+    probe3.expectMsgEquals("done3");
   }
 
   @Test
@@ -277,5 +407,21 @@ public class SinkTest extends StreamTestJupiter {
             .toCompletableFuture()
             .get(1, TimeUnit.SECONDS);
     assertEquals(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), r);
+  }
+
+  @Test
+  public void mustAcceptFunctionsOverWiderAndNarrowerTypes() throws Exception {
+    // functions may accept a supertype of the element and return a subtype of the result
+    final Function2<Number, Number, Integer> sum = (acc, n) -> acc.intValue() + n.intValue();
+    final Function<Object, Integer> length = o -> o.toString().length();
+    final Sink<String, CompletionStage<Integer>> totalLength =
+        Sink.<Integer, Integer>fold(0, sum).contramap(length);
+
+    assertEquals(
+        6,
+        Source.from(List.of("a", "bb", "ccc"))
+            .runWith(totalLength, system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 }

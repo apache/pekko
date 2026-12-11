@@ -16,7 +16,6 @@ package org.apache.pekko.actor.testkit.typed.internal
 import java.util
 
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.util.control.Exception.Catcher
@@ -24,12 +23,12 @@ import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.actor.ActorPath
-import pekko.actor.testkit.typed.{ CapturedLogEvent, Effect }
 import pekko.actor.testkit.typed.Effect._
-import pekko.actor.typed.{ ActorRef, Behavior, BehaviorInterceptor, PostStop, Signal, TypedActorContext }
+import pekko.actor.testkit.typed.{ CapturedLogEvent, Effect }
 import pekko.actor.typed.internal.{ AdaptMessage, AdaptWithRegisteredMessageAdapter }
 import pekko.actor.typed.receptionist.Receptionist
 import pekko.actor.typed.scaladsl.Behaviors
+import pekko.actor.typed.{ ActorRef, Behavior, BehaviorInterceptor, PostStop, Signal, TypedActorContext }
 import pekko.annotation.InternalApi
 import pekko.japi.function.{ Function => JFunction }
 import pekko.pattern.StatusReply
@@ -72,7 +71,7 @@ private[pekko] final class BehaviorTestKitImpl[T](
     new ReplyInboxImpl(OptionVal(replyToInbox))
   }
 
-  override def runAsk[Res](messageFactory: JFunction[ActorRef[Res], T]): ReplyInboxImpl[Res] =
+  override def runAsk[Res](messageFactory: JFunction[? >: ActorRef[Res], ? <: T]): ReplyInboxImpl[Res] =
     runAsk(messageFactory.apply _)
 
   override def runAskWithStatus[Res](f: ActorRef[StatusReply[Res]] => T): StatusReplyInboxImpl[Res] = {
@@ -83,7 +82,7 @@ private[pekko] final class BehaviorTestKitImpl[T](
   }
 
   override def runAskWithStatus[Res](
-      messageFactory: JFunction[ActorRef[StatusReply[Res]], T]): StatusReplyInboxImpl[Res] =
+      messageFactory: JFunction[? >: ActorRef[StatusReply[Res]], ? <: T]): StatusReplyInboxImpl[Res] =
     runAskWithStatus(messageFactory.apply _)
 
   override def retrieveEffect(): Effect = context.effectQueue.poll() match {
@@ -104,7 +103,7 @@ private[pekko] final class BehaviorTestKitImpl[T](
 
   override def selfInbox(): TestInboxImpl[T] = context.selfInbox
 
-  override def retrieveAllEffects(): immutable.Seq[Effect] = {
+  override def retrieveAllEffects(): Seq[Effect] = {
     @tailrec def rec(acc: List[Effect]): List[Effect] = context.effectQueue.poll() match {
       case null => acc.reverse
       case x    => rec(x :: acc)
@@ -202,7 +201,7 @@ private[pekko] final class BehaviorTestKitImpl[T](
 
   override def getAllLogEntries(): util.List[CapturedLogEvent] = logEntries().asJava
 
-  override def logEntries(): immutable.Seq[CapturedLogEvent] = context.logEntries
+  override def logEntries(): Seq[CapturedLogEvent] = context.logEntries
 
   override def clearLog(): Unit = context.clearLog()
 

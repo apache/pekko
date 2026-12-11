@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.cluster.sharding.external.scaladsl
@@ -18,16 +18,12 @@ import scala.concurrent.Future
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.Address
-import pekko.annotation.ApiMayChange
 import pekko.cluster.sharding.ShardRegion.ShardId
 import pekko.cluster.sharding.external.ShardLocations
 
 /**
- * API May Change
- *
  * Not for user extension
  */
-@ApiMayChange
 trait ExternalShardAllocationClient {
 
   /**

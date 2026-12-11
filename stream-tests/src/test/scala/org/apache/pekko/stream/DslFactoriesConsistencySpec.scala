@@ -66,6 +66,8 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
       (classOf[scala.collection.Iterator[_]],              classOf[java.util.Iterator[_]]) ::
       (classOf[scala.collection.Seq[_]],                   classOf[java.util.List[_]]) ::
       (classOf[scala.collection.immutable.Seq[_]],         classOf[java.util.List[_]]) ::
+      (classOf[scala.collection.Seq[_]],                   classOf[java.lang.Iterable[_]]) ::
+      (classOf[scala.collection.immutable.Seq[_]],         classOf[java.lang.Iterable[_]]) ::
       (classOf[scala.collection.immutable.Set[_]],         classOf[java.util.Set[_]]) ::
       (classOf[scala.Option[_]],                           classOf[java.util.Optional[_]]) ::
       (classOf[Boolean],                                   classOf[pekko.stream.javadsl.AsPublisher]) ::
@@ -137,6 +139,48 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
           }
         }
       case invalid => throw new RuntimeException("Invalid testcase: " + invalid)
+    }
+  }
+
+  "The no match report" must {
+    val int = classOf[Int]
+    val owner = classOf[DslFactoriesConsistencySpec]
+    def method(name: String, params: Class[?]*): Method = Method(name, params.toList, sSource, owner)
+
+    val scalaMethod = method("fromFoo", int, int)
+    val sameNameJava = method("fromFoo", int)
+    val misnamedJava = method("fromFooo", int, int)
+
+    "list only the same-name Java candidates and say so" in {
+      val results = List(sameNameJava, misnamedJava).map(delegationCheck(scalaMethod, _))
+      noMatchReport(scalaMethod, results) should ===(
+        List(
+          s"No match for $scalaMethod",
+          "   same-name Java candidates only (1 of 2), all Java methods are listed below",
+          s" > $sameNameJava: Same name, but different number of parameters!"))
+    }
+
+    "list all Java candidates and say so when none has a matching name" in {
+      val otherJava = method("fromBar", int)
+      val results = List(misnamedJava, otherJava).map(delegationCheck(scalaMethod, _))
+      noMatchReport(scalaMethod, results) should ===(
+        List(
+          s"No match for $scalaMethod",
+          "   no Java method with a matching name, all 2 candidates",
+          s" > $misnamedJava: Names don't match!",
+          s" > $otherJava: Names don't match!"))
+    }
+
+    "treat an aliased Java name as a same-name candidate" in {
+      val (scalaName, javaName) = `scala -> java aliases`.head
+      val aliasedScala = method(scalaName, int, int)
+      val aliasedJava = method(javaName, int)
+      val results = List(aliasedJava, misnamedJava).map(delegationCheck(aliasedScala, _))
+      noMatchReport(aliasedScala, results) should ===(
+        List(
+          s"No match for $aliasedScala",
+          "   same-name Java candidates only (1 of 2), all Java methods are listed below",
+          s" > $aliasedJava: Same name, but different number of parameters!"))
     }
   }
 
@@ -232,10 +276,7 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
     } {
       if (matches.length == 0) {
         warnings += 1
-        alert("No match for " + row._1)
-        row._2.foreach { m =>
-          alert(s" > ${m.j.toString}: ${m.reason}")
-        }
+        noMatchReport(row._1, row._2).foreach(alert(_))
       } else if (matches.length == 1) {
         info(
           "Matched: Scala:" + row._1.name + "(" +
@@ -267,6 +308,25 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
     }
   }
 
+  /**
+   * The lines reported for a Scala method that has no matching Java method.
+   *
+   * Only the Java methods with a matching name are plausible candidates; listing every Java method for
+   * every unmatched Scala method buries the actual mismatch in noise. If no Java method has a matching
+   * name, all candidates are listed. The second line says which of the two lists follows.
+   */
+  def noMatchReport(s: Method, results: List[MatchResult]): List[String] = {
+    val failures = results.collect { case f: MatchFailure => f }
+    val sameName = failures.filter(_.nameMatched)
+    val (listed, shown) =
+      if (sameName.nonEmpty)
+        (s"   same-name Java candidates only (${sameName.size} of ${failures.size}), all Java methods are listed below",
+          sameName)
+      else
+        (s"   no Java method with a matching name, all ${failures.size} candidates", failures)
+    s"No match for $s" :: listed :: shown.map(m => s" > ${m.j}: ${m.reason}")
+  }
+
   def returnTypeString(m: Method): String =
     m.returnType.getName.drop("pekko.stream.".length)
 
@@ -278,7 +338,9 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
     def reason: String
     def matches: Boolean
   }
-  case class MatchFailure(s: Method, j: Method, reason: String = "") extends MatchResult { val matches = false }
+  case class MatchFailure(s: Method, j: Method, reason: String, nameMatched: Boolean) extends MatchResult {
+    val matches = false
+  }
   case class Match(s: Method, j: Method, reason: String = "") extends MatchResult { val matches = true }
 
   def delegationCheck(s: Method, j: Method): MatchResult = {
@@ -288,13 +350,13 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
           if (returnTypeMatch(s.returnType, j.returnType))
             Match(s, j)
           else
-            MatchFailure(s, j, "Return types don't match! " + s.returnType + ", " + j.returnType)
+            MatchFailure(s, j, "Return types don't match! " + s.returnType + ", " + j.returnType, nameMatched = true)
         else
-          MatchFailure(s, j, "Types of parameters don't match!")
+          MatchFailure(s, j, "Types of parameters don't match!", nameMatched = true)
       else
-        MatchFailure(s, j, "Same name, but different number of parameters!")
+        MatchFailure(s, j, "Same name, but different number of parameters!", nameMatched = true)
     } else {
-      MatchFailure(s, j, "Names don't match!")
+      MatchFailure(s, j, "Names don't match!", nameMatched = false)
     }
   }
 

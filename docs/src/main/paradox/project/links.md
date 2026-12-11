@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Project
 
 ## Source Code
@@ -7,7 +16,7 @@ Pekko uses Git and is hosted at [Github apache/pekko](https://github.com/apache/
 ## Releases Repository
 
 All Pekko releases are published via Sonatype to Maven Central, see
-[search.maven.org](https://search.maven.org/search?q=g:org.apache.pekko)
+[Sonatype Central](https://central.sonatype.com/namespace/org.apache.pekko)
 
 ## Snapshots Repository
 

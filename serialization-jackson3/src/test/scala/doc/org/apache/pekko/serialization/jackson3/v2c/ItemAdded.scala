@@ -8,13 +8,13 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package doc.org.apache.pekko.serialization.jackson3.v2c
 
-import doc.org.apache.pekko.serialization.jackson3.MySerializable
+import org.apache.pekko.serialization.jackson3.JsonSerializable
 
 // #rename
-case class ItemAdded(shoppingCartId: String, itemId: String, quantity: Int) extends MySerializable
+case class ItemAdded(shoppingCartId: String, itemId: String, quantity: Int) extends JsonSerializable
 // #rename

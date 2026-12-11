@@ -19,8 +19,8 @@ import scala.util.{ Success, Try }
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.stream._
 import pekko.stream.TLSProtocol._
+import pekko.stream._
 import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
 import pekko.util.ByteString
 
@@ -48,8 +48,22 @@ import com.typesafe.config.{ ConfigException, ConfigFactory }
  * that it transports—to be precise a half-close will always promptly lead to a
  * full close. This means that canceling the plaintext output or completing the
  * plaintext input of the SslTls operator will lead to full termination of the
- * secure connection without regard to whether bytes are remaining to be sent or
- * received, respectively. Especially for a client the common idiom of attaching
+ * secure connection, subject to the closing policy described below. Bytes not yet
+ * accepted by the operator may be discarded. When cancellation closes the
+ * connection, the `legacy-actor` engine also discards accepted plaintext. The
+ * `graph-stage` engine stops accepting plaintext and attempts to send data already
+ * accepted for the established session, subject to transport availability. This
+ * drain includes up to 64 queued messages plus any plaintext already buffered for
+ * wrapping; message sizes are unbounded, so cancellation can delay termination
+ * until that data is sent. Data queued after a renegotiation request is discarded,
+ * and draining stops if a new handshake is required. A TLS 1.3 post-handshake
+ * message such as a KeyUpdate is not a new handshake and does not stop the drain;
+ * in TLS 1.2 any further handshake stops it. The drain continues after a
+ * TLS 1.3 peer sends `close_notify`, but a TLS 1.2 `close_notify` ends it. The engine
+ * is selected with `pekko.stream.materializer.tls.engine`, which defaults to
+ * `legacy-actor`.
+ *
+ * Especially for a client the common idiom of attaching
  * a finite Source to the plaintext input and transforming the plaintext response
  * bytes coming out will not work out of the box due to early termination of the
  * connection. For this reason there is a parameter that determines whether the
@@ -81,8 +95,19 @@ object TLS {
     systemProperty.map(_.trim).filter(_.nonEmpty).getOrElse(configValue.trim)
 
   private def configuredEngineNameFromConfig: String =
-    try ConfigFactory.load().getString(TlsEngineKey)
-    catch { case _: ConfigException.Missing => LegacyActorEngineName }
+    try {
+      // System properties are handled separately below. ConfigFactory.load()
+      // would reintroduce a blank engine property and hide the configured value.
+      val systemProperties = ConfigFactory.systemProperties().withoutPath(TlsEngineKey)
+      val overrides =
+        if (java.lang.Boolean.getBoolean("config.override_with_env_vars"))
+          ConfigFactory.systemEnvironmentOverrides().withFallback(systemProperties)
+        else systemProperties
+      overrides.withFallback(ConfigFactory.defaultApplication())
+        .withFallback(ConfigFactory.defaultReferenceUnresolved())
+        .resolve()
+        .getString(TlsEngineKey)
+    } catch { case _: ConfigException.Missing => LegacyActorEngineName }
 
   private val selectedEngine: StreamTlsEngine = {
     val configured = configuredEngineName(Option(System.getProperty(TlsEngineKey)), configuredEngineNameFromConfig)

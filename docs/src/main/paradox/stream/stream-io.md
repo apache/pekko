@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Working with streaming IO
 
 ## Dependency
@@ -38,8 +47,10 @@ Java
 Next, we handle *each* incoming connection using a @apidoc[stream.*.Flow] which will be used as the operator
 to handle and emit @apidoc[util.ByteString] s from and to the TCP Socket. Since one `ByteString` does not have to necessarily
 correspond to exactly one line of text (the client might be sending the line in chunks) we use the @apidoc[Framing.delimiter](stream.*.Framing$) {scala="#delimiter(delimiter:org.apache.pekko.util.ByteString,maximumFrameLength:Int,allowTruncation:Boolean):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#delimiter(org.apache.pekko.util.ByteString,int,org.apache.pekko.stream.javadsl.FramingTruncation)"}
-helper Flow to chunk the inputs up into actual lines of text. The last boolean
-argument indicates that we require an explicit line ending even for the last message before the connection is closed.
+helper Flow to chunk the inputs up into actual lines of text. The last argument controls whether an explicit line ending
+is required for the last message before the connection is closed: @scala[`allowTruncation = true` means that the last message
+is emitted even without a trailing line ending]@java[`FramingTruncation.DISALLOW` means that an explicit line ending is required
+even for the last message].
 In this example we add exclamation marks to each incoming text message and push it through the flow:
 
 Scala
@@ -100,7 +111,7 @@ however in client-server scenarios it is often the simplest to make either side 
 @@@ note
 
 In case of back-pressured cycles (which can occur even between different systems) sometimes you have to decide
-which of the sides has start the conversation in order to kick it off. This can be often done by injecting an
+which of the sides has to start the conversation in order to kick it off. This can be often done by injecting an
 initial message from one of the sides–a conversation starter.
 
 @@@
@@ -121,7 +132,7 @@ To emit the initial message we merge a @apidoc[stream.*.Source] with a single el
 framing and transformation to @apidoc[util.ByteString] s this way we do not have to repeat such logic.
 
 In this example both client and server may need to close the stream based on a parsed command - `BYE` in the case
-of the server, and `q` in the case of the client. This is implemented by @scala[taking from the stream until `q` and
+of the server, and `q` in the case of the client. This is implemented by @scala[taking from the stream until `q`
 and concatenating a `Source` with a single `BYE` element which will then be sent after the original source completed]@java[using a custom operator extending @ref[`GraphStage`](stream-customize.md)
 which completes the stream once it encounters such command].
 
@@ -148,6 +159,26 @@ Similar factories as shown above for raw TCP but where the data is encrypted usi
 through `outgoingConnectionWithTls`, `bindWithTls` and `bindAndHandleWithTls`,
 see the @scala[@scaladoc[`Tcp Scaladoc`](pekko.stream.scaladsl.Tcp)]@java[@javadoc[`Tcp Javadoc`](pekko.stream.javadsl.Tcp)]  for details.
 
+The TLS engine defaults to `legacy-actor`; `graph-stage` remains an opt-in alternative.
+Selection is process-wide and read once when the TLS factories are initialized, using application
+configuration rather than an individual `ActorSystem` configuration. A non-blank
+`pekko.stream.materializer.tls.engine` system property takes precedence. An empty or
+whitespace-only system property is ignored, allowing application configuration (including enabled
+`CONFIG_FORCE` environment overrides) to select the engine.
+
+When using `pekko.stream.materializer.tls.engine = graph-stage`, TLS packet buffers are sized to
+the requirements of the `SSLEngine`. The `pekko.io.tcp.direct-buffer-size` setting controls the
+size of reusable TCP buffers; it does not limit the TLS record size. If a TLS buffer needs more
+space than the TCP pool provides, the TLS stage uses heap buffers for that connection, initially
+sharing one allocation between its three transport buffers. Packet buffers grow if session requirements
+increase, preserving pending ciphertext. After a handshake reduces the required output capacity, the
+stage shrinks its output buffer once pending ciphertext has been sent, returning to a pooled buffer
+when it fits. A capacity required by an empty-buffer overflow is retained until the next handshake
+to avoid repeated allocation. Heap fallback buffers are never returned to the shared TCP pool.
+Small transport buffers can restrict plaintext
+batches to one TLS record per engine call; batch limits are recalculated from the actual output
+capacity as it grows. Measure allocation and throughput for your workload before tuning this setting.
+
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
 
 Scala
@@ -158,6 +189,68 @@ Java
 
 
 The `SSLEngine` instance can then be used with the binding or outgoing connection factory methods.
+
+The GraphStage TLS engine keeps an asynchronous boundary around TLS processing. It sends element
+messages across that boundary without sender-side batching, preserving their order relative to a
+later plaintext-output cancellation from the same handler. This orders boundary messages; it does
+not drain elements still buffered in other operators or change TLS closing policies.
+
+### TLS closing policies
+
+The `closing` parameter of @apidoc[TLS](stream.*.TLS$) controls how plaintext-input completion
+and plaintext-output cancellation close the connection; see @apidoc[TLSClosing](stream.TLSClosing).
+When cancellation closes the connection, bytes not yet accepted by the operator may be discarded.
+With `pekko.stream.materializer.tls.engine = graph-stage`, the operator stops further plaintext input
+and attempts to send data already accepted for the established session, subject to transport
+availability. This includes up to 64 queued messages plus plaintext already buffered for wrapping.
+Message sizes are unbounded, so termination can be delayed until that data is sent. Data queued after
+a renegotiation request is discarded, and draining stops if a new handshake is required. A TLS 1.3
+post-handshake message such as a KeyUpdate is not a new handshake, so the response is sent and draining
+continues; in TLS 1.2 any further handshake stops the drain. Cancellation
+during a handshake or a transport failure can still prevent delivery. The default `legacy-actor`
+engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy
+(`TLSClosing.ignoreCancel()` in Java) if the handler needs to continue producing a response after it
+stops reading.
+
+The GraphStage drain also applies when plaintext-output cancellation is observed before the peer's
+transport input completes. If transport-input completion is observed first, the existing inbound-close
+contract applies and accepted plaintext is discarded, matching the legacy actor engine.
+The drain also continues after a TLS 1.3 peer sends `close_notify`, because that only closes the
+peer's sending direction. A TLS 1.2 `close_notify` closes both directions of the `SSLEngine`, so it
+ends the drain and accepted plaintext that has not been sent is discarded.
+
+Unless a clean shutdown is already waiting for the peer's reply, cancelling the transport output
+ends the session, because nothing more can be sent to the peer. That
+teardown is not silent: once the session is established, the operator still delivers the inbound
+data it can decrypt in the round that observes the cancellation, and then reports
+`SessionTruncated` before the plaintext output completes if the peer's `close_notify` has not been
+processed. This also applies with no buffered inbound records and during renegotiation of an
+established session: truncation means that a clean peer shutdown was not observed, rather than proof
+that application bytes were lost. Inbound records still buffered beyond that round are discarded.
+The operator does not wait for more ciphertext to complete a partial TLS record: cancellation can
+discard fragments still in flight, and the truncation signal makes that abandonment observable.
+An already pending plaintext element is delivered before the signal. A plaintext output that is
+already closed, or a session cancelled before its initial handshake finished, completes without that
+signal. The transport-output cancellation itself does not call `SSLEngine.closeInbound()` or
+invalidate the established `SSLSession`. If transport input has already completed and is depleted,
+the cancellation path skips the final inbound round and reports truncation directly.
+
+If the operator has already sent its own `close_notify` and is waiting for the peer's reply,
+transport-output cancellation preserves that existing wait while the plaintext output is open.
+If the local `close_notify` is still buffered inside the operator, cancellation discards it and
+follows the truncation behavior above instead of waiting for the peer's reply.
+Cancelling the plaintext output as well ends the wait. An operator still flushing outbound data
+cannot continue sending after transport-output cancellation.
+
+The truncation signal obeys plaintext backpressure. The plaintext input is cancelled immediately
+when the transport output is cancelled, even if the final inbound round is waiting for plaintext
+demand. The transport input is cancelled after that round; the operator then stays alive until
+the signal is consumed or the plaintext output is cancelled.
+Applications that stop reading must cancel that output as well; applications requiring a time bound
+can apply `completionTimeout` to the plaintext stream. Consumers using the TLS `BidiFlow` directly
+must handle `SessionTruncated` explicitly rather than using a partial `map` that only matches
+`SessionBytes`. The Scala and Java `Tcp.bindWithTls` and `Tcp.outgoingConnectionWithTls` APIs expose
+`ByteString` streams and filter out this signal.
 
 ## Streaming File IO
 

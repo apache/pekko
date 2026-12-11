@@ -15,7 +15,6 @@ package org.apache.pekko.stream.scaladsl
 
 import scala.annotation.implicitNotFound
 import scala.annotation.unchecked.uncheckedVariance
-import scala.collection.immutable
 import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.reflect.ClassTag
@@ -30,8 +29,8 @@ import pekko.annotation.DoNotInherit
 import pekko.event.LogMarker
 import pekko.event.LoggingAdapter
 import pekko.event.MarkerLoggingAdapter
-import pekko.stream._
 import pekko.stream.Attributes.SourceLocation
+import pekko.stream._
 import pekko.stream.impl.FailedConcat
 import pekko.stream.impl.FailedSource
 import pekko.stream.impl.FutureConcat
@@ -49,9 +48,9 @@ import pekko.stream.impl.Throttle
 import pekko.stream.impl.Timers
 import pekko.stream.impl.TraversalBuilder
 import pekko.stream.impl.fusing
-import pekko.stream.impl.fusing._
 import pekko.stream.impl.fusing.FlattenMerge
 import pekko.stream.impl.fusing.GraphStages.{ FutureSource, RepeatSource, SingleSource }
+import pekko.stream.impl.fusing._
 import pekko.stream.stage._
 import pekko.util.ConstantFun
 import pekko.util.OptionVal
@@ -1837,7 +1836,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels
    */
-  def grouped(n: Int): Repr[immutable.Seq[Out]] =
+  def grouped(n: Int): Repr[Seq[Out]] =
     via(GroupedWeighted[Out](n, ConstantFun.oneLong).withAttributes(DefaultAttributes.grouped))
 
   /**
@@ -1856,7 +1855,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels
    */
-  def groupedWeighted(minWeight: Long)(costFn: Out => Long): Repr[immutable.Seq[Out]] =
+  def groupedWeighted(minWeight: Long)(costFn: Out => Long): Repr[Seq[Out]] =
     via(GroupedWeighted[Out](minWeight, costFn))
 
   /**
@@ -1878,7 +1877,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * @since 1.2.0
    */
-  def groupedAdjacentBy[T](f: Out => T): Repr[immutable.Seq[Out]] =
+  def groupedAdjacentBy[T](f: Out => T): Repr[Seq[Out]] =
     via(GroupedAdjacentByWeighted(f, Long.MaxValue, ConstantFun.oneLong))
 
   /**
@@ -1901,13 +1900,13 @@ trait FlowOps[+Out, +Mat] {
    *
    * @since 1.2.0
    */
-  def groupedAdjacentByWeighted[T](f: Out => T, maxWeight: Long)(costFn: Out => Long): Repr[immutable.Seq[Out]] =
+  def groupedAdjacentByWeighted[T](f: Out => T, maxWeight: Long)(costFn: Out => Long): Repr[Seq[Out]] =
     via(GroupedAdjacentByWeighted(f, maxWeight, costFn))
 
   /**
    * Ensure stream boundedness by limiting the number of elements from upstream.
    * If the number of incoming elements exceeds max, it will signal
-   * upstream failure `StreamLimitException` downstream.
+   * upstream failure `StreamLimitReachedException` downstream.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -1919,7 +1918,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Completes when''' upstream completes and the number of emitted elements has not reached max
    *
-   * '''Errors when''' the total number of incoming element exceeds max
+   * '''Errors when''' the total number of incoming elements exceeds max
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1931,7 +1930,7 @@ trait FlowOps[+Out, +Mat] {
    * Ensure stream boundedness by evaluating the cost of incoming elements
    * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
    * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitException` downstream.
+   * upstream failure `StreamLimitReachedException` downstream.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -1943,9 +1942,9 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the number of emitted elements has not reached max
+   * '''Completes when''' upstream completes and the accumulated cost has not reached max
    *
-   * '''Errors when''' when the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds max
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1968,7 +1967,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels
    */
-  def sliding(n: Int, step: Int = 1): Repr[immutable.Seq[Out]] = via(Sliding(n, step))
+  def sliding(n: Int, step: Int = 1): Repr[Seq[Out]] = via(Sliding(n, step))
 
   /**
    * Similar to `fold` but is not a terminal operation,
@@ -2205,7 +2204,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream completes
    */
-  def groupedWithin(n: Int, d: FiniteDuration): Repr[immutable.Seq[Out]] =
+  def groupedWithin(n: Int, d: FiniteDuration): Repr[Seq[Out]] =
     via(
       new GroupedWeightedWithin[Out](Long.MaxValue, n, ConstantFun.zeroLong, d)
         .withAttributes(DefaultAttributes.groupedWithin))
@@ -2232,7 +2231,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream completes
    */
-  def groupedWeightedWithin(maxWeight: Long, d: FiniteDuration)(costFn: Out => Long): Repr[immutable.Seq[Out]] =
+  def groupedWeightedWithin(maxWeight: Long, d: FiniteDuration)(costFn: Out => Long): Repr[Seq[Out]] =
     via(new GroupedWeightedWithin[Out](maxWeight, Int.MaxValue, costFn, d))
 
   /**
@@ -2259,7 +2258,7 @@ trait FlowOps[+Out, +Mat] {
    * '''Cancels when''' downstream completes
    */
   def groupedWeightedWithin(maxWeight: Long, maxNumber: Int, d: FiniteDuration)(
-      costFn: Out => Long): Repr[immutable.Seq[Out]] =
+      costFn: Out => Long): Repr[Seq[Out]] =
     via(new GroupedWeightedWithin[Out](maxWeight, maxNumber, costFn, d))
 
   /**
@@ -2636,7 +2635,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels or substream cancels
    */
-  def prefixAndTail[U >: Out](n: Int): Repr[(immutable.Seq[Out], Source[U, NotUsed])] =
+  def prefixAndTail[U >: Out](n: Int): Repr[(Seq[Out], Source[U, NotUsed])] =
     via(new PrefixAndTail[Out](n))
 
   /**
@@ -2661,7 +2660,7 @@ trait FlowOps[+Out, +Mat] {
    *  @param n the number of elements to accumulate before materializing the downstream flow.
    *  @param f a function that produces the downstream flow based on the upstream's prefix.
    */
-  def flatMapPrefix[Out2, Mat2](n: Int)(f: immutable.Seq[Out] => Flow[Out, Out2, Mat2]): Repr[Out2] = {
+  def flatMapPrefix[Out2, Mat2](n: Int)(f: Seq[Out] => Flow[Out, Out2, Mat2]): Repr[Out2] = {
     via(new FlatMapPrefix(n, f))
   }
 
@@ -2929,8 +2928,8 @@ trait FlowOps[+Out, +Mat] {
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -2944,8 +2943,8 @@ trait FlowOps[+Out, +Mat] {
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -3469,7 +3468,7 @@ trait FlowOps[+Out, +Mat] {
    * '''Cancels when''' downstream cancels
    */
   def interleaveAll[U >: Out](
-      those: immutable.Seq[Graph[SourceShape[U], ?]],
+      those: Seq[Graph[SourceShape[U], ?]],
       segmentSize: Int,
       eagerClose: Boolean): Repr[U] = those match {
     case those if those.isEmpty => this.asInstanceOf[Repr[U]]
@@ -3519,7 +3518,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels
    */
-  def mergeAll[U >: Out](those: immutable.Seq[Graph[SourceShape[U], ?]], eagerComplete: Boolean): Repr[U] =
+  def mergeAll[U >: Out](those: Seq[Graph[SourceShape[U], ?]], eagerComplete: Boolean): Repr[U] =
     those match {
       case those if those.isEmpty => this.asInstanceOf[Repr[U]]
       case _                      =>
@@ -3542,12 +3541,12 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
    */
-  def mergeLatest[U >: Out, M](that: Graph[SourceShape[U], M], eagerComplete: Boolean = false): Repr[immutable.Seq[U]] =
+  def mergeLatest[U >: Out, M](that: Graph[SourceShape[U], M], eagerComplete: Boolean = false): Repr[Seq[U]] =
     via(mergeLatestGraph(that, eagerComplete))
 
   protected def mergeLatestGraph[U >: Out, M](
       that: Graph[SourceShape[U], M],
-      eagerComplete: Boolean): Graph[FlowShape[Out @uncheckedVariance, immutable.Seq[U]], M] =
+      eagerComplete: Boolean): Graph[FlowShape[Out @uncheckedVariance, Seq[U]], M] =
     GraphDSL.createGraph(that) { implicit b => r =>
       val merge = b.add(MergeLatest[U](2, eagerComplete))
       r ~> merge.in(1)
@@ -4168,7 +4167,7 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    * mat version of [[#flatMapPrefix]], this method gives access to a future materialized value of the downstream flow.
    * see [[#flatMapPrefix]] for details.
    */
-  def flatMapPrefixMat[Out2, Mat2, Mat3](n: Int)(f: immutable.Seq[Out] => Flow[Out, Out2, Mat2])(
+  def flatMapPrefixMat[Out2, Mat2, Mat3](n: Int)(f: Seq[Out] => Flow[Out, Out2, Mat2])(
       matF: (Mat, Future[Mat2]) => Mat3): ReprMat[Out2, Mat3] = {
     viaMat(new FlatMapPrefix(n, f))(matF)
   }
@@ -4320,7 +4319,7 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def mergeLatestMat[U >: Out, Mat2, Mat3](that: Graph[SourceShape[U], Mat2], eagerClose: Boolean)(
-      matF: (Mat, Mat2) => Mat3): ReprMat[immutable.Seq[U], Mat3] =
+      matF: (Mat, Mat2) => Mat3): ReprMat[Seq[U], Mat3] =
     viaMat(mergeLatestGraph(that, eagerClose))(matF)
 
   /**
@@ -4413,12 +4412,10 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that this Flow will be materialized together with the [[Source]] and just kept
-   * from producing elements by asserting back-pressure until its time comes.
+   * Both inputs are materialized together. This operator eagerly requests one element
+   * from each input and buffers it until downstream needs it.
    *
-   * If the given [[Source]] gets upstream error - no elements from this [[Flow]] will be pulled.
-   *
-   * When needing a concat operator that is not detached use [[#prependLazyMat]]
+   * For a prepend operator that does not prefetch, use [[#prependLazyMat]].
    *
    * @see [[#prepend]].
    *
@@ -4433,13 +4430,8 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that the [[Source]] is materialized together with this Flow and is "detached" meaning
-   * in effect behave as a one element buffer in front of both the sources, that eagerly demands an element on start
-   * (so it can not be combined with `Source.lazy` to defer materialization of `that`).
-   *
-   * This flow will then be kept from producing elements by asserting back-pressure until its time comes.
-   *
-   * When needing a prepend operator that is not detached use [[#prependLazyMat]]
+   * Both inputs are materialized together, but this operator does not pull this Flow
+   * until the prepended Source completes. Use [[#prependMat]] to prefetch from both inputs.
    *
    * @see [[#prependLazy]].
    *
@@ -4448,7 +4440,7 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
    */
   def prependLazyMat[U >: Out, Mat2, Mat3](that: Graph[SourceShape[U], Mat2])(
       matF: (Mat, Mat2) => Mat3): ReprMat[U, Mat3] =
-    viaMat(prependGraph(that, detached = true))(matF)
+    viaMat(prependGraph(that, detached = false))(matF)
 
   /**
    * Provides a secondary source that will be consumed if this stream completes without any

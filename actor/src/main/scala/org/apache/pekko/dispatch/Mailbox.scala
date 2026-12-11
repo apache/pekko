@@ -13,10 +13,10 @@
 
 package org.apache.pekko.dispatch
 
-import java.util.{ Comparator, Deque, PriorityQueue, Queue }
 import java.util.concurrent._
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
+import java.util.{ Comparator, Deque, PriorityQueue, Queue }
 
 import scala.annotation.tailrec
 import scala.concurrent.duration.{ Duration, FiniteDuration }
@@ -27,8 +27,8 @@ import pekko.actor.{ ActorCell, ActorRef, ActorSystem, DeadLetter, InternalActor
 import pekko.annotation.InternalStableApi
 import pekko.dispatch.sysmsg._
 import pekko.event.Logging.Error
-import pekko.util.{ BoundedBlockingQueue, StablePriorityBlockingQueue, StablePriorityQueue }
 import pekko.util.Helpers.ConfigOps
+import pekko.util.{ BoundedBlockingQueue, StablePriorityBlockingQueue, StablePriorityQueue }
 
 import com.typesafe.config.Config
 
@@ -63,11 +63,18 @@ private[pekko] object Mailbox {
  * Mailbox and InternalMailbox is separated in two classes because ActorCell is needed for implementation,
  * but can't be exposed to user defined mailbox subclasses.
  *
+ * A Mailbox must not be a `java.util.concurrent.ForkJoinTask`. It is one object resubmitted for the
+ * whole lifetime of its actor, and `ForkJoinPool.execute` pushes a `ForkJoinTask` as-is instead of
+ * wrapping it, so the same reference returns to the same work-queue slot again and again. That lets a
+ * worker stalled mid-steal move the queue's `base` backwards and permanently damage the queue, and it
+ * lets one exceptional completion disable the mailbox for good.
+ * See https://github.com/ben-manes/caffeine/issues/2021 and
+ * https://github.com/apache/pekko/issues/3620. Pinned by MailboxTaskSubmissionSpec.
+ *
  * INTERNAL API
  */
 private[pekko] abstract class Mailbox(val messageQueue: MessageQueue)
-    extends ForkJoinTask[Unit]
-    with SystemMessageQueue
+    extends SystemMessageQueue
     with Runnable {
 
   import Mailbox._
@@ -263,24 +270,6 @@ private[pekko] abstract class Mailbox(val messageQueue: MessageQueue)
       dispatcher.registerForExecution(this, hasMessageHint = false, hasSystemMessageHint = false)
     }
   }
-
-  override final def getRawResult(): Unit = ()
-  override final def setRawResult(unit: Unit): Unit = ()
-  final override def exec(): Boolean =
-    try {
-      run(); false
-    } catch {
-      case _: InterruptedException =>
-        Thread.currentThread().interrupt()
-        false
-      case anything: Throwable =>
-        val t = Thread.currentThread()
-        t.getUncaughtExceptionHandler match {
-          case null =>
-          case some => some.uncaughtException(t, anything)
-        }
-        throw anything
-    }
 
   /**
    * Process the messages in the mailbox
@@ -497,7 +486,17 @@ private[pekko] trait SystemMessageQueue {
  */
 private[pekko] trait DefaultSystemMessageQueue { self: Mailbox =>
 
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this method so avoid changing it. The agent attaches the
+   *   context that is current at enqueue time to the system message here, and
+   *   `ActorCell.systemInvoke` makes it current again while the message is handled.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/blob/6f9ca5672ce84edbbe36ce0e14386c31d68f479f/instrumentation/pekko/pekko-actor-1.0/javaagent/src/main/java/io/opentelemetry/javaagent/instrumentation/pekkoactor/v1_0/PekkoDefaultSystemMessageQueueInstrumentation.java
   @tailrec
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   final def systemEnqueue(receiver: ActorRef, message: SystemMessage): Unit = {
     assert(message.unlinked)
     if (Mailbox.debug) println("" + receiver + " having enqueued " + message)
