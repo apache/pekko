@@ -44,17 +44,23 @@ Use JDK 21 and these standalone, opt-in tools. Nothing is added to sbt or CI.
 Run from this directory after setting `TLC_JAR` to the absolute path of
 `tla2tools.jar` and putting `apalache-mc` on your PATH:
 
+The commands keep generated files outside the checkout. The first command prints
+where to find logs and traces for this run.
+
 ```sh
+run_dir=$(mktemp -d "${TMPDIR:-/tmp}/pekko-verification.XXXXXXXX")
+printf 'Verification output: %s\n' "$run_dir"
+
 # Check the annotated model's types before exploring its behavior.
-apalache-mc typecheck CompletionReceipts.tla
+apalache-mc --out-dir="$run_dir/apalache-types" typecheck CompletionReceipts.tla
 
 # Positive baseline: both commands should complete without an invariant error.
-java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir states-baseline -config CompletionReceipts.cfg CompletionReceipts.tla
-apalache-mc check --config=CompletionReceipts.cfg --length=4 CompletionReceipts.tla
+java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir "$run_dir/tlc-baseline" -config CompletionReceipts.cfg CompletionReceipts.tla
+apalache-mc --out-dir="$run_dir/apalache-baseline" check --config=CompletionReceipts.cfg --length=4 CompletionReceipts.tla
 
 # Negative control: both commands should report that BothReceipts was violated.
-java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir states-demo -config Demo.cfg CompletionReceipts.tla
-apalache-mc check --config=Demo.cfg --length=4 CompletionReceipts.tla
+java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir "$run_dir/tlc-demo" -config Demo.cfg CompletionReceipts.tla
+apalache-mc --out-dir="$run_dir/apalache-demo" check --config=Demo.cfg --length=4 CompletionReceipts.tla
 ```
 
 `Demo.cfg` selects a deliberately weaker publication guard in the example.
