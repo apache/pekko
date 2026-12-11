@@ -17,9 +17,12 @@ import static org.hamcrest.CoreMatchers.hasItems;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import jdocs.AbstractJavaTest;
@@ -120,6 +123,62 @@ public class WithContextTest extends AbstractJavaTest {
     assertThat(
         list, hasItems(Pair.create("yins", 1), Pair.create("zwyi", 2), Pair.create("dryi", 3)));
     // #asFlowWithContext
+  }
+
+  @Test
+  public void documentGroupedWithinWithContext() throws Exception {
+    // #groupedWithinWithContext
+    SourceWithContext<String, Integer, NotUsed> records =
+        SourceWithContext.fromPairs(
+            Source.from(
+                List.of(
+                    Pair.create("same", 101), Pair.create("same", 103), Pair.create("last", 200))));
+
+    Flow<Pair<String, Integer>, Pair<List<String>, List<Integer>>, NotUsed> batchPairs =
+        Flow.<Pair<String, Integer>>create()
+            .groupedWithin(2, Duration.ofSeconds(1))
+            .map(
+                batch -> {
+                  List<String> values = new ArrayList<>(batch.size());
+                  List<Integer> offsets = new ArrayList<>(batch.size());
+                  for (Pair<String, Integer> item : batch) {
+                    values.add(item.first());
+                    offsets.add(item.second());
+                  }
+                  return Pair.create(values, offsets);
+                });
+    SourceWithContext<List<String>, List<Integer>, NotUsed> batches = records.via(batchPairs);
+    // #groupedWithinWithContext
+
+    assertEquals(
+        List.of(
+            Pair.create(List.of("same", "same"), List.of(101, 103)),
+            Pair.create(List.of("last"), List.of(200))),
+        batches.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+    var nextRecord = new CompletableFuture<Pair<String, Integer>>();
+    var firstBatch = new CompletableFuture<Pair<List<String>, List<Integer>>>();
+    var result =
+        SourceWithContext.fromPairs(
+                Source.single(Pair.create("first", 7)).concat(Source.completionStage(nextRecord)))
+            .via(batchPairs)
+            .asSource()
+            .map(
+                batch -> {
+                  firstBatch.complete(batch);
+                  return batch;
+                })
+            .runWith(Sink.seq(), system);
+
+    try {
+      assertEquals(Pair.create(List.of("first"), List.of(7)), firstBatch.get(3, TimeUnit.SECONDS));
+    } finally {
+      nextRecord.complete(Pair.create("next", 8));
+    }
+    assertEquals(
+        List.of(
+            Pair.create(List.of("first"), List.of(7)), Pair.create(List.of("next"), List.of(8))),
+        result.toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test
