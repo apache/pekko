@@ -19,13 +19,16 @@ Creates a flow that deflate-decompresses a stream of ByteStrings.
 
 ## Description
 
-Creates a flow that deflate-decompresses a stream of ByteStrings.
+By default (`nowrap = false`), the flow expects a [zlib stream](https://www.rfc-editor.org/rfc/rfc1950.html).
+Set `nowrap = true` for [raw DEFLATE](https://www.rfc-editor.org/rfc/rfc1951.html), without the zlib header or
+checksum. Use @ref:[Compression.gzipDecompress](gzipDecompress.md) for the
+[gzip format](https://www.rfc-editor.org/rfc/rfc1952.html).
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** when the compression algorithm produces output for the received `ByteString` (the emitted `ByteString` is of `maxBytesPerChunk` maximum length)
+**emits** when the decompression algorithm produces output for the received `ByteString` (the emitted `ByteString` is of `maxBytesPerChunk` maximum length)
 
 **backpressures** when downstream backpressures
 
