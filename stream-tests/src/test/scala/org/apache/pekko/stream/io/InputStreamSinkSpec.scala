@@ -258,6 +258,29 @@ class InputStreamSinkSpec extends StreamSpec(UnboundedMailboxConfig) {
       }
     }
 
+    for (firstRead <- List(true, false)) {
+      val which = if (firstRead) "the first read" else "a subsequent read"
+      s"report interruption during $which as an IOException" in {
+        val (probe, inputStream) = TestSource[ByteString]().toMat(StreamConverters.asInputStream())(Keep.both).run()
+        try {
+          if (!firstRead) {
+            probe.sendNext(ByteString(1))
+            inputStream.read() should ===(1)
+          }
+          val ex = intercept[IOException] {
+            Thread.currentThread().interrupt()
+            try inputStream.read()
+            finally {
+              val _ = Thread.interrupted() // Do not leave the test thread interrupted.
+            }
+          }
+          ex.getCause shouldBe a[InterruptedException]
+          probe.sendNext(ByteString(2))
+          inputStream.read() should ===(2)
+        } finally inputStream.close()
+      }
+    }
+
     "propagate error to InputStream" in {
       val readTimeout = 3.seconds
       val (probe, inputStream: InputStream) =

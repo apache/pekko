@@ -25,6 +25,7 @@ Bytes emitted through the stream will be available for reading through the `Inpu
 
 The `InputStream` will be ended when the stream flowing into this `Sink` completes, and closing the
 `InputStream` will cancel the inflow of this `Sink`.
+If a read is interrupted while waiting for the stream, it throws an `IOException` with the interruption as its cause.
 
 ## Reactive Streams semantics
 
