@@ -346,12 +346,15 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
   require(priorities.nonEmpty, "A Merge must have one or more input ports")
   require(priorities.forall(_ > 0), "Priorities should be positive integers")
 
+  private val indexedPriorities = priorities.toIndexedSeq
+
   val in: immutable.IndexedSeq[Inlet[T]] = Vector.tabulate(priorities.size)(i => Inlet[T]("MergePrioritized.in" + i))
   val out: Outlet[T] = Outlet[T]("MergePrioritized.out")
   override def initialAttributes: Attributes = DefaultAttributes.mergePrioritized
   override val shape: UniformFanInShape[T, T] = UniformFanInShape(out, in: _*)
 
-  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = {
+    val weights = indexedPriorities
     new GraphStageLogic(shape) with OutHandler {
       private var runningUpstreams = priorities.size
       private val randomGen = new SplittableRandom
@@ -408,7 +411,7 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
 
         while (ix < in.length) {
           if (isAvailable(in(ix))) {
-            tp += priorities(ix)
+            tp += weights(ix)
           }
           ix += 1
         }
@@ -423,7 +426,7 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
 
           while (ix < in.length && (next eq null)) {
             if (isAvailable(in(ix))) {
-              r -= priorities(ix)
+              r -= weights(ix)
               if (r < 0) next = in(ix)
             }
             ix += 1
@@ -433,6 +436,7 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
         }
       }
     }
+  }
 
   override def toString = "MergePrioritized"
 }
