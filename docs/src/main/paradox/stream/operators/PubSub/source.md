@@ -14,7 +14,8 @@ A source that will subscribe to a @apidoc[actor.typed.pubsub.Topic$] and stream 
 @ref[Actor interop operators](../index.md#actor-interop-operators)
 
 Each materialization starts a new subscription. The materialized `NotUsed` value does not acknowledge that the
-topic has registered the subscriber. The topic publishes to its currently known subscribers.
+topic has registered the subscriber. The topic sends live publications to its currently known subscribers.
+New subscribers may also receive messages retained in the topic's startup replay buffer.
 
 Note that it is not possible to propagate the backpressure from the running stream to the pub sub topic,
 if the stream is backpressuring published messages are buffered up to a limit and if the limit is hit
@@ -43,8 +44,8 @@ version=PekkoVersion
 
 @@@div { .callout }
 
-**emits** a message published to the topic is emitted as soon as there is demand from downstream
+**emits** when downstream has demand for a message delivered by the topic
 
-**completes** when the topic actor terminates 
+**completes** never on its own; stopping the topic actor does not complete the source
 
 @@@

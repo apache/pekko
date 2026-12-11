@@ -31,7 +31,8 @@ object PubSub {
   /**
    * Create a source that subscribes to a topic and streams messages published to it. Each materialization starts a
    * new subscription. The materialized `NotUsed` value does not acknowledge that the topic has registered the
-   * subscriber. The topic publishes to its currently known subscribers.
+   * subscriber. The topic sends live publications to its currently known subscribers. New subscribers may also
+   * receive messages retained in the topic's startup replay buffer.
    *
    * Note that it is not possible to propagate the backpressure from the running stream to the pub sub topic,
    * if the stream is backpressuring published messages are buffered up to a limit and if the limit is hit
