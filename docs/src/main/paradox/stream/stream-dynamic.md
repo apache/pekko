@@ -71,7 +71,9 @@ Java
 
 A @apidoc[stream.SharedKillSwitch] allows to control the completion of an arbitrary number operators of @apidoc[stream.FlowShape]. It can be
 materialized multiple times via its @apidoc[flow](stream.SharedKillSwitch) {scala="#flow[T]:org.apache.pekko.stream.Graph[org.apache.pekko.stream.FlowShape[T,T],org.apache.pekko.stream.SharedKillSwitch]" java="#flow()"} method, and all materialized operators linked to it are controlled by the switch.
-Refer to the below for usage examples.
+The switch retains the first termination signal it accepts, whether from `shutdown()` or `abort(error)`.
+It also applies to flows materialized later: they cancel upstream and either complete downstream normally
+(shutdown) or fail it with the original error (abort). Use a new switch for a new lifecycle.
 
  * **Shutdown**
 
