@@ -93,3 +93,13 @@ case, a better solution is usually to build the flow from the ground
 up as a @apidoc[FlowWithContext], instead of first building a
 @apidoc[Flow] and trying to convert it to @apidoc[FlowWithContext]
 after-the-fact.
+
+## Combining materialized values in Java
+
+To keep the materialized value of the appended flow as well as the source's value, use the
+regular Java `viaMat` operator on pairs and wrap the resulting source with `SourceWithContext.fromPairs`.
+
+Java
+:   @@snip [WithContextTest.java](/docs/src/test/java/jdocs/stream/operators/WithContextTest.java) { #withContextViaMat }
+
+For a `FlowWithContext`, use `asFlow()` and `FlowWithContext.fromPairs` the same way.

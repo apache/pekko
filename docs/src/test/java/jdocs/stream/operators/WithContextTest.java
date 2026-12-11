@@ -146,4 +146,41 @@ public class WithContextTest extends AbstractJavaTest {
     assertEquals(List.of(Pair.create("EINS", 1), Pair.create("DREI", 4)), list);
     // #withContextOperators
   }
+
+  @Test
+  public void documentCombiningContextMaterializedValues() throws Exception {
+    // #withContextViaMat
+    SourceWithContext<String, Integer, String> source =
+        SourceWithContext.fromPairs(Source.single(Pair.create("order", 3)))
+            .mapMaterializedValue(ignored -> "source");
+
+    Flow<Pair<String, Integer>, Pair<String, Integer>, Long> flow =
+        Flow.<Pair<String, Integer>>create()
+            .map(pair -> Pair.create(pair.first() + "!", pair.second()))
+            .mapMaterializedValue(ignored -> 7L);
+
+    SourceWithContext<String, Integer, Pair<String, Long>> combined =
+        SourceWithContext.fromPairs(source.asSource().viaMat(flow, Keep.both()));
+    // #withContextViaMat
+
+    var sourceRun = combined.mapContext(n -> n + 1).toMat(Sink.head(), Keep.both()).run(system);
+    assertEquals(Pair.create("source", 7L), sourceRun.first());
+    assertEquals(
+        Pair.create("order!", 4),
+        sourceRun.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+    FlowWithContext<String, Integer, String, Integer, String> initialFlow =
+        FlowWithContext.<String, Integer>create().mapMaterializedValue(ignored -> "flow");
+    FlowWithContext<String, Integer, String, Integer, Pair<String, Long>> combinedFlow =
+        FlowWithContext.fromPairs(initialFlow.asFlow().viaMat(flow, Keep.both()));
+
+    var flowRun =
+        Source.single(Pair.create("order", 3))
+            .viaMat(combinedFlow.mapContext(n -> n + 1), Keep.right())
+            .toMat(Sink.head(), Keep.both())
+            .run(system);
+    assertEquals(Pair.create("flow", 7L), flowRun.first());
+    assertEquals(
+        Pair.create("order!", 4), flowRun.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
 }
