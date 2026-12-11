@@ -79,7 +79,7 @@ private[fusing] object InflightSources {
     private val stream: java.util.stream.BaseStream[T, ?] = open()
     // Negative means unknown size; zero means the stream has been closed.
     private var remaining = -1L
-    private val iterator: java.util.Iterator[T] = {
+    private val iterator: java.util.Iterator[T] = try {
       // Use one terminal cursor, just as JavaStreamSource does. An exact
       // spliterator size is only guaranteed before traversal.
       val spliterator = stream.spliterator()
@@ -95,6 +95,11 @@ private[fusing] object InflightSources {
       if (size == 0L || (size < 0L && !cursor.hasNext)) closeStream()
       else remaining = size
       cursor
+    } catch {
+      case NonFatal(ex) =>
+        // The flattener cannot cancel an inflight source whose constructor did not return.
+        closeStream()
+        throw ex
     }
 
     private def closeStream(): Unit =

@@ -135,6 +135,19 @@ class StreamConvertersSpec extends StreamSpec with DefaultTimeout {
         }
       }
 
+      s"close an inflight Java Stream whose first unsized traversal fails with $name" in {
+        val error = TE("first element failed")
+        val closed = new AtomicInteger()
+        val inner = Source.fromJavaStream(() =>
+          Stream.of[Integer](1).filter(_ => throw error).onClose(() => {
+            closed.incrementAndGet()
+            ()
+          }))
+        val out = flatten(inner).runWith(TestSink())
+        assert(out.request(1).expectError() eq error)
+        closed.get() shouldBe 1
+      }
+
       s"skip a known empty inflight Java Stream and close it once with $name" in {
         val closed = new AtomicInteger()
         val inner = Source.fromJavaStream(() =>
