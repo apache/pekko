@@ -69,6 +69,37 @@ The `zstd(settings)` overload takes a @apidoc[ZstdCompressionSettings](stream.Zs
   that limits the window, for example to 23 (8 MiB) for the HTTP `zstd` content-coding, as required by
   [RFC 9659](https://www.rfc-editor.org/rfc/rfc9659). The default of 0 uses the default of the compression level.
 
+### Dictionary from an array slice
+
+If the dictionary is stored in a larger byte array, pass a valid `offset` and `length` to
+`ByteString.fromArray(bytes, offset, length)`. It copies only the selected range. Use the same
+`ZstdDictionary` for both settings, without specifying another range or a dictionary-specific level.
+
+Scala
+
+```scala
+import org.apache.pekko.stream.{ZstdCompressionSettings, ZstdDecompressionSettings}
+import org.apache.pekko.stream.scaladsl.compression.ZstdDictionary
+import org.apache.pekko.util.ByteString
+
+val dictionary = ZstdDictionary(ByteString.fromArray(bytes, offset, length))
+val compressionSettings = ZstdCompressionSettings().withDictionary(dictionary)
+val decompressionSettings = ZstdDecompressionSettings().withDictionary(dictionary)
+```
+
+Java
+
+```java
+import org.apache.pekko.stream.ZstdCompressionSettings;
+import org.apache.pekko.stream.ZstdDecompressionSettings;
+import org.apache.pekko.stream.javadsl.compression.ZstdDictionary;
+import org.apache.pekko.util.ByteString;
+
+var dictionary = new ZstdDictionary(ByteString.fromArray(bytes, offset, length));
+var compressionSettings = ZstdCompressionSettings.create().withDictionary(dictionary);
+var decompressionSettings = ZstdDecompressionSettings.create().withDictionary(dictionary);
+```
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
