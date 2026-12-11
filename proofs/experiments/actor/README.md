@@ -15,7 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Comparing three verification tools on a small state machine
+# Checking a small state machine with TLC and Apalache
 
 This optional experiment demonstrates how to tell whether a verification check
 can distinguish correct and incorrect behavior. It uses a synthetic receipt
@@ -30,7 +30,7 @@ The connection is a modeling technique, not a code equivalence claim: distinguis
 an intermediate milestone from the condition that makes a later action legal.
 For the actual Classic actor scope and source mapping, start in
 [`FaultHandling.lean`](../../lean/actor/FaultHandling.lean). The Pekko
-`ActorLifeCycleSpec` exercises the real code; neither example here invokes it.
+`ActorLifeCycleSpec` exercises the real code; this example does not invoke it.
 This experiment does not model mailboxes, supervision decisions or scheduler
 fairness, and does not show that any listed actor property was violated or fixed.
 
@@ -40,10 +40,9 @@ Use JDK 21 and these standalone, opt-in tools. Nothing is added to sbt or CI.
 
 - [TLA+ tools 1.7.4 (TLC)](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
 - [Apalache 0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0)
-- [Stainless 0.11.4](https://github.com/epfl-lara/stainless/releases/tag/v0.11.4)
 
 Run from this directory after setting `TLC_JAR` to the absolute path of
-`tla2tools.jar` and putting `apalache-mc` and `stainless` on your PATH:
+`tla2tools.jar` and putting `apalache-mc` on your PATH:
 
 ```sh
 # Check the annotated model's types before exploring its behavior.
@@ -63,24 +62,10 @@ The counterexample is a publication with preparation recorded but no check
 recorded. A nonzero exit on its own is not evidence: check that the tool reports
 an invariant violation rather than a parser, type, or configuration error.
 
-```sh
-# Positive baseline: Stainless should verify all conditions.
-stainless --no-colors ReceiptContract.scala
-
-# Negative control: drop one guard conjunct in a temporary copy only.
-demo_dir=$(mktemp -d)
-sed 's/if (s\.prepared && s\.checked)/if (s.prepared)/' \
-  ReceiptContract.scala > "$demo_dir/ReceiptContract.scala"
-(cd "$demo_dir" && stainless --no-colors ReceiptContract.scala)
-# Expect an invalid postcondition, not a compilation error.
-```
-
 ## Recorded local result
 
 TLC completed the baseline with 5 distinct states; Apalache found no violation
 through 4 transitions. Both rejected the weakened guard in 2 transitions.
-Stainless checked 6 verification conditions: the baseline had 6 valid, and the
-changed copy had 5 valid and 1 invalid (no unknown results in either run).
 
 ## How to interpret the result
 
@@ -91,10 +76,6 @@ changed copy had 5 valid and 1 invalid (no unknown results in either run).
   a clean bounded run excludes violations up to four transitions, not in an
   arbitrary execution. The negative control confirms that this bound is enough
   to exercise the check.
-- **Stainless** proves the postcondition for one pure Scala transition, for every
-  input allowed by its precondition. It does not select a mailbox schedule or
-  analyze the production ActorCell. Keep it for pure logic worth verifying in
-  Scala, not as an additional checker for the same TLA+ spec.
 
 For a small finite Actor or Stream model, use TLC to explore interleavings,
 deadlocks, and any explicitly stated liveness property under documented
