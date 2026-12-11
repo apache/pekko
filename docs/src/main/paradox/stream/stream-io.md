@@ -32,8 +32,9 @@ as the library does it transparently for you.
 ## Streaming TCP
 
 On an established connection with `halfClose = false`, normal cancellation of the read side stops accepting new
-writes. The TCP flow drains bytes it has already accepted before closing the connection. With `halfClose = true`,
-cancelling the read side does not close the write side.
+writes. It drains bytes already in the TCP flow's write buffer or in an outstanding TCP write before closing
+the connection. Elements that have not reached the TCP flow's write handler are not part of that drain.
+With `halfClose = true`, cancelling the read side does not close the write side.
 
 ### Accepting connections: Echo Server
 

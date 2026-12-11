@@ -364,7 +364,7 @@ private[stream] object ConnectionSourceStage {
           // round trip to the connection actor, or if reaching the configured maximum number of round trips, or
           // if writeBuffer capacity has been exceeded.
           writeDelayCountDown -= 1
-          if (writeDelayCountDown == 0 || previousWriteBufferSize == writeBuffer.length ||
+          if (closeRequested || writeDelayCountDown == 0 || previousWriteBufferSize == writeBuffer.length ||
             writeBuffer.length >= writeBufferSize)
             sendWriteBuffer()
           else
@@ -373,7 +373,7 @@ private[stream] object ConnectionSourceStage {
         case WriteAck =>
           if (writeBuffer.isEmpty)
             writeInProgress = false
-          else if (coalesceWritesDisabled || writeBuffer.length >= writeBufferSize)
+          else if (closeRequested || coalesceWritesDisabled || writeBuffer.length >= writeBufferSize)
             sendWriteBuffer()
           else {
             writeDelayCountDown = coalesceWrites
@@ -409,7 +409,7 @@ private[stream] object ConnectionSourceStage {
       }
     }
 
-    private def closeConnectionDownstreamFinished(): Unit = {
+    private def closeConnectionDownstreamFinished(cause: Throwable): Unit = {
       if (connection eq null) {
         // This is an outbound connection for which downstream finished
         // before the connection was even established.
@@ -420,7 +420,17 @@ private[stream] object ConnectionSourceStage {
             connection ! Close
           else
             connection ! ResumeReading
-        } else requestClose()
+        } else {
+          if (!isClosed(bytesIn)) {
+            // onPush has already moved every accepted element to writeBuffer or an in-flight Write.
+            val writeHandler = getHandler(bytesIn)
+            cancel(bytesIn, cause)
+            // AfterDelay keeps the inlet open. While draining, a failure must still abort the
+            // connection and a normal finish must not terminate the stage before the final ACK.
+            if (!isClosed(bytesIn)) setHandler(bytesIn, writeHandler)
+          }
+          requestClose()
+        }
       }
     }
 
@@ -436,7 +446,7 @@ private[stream] object ConnectionSourceStage {
               "Closing connection from {}:{} because downstream cancelled stream without failure",
               remoteAddress.getHostString,
               remoteAddress.getPort)
-            closeConnectionDownstreamFinished()
+            closeConnectionDownstreamFinished(cause)
           case ex =>
             log.debug(
               "Aborting connection from {}:{} because of downstream failure: {}",
@@ -454,7 +464,7 @@ private[stream] object ConnectionSourceStage {
       new InHandler {
         override def onPush(): Unit = {
           val elem = grab(bytesIn)
-          // A pull issued before the read side requested a full close may still be delivered.
+          // With AfterDelay a previously issued pull can arrive before cancellation takes effect.
           if (closeRequested) return
           ReactiveStreamsCompliance.requireNonNullElement(elem)
           if (writeInProgress) {
