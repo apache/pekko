@@ -145,6 +145,17 @@ An end-of-frame marker, e.g. end line `\n`, can do framing via @apidoc[Framing.d
 Or a length-field can be used to build a framing protocol.
 There is a bidi implementing this protocol provided by @apidoc[Framing.simpleFramingProtocol](stream.*.Framing$) {scala="#simpleFramingProtocol(maximumMessageLength:Int):org.apache.pekko.stream.scaladsl.BidiFlow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#simpleFramingProtocol(int)"}.
 
+To write or read a one-way stream of length-prefixed messages, use the encoder or decoder on its own.
+Each frame starts with a four-byte, big-endian payload length. `maximumMessageLength` counts payload bytes, not the prefix.
+The decoder emits one payload per frame, even when the incoming byte chunks split or combine frames.
+
+Scala
+:   Use `Framing.simpleFramingProtocolEncoder(maximumMessageLength)` to encode messages and
+    `Framing.simpleFramingProtocolDecoder(maximumMessageLength)` to decode them.
+
+Java
+:   @@snip [FramingTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/FramingTest.java) { #one-way-framing }
+
 @scala[@scaladoc[JsonFraming](pekko.stream.scaladsl.JsonFraming$#objectScanner(maximumObjectLength:Int):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed])]@java[@javadoc[JsonFraming](pekko.stream.javadsl.JsonFraming#objectScanner(int))] separates valid JSON objects from incoming @apidoc[util.ByteString] objects:
 
 Scala
