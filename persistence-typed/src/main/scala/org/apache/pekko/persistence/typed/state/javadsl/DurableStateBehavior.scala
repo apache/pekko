@@ -35,8 +35,24 @@ import pekko.persistence.typed.state.scaladsl
 
 import com.typesafe.config.Config
 
+object DurableStateBehavior {
+
+  /**
+   * Implement this interface on a durable state behavior to customize its command stash
+   * capacity without changing the ActorSystem default.
+   *
+   * @since 2.1.0
+   */
+  trait WithStashCapacity {
+
+    /** A positive capacity, or an empty Optional to use `pekko.persistence.typed.stash-capacity`. */
+    def stashCapacity(): Optional[java.lang.Integer]
+  }
+}
+
 /**
  * A `Behavior` for a persistent actor with durable storage of its state.
+ * To set a per-behavior stash capacity, implement [[DurableStateBehavior.WithStashCapacity]].
  *
  * API May Change
  */
@@ -149,11 +165,19 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
    */
   @InternalApi private[pekko] final def createDurableStateBehavior(): scaladsl.DurableStateBehavior[Command, State] = {
 
+    val customStashCapacity = this match {
+      case configured: DurableStateBehavior.WithStashCapacity =>
+        val capacity = configured.stashCapacity()
+        if (capacity.isPresent) Some(capacity.get.intValue()) else None
+      case _ => None
+    }
+
     val behavior = new internal.DurableStateBehaviorImpl[Command, State](
       persistenceId,
       emptyState,
       (state, cmd) => commandHandler()(state, cmd).asInstanceOf[EffectImpl[State]],
-      getClass)
+      getClass,
+      customStashCapacity = customStashCapacity)
       .withTag(tag)
       .snapshotAdapter(snapshotAdapter())
       .withDurableStateStorePluginId(durableStateStorePluginId)

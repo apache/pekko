@@ -17,27 +17,46 @@
 
 package org.apache.pekko.persistence.typed.state.javadsl;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import com.typesafe.config.ConfigFactory;
+import java.time.Duration;
+import java.util.Optional;
 import java.util.function.BiFunction;
+import org.apache.pekko.actor.Dropped;
 import org.apache.pekko.actor.testkit.typed.annotations.JUnitJupiterTestKit;
 import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
+import org.apache.pekko.actor.testkit.typed.javadsl.FishingOutcomes;
 import org.apache.pekko.actor.testkit.typed.javadsl.JUnitJupiterTestKitBuilder;
 import org.apache.pekko.actor.testkit.typed.javadsl.LogCapturingExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestKitJUnitJupiterExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
 import org.apache.pekko.actor.typed.ActorRef;
+import org.apache.pekko.actor.typed.Behavior;
+import org.apache.pekko.actor.typed.javadsl.Adapter;
 import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.persistence.testkit.PersistenceTestKitDurableStateStorePlugin;
 import org.apache.pekko.persistence.typed.PersistenceId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @ExtendWith(TestKitJUnitJupiterExtension.class)
 @ExtendWith(LogCapturingExtension.class)
 public class DurableStateReplyEffectTest {
   @JUnitJupiterTestKit
   public ActorTestKit testKit =
       new JUnitJupiterTestKitBuilder()
-          .withCustomConfig(PersistenceTestKitDurableStateStorePlugin.getInstance().config())
+          .withCustomConfig(
+              ConfigFactory.parseString(
+                      """
+                      pekko.persistence.typed {
+                        stash-capacity = 3
+                        stash-overflow-strategy = drop
+                      }
+                      """)
+                  .withFallback(PersistenceTestKitDurableStateStorePlugin.getInstance().config()))
           .build();
 
   private static <Self extends ReplyEffectOps<Integer, Self>> Self unstash(
@@ -122,6 +141,152 @@ public class DurableStateReplyEffectTest {
     actor.tell(probe.ref());
     probe.expectMessage(42);
     probe.expectTerminated(actor);
+  }
+
+  private static final int BARRIER = -1;
+  private static final int OPEN = 0;
+  private static final int STASH_COMMAND_COUNT = 4;
+
+  private record StashCommand(int index, ActorRef<Integer> replyTo) {}
+
+  private static ReplyEffect<Boolean> handleStashCommand(
+      EffectFactories<Boolean> effect, boolean open, StashCommand command) {
+    if (command.index() == BARRIER) {
+      return effect.reply(command.replyTo(), BARRIER);
+    } else if (command.index() == OPEN) {
+      return effect.persist(true).thenReply(command.replyTo(), state -> OPEN).thenUnstashAll();
+    } else if (open) {
+      return effect.reply(command.replyTo(), command.index());
+    } else {
+      return effect.stash();
+    }
+  }
+
+  private void expectStashCapacity(Behavior<StashCommand> behavior, int accepted) {
+    var replies = testKit.createTestProbe(Integer.class);
+    var dropped = testKit.createDroppedMessageProbe();
+    var actor = testKit.spawn(behavior);
+
+    try {
+      // The reply confirms recovery is complete. Only then fill the user stash.
+      actor.tell(new StashCommand(BARRIER, replies.ref()));
+      replies.expectMessage(BARRIER);
+      for (int i = 1; i <= STASH_COMMAND_COUNT; i++) {
+        actor.tell(new StashCommand(i, replies.ref()));
+      }
+
+      actor.tell(new StashCommand(OPEN, replies.ref()));
+      // This command follows the pending persist and the already-stashed commands.
+      actor.tell(new StashCommand(BARRIER, replies.ref()));
+      replies.expectMessage(OPEN);
+      for (int i = 1; i <= accepted; i++) {
+        replies.expectMessage(i);
+      }
+      replies.expectMessage(BARRIER);
+
+      var recipient = Adapter.toClassic(actor);
+      for (int i = accepted; i < STASH_COMMAND_COUNT; i++) {
+        Dropped overflow =
+            dropped
+                .fishForMessage(
+                    Duration.ofSeconds(3),
+                    event ->
+                        event.recipient().equals(recipient)
+                            ? FishingOutcomes.complete()
+                            : FishingOutcomes.continueAndIgnore())
+                .get(0);
+        assertEquals("Stash buffer is full", overflow.reason());
+      }
+    } finally {
+      try {
+        testKit.stop(actor);
+      } finally {
+        dropped.stop();
+        replies.stop();
+      }
+    }
+  }
+
+  private static final class StashingBehavior extends DurableStateBehavior<StashCommand, Boolean>
+      implements DurableStateBehavior.WithStashCapacity {
+    private final Optional<Integer> capacity;
+
+    private StashingBehavior(String id, Optional<Integer> capacity) {
+      super(PersistenceId.ofUniqueId(id));
+      this.capacity = capacity;
+    }
+
+    @Override
+    public Optional<Integer> stashCapacity() {
+      return capacity;
+    }
+
+    @Override
+    public Boolean emptyState() {
+      return false;
+    }
+
+    @Override
+    public CommandHandler<StashCommand, Boolean> commandHandler() {
+      return (state, command) -> handleStashCommand(Effect(), state, command);
+    }
+  }
+
+  private static final class StashingBehaviorWithReplies
+      extends DurableStateBehaviorWithEnforcedReplies<StashCommand, Boolean>
+      implements DurableStateBehavior.WithStashCapacity {
+    private StashingBehaviorWithReplies(String id) {
+      super(PersistenceId.ofUniqueId(id));
+    }
+
+    @Override
+    public Optional<Integer> stashCapacity() {
+      return Optional.of(2);
+    }
+
+    @Override
+    public Boolean emptyState() {
+      return false;
+    }
+
+    @Override
+    public CommandHandlerWithReply<StashCommand, Boolean> commandHandler() {
+      return (state, command) -> handleStashCommand(Effect(), state, command);
+    }
+  }
+
+  @Test
+  public void overrideStashCapacityOnBothJavaBehaviorClasses() {
+    expectStashCapacity(new StashingBehavior("custom-stash", Optional.of(2)), 2);
+    expectStashCapacity(new StashingBehaviorWithReplies("custom-stash-replies"), 2);
+  }
+
+  @Test
+  public void useConfiguredCapacityWhenAnOptedInBehaviorReturnsEmpty() {
+    expectStashCapacity(new StashingBehavior("configured-default-stash", Optional.empty()), 3);
+  }
+
+  @Test
+  public void preserveDefaultCapacityEvenIfSubclassDefinesAnUnrelatedHelper() {
+    expectStashCapacity(
+        new DurableStateBehaviorWithEnforcedReplies<StashCommand, Boolean>(
+            PersistenceId.ofUniqueId("default-stash-replies"), Optional.empty()) {
+          // An existing Java subclass may already have a same-named method.
+          public Optional<Integer> stashCapacity() {
+            return Optional.of(1);
+          }
+
+          @Override
+          public Boolean emptyState() {
+            return false;
+          }
+
+          @Override
+          public CommandHandlerWithReply<StashCommand, Boolean> commandHandler() {
+            return (state, command) -> handleStashCommand(Effect(), state, command);
+          }
+        },
+        3);
   }
 
   @Test

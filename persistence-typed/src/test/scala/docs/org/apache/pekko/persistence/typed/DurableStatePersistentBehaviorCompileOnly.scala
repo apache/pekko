@@ -67,6 +67,11 @@ object DurableStatePersistentBehaviorCompileOnly {
         commandHandler = commandHandler)
     }
     // #behavior
+
+    // #custom-stash-buffer
+    def limitedCounter(id: String): DurableStateBehavior[Command[?], State] =
+      counter(id).withStashCapacity(100)
+    // #custom-stash-buffer
   }
 
   // #structure
