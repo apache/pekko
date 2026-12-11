@@ -26,6 +26,7 @@ import pekko.io.Udp
 import pekko.io.dns.internal.DnsClient.{
   Answer,
   DropRequest,
+  DropTcpRequest,
   Dropped,
   DuplicateId,
   Question4,
@@ -147,6 +148,7 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       // the lookup is given up, and a later one asks the same question with the same id
       client ! DropRequest(exampleRequest)
       expectMsg(Dropped(exampleRequest.id))
+      tcpClientProbe.expectMsg(DropTcpRequest(firstAttempt))
       client ! exampleRequest
       expectMsgType[Udp.Send]
 
@@ -172,6 +174,91 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       // and a failure that is reported again finds nothing to fail
       tcpClientProbe.reply(TcpRequestFailed(secondAttempt, new RuntimeException("second attempt")))
       expectNoMessage(100.millis)
+    }
+
+    "drop the TCP request of a lookup that is given up" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+      val truncatedResponse = Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(),
+        dnsServerAddress)
+
+      client ! exampleRequest
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+
+      expectMsgType[Udp.Send]
+      client ! truncatedResponse
+      val tcpRequest = tcpClientProbe.expectMsgType[TcpRequest]
+
+      client ! DropRequest(exampleRequest)
+      expectMsg(Dropped(exampleRequest.id))
+      tcpClientProbe.expectMsg(DropTcpRequest(tcpRequest))
+
+      // returned by the supervisor of the TCP client while the client is stopped, this doesn't affect a later lookup
+      client ! exampleRequest
+      expectMsgType[Udp.Send]
+      tcpClientProbe.reply(DropTcpRequest(tcpRequest))
+      client ! Udp.Received(exampleResponseMessage.write(), dnsServerAddress)
+      expectMsg(exampleResponse)
+      // which has not been handed over to the TCP client
+      tcpClientProbe.expectNoMessage(100.millis)
+    }
+
+    "drop the TCP request of a lookup that is answered over UDP after all" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+      val truncatedResponse = Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(),
+        dnsServerAddress)
+
+      client ! exampleRequest
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+
+      expectMsgType[Udp.Send]
+      client ! truncatedResponse
+      val tcpRequest = tcpClientProbe.expectMsgType[TcpRequest]
+
+      client ! Udp.Received(exampleResponseMessage.write(), dnsServerAddress)
+      expectMsg(exampleResponse)
+      tcpClientProbe.expectMsg(DropTcpRequest(tcpRequest))
+    }
+
+    "hand over a lookup to the TCP client only once" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+      val truncatedResponse = Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(),
+        dnsServerAddress)
+
+      client ! exampleRequest
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+
+      expectMsgType[Udp.Send]
+      client ! truncatedResponse
+      client ! truncatedResponse
+      tcpClientProbe.expectMsgType[TcpRequest]
+      tcpClientProbe.expectNoMessage(100.millis)
     }
 
     "fail a lookup whose TCP request is returned because the TCP client is stopped" in {
