@@ -17,7 +17,7 @@ import java.util.UUID.{ randomUUID => newUuid }
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic._
 
-import scala.concurrent.{ Await, Future }
+import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.actor.Actor._
@@ -160,6 +160,42 @@ class ActorLifeCycleSpec extends PekkoSpec with BeforeAndAfterEach with Implicit
       }
       a ! "hello"
       expectMsg(42)
+    }
+
+    "retry creation when preStart is interrupted and the supervisor restarts the child" in {
+      val attempts = new AtomicInteger(0)
+      val interruption = new InterruptedException("interrupted preStart")
+      val observedFailure = Promise[ActorInitializationException]()
+      val childProps = Props(new Actor {
+        private val generation = attempts.getAndIncrement()
+
+        override def preStart(): Unit =
+          if (generation == 0) throw interruption
+
+        override def receive: Receive = {
+          case "generation" => sender() ! generation
+        }
+      }).withDeploy(Deploy.local)
+      val strategy = OneForOneStrategy(maxNrOfRetries = 1) {
+        case failure: ActorInitializationException =>
+          observedFailure.trySuccess(failure)
+          SupervisorStrategy.Restart
+        case _ => SupervisorStrategy.Escalate
+      }
+      val supervisor = system.actorOf(Props(classOf[Supervisor], strategy))
+
+      try {
+        EventFilter.error(start = "changing Recreate into Create after").intercept {
+          filterException[ActorInitializationException] {
+            val child = Await.result((supervisor ? childProps).mapTo[ActorRef], timeout.duration)
+            val failure = Await.result(observedFailure.future, timeout.duration)
+            assert(failure.getCause eq interruption)
+            failure.getMessage should include("interruption during creation")
+            Await.result((child ? "generation").mapTo[Int], timeout.duration) shouldBe 1
+            attempts.get() shouldBe 2
+          }
+        }
+      } finally system.stop(supervisor)
     }
 
     "not break supervisor strategy due to unhandled exception in preStart" in {

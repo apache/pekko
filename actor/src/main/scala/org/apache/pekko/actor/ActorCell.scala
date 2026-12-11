@@ -675,7 +675,8 @@ private[pekko] class ActorCell(
         publish(Debug(self.path.toString, clazz(created), "started (" + created + ")"))
     } catch {
       case e: InterruptedException =>
-        setFailedFatally()
+        // The incomplete instance is cleared, so a retry must use the self-create failure state.
+        setFailed(self)
         failActor()
         Thread.currentThread().interrupt()
         throw ActorInitializationException(self, "interruption during creation", e)
