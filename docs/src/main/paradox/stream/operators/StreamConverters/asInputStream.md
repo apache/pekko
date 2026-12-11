@@ -21,7 +21,9 @@ Create a sink which materializes into an `InputStream` that can be read to trigg
 ## Description
 
 Create a sink which materializes into an `InputStream` that can be read to trigger demand through the sink.
-Bytes emitted through the stream will be available for reading through the `InputStream`
+Bytes emitted through the stream will be available for reading through the `InputStream`.
+A valid zero-length read returns `0` immediately, even for an empty destination array. Invalid destination
+ranges throw `IndexOutOfBoundsException` without consuming bytes.
 
 The `InputStream` will be ended when the stream flowing into this `Sink` completes, and closing the
 `InputStream` will cancel the inflow of this `Sink`.
