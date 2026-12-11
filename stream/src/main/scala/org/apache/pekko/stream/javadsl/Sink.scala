@@ -557,6 +557,8 @@ object Sink {
    * With `prefetch` set to 0, this operator requests its first element only when the inner sink requests it.
    * With `prefetch` set to 1, it requests one element at startup, as in the one-argument overload.
    * No other values are supported. The prefetch setting does not affect buffering in other operators.
+   *
+   * @since 2.1.0
    */
   def eagerCompletionStageSink[T, M](
       future: CompletionStage[? <: Graph[? <: SinkShape[? >: T], M]],

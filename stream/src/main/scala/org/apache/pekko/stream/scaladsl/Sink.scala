@@ -771,6 +771,8 @@ object Sink {
    * With `prefetch = 0`, this operator requests its first element only when the inner sink requests it.
    * With `prefetch = 1`, it requests one element at startup, as in the one-argument overload.
    * No other values are supported. The prefetch setting does not affect buffering in other operators.
+   *
+   * @since 2.1.0
    */
   def eagerFutureSink[T, M](future: Future[Sink[T, M]], prefetch: Int): Sink[T, Future[M]] =
     Sink.fromGraph(new EagerFutureSink(future, EagerFutureSink.prefetchFirstElement(prefetch)))

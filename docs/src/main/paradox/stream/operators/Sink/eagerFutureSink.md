@@ -38,7 +38,9 @@ with `NeverMaterializedException`.
 By default the operator requests one element at startup. If upstream then completes with an element buffered,
 the inner sink receives that element on demand before completion. Use `Sink.eagerFutureSink(future, prefetch = 0)`
 to request nothing until the selected sink signals demand. A sink that cancels immediately can then cancel
-without requesting an element from this operator's upstream. This does not disable buffers elsewhere in the stream.
+without requesting an element from this operator's upstream. With zero prefetch, a source that detects it is empty
+only when pulled will not signal completion until the selected sink requests an element.
+This setting does not disable buffers elsewhere in the stream.
 Use the default if selecting the sink depends on the first upstream element being produced.
 The only supported prefetch values are `0` and `1`; other values throw `IllegalArgumentException`.
 
