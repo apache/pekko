@@ -13,7 +13,8 @@ A source that will subscribe to a @apidoc[actor.typed.pubsub.Topic$] and stream 
 
 @ref[Actor interop operators](../index.md#actor-interop-operators)
 
-The source can be materialized  multiple times, each materialized stream will stream messages published to the topic after the stream has started.
+Each materialization starts a new subscription. The materialized `NotUsed` value does not acknowledge that the
+topic has registered the subscriber. The topic publishes to its currently known subscribers.
 
 Note that it is not possible to propagate the backpressure from the running stream to the pub sub topic,
 if the stream is backpressuring published messages are buffered up to a limit and if the limit is hit
