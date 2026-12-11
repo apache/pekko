@@ -114,6 +114,10 @@ interruption as its cause. If a custom strategy
 chooses `Resume`, or chooses `Restart` and allows another attempt, Pekko tries a fresh creation:
 if construction succeeds it calls `preStart`, not `preRestart` or `postRestart`.
 
+Once a restart completes successfully, later message failures follow the supervision strategy normally:
+even if an earlier restart attempt failed, `Resume` keeps the recovered instance and
+`Restart` calls its `preRestart` hook before creating another replacement.
+
 @@@
 
 @@@ div { .group-scala }

@@ -418,45 +418,66 @@ class SupervisorSpec
       ping(actor3)
     }
 
-    "attempt restart when exception during restart" in {
-      val inits = new AtomicInteger(0)
-      val supervisor = system.actorOf(Props(
-        new Supervisor(OneForOneStrategy(maxNrOfRetries = 3, withinTimeRange = 10.seconds)(classOf[Exception] :: Nil))))
+    Seq("resume" -> SupervisorStrategy.Resume, "restart" -> SupervisorStrategy.Restart).foreach {
+      case (label, directive) =>
+        s"attempt restart when exception during restart, then $label the recovered instance" in {
+          val inits = new AtomicInteger(0)
+          val request = "fail after recovery"
+          val failure = new IllegalStateException(request)
+          val strategy = OneForOneStrategy(maxNrOfRetries = 3, withinTimeRange = 10.seconds) {
+            case e if e eq failure => directive
+            case _: Exception      => SupervisorStrategy.Restart
+          }
+          val supervisor = system.actorOf(Props(new Supervisor(strategy)))
 
-      val dyingProps = Props(new Actor {
-        val init = inits.getAndIncrement()
-        if (init % 3 == 1) throw new IllegalStateException("Don't wanna!")
+          val dyingProps = Props(new Actor {
+            val init = inits.getAndIncrement()
+            if (init % 3 == 1) throw new IllegalStateException("Don't wanna!")
 
-        override def preRestart(cause: Throwable, msg: Option[Any]): Unit = {
-          if (init % 3 == 0) throw new IllegalStateException("Don't wanna!")
+            override def preRestart(cause: Throwable, msg: Option[Any]): Unit = {
+              if (cause eq failure) testActor ! ((init, cause, msg))
+              if (init % 3 == 0) throw new IllegalStateException("Don't wanna!")
+            }
+
+            def receive = {
+              case Ping      => sender() ! init
+              case `request` => throw failure
+              case DieReply  =>
+                val e = new RuntimeException("Expected")
+                sender() ! Status.Failure(e)
+                throw e
+            }
+          })
+          supervisor ! dyingProps
+          val dyingActor = expectMsgType[ActorRef]
+
+          filterEvents(
+            EventFilter[RuntimeException]("Expected", occurrences = 1),
+            EventFilter[PreRestartException]("Don't wanna!", occurrences = 1),
+            EventFilter[PostRestartException]("Don't wanna!", occurrences = 1)) {
+            intercept[RuntimeException] {
+              Await.result(dyingActor.?(DieReply)(DilatedTimeout, self), DilatedTimeout)
+            }
+          }
+
+          dyingActor ! Ping
+          expectMsg(2)
+
+          // Each directive is the *first* one after a fresh recovery. A prior Resume must not
+          // be allowed to repair the state that the independent Restart scenario is testing.
+          val restarting = directive == SupervisorStrategy.Restart
+          val log = if (restarting) EventFilter[IllegalStateException](message = request, occurrences = 1)
+          else EventFilter.warning(message = request, occurrences = 1)
+          log.intercept {
+            dyingActor ! request
+          }
+          if (restarting) expectMsg((2, failure, Some(request)))
+          dyingActor ! Ping
+          expectMsg(if (restarting) 3 else 2)
+
+          system.stop(supervisor)
         }
 
-        def receive = {
-          case Ping     => sender() ! PongMessage
-          case DieReply =>
-            val e = new RuntimeException("Expected")
-            sender() ! Status.Failure(e)
-            throw e
-        }
-      })
-      supervisor ! dyingProps
-      val dyingActor = expectMsgType[ActorRef]
-
-      filterEvents(
-        EventFilter[RuntimeException]("Expected", occurrences = 1),
-        EventFilter[PreRestartException]("Don't wanna!", occurrences = 1),
-        EventFilter[PostRestartException]("Don't wanna!", occurrences = 1)) {
-        intercept[RuntimeException] {
-          Await.result(dyingActor.?(DieReply)(DilatedTimeout, self), DilatedTimeout)
-        }
-      }
-
-      dyingActor ! Ping
-      expectMsg(PongMessage)
-
-      inits.get should ===(3)
-
-      system.stop(supervisor)
     }
 
     "not lose system messages when a NonFatal exception occurs when processing a system message" in {

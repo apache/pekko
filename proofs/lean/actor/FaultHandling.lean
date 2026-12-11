@@ -42,6 +42,9 @@ Source map:
   supervisor decision to faultCreate. faultCreate requests child stops;
   handleChildTerminated progresses the wait, and finishCreate releases its
   own mailbox hold before entering creation again.
+* FaultHandling.finishRecreate releases the old failure hold before constructing
+  the replacement. Its fatal marker is retired separately, after both postRestart
+  and receive-timeout setup return normally. An inherited hold is not ours to release.
 * A later ordinary faultResume leaves the current generation in place.
 
 The effects list only the relevant local actions, not every JVM side effect.
@@ -54,14 +57,11 @@ The Stop allowance models a finite positive limit without a time window.
 
 ActorLifeCycleSpec separately checks the real interrupted preStart / Restart,
 later ordinary Resume, direct constructor interruption / Resume, and watched
-Stop after the allowed restart. SupervisorSpec separately exercises ordinary
-startup recovery. These executable controls do not prove the model faithful
-for every Scala execution.
+Stop after the allowed restart. SupervisorSpec separately checks the first
+ordinary Resume or Restart after a successful replacement, including which
+generation receives preRestart. These controls do not establish equivalence to Scala.
 
 Open obligations, not results or assertions about reachability:
-* #4024: model finishRecreate recovery and show when a successfully initialized
-  replacement may become healthy. Active is not enough; clearFailed deliberately models its
-  current inability to clear a fatal marker.
 * #4025: this branch stamps a creation failure before its first report. A
   successful call of handleInvokeFailure still suspends and notifies even if
   already marked. The target is to preserve that first report but not add a
@@ -113,6 +113,11 @@ def Failure.set (owner : Owner) : Failure → Failure
 
 def Failure.clearOwned : Failure → Failure
   | .owned _ => .clear
+  | marker => marker
+
+-- The success-only checkpoint does not clear a new ordinary failure owner.
+def Failure.clearFatal : Failure → Failure
+  | .fatal => .clear
   | marker => marker
 
 def Failure.isFailed : Failure → Bool
@@ -483,6 +488,90 @@ theorem laterOrdinaryResumeRetainsTheInstance (cell : Cell)
     holds := { cell.holds with failures := releaseSelf cell.holds.failures } }
   refine ⟨⟨next, [.releaseOwnMailboxHold, .resumeChildren .self]⟩, ?_, rfl, rfl, rfl, rfl⟩
   simp [resumeLive, Failure.clearOwned, next, active, present, owned, suspended]
+
+-- finishRecreate releases its own hold before it runs user code. The old
+-- fatal marker survives this ordinary cleanup; construction alone is not recovery.
+def prepareOwnedRecreation (cell : Cell) : Cell :=
+  { cell with
+    failure := cell.failure.clearOwned
+    holds := { cell.holds with failures := releaseSelf cell.holds.failures } }
+
+-- These are observations in program order, not a claim about the dispatcher.
+inductive RecreateProgress where
+  | starting
+  | instanceAssigned
+  | postRestartReturned
+  | receiveTimeoutChecked
+  deriving DecidableEq
+
+def completeRecreation (cell : Cell) : Cell :=
+  { cell with phase := .active, failure := cell.failure.clearFatal }
+
+def checkpointRecreation (cell : Cell) (progress : RecreateProgress) : Option Cell :=
+  if progress = .receiveTimeoutChecked ∧ cell.phase = .recreating ∧ cell.currentInstance.isSome = true
+  then some (completeRecreation cell)
+  else none
+
+-- An incomplete restart cannot retire its fatal marker through this checkpoint.
+theorem noRecreateCheckpointBeforeTimeoutCheck (cell : Cell) (progress : RecreateProgress)
+    (incomplete : progress ≠ .receiveTimeoutChecked) : checkpointRecreation cell progress = none := by
+  simp [checkpointRecreation, incomplete]
+
+theorem recreateCheckpointPreservesOrdinaryMarker (marker : Failure) (ordinary : marker ≠ .fatal) :
+    marker.clearFatal = marker := by
+  cases marker <;> simp_all [Failure.clearFatal]
+
+-- Crossing the checkpoint changes neither the new actor's identity nor any
+-- outstanding hold. An inherited suspension can still keep the mailbox closed.
+theorem successfulRecreationClearsOnlyFatalMarker (cell : Cell)
+    (recreating : cell.phase = .recreating) (present : cell.currentInstance.isSome = true) :
+    checkpointRecreation cell .receiveTimeoutChecked = some (completeRecreation cell) ∧
+      (completeRecreation cell).failure = cell.failure.clearFatal ∧
+      (completeRecreation cell).holds = cell.holds ∧
+      (completeRecreation cell).currentInstance = cell.currentInstance ∧
+      (completeRecreation cell).self = cell.self := by
+  simp [checkpointRecreation, completeRecreation, recreating, present]
+
+-- Releasing one self-owned hold is distinct from retiring the old marker:
+-- they occur before and after the lifecycle hook, respectively.
+theorem ownFatalRecreationBalancesOnlyOwnHold (cell : Cell)
+    (recreating : cell.phase = .recreating) (fatal : cell.failure = .fatal)
+    (held : .self ∈ cell.holds.failures) :
+    let prepared := prepareOwnedRecreation cell
+    let replacement := assignInstance prepared
+    let recovered := completeRecreation replacement
+    prepared.failure = .fatal ∧
+      checkpointRecreation replacement .receiveTimeoutChecked = some recovered ∧
+      recovered.failure = .clear ∧ recovered.holds.total + 1 = cell.holds.total ∧
+      recovered.holds.inherited = cell.holds.inherited ∧
+      (∀ owner, owner ≠ .self →
+        recovered.holds.failures.count owner = cell.holds.failures.count owner) ∧
+      recovered.self = cell.self ∧ recovered.currentInstance = some cell.nextGeneration := by
+  obtain ⟨size, counts⟩ := releaseSelfPreservesOtherHolds _ held
+  have total : (releaseSelf cell.holds.failures).length + cell.holds.inherited + 1 =
+      cell.holds.failures.length + cell.holds.inherited := by omega
+  simp [prepareOwnedRecreation, assignInstance, completeRecreation, checkpointRecreation,
+    Failure.clearOwned, Failure.clearFatal, Holds.total, recreating, fatal, total]
+  exact counts
+
+-- The caller has an allowed Restart and a normal child container. This models
+-- only faultRecreate's choice of hook target, not scheduling or execution of user code.
+def normalRestartHookTarget (cell : Cell) : Option Generation :=
+  if cell.failure = .fatal then none else cell.currentInstance
+
+-- After the successful checkpoint, a subsequent ordinary user failure belongs to
+-- the new generation. A normal Restart selects its preRestart, rather than skipping it.
+theorem ordinaryRestartTargetsRecoveredGeneration (cell : Cell) (cause : CauseId)
+    (recreating : cell.phase = .recreating) (fatal : cell.failure = .fatal) :
+    let replacement := assignInstance (prepareOwnedRecreation cell)
+    let recovered := completeRecreation replacement
+    let nextFailure := reportFailure { recovered with envelope := .userMessage } (.liveFailure cause)
+    checkpointRecreation replacement .receiveTimeoutChecked = some recovered ∧
+      nextFailure.cell.failure = .owned .self ∧
+      normalRestartHookTarget nextFailure.cell = some cell.nextGeneration := by
+  simp [checkpointRecreation, completeRecreation, assignInstance, prepareOwnedRecreation,
+    Failure.clearOwned, Failure.clearFatal, reportFailure, reporting, Envelope.owner, Failure.set,
+    normalRestartHookTarget, recreating, fatal]
 
 -- Current ordinary cleanup does not turn a fatal marker into a clear one.
 theorem stickyFatalIsNotClearedByClearOwned : Failure.fatal.clearOwned = .fatal := rfl
