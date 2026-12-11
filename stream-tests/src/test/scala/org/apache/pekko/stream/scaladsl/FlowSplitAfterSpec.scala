@@ -13,7 +13,10 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.Await
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -22,6 +25,7 @@ import pekko.stream.StreamSubscriptionTimeoutTerminationMode
 import pekko.stream.Supervision.{ Decider, resumingDecider }
 import pekko.stream._
 import pekko.stream.impl.SubscriptionTimeoutException
+import pekko.stream.impl.fusing.Split
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
@@ -144,6 +148,65 @@ class FlowSplitAfterSpec extends StreamSpec("""
         3.second) should ===(1 to 10)
     }
 
+    "keep consecutive split elements in nonempty ordered substreams" in {
+      val groups = Source(List(1, 2, 4, 5))
+        .splitAfter(_ % 2 == 0)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      Await.result(groups, 3.seconds) shouldBe Seq(Seq(1, 2), Seq(4), Seq(5))
+    }
+
+    "not start an empty substream when completion follows a single split element" in {
+      val groups = Source.unfold(false) {
+        case false => Some((true, 2))
+        case true  => None
+      }.splitAfter(_ => true)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      Await.result(groups, 3.seconds) shouldBe Seq(Seq(2))
+    }
+
+    "allow the next group after a substream cancels without pulling" in {
+      val boundary = Promise[Unit]()
+      val timeout = 150.millis
+      val split = Split.after[Int] { elem =>
+        if (elem == 2) {
+          val _ = boundary.trySuccess(())
+        }
+        elem == 2
+      }
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 2, 3))
+        .via(split)
+        .withAttributes(ActorAttributes.supervisionStrategy(resumingDecider) and
+          ActorAttributes.streamSubscriptionTimeout(timeout, StreamSubscriptionTimeoutTerminationMode.cancel))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      Await.result(boundary.future, 3.seconds)
+      master.expectNoMessage(timeout * 3)
+      master.request(1)
+      Await.result(master.expectNext().runWith(Sink.seq), 3.seconds) shouldBe Seq(3)
+      master.expectComplete()
+    }
+
+    "complete after a child cancels before pulling and no later element matches" in {
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 3))
+        .via(Split.after[Int](_ == 2))
+        .withAttributes(ActorAttributes.supervisionStrategy(resumingDecider))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      master.expectComplete()
+    }
+
     "support cancelling substreams" in {
       new SubstreamsSupport(splitAfter = 5, elementCount = 8) {
         val s1 = StreamPuppet(expectSubFlow().runWith(Sink.asPublisher(false)))
@@ -257,6 +320,43 @@ class FlowSplitAfterSpec extends StreamSpec("""
       upstreamSubscription.sendComplete()
       subscriber.expectComplete()
       substreamPuppet2.expectComplete()
+    }
+
+    for ((position, input, expected) <- List(
+        ("at stream start", Vector(-1, -2, 1, 2, 3, 4), Vector(Vector(1, 2, 3), Vector(4))),
+        ("after a completed substream", Vector(1, 2, 3, -1, 4, 5, 6, 7),
+          Vector(Vector(1, 2, 3), Vector(4, 5, 6), Vector(7))),
+        ("at the end after a split", Vector(1, 2, 3, -1), Vector(Vector(1, 2, 3))))) {
+      s"resume without opening an empty substream when the predicate throws $position" in {
+        val failure = TE("unclassifiable element")
+        val resumed = new AtomicInteger
+        val decider: Decider = {
+          case cause if cause eq failure =>
+            val _ = resumed.incrementAndGet()
+            Supervision.Resume
+          case _ => Supervision.Stop
+        }
+
+        val groups = Source(input)
+          .splitAfter(n => if (n < 0) throw failure else n % 3 == 0)
+          .fold(Vector.empty[Int])(_ :+ _)
+          .concatSubstreams
+          .withAttributes(ActorAttributes.supervisionStrategy(decider))
+          .runWith(Sink.seq)
+
+        Await.result(groups, 3.seconds) shouldBe expected
+        resumed.get() shouldBe input.count(_ < 0)
+      }
+    }
+
+    "stop with the original predicate exception on the first element by default" in {
+      val failure = TE("unclassifiable first element")
+      val result = Source(1 to 2)
+        .splitAfter(n => if (n == 1) throw failure else false)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      (intercept[TE](Await.result(result, 3.seconds)) should be).theSameInstanceAs(failure)
     }
 
     "pass along early cancellation" in {

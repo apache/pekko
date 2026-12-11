@@ -2774,6 +2774,14 @@ trait FlowOps[+Out, +Mat] {
    * emits them to a stream of output streams. It *ends* the current substream when the
    * predicate is true.
    *
+   * If the predicate throws a non-fatal exception, [[pekko.stream.Supervision.Resume]] drops that element
+   * without treating it as a split point. [[pekko.stream.Supervision.Stop]] and
+   * [[pekko.stream.Supervision.Restart]] fail the stream.
+   *
+   * If downstream cancels the current substream before it reaches a split, [[pekko.stream.Supervision.Stop]]
+   * propagates the cancellation to the outer stream. [[pekko.stream.Supervision.Resume]] and
+   * [[pekko.stream.Supervision.Restart]] drain the rest of that substream and continue at the next split.
+   *
    * @see `splitAfter`
    */
   def splitAfter(p: Out => Boolean): SubFlow[Out, Mat, Repr, Closed] = {

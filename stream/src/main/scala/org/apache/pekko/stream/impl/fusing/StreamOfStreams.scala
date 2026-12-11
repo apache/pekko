@@ -629,7 +629,6 @@ import pekko.util.OptionVal
 
       override def onPull(): Unit = {
         if (substreamSource eq null) {
-          // can be already pulled from substream in case split after
           if (!hasBeenPulled(in)) pull(in)
         } else if (substreamWaitingToBePushed) pushSubstreamSource()
       }
@@ -640,18 +639,22 @@ import pekko.util.OptionVal
       }
 
       override def onPush(): Unit = {
-        val handler = new SubstreamHandler
         val elem = grab(in)
+        val splitHere =
+          try decision == SplitAfter && p(elem)
+          catch {
+            case NonFatal(ex) if decider(ex) == Supervision.Resume =>
+              // No substream has started for this element. Retry in the parent handler.
+              pull(in)
+              return
+          }
 
-        decision match {
-          case SplitAfter if p(elem) =>
-            push(out, Source.single(elem))
-          // Next pull will come from the next substream that we will open
-          case _ =>
-            handler.firstElem = elem
+        if (splitHere) push(out, Source.single(elem))
+        else {
+          val handler = new SubstreamHandler
+          handler.firstElem = elem
+          handOver(handler)
         }
-
-        handOver(handler)
       }
 
       override def onUpstreamFinish(): Unit = completeStage()
@@ -668,9 +671,8 @@ import pekko.util.OptionVal
           setHandler(in, handler)
           setKeepGoing(enabled = handler.hasInitialElement)
 
-          if (isAvailable(out)) {
-            if (decision == SplitBefore || handler.hasInitialElement) pushSubstreamSource() else pull(in)
-          } else substreamWaitingToBePushed = true
+          if (isAvailable(out)) pushSubstreamSource()
+          else substreamWaitingToBePushed = true
         }
       }
 
@@ -717,6 +719,12 @@ import pekko.util.OptionVal
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
+          // This child cannot request its first element once it has cancelled.
+          cancelTimer(SubscriptionTimer)
+          if (hasInitialElement) {
+            firstElem = null.asInstanceOf[T]
+            setKeepGoing(false)
+          }
           substreamCancelled = true
           if (isClosed(in) || propagateSubstreamCancel(cause)) {
             cancelStage(cause)
@@ -736,7 +744,8 @@ import pekko.util.OptionVal
               else {
                 substreamSource = null
                 setHandler(in, parent)
-                pull(in)
+                if (isClosed(out)) completeStage()
+                else if (isAvailable(out)) pull(in)
               }
             } else {
               // Drain into the void
@@ -756,7 +765,7 @@ import pekko.util.OptionVal
         override def onUpstreamFinish(): Unit =
           if (hasInitialElement) willCompleteAfterInitialElement = true
           else {
-            substreamSource.complete()
+            if (!substreamCancelled) substreamSource.complete()
             completeStage()
           }
 
