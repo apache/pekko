@@ -14,6 +14,8 @@
 package org.apache.pekko.stream.io;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
 import java.util.stream.Stream;
@@ -40,7 +42,25 @@ public class SinkAsJavaSourceTest extends StreamTestJupiter {
   public void mustBeAbleToUseAsJavaStream() throws Exception {
     final List<Integer> list = List.of(1, 2, 3);
     final Sink<Integer, Stream<Integer>> streamSink = StreamConverters.asJavaStream();
-    java.util.stream.Stream<Integer> javaStream = Source.from(list).runWith(streamSink, system);
-    assertEquals(list, javaStream.toList());
+    try (Stream<Integer> javaStream = Source.from(list).runWith(streamSink, system)) {
+      assertEquals(list, javaStream.toList());
+    }
+  }
+
+  @Test
+  public void mustBeAbleToUseAsJavaStreamOnSink() {
+    final List<Integer> list = List.of(1, 2, 3);
+    try (Stream<Integer> javaStream = Source.from(list).runWith(Sink.asJavaStream(), system)) {
+      assertEquals(list, javaStream.toList());
+    }
+  }
+
+  @Test
+  public void mustPropagateAnUpstreamFailureThroughAsJavaStreamOnSink() {
+    final IllegalStateException failure = new IllegalStateException("upstream failure");
+    try (Stream<Integer> javaStream =
+        Source.<Integer>failed(failure).runWith(Sink.asJavaStream(), system)) {
+      assertSame(failure, assertThrows(IllegalStateException.class, javaStream::findFirst));
+    }
   }
 }

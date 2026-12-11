@@ -1,0 +1,42 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
+# Sink.asJavaStream
+
+Create a sink that materializes into a blocking Java `Stream`.
+
+@ref[Sink operators](../index.md#sink-operators)
+
+## Signature
+
+@apidoc[Sink.asJavaStream](Sink$) { scala="#asJavaStream[T]():org.apache.pekko.stream.scaladsl.Sink[T,java.util.stream.Stream[T]]" java="#asJavaStream()" }
+
+## Description
+
+Reading the Java `Stream` may block the calling thread while it waits for upstream elements. Do not consume it on a dispatcher that must also run the upstream. The sink stage uses `pekko.stream.materializer.blocking-io-dispatcher` by default; that setting does not move the Java traversal to that dispatcher.
+
+The Java `Stream` ends when the upstream completes, and reading it propagates upstream failures. Always close it, using try-with-resources in Java or `Using.resource` in Scala, even if a terminal operation short-circuits or your code throws. Closing cancels the upstream if it is still active.
+
+This is the same conversion as @ref[StreamConverters.asJavaStream](../StreamConverters/asJavaStream.md).
+
+## Example
+
+Scala
+:   @@snip [StreamConvertersToJava.scala](/docs/src/test/scala/docs/stream/operators/converters/StreamConvertersToJava.scala) { #import #asJavaStreamOnSink }
+
+Java
+:   @@snip [StreamConvertersToJava.java](/docs/src/test/java/jdocs/stream/operators/converters/StreamConvertersToJava.java) { #import #asJavaStreamOnSink }
+
+## Reactive Streams semantics
+
+@@@div { .callout }
+**cancels** when the Java Stream is closed
+
+**backpressures** when the input buffer is full and the Java consumer is not draining it
+@@@

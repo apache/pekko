@@ -9,7 +9,7 @@
 
 # StreamConverters.asJavaStream
 
-Create a sink which materializes into Java 8 `Stream` that can be run to trigger demand through the sink.
+Create a sink that materializes into a blocking Java `Stream`.
 
 @ref[Additional Sink and Source converters](../index.md#additional-sink-and-source-converters)
 
@@ -18,18 +18,15 @@ Create a sink which materializes into Java 8 `Stream` that can be run to trigger
 @apidoc[StreamConverters](StreamConverters$) { scala="#asJavaStream[T]():org.apache.pekko.stream.scaladsl.Sink[T,java.util.stream.Stream[T]]" java="#asJavaStream()" }
 
 ## Description
+Reading the Java `Stream` may block the calling thread while it waits for upstream elements. Do not consume it on a dispatcher that must also run the upstream. The sink stage uses `pekko.stream.materializer.blocking-io-dispatcher` by default; that setting does not move the Java traversal to that dispatcher.
 
-Create a sink which materializes into Java 8 `Stream` that can be run to trigger demand through the sink.
-Elements emitted through the stream will be available for reading through the Java 8 `Stream`.
+The Java `Stream` ends when the upstream completes, and reading it propagates upstream failures. Always close it, using try-with-resources in Java or `Using.resource` in Scala, even if a terminal operation short-circuits or your code throws. Closing cancels the upstream if it is still active.
 
-The Java 8 `Stream` will be ended when the stream flowing into this `Sink` completes, and closing the Java
-`Stream` will cancel the inflow of this `Sink`. If the Java `Stream` throws an exception, the Pekko stream is cancelled.
-
-Be aware that Java `Stream` blocks current thread while waiting on next element from upstream.
+This is the same conversion as @ref[Sink.asJavaStream](../Sink/asJavaStream.md).
 
 ## Example
 
-Here is an example of a @apidoc[Sink] that materializes into a @javadoc[java.util.stream.Stream](java.util.stream.Stream). 
+Here is an example of a @apidoc[Sink] that materializes into a @javadoc[java.util.stream.Stream](java.util.stream.Stream).
 
 Scala
 :   @@snip [StreamConvertersToJava.scala](/docs/src/test/scala/docs/stream/operators/converters/StreamConvertersToJava.scala) { #import #asJavaStream }
@@ -43,5 +40,5 @@ Java
 @@@div { .callout }
 **cancels** when the Java Stream is closed
 
-**backpressures** when no read is pending on the Java Stream
+**backpressures** when the input buffer is full and the Java consumer is not draining it
 @@@

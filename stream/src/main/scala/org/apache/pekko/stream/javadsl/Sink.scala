@@ -229,6 +229,22 @@ object Sink {
     .mapMaterializedValue(src => src.asJava)
 
   /**
+   * Creates a sink that materializes into a sequential Java [[java.util.stream.Stream]].
+   *
+   * Traversing the Java stream may block the calling thread while waiting for elements from upstream.
+   * Do not consume it on a dispatcher that must also run the upstream. The sink stage uses the dispatcher
+   * configured by `pekko.stream.materializer.blocking-io-dispatcher` by default, but this does not move
+   * Java stream traversal to that dispatcher.
+   *
+   * An upstream failure is propagated to the Java consumer. Always close the Java stream, for example with
+   * try-with-resources, even after short-circuiting or an exception in the Java stream. Closing
+   * cancels the upstream if it is still active.
+   *
+   * @since 2.1.0
+   */
+  def asJavaStream[T](): Sink[T, java.util.stream.Stream[T]] = scaladsl.Sink.asJavaStream[T]().asJava
+
+  /**
    * A `Sink` that will invoke the given procedure for each received element. The sink is materialized
    * into a [[java.util.concurrent.CompletionStage]] which will be completed with `Success` when reaching the
    * normal end of the stream, or completed with `Failure` if there is a failure signaled in

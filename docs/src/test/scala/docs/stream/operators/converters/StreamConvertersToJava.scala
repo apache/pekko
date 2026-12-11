@@ -17,6 +17,8 @@ package docs.stream.operators.converters
 import java.util.stream
 import java.util.stream.IntStream
 
+import scala.util.Using
+
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.scaladsl.Keep
@@ -37,9 +39,17 @@ class StreamConvertersToJava extends PekkoSpec with Futures {
 
     val sink: Sink[Int, stream.Stream[Int]] = StreamConverters.asJavaStream[Int]()
 
-    val jStream: java.util.stream.Stream[Int] = source.runWith(sink)
+    val evenCount = Using.resource(source.runWith(sink))(_.count())
     // #asJavaStream
-    jStream.count should be(5)
+    evenCount should be(5L)
+  }
+
+  "demonstrate materialization to a Java stream with Sink" in {
+    // #asJavaStreamOnSink
+    val source: Source[Int, NotUsed] = Source(0 to 9).filter(_ % 2 == 0)
+    val evenCount = Using.resource(source.runWith(Sink.asJavaStream[Int]()))(_.count())
+    // #asJavaStreamOnSink
+    evenCount should be(5L)
   }
 
   "demonstrate conversion from Java8 streams" in {
