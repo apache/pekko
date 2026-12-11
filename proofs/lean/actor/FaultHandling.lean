@@ -199,6 +199,7 @@ def Healthy (cell : Cell) : Prop :=
 inductive ReportedCause where
   | initialization (original : CauseId)
   | liveFailure (original : CauseId)
+  | postRestart (original : CauseId)
   deriving DecidableEq
 
 inductive Effect where
@@ -592,7 +593,7 @@ theorem oneRestartThenStop : restartAllowance 1 = some 0 ∧ restartAllowance 0 
   ⟨rfl, rfl⟩
 
 /-!
-## Whole messages in the initial-creation protocol
+## Whole messages in creation and childless live replacement
 
 The functions above also describe *local* points inside a callback. Only
 `NextStep` below is a scheduling boundary. In particular, neither an empty
@@ -605,8 +606,11 @@ reservation and ordering are not modeled; the trace uses two actual child refs.
 The second component belongs to the supervisor's `ChildRestartStats`, not
 the child. We model delivery of a decision for this child with a finite
 OneForOne allowance and no time window. No claim is made about delivery,
-dispatcher fairness, or the fatal *live* replacement path (`finishRecreate`,
-#4024). During shutdown we track child cleanup, not the detached mailbox.
+dispatcher fairness, or arbitrary user hook behavior. For #4024 we model a
+childless, normally supervised live actor and the catch in `finishRecreate`.
+Each replacement success or caught failure is one message boundary, not an
+invitation to interleave other messages halfway through the JVM callback.
+During shutdown we track child cleanup, not the detached mailbox.
 -/
 
 inductive AttemptResult where
@@ -647,9 +651,33 @@ def permission : FreshDirective → Nat → Option Nat
   | .resume, n => some n
   | .restart, n => restartAllowance n
 
+-- A caught allocation failure retains the previous actor slot; a caught hook
+-- or timeout failure retains the newly assigned slot. clearActorFields clears
+-- the behavior stack and the current envelope, not ActorCell._actor itself.
+inductive ReplacementResult where
+  | started | allocationFailed | postRestartFailed | timeoutFailed
+
+private def failedReplacement (c : Cell) (cause : CauseId) : Cell :=
+  (reportFailure { c with phase := .recreating, failure := .fatal, envelope := .empty }
+    (.postRestart cause) .self).cell
+
+private def attemptReplacement (c : Cell) (outcome : ReplacementResult) (cause : CauseId) : Cell :=
+  let released := prepareOwnedRecreation { c with phase := .recreating, envelope := .empty }
+  match outcome with
+  | .allocationFailed => failedReplacement released cause
+  | .postRestartFailed | .timeoutFailed => failedReplacement (assignInstance released) cause
+  | .started => completeRecreation (assignInstance released)
+
+-- No child termination wait in this live-restart slice. At a message boundary,
+-- .recreating means a caught replacement failure awaiting a new decision;
+-- intermediate progress inside the callback is described by RecreateProgress.
+def LiveRestartEntry (c : Cell) : Prop :=
+  ((c.phase = .active ∧ c.failure = .owned .self) ∨ (c.phase = .recreating ∧ c.failure = .fatal)) ∧
+  c.currentInstance.isSome = true ∧ c.children = [] ∧ .self ∈ c.holds.failures
+
 inductive Action where
   | create | fresh (directive : FreshDirective) | restartDenied | childStopped (ref : Ref)
-  | userFailure | ordinaryResume
+  | userFailure | ordinaryResume | liveRestart (outcome : ReplacementResult) (preRestartTarget : Option Generation)
 
 private def failUserMessage (cell : Cell) (cause : CauseId) : Cell :=
   (reportFailure { cell with envelope := .userMessage } (.liveFailure cause)).cell
@@ -675,6 +703,12 @@ inductive NextStep : ProtocolState → Action → ProtocolState → Prop where
   | ordinaryResume (ok : resumeLive c = some resumed) :
       NextStep ⟨c, n⟩ .ordinaryResume ⟨resumed.cell, n⟩
 
+  | liveRestart (entry : LiveRestartEntry c) (allowed : restartAllowance n = some m)
+      (result : ReplacementResult) (cause : CauseId) :
+      NextStep ⟨c, n⟩ (.liveRestart result (normalRestartHookTarget c)) ⟨attemptReplacement c result cause, m⟩
+  | deniedLive (entry : LiveRestartEntry c) (spent : restartAllowance n = none) :
+      NextStep ⟨c, n⟩ .restartDenied ⟨stopBoundary c, n⟩
+
 inductive Reachable (self : Ref) (budget : Nat) : ProtocolState → Prop where
   | start : Reachable self budget ⟨newCell self, budget⟩
   | step : Reachable self budget before → NextStep before action next → Reachable self budget next
@@ -692,11 +726,14 @@ def LocalBalance (c : Cell) : Prop :=
   | .active => c.currentInstance.isSome = true ∧
       ((c.failure = .clear ∧ c.holds = ⟨[], 0⟩) ∨
        (c.failure = .owned .self ∧ c.holds = ⟨[.self], 0⟩))
-  | .recreating | .terminating | .stopped => True
+  | .recreating => c.currentInstance.isSome = true ∧ c.failure = .fatal ∧ c.holds = ⟨[.self], 0⟩
+  | .terminating | .stopped => True
 
 -- These facts hold along every finite trace of this protocol, not for arbitrary Cells.
 structure Safe (c : Cell) : Prop where
-  notFatal : c.failure ≠ .fatal
+  -- A caught live restart may be fatal while awaiting a new decision, or at shutdown.
+  -- In particular a failed *initial* creation never uses that marker.
+  fatalScope : c.failure = .fatal → c.phase = .recreating ∨ c.phase = .terminating ∨ c.phase = .stopped
   distinctChildren : c.children.Nodup
   distinctPending : c.pendingTermination.Nodup
   nonemptyWait : c.phase = .waitingForRetryChildren → c.pendingTermination ≠ []
@@ -720,10 +757,27 @@ private theorem boundarySafe (boundary : RetryBoundary c result) (wait : c.phase
     have entry := (finishCreateReentersCleanCreation c ready).2
     exact attemptSafe a entry.2.1 entry.2.2 (by simp [finishCreateState, own.2.2, releaseSelf])
 
-private theorem stopSafe (marker : c.failure ≠ .fatal) (children : c.children.Nodup) :
+private theorem stopSafe (children : c.children.Nodup) :
     Safe (stopBoundary c) := by
   unfold stopBoundary
-  split <;> constructor <;> simp [LocalBalance, marker, children]
+  split <;> constructor <;> simp [LocalBalance, children]
+
+private theorem replacementSafe (ok : Safe c) (entry : LiveRestartEntry c)
+    (outcome : ReplacementResult) (cause : CauseId) : Safe (attemptReplacement c outcome cause) := by
+  obtain ⟨origin, present, _, _⟩ := entry
+  rcases origin with ⟨active, owned⟩ | ⟨recreating, fatal⟩
+  · have held : c.holds = ⟨[.self], 0⟩ := by
+      simpa [LocalBalance, active, present, owned] using ok.balance
+    cases outcome <;> constructor <;>
+      simp [attemptReplacement, failedReplacement, reportFailure, reporting, prepareOwnedRecreation,
+        completeRecreation, assignInstance, Failure.clearOwned, Failure.set, Failure.clearFatal,
+        releaseSelf, LocalBalance, present, owned, held, ok.distinctChildren, ok.distinctPending]
+  · have held : c.holds = ⟨[.self], 0⟩ := by
+      simpa [LocalBalance, recreating, present, fatal] using ok.balance
+    cases outcome <;> constructor <;>
+      simp [attemptReplacement, failedReplacement, reportFailure, reporting, prepareOwnedRecreation,
+        completeRecreation, assignInstance, Failure.clearOwned, Failure.set, Failure.clearFatal,
+        releaseSelf, LocalBalance, present, fatal, held, ok.distinctChildren, ok.distinctPending]
 
 private theorem safeStep (ok : Safe before.cell) (step : NextStep before action next) : Safe next.cell := by
   cases step with
@@ -735,8 +789,8 @@ private theorem safeStep (ok : Safe before.cell) (step : NextStep before action 
   | retryChild wait _ b =>
     exact boundarySafe b wait (by simpa [LocalBalance, wait] using ok.balance)
       (ok.distinctChildren.erase _) (ok.distinctPending.erase _)
-  | denied _ _ => exact stopSafe ok.notFatal ok.distinctChildren
-  | stopChild _ _ => exact stopSafe ok.notFatal (ok.distinctChildren.erase _)
+  | denied _ _ => exact stopSafe ok.distinctChildren
+  | stopChild _ _ => exact stopSafe (ok.distinctChildren.erase _)
   | @userFailure c _ healthy cause =>
     obtain ⟨active, present, clear, _, _⟩ := healthy
     have free : c.holds = ⟨[], 0⟩ := by
@@ -754,6 +808,8 @@ private theorem safeStep (ok : Safe before.cell) (step : NextStep before action 
       constructor <;> simp [active, present, owned, held, releaseSelf, Failure.clearOwned, LocalBalance,
         ok.distinctChildren, ok.distinctPending]
     next => contradiction
+  | liveRestart entry _ result cause => exact replacementSafe ok entry result cause
+  | deniedLive => exact stopSafe ok.distinctChildren
 
 theorem initialCreationProtocolInvariant (path : Reachable self budget s) : Safe s.cell := by
   induction path with
@@ -874,5 +930,41 @@ theorem twoChildrenThenFreshResume (self left right : Ref) (distinct : left ≠ 
     .retryChild rfl (by rw [remaining]; exact .head _) (.finished ready _)
   exact ⟨_, _, _, w, rfl, next, remaining, last, .step (.step w next) last,
     successfulQuiescentRetryIsHealthy empty ready rfl rfl, rfl⟩
+
+-- The first replacement installs generation 1 but its postRestart fails. The
+-- next admitted Restart skips that generation's preRestart. After generation 2
+-- commits, a further ordinary failure and permitted Restart invoke its hook.
+-- Each Restart consumes exactly one permission; none is assumed implicitly.
+theorem failedLiveReplacementThenRecovery (self : Ref) (cause extra : Nat) :
+    ∃ first failed recovered later final,
+      Reachable self (extra + 3) first ∧
+      NextStep first (.liveRestart .postRestartFailed (some 0)) failed ∧
+      failed.cell.currentInstance = some 1 ∧ failed.cell.failure = .fatal ∧
+      NextStep failed (.liveRestart .started none) recovered ∧
+      Reachable self (extra + 3) recovered ∧ Healthy recovered.cell ∧
+      NextStep recovered .userFailure later ∧
+      NextStep later (.liveRestart .started (some 2)) final ∧
+      Reachable self (extra + 3) final ∧ final.remainingRestarts = extra := by
+  let started := attemptCreate (newCell self) ⟨.started, [], .nil⟩
+  let first := failUserMessage started cause
+  let failed := attemptReplacement first .postRestartFailed cause
+  let recovered := attemptReplacement failed .started cause
+  let later := failUserMessage recovered cause
+  have running : Reachable self (extra + 3) ⟨started, extra + 3⟩ :=
+    .step .start (.create (newCellIsCreating self) _)
+  have reported : Reachable self (extra + 3) ⟨first, extra + 3⟩ :=
+    .step running (.userFailure ⟨rfl, rfl, rfl, rfl, rfl⟩ cause)
+  have miss : NextStep ⟨first, extra + 3⟩ (.liveRestart .postRestartFailed (some 0)) ⟨failed, extra + 2⟩ :=
+    .liveRestart ⟨.inl ⟨rfl, rfl⟩, rfl, rfl, .head _⟩ rfl _ cause
+  have hit : NextStep ⟨failed, extra + 2⟩ (.liveRestart .started none) ⟨recovered, extra + 1⟩ :=
+    .liveRestart ⟨.inr ⟨rfl, rfl⟩, rfl, rfl, .head _⟩ rfl _ cause
+  have healthy : Healthy recovered := ⟨rfl, rfl, rfl, rfl, rfl⟩
+  have live := Reachable.step (.step reported miss) hit
+  have ordinary : NextStep ⟨recovered, extra + 1⟩ .userFailure ⟨later, extra + 1⟩ :=
+    .userFailure healthy cause
+  have last : NextStep ⟨later, extra + 1⟩ (.liveRestart .started (some 2)) ⟨_, extra⟩ :=
+    .liveRestart ⟨.inl ⟨rfl, rfl⟩, rfl, rfl, .head _⟩ rfl .started cause
+  exact ⟨_, _, _, _, _, reported, miss, rfl, rfl, hit, live, healthy, ordinary, last,
+    .step (.step live ordinary) last, rfl⟩
 
 end Pekko.Actor.FaultHandling
