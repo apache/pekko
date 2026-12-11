@@ -39,6 +39,9 @@ that has to be added explicitly:
 
 ## Description
 
+In Scala, `Compression.zstdDecompress()` uses `ZstdDecompressMaxBlockSize` as the maximum output chunk size.
+In Java, `Compression.zstdDecompress(Compression.ZstdDecompressMaxBlockSize())` uses the same size.
+
 Creates a flow that zstd-decompresses a stream of ByteStrings. If the input is truncated or corrupt this operator
 fails with a `com.github.luben.zstd.ZstdException`.
 
