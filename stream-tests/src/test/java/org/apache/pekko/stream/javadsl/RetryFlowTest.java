@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.javadsl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -71,6 +72,34 @@ public class RetryFlowTest extends StreamTestJupiter {
       {
     return RetryFlow.<In, InCtx, Out, OutCtx, Mat>withBackoffAndContext(
         minBackoff, maxBackoff, randomFactor, maxRetries, flow, decideRetry);
+  }
+
+  @Test
+  public void withBackoffShouldRejectNegativeMaxRetries() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            RetryFlow.withBackoff(
+                Duration.ofMillis(1),
+                Duration.ofSeconds(1),
+                0d,
+                -1,
+                Flow.of(Integer.class),
+                (in, out) -> Optional.empty()));
+  }
+
+  @Test
+  public void withBackoffAndContextShouldRejectNegativeMaxRetries() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            RetryFlow.withBackoffAndContext(
+                Duration.ofMillis(1),
+                Duration.ofSeconds(1),
+                0d,
+                -1,
+                FlowWithContext.<Integer, String>create(),
+                (in, out) -> Optional.empty()));
   }
 
   @Test
