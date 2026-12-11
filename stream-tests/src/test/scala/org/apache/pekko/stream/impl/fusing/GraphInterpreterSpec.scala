@@ -30,6 +30,23 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
     val merge = Merge[Int](2)
     val balance = Balance[Int](2)
 
+    for ((name, sink) <- List("count" -> CountSink, "ignore" -> IgnoreSink)) {
+      s"release discarded elements before the next push to the $name sink" in new TestSetup {
+        val source = new UpstreamProbe[Any]("source")
+        builder(sink).connect(source, sink.shape.in).init()
+        stepAll()
+        lastEvents() should ===(Set(RequestOne(source)))
+
+        for (element <- List("first", "second")) {
+          source.onNext(element)
+          lastEvents() should ===(Set(RequestOne(source)))
+          // This is the input slot after onPush and before another element arrives or the stream stops.
+          interpreter.connections.head.slot should be(GraphInterpreter.Empty)
+        }
+        source.onComplete()
+      }
+    }
+
     "implement identity" in new TestSetup {
       val source = new UpstreamProbe[Int]("source")
       val sink = new DownstreamProbe[Int]("sink")
