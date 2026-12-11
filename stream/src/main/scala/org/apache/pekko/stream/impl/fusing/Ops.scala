@@ -2484,32 +2484,28 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
       override def onUpstreamFailure(ex: Throwable): Unit = closeStateAndFail(ex)
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state)
+        closeState()
         super.onDownstreamFinish(cause)
       }
 
       private def resetStateAndPull(): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => push(out, elem)
           case None       => pull(in)
         }
         state = create()
-        needInvokeOnCompleteCallback = true;
+        needInvokeOnCompleteCallback = true
       }
 
       private def closeStateAndComplete(): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => emit(out, elem, () => completeStage())
           case None       => completeStage()
         }
       }
 
       private def closeStateAndFail(ex: Throwable): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => emit(out, elem, () => failStage(ex))
           case None       => failStage(ex)
         }
@@ -2517,11 +2513,13 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
 
       override def onPull(): Unit = pull(in)
 
-      override def postStop(): Unit = {
+      private def closeState(): Option[Out] =
         if (needInvokeOnCompleteCallback) {
+          needInvokeOnCompleteCallback = false
           onComplete(state)
-        }
-      }
+        } else None
+
+      override def postStop(): Unit = { val _ = closeState() }
 
       setHandlers(in, out, this)
     }
