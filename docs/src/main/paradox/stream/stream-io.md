@@ -155,9 +155,12 @@ Java
 
 ### TLS
 
-Similar factories as shown above for raw TCP but where the data is encrypted using TLS are available from `Tcp`
-through `outgoingConnectionWithTls`, `bindWithTls` and `bindAndHandleWithTls`,
-see the @scala[@scaladoc[`Tcp Scaladoc`](pekko.stream.scaladsl.Tcp)]@java[@javadoc[`Tcp Javadoc`](pekko.stream.javadsl.Tcp)]  for details.
+`Tcp` provides `outgoingConnectionWithTls` and `bindWithTls` in both Scala and Java.
+@scala[Use `bindAndHandleWithTls` to run a handler flow for each accepted connection.]
+@java[To attach a handler and keep the server binding, use
+`connections.to(Sink.foreach(connection -> connection.handleWith(handler, system))).run(system)`,
+where `connections` is the source returned by `bindWithTls`.]
+See the @scala[@scaladoc[`Tcp Scaladoc`](pekko.stream.scaladsl.Tcp)]@java[@javadoc[`Tcp Javadoc`](pekko.stream.javadsl.Tcp)] for details.
 
 The TLS engine defaults to `legacy-actor`; `graph-stage` remains an opt-in alternative.
 Selection is process-wide and read once when the TLS factories are initialized, using application
