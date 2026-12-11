@@ -2459,7 +2459,7 @@ final class SubSource[Out, Mat](
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' all upstreams complete if `eagerClose` is `false`, otherwise when any completes.
    *
    * '''Cancels when''' downstream cancels
    */

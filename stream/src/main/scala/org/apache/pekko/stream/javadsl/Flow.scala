@@ -3501,7 +3501,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' both upstreams complete if `eagerClose` is `false`, otherwise when either completes.
    *
    * '''Cancels when''' downstream cancels
    */
