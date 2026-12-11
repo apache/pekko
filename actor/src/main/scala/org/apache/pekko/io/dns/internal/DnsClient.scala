@@ -53,10 +53,17 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
   final case class DuplicateId(id: Short) extends NoSerializationVerificationNeeded
 
   /**
+   * A request that is handed over to the TCP client. The `attempt` identifies the lookup attempt that it
+   * belongs to: a later lookup can use the same id, and even ask the same question, so the `message`
+   * doesn't tell them apart.
+   */
+  final case class TcpRequest(attempt: Long, message: Message) extends NoSerializationVerificationNeeded
+
+  /**
    * Sent by the TCP client for a request that will not be answered, because the connection was lost or
    * could not be established.
    */
-  final case class TcpRequestFailed(request: Message, cause: Throwable) extends NoSerializationVerificationNeeded
+  final case class TcpRequestFailed(request: TcpRequest, cause: Throwable) extends NoSerializationVerificationNeeded
   final case class DropRequest(question: DnsQuestion)
   final case class Dropped(id: Short) extends NoSerializationVerificationNeeded
 }
@@ -74,7 +81,11 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
 
   private val securityLog = Logging.withMarker(this)
 
-  private[internal] var inflightRequests: Map[Short, (ActorRef, Message)] = Map.empty
+  // the requester, the request and the lookup attempt of the requests that are not answered yet, by id
+  private[internal] var inflightRequests: Map[Short, (ActorRef, Message, Long)] = Map.empty
+
+  // identifies a lookup attempt, an id can be used again by a later one
+  private var lastAttempt = 0L
 
   lazy val tcpDnsClient: ActorRef = createTcpClient()
 
@@ -106,11 +117,11 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
   def ready(socket: ActorRef): Receive = {
     case DropRequest(msg) =>
       inflightRequests.get(msg.id) match {
-        case Some((_, orig)) if isSameQuestion(Seq(question(msg)), orig.questions) =>
+        case Some((_, orig, _)) if isSameQuestion(Seq(question(msg)), orig.questions) =>
           log.debug("Dropping request [{}]", msg.id)
           inflightRequests -= msg.id
           sender() ! Dropped(msg.id)
-        case Some((_, orig)) =>
+        case Some((_, orig, _)) =>
           log.warning("Cannot drop inflight DNS request the question [{}] does not match [{}]",
             question(msg),
             orig.questions.mkString(","))
@@ -150,10 +161,10 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
           Try {
             val msg = Message.parse(send.payload)
             inflightRequests.get(msg.id).foreach {
-              case (s, orig) if isSameQuestion(msg.questions, orig.questions) =>
+              case (s, orig, _) if isSameQuestion(msg.questions, orig.questions) =>
                 s ! Failure(new RuntimeException("Send failed to nameserver"))
                 inflightRequests -= msg.id
-              case (_, orig) =>
+              case (_, orig, _) =>
                 log.warning("Cannot command failed question [{}] does not match [{}]",
                   msg.questions.mkString(","),
                   orig.questions.mkString(","))
@@ -177,20 +188,20 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       if (msg.flags.isTruncated) {
         log.debug("DNS response truncated, falling back to TCP")
         inflightRequests.get(msg.id) match {
-          case Some((_, msg)) =>
-            tcpDnsClient ! msg
+          case Some((_, msg, attempt)) =>
+            tcpDnsClient ! TcpRequest(attempt, msg)
           case _ =>
             log.debug("Client for id {} not found. Discarding unsuccessful response.", msg.id)
         }
       } else {
         inflightRequests.get(msg.id) match {
-          case Some((_, orig)) if !isSameQuestion(msg.questions, orig.questions) =>
+          case Some((_, orig, _)) if !isSameQuestion(msg.questions, orig.questions) =>
             log.warning(
               "Unexpected DNS response id {} question [{}] does not match question asked [{}]",
               msg.id,
               msg.questions.mkString(","),
               orig.questions.mkString(","))
-          case Some((_, _)) =>
+          case Some(_) =>
             if (log.isDebugEnabled) {
               log.debug("DNS response id {} has response code {}: question [{}]",
                 msg.id,
@@ -206,7 +217,7 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       }
     case response: Answer =>
       inflightRequests.get(response.id) match {
-        case Some((reply, _)) =>
+        case Some((reply, _, _)) =>
           reply ! response
           inflightRequests -= response.id
         case None =>
@@ -214,7 +225,7 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       }
     case TcpRequestFailed(request, cause) =>
       failTcpRequest(request, cause)
-    case request: Message =>
+    case request: TcpRequest =>
       // a request to the TCP client, returned by its supervisor while the client is stopped after a failure
       failTcpRequest(request, new RuntimeException("TCP client is restarting after a failure"))
     case Udp.Unbind  => socket ! Udp.Unbind
@@ -222,20 +233,24 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
   }
 
   // Fails the requester right away, it would otherwise wait for its timeout as nothing will answer the request.
-  private def failTcpRequest(request: Message, cause: Throwable): Unit =
-    inflightRequests.get(request.id) match {
-      // only the request that was sent to the TCP client, not a later request that got the same id
-      case Some((replyTo, orig)) if orig == request =>
-        log.debug("TCP request [{}] to [{}] failed: {}", request.id, ns, cause.getMessage)
+  private def failTcpRequest(request: TcpRequest, cause: Throwable): Unit = {
+    val id = request.message.id
+    inflightRequests.get(id) match {
+      // only the lookup attempt that the request was sent for, not a later one that got the same id,
+      // whatever it asks
+      case Some((replyTo, _, attempt)) if attempt == request.attempt =>
+        log.debug("TCP request [{}] to [{}] failed: {}", id, ns, cause.getMessage)
         replyTo ! Failure(new RuntimeException(s"TCP request to nameserver failed: ${cause.getMessage}", cause))
-        inflightRequests -= request.id
+        inflightRequests -= id
       case _ =>
-        log.debug("TCP request [{}] to [{}] failed, it is no longer pending", request.id, ns)
+        log.debug("TCP request [{}] to [{}] failed, it is no longer pending", id, ns)
     }
+  }
 
   private def newInflightRequests(msg: Message, theSender: ActorRef)(func: => Unit): Unit = {
     if (!inflightRequests.contains(msg.id)) {
-      inflightRequests += (msg.id -> (theSender -> msg))
+      lastAttempt += 1
+      inflightRequests += (msg.id -> ((theSender, msg, lastAttempt)))
       func
     } else {
       log.warning("Received duplicate message [{}] with id [{}]", msg, msg.id)
