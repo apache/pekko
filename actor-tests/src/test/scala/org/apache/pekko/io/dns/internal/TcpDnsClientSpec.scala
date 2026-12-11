@@ -24,7 +24,7 @@ import pekko.PekkoException
 import pekko.actor.{ ActorKilledException, Kill, Props }
 import pekko.io.Tcp
 import pekko.io.Tcp.{ Connected, PeerClosed, Register }
-import pekko.io.dns.internal.DnsClient.{ Answer, TcpRequest, TcpRequestFailed }
+import pekko.io.dns.internal.DnsClient.{ Answer, DropTcpRequest, TcpRequest, TcpRequestFailed }
 import pekko.io.dns.{ RecordClass, RecordType }
 import pekko.testkit.{ EventFilter, ImplicitSender, PekkoSpec, TestProbe }
 
@@ -214,6 +214,59 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       answerProbe.expectMsg(Answer(42, Nil))
       answerProbe.expectMsg(Answer(43, Nil))
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "not report a request whose lookup has ended when the server closes the connection" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val droppedRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+      // a later attempt with the same id and question as the first one
+      val laterRequest = exampleRequest.copy(attempt = 3)
+
+      client ! exampleRequest
+      client ! droppedRequest
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+
+      registered ! DropTcpRequest(droppedRequest)
+      // the drop of an attempt doesn't drop the request of a later one that uses the same id
+      client ! laterRequest
+      expectMsgType[Tcp.Write]
+      client ! DropTcpRequest(exampleRequest)
+
+      registered ! PeerClosed
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe laterRequest
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "not send or report a request whose lookup has ended while connecting" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val secondRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+
+      client ! exampleRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      client ! secondRequest
+      client ! DropTcpRequest(exampleRequest)
+
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val bytes = secondRequest.message.write()
+      expectMsg(Tcp.Write(encodeLength(bytes.length) ++ bytes))
+
+      tcpExtensionProbe.lastSender ! PeerClosed
+      // only the request that is sent is waiting for an answer
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe secondRequest
       answerProbe.expectNoMessage(100.millis)
     }
 

@@ -19,10 +19,10 @@ import scala.annotation.tailrec
 
 import org.apache.pekko
 import pekko.PekkoException
-import pekko.actor.{ Actor, ActorLogging, ActorRef, Stash, Terminated }
+import pekko.actor.{ Actor, ActorLogging, ActorRef, Terminated }
 import pekko.annotation.InternalApi
 import pekko.io.Tcp
-import pekko.io.dns.internal.DnsClient.{ Answer, TcpRequest, TcpRequestFailed }
+import pekko.io.dns.internal.DnsClient.{ Answer, DropTcpRequest, TcpRequest, TcpRequestFailed }
 import pekko.util.ByteString
 
 /**
@@ -30,12 +30,13 @@ import pekko.util.ByteString
  */
 @InternalApi private[pekko] class TcpDnsClient(tcp: ActorRef, ns: InetSocketAddress, answerRecipient: ActorRef)
     extends Actor
-    with ActorLogging
-    with Stash {
+    with ActorLogging {
   import TcpDnsClient._
 
   // The requests that have not been answered yet. They are reported to the `answerRecipient` when the
-  // connection is lost or can't be established, as nothing will answer them.
+  // connection is lost or can't be established, as nothing will answer them. While connecting, these are
+  // the requests to send when the connection is established. A request whose lookup attempt has ended is
+  // removed (`DropTcpRequest`), so that it doesn't stay here for as long as the connection is open.
   private var pending: Map[Short, TcpRequest] = Map.empty
 
   override def receive: Receive = idle
@@ -43,10 +44,10 @@ import pekko.util.ByteString
   val idle: Receive = {
     case request: TcpRequest =>
       pending = pending.updated(request.message.id, request)
-      stash()
       log.debug("Connecting to [{}]", ns)
       tcp ! Tcp.Connect(ns)
       context.become(connecting)
+    case _: DropTcpRequest => // nothing is pending
   }
 
   val connecting: Receive = {
@@ -58,17 +59,20 @@ import pekko.util.ByteString
       context.become(ready(connection))
       context.watch(connection)
       connection ! Tcp.Register(self)
-      unstashAll()
+      // in the order they were made
+      pending.values.toVector.sortBy(_.attempt).foreach(send(connection, _))
     case request: TcpRequest =>
       pending = pending.updated(request.message.id, request)
-      stash()
+    case DropTcpRequest(request) =>
+      dropPending(request)
   }
 
   def ready(connection: ActorRef, buffer: ByteString = ByteString.empty): Receive = {
     case request: TcpRequest =>
       pending = pending.updated(request.message.id, request)
-      val bytes = request.message.write()
-      connection ! Tcp.Write(encodeLength(bytes.length) ++ bytes)
+      send(connection, request)
+    case DropTcpRequest(request) =>
+      dropPending(request)
     case failure @ Tcp.CommandFailed(_: Tcp.Write) =>
       failPendingAndThrow("Write failed", failure.cause)
     case Tcp.Received(newData) =>
@@ -79,6 +83,17 @@ import pekko.util.ByteString
       context.become(idle)
     case Terminated(`connection`) =>
       failPendingAndThrow("TCP connection terminated without closing (register timeout?)", None)
+  }
+
+  private def send(connection: ActorRef, request: TcpRequest): Unit = {
+    val bytes = request.message.write()
+    connection ! Tcp.Write(encodeLength(bytes.length) ++ bytes)
+  }
+
+  // a later lookup attempt can use the same id
+  private def dropPending(request: TcpRequest): Unit = {
+    val id = request.message.id
+    if (pending.get(id).exists(_.attempt == request.attempt)) pending -= id
   }
 
   /**
