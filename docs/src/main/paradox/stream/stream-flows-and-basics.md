@@ -344,6 +344,15 @@ to somehow express how these values should be composed to a final value when we 
 many operator methods have variants that take an additional argument, a function, that will be used to combine the
 resulting values. Some examples of using these combiners are illustrated in the example below.
 
+If neither materialized value is needed, use @scala[`Keep.none`]@java[`Keep.none()`]. The combined materialized value is `NotUsed`.
+
+@@@ div { .group-java }
+
+If a graph materializes a `CompletionStage<Void>`, the stage itself is the materialized value. A `null` completion
+result does not make the materialized value `null`.
+
+@@@
+
 Scala
 :   @@snip [FlowDocSpec.scala](/docs/src/test/scala/docs/stream/FlowDocSpec.scala) { #flow-mat-combine }
 
