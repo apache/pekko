@@ -21,7 +21,6 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.typed.ActorRef
 import pekko.pattern.{ AskTimeoutException, StatusReply }
-import pekko.stream._
 import pekko.stream.impl.fusing.Watch
 import pekko.stream.scaladsl._
 import pekko.util.Timeout
@@ -80,7 +79,7 @@ object ActorFlow {
    * The operator fails with a [[pekko.stream.WatchedActorTerminatedException]] if the target actor is terminated,
    * or with a [[java.util.concurrent.TimeoutException]] in case the ask exceeds the timeout passed in.
    *
-   * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
+   * Adheres to the [[pekko.stream.ActorAttributes.SupervisionStrategy]] attribute.
    *
    * '''Emits when''' the futures (in submission order) created by the ask pattern internally are completed
    *
@@ -119,7 +118,7 @@ object ActorFlow {
    * The operator fails with a [[pekko.stream.WatchedActorTerminatedException]] if the target actor is terminated,
    * or with a [[java.util.concurrent.TimeoutException]] in case the ask exceeds the timeout passed in.
    *
-   * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
+   * Adheres to the [[pekko.stream.ActorAttributes.SupervisionStrategy]] attribute.
    *
    * '''Emits when''' the futures (in submission order) created by the ask pattern internally are completed
    *
