@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl.io
 
 import java.io.{ IOException, InputStream }
+import java.util.Objects
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{ BlockingQueue, LinkedBlockingDeque, TimeUnit }
 
@@ -156,10 +157,7 @@ private[stream] object InputStreamSinkStage {
 
   @scala.throws(classOf[IOException])
   override def read(a: Array[Byte], begin: Int, length: Int): Int = {
-    require(a.length > 0, "array size must be >= 0")
-    require(begin >= 0, "begin must be >= 0")
-    require(length >= 0, "length must be >= 0")
-    require(begin + length <= a.length, "begin + length must be smaller or equal to the array length")
+    Objects.checkFromIndexSize(begin, length, a.length)
 
     if (length == 0) 0
     else
