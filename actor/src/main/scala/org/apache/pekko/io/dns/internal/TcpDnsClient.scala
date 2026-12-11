@@ -15,12 +15,14 @@ package org.apache.pekko.io.dns.internal
 
 import java.net.InetSocketAddress
 
+import scala.annotation.tailrec
+
 import org.apache.pekko
 import pekko.PekkoException
 import pekko.actor.{ Actor, ActorLogging, ActorRef, Stash, Terminated }
 import pekko.annotation.InternalApi
 import pekko.io.Tcp
-import pekko.io.dns.internal.DnsClient.{ Answer, TcpRequestFailed }
+import pekko.io.dns.internal.DnsClient.{ Answer, TcpRequest, TcpRequestFailed }
 import pekko.util.ByteString
 
 /**
@@ -34,13 +36,13 @@ import pekko.util.ByteString
 
   // The requests that have not been answered yet. They are reported to the `answerRecipient` when the
   // connection is lost or can't be established, as nothing will answer them.
-  private var pending: Map[Short, Message] = Map.empty
+  private var pending: Map[Short, TcpRequest] = Map.empty
 
   override def receive: Receive = idle
 
   val idle: Receive = {
-    case msg: Message =>
-      pending = pending.updated(msg.id, msg)
+    case request: TcpRequest =>
+      pending = pending.updated(request.message.id, request)
       stash()
       log.debug("Connecting to [{}]", ns)
       tcp ! Tcp.Connect(ns)
@@ -57,44 +59,49 @@ import pekko.util.ByteString
       context.watch(connection)
       connection ! Tcp.Register(self)
       unstashAll()
-    case msg: Message =>
-      pending = pending.updated(msg.id, msg)
+    case request: TcpRequest =>
+      pending = pending.updated(request.message.id, request)
       stash()
   }
 
   def ready(connection: ActorRef, buffer: ByteString = ByteString.empty): Receive = {
-    case msg: Message =>
-      pending = pending.updated(msg.id, msg)
-      val bytes = msg.write()
+    case request: TcpRequest =>
+      pending = pending.updated(request.message.id, request)
+      val bytes = request.message.write()
       connection ! Tcp.Write(encodeLength(bytes.length) ++ bytes)
     case failure @ Tcp.CommandFailed(_: Tcp.Write) =>
       failPendingAndThrow("Write failed", failure.cause)
     case Tcp.Received(newData) =>
-      val data = buffer ++ newData
-      // TCP DNS responses are prefixed by 2 bytes encoding the length of the response
-      val prefixSize = 2
-      if (data.length < prefixSize)
-        context.become(ready(connection, data))
-      else {
-        val expectedPayloadLength = decodeLength(data)
-        if (data.drop(prefixSize).length < expectedPayloadLength)
-          context.become(ready(connection, data))
-        else {
-          val answer = parseResponse(data.drop(prefixSize))
-          pending -= answer.id
-          answerRecipient ! answer
-          context.become(ready(connection, ByteString.empty))
-          if (data.length > prefixSize + expectedPayloadLength) {
-            self ! Tcp.Received(data.drop(prefixSize + expectedPayloadLength))
-          }
-        }
-      }
+      context.become(ready(connection, dispatchResponses(buffer ++ newData)))
     case Tcp.PeerClosed =>
       failPending(new PekkoException(s"TCP DNS server at [$ns] closed the connection before answering"))
       context.unwatch(connection)
       context.become(idle)
     case Terminated(`connection`) =>
       failPendingAndThrow("TCP connection terminated without closing (register timeout?)", None)
+  }
+
+  /**
+   * Dispatches every complete response in the received data, and returns the rest, which is the start of
+   * a response that is not complete yet. All of them are dispatched while handling the data they arrived
+   * in, as the server can answer several requests and then close the connection (RFC 7766 section
+   * 6.2.1.1): the close must only fail the requests that were really not answered.
+   */
+  @tailrec
+  private def dispatchResponses(data: ByteString): ByteString = {
+    // TCP DNS responses are prefixed by 2 bytes encoding the length of the response
+    val prefixSize = 2
+    if (data.length < prefixSize) data
+    else {
+      val responseEnd = prefixSize + decodeLength(data)
+      if (data.length < responseEnd) data
+      else {
+        val answer = parseResponse(data.slice(prefixSize, responseEnd))
+        pending -= answer.id
+        answerRecipient ! answer
+        dispatchResponses(data.drop(responseEnd))
+      }
+    }
   }
 
   private def failPending(cause: Throwable): Unit = {
