@@ -662,6 +662,7 @@ private[pekko] class ActorCell(
     def failActor(): Unit = {
       // DO NOT CHANGE this to setFailedFatally(): failed creation leaves no actor instance.
       // faultCreate requires a self-owned failure that finishCreate can clear.
+      // Lean: proofs/lean/actor/FaultHandling.lean, interruptedCreateReportEnablesFreshRetry.
       setFailed(self)
       if (_actor ne null) {
         clearActorFields(actor, recreate = false)
