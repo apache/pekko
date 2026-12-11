@@ -511,34 +511,47 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
-  public void mustPreservePendingCompletionStagesInFlatMapConcat() throws Exception {
-    for (boolean fail : List.of(false, true)) {
-      final var pending = new CompletableFuture<Integer>();
-      final var mappedTail = new CompletableFuture<Void>();
-      final var output =
-          Source.from(List.of(1, 2))
-              .flatMapConcat(
-                  2,
-                  n -> {
-                    if (n == 1) return Source.completionStage(pending);
-                    mappedTail.complete(null);
-                    return Source.single(n);
-                  })
-              .runWith(Sink.seq(), system)
-              .toCompletableFuture();
+  public void mustPreserveQueuedCompletionStagesBeforeTheirCallbacksAreHandled() throws Exception {
+    assertEquals(
+        List.of(2, 3), runQueuedCompletionStage(p -> p.complete(2)).get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(3), runQueuedCompletionStage(p -> p.complete(null)).get(3, TimeUnit.SECONDS));
+    final var cause = new IllegalStateException("inner source failed");
+    final var failed = runQueuedCompletionStage(p -> p.completeExceptionally(cause));
+    assertSame(
+        cause,
+        assertThrows(ExecutionException.class, () -> failed.get(3, TimeUnit.SECONDS)).getCause());
+  }
 
-      mappedTail.get(3, TimeUnit.SECONDS);
-      if (fail) {
-        final var cause = new IllegalStateException("inner source failed");
-        pending.completeExceptionally(cause);
-        final var thrown =
-            assertThrows(ExecutionException.class, () -> output.get(3, TimeUnit.SECONDS));
-        assertSame(cause, thrown.getCause());
-      } else {
-        pending.complete(1);
-        assertEquals(List.of(1, 2), output.get(3, TimeUnit.SECONDS));
-      }
+  private CompletableFuture<List<Integer>> runQueuedCompletionStage(
+      java.util.function.Consumer<CompletableFuture<Integer>> publish) throws Exception {
+    final var head = new CompletableFuture<Integer>();
+    final var pending = new CompletableFuture<Integer>();
+    final var queued = new CompletableFuture<Void>();
+    final var published = new CompletableFuture<Void>();
+    final var output =
+        Source.from(List.of(1, 2, 3))
+            .flatMapConcat(
+                3,
+                n -> {
+                  if (n == 1) return Source.completionStage(head);
+                  if (n == 2) return Source.completionStage(pending);
+                  // Keep both callbacks in the mailbox until both stages have completed.
+                  queued.complete(null);
+                  published.get(3, TimeUnit.SECONDS);
+                  return Source.single(n);
+                })
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture();
+
+    try {
+      queued.get(3, TimeUnit.SECONDS);
+      head.complete(null);
+      publish.accept(pending);
+    } finally {
+      published.complete(null);
     }
+    return output;
   }
 
   @Test
