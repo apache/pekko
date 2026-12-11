@@ -18,11 +18,13 @@ End the current substream whenever a predicate returns `true`, starting a new su
 @apidoc[Source.splitAfter](Source) { scala="#splitAfter(p:Out=&gt;Boolean):org.apache.pekko.stream.scaladsl.SubFlow[Out,Mat,FlowOps.this.Repr,FlowOps.this.Closed]" java="#splitAfter(org.apache.pekko.japi.function.Predicate)" }
 @apidoc[Flow.splitAfter](Flow) { scala="#splitAfter(p:Out=&gt;Boolean):org.apache.pekko.stream.scaladsl.SubFlow[Out,Mat,FlowOps.this.Repr,FlowOps.this.Closed]" java="#splitAfter(org.apache.pekko.japi.function.Predicate)" }
 
-`splitAfter` uses the configured `ActorAttributes.SupervisionStrategy`. If the predicate throws on
-the first element of the stream or the first element after a split, `Supervision.restart` fails the stream.
+`splitAfter` uses the configured `ActorAttributes.SupervisionStrategy` in two cases:
 
-With `Supervision.resume`, an element whose predicate throws is dropped, even at the start of
-the stream or immediately after a split. That element does not start or end a substream.
+* If the predicate throws a non-fatal exception, `Resume` drops that element without treating it as a split point.
+  `Stop` and `Restart` fail the stream, whether or not a substream has already started.
+* If downstream cancels the current substream before it reaches a split, `Stop` propagates the cancellation
+  to the outer stream. `Resume` and `Restart` drain the rest of that substream, including the element that
+  ends it, and continue with the next substream, if any.
 
 ## Description
 
