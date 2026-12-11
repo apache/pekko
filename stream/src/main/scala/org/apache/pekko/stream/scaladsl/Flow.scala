@@ -1225,12 +1225,7 @@ trait FlowOps[+Out, +Mat] {
    * @since 1.1.0
    */
   def mapWithResource[R, T](create: () => R)(f: (R, Out) => T, close: R => Option[T]): Repr[T] =
-    via(
-      new StatefulMap[R, Out, T](
-        create,
-        (resource, out) => (resource, f(resource, out)),
-        resource => close(resource))
-    ).withAttributes(DefaultAttributes.mapWithResource)
+    ResourceMapper[Out, Mat, R, T](this)(create, f, close, f)
 
   /**
    * Transform each stream element with the help of an `AutoCloseable` resource and close it when the stream finishes or fails.

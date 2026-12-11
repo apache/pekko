@@ -46,6 +46,7 @@ import pekko.stream.impl.{
 }
 import pekko.stream.scaladsl.{
   DelayStrategy,
+  FlowOps,
   Source,
   StatefulMapConcatAccumulator,
   StatefulMapConcatAccumulatorFactory
@@ -2438,10 +2439,34 @@ private[pekko] object TakeWithin {
 /**
  * INTERNAL API
  */
+@InternalApi private[stream] object ResourceMapper {
+  def apply[In, Mat, R, T](flow: FlowOps[In, Mat])(
+      create: () => R,
+      f: (R, In) => T,
+      close: R => Option[T],
+      locationHint: AnyRef): flow.Repr[T] =
+    flow
+      .via(new StatefulMap[R, In, T](
+        create,
+        (resource, in) => (resource, f(resource, in)),
+        resource => close(resource),
+        locationHint))
+      .withAttributes(DefaultAttributes.mapWithResource)
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi
-private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) => (S, Out),
-    onComplete: S => Option[Out])
+private[pekko] final class StatefulMap[S, In, Out](
+    create: () => S,
+    f: (S, In) => (S, Out),
+    onComplete: S => Option[Out],
+    locationHint: AnyRef)
     extends GraphStage[FlowShape[In, Out]] {
+  def this(create: () => S, f: (S, In) => (S, Out), onComplete: S => Option[Out]) =
+    this(create, f, onComplete, f)
+
   require(create != null, "create function should not be null")
   require(f != null, "f function should not be null")
   require(onComplete != null, "onComplete function should not be null")
@@ -2450,7 +2475,7 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
   private val out = Outlet[Out]("StatefulMap.out")
   override val shape: FlowShape[In, Out] = FlowShape(in, out)
 
-  override protected def initialAttributes: Attributes = Attributes(SourceLocation.forLambda(f))
+  override protected def initialAttributes: Attributes = Attributes(SourceLocation.forLambda(locationHint))
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler {
