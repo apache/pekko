@@ -129,8 +129,15 @@ private[pekko] object JavaFlowAndRsConverters {
 /** INTERNAL API: Adapters are not meant to be touched directly */
 @InternalApi private[pekko] final class RsPublisherToJavaFlowAdapter[T](
     val delegate: rs.Publisher[T]) extends Flow.Publisher[T] {
-  override def subscribe(javaSubscriber: Flow.Subscriber[? >: T]): Unit =
-    delegate.subscribe(javaSubscriber.asRs)
+  override def subscribe(javaSubscriber: Flow.Subscriber[? >: T]): Unit = {
+    val subscriber = javaSubscriber match {
+      case _: RsSubscriberToJavaFlowAdapter[?] if delegate.isInstanceOf[FanoutPublisherBridgePublisher[?]] =>
+        // Keep the Java subscriber instance visible to the fan-out admission check.
+        new JavaFlowSubscriberToRsAdapter(javaSubscriber)
+      case _ => javaSubscriber.asRs
+    }
+    delegate.subscribe(subscriber)
+  }
 }
 
 /** INTERNAL API: Adapters are not meant to be touched directly */

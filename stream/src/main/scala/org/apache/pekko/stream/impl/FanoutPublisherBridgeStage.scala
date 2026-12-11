@@ -89,7 +89,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
             val duplicate = rejectDuplicateJavaFlowSubscriber(subscriber)
             if (!duplicate) registerSubscriber(subscriber)
             // Shutdown cannot see entries already detached from the publisher's pending queue.
-            if (duplicate && terminationSignalled)
+            if (terminationSignalled)
               pending.tail.foreach(materializedPublisher.reportSubscriptionAfterShutdown)
             else registerPending(pending.tail)
           }

@@ -83,10 +83,7 @@ Scala
 Java
 :   @@snip [ReactiveStreamsDocTest.java](/docs/src/test/java/jdocs/stream/ReactiveStreamsDocTest.java) { #flow-publisher-subscriber }
 
-A publisher can be connected to a subscriber with the `subscribe` method. If an instance is still
-subscribed to the fan-out publisher created by `JavaFlowSupport.Sink.asPublisher`, subscribing that
-same instance to the same publisher again signals `onError` with an `IllegalStateException`. Other
-active subscribers keep their subscriptions.
+A publisher can be connected to a subscriber with the `subscribe` method.
 
 It is also possible to expose a `Source` as a `Publisher`
 by using the Publisher-`Sink`:
@@ -117,6 +114,10 @@ Java
 
 The input buffer size of the operator controls how far apart the slowest subscriber can be from the fastest subscriber
 before slowing down the stream.
+
+For Java Flow fan-out created with @scala[`JavaFlowSupport.Sink.asPublisher(fanout = true)`]@java[`JavaFlowSupport.Sink.asPublisher(AsPublisher.WITH_FANOUT)`],
+subscribing the same active subscriber instance again retires its subscription and signals `onError`
+with an `IllegalStateException`. Other active subscribers keep their subscriptions.
 
 To make the picture complete, it is also possible to expose a `Sink` as a `Subscriber`
 by using the Subscriber-`Source`:

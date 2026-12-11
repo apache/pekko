@@ -13,15 +13,19 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import java.util.concurrent.{ Flow => JFlow }
+import java.util.concurrent.{ CountDownLatch, Flow => JFlow, TimeUnit }
 
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.testkit.StreamSpec
+import pekko.stream.{ ActorAttributes, Attributes }
+import pekko.stream.testkit.{ StreamSpec, Utils }
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.TestProbe
+
+import com.typesafe.config.ConfigFactory
 
 object FlowPublisherSinkSpec {
   // Equal but distinct subscribers remain independent; only the same instance is already subscribed.
@@ -33,7 +37,17 @@ object FlowPublisherSinkSpec {
   }
 }
 
-class FlowPublisherSinkSpec extends StreamSpec {
+class FlowPublisherSinkSpec
+    extends StreamSpec(
+      ConfigFactory
+        .parseString("""
+          fanout-admission-test-dispatcher {
+            type = Dispatcher
+            executor = "thread-pool-executor"
+            thread-pool-executor.fixed-pool-size = 1
+          }
+          """)
+        .withFallback(Utils.UnboundedMailboxConfig)) {
   import FlowPublisherSinkSpec.Subscriber
 
   "A FlowPublisherSink" must {
@@ -104,6 +118,142 @@ class FlowPublisherSinkSpec extends StreamSpec {
           else events.expectMsgPF() { case ("late", _: IllegalStateException) => () }
         } finally input.trySuccess(None)
       }
+    }
+
+    "release a duplicated Pekko Java Flow subscriber without blocking a live peer" in {
+      val events = TestProbe()
+      val start = Promise[Done]()
+      val publisher = Source
+        .future(start.future)
+        .flatMapConcat(_ => Source(1 to 64))
+        .runWith(JavaFlowSupport.Sink.asPublisher(fanout = true).withAttributes(Attributes.inputBuffer(2, 2)))
+      val (again, completion) = JavaFlowSupport.Source
+        .asSubscriber[Int]
+        .withAttributes(Attributes.inputBuffer(1, 1))
+        .toMat(Sink.ignore)(Keep.both)
+        .run()
+      val peer = Subscriber()("peer", events)
+      try {
+        publisher.subscribe(again)
+        publisher.subscribe(peer)
+        val sub = events.expectMsgPF() { case ("peer", s: JFlow.Subscription) => s }
+
+        publisher.subscribe(again)
+        completion.failed.futureValue shouldBe a[IllegalStateException]
+        sub.request(64)
+        start.success(Done)
+        (1 to 64).foreach(n => events.expectMsg("peer" -> n))
+        events.expectMsg("peer" -> Done)
+      } finally start.trySuccess(Done)
+    }
+
+    "reject a duplicated Pekko Java Flow subscriber while the publisher is draining" in {
+      val events = TestProbe()
+      val start = Promise[Done]()
+      val publisher = Source
+        .future(start.future)
+        .flatMapConcat(_ => Source(1 to 32))
+        .runWith(JavaFlowSupport.Sink.asPublisher(fanout = true).withAttributes(Attributes.inputBuffer(32, 32)))
+      val (again, downstream) = JavaFlowSupport.Source
+        .asSubscriber[Int]
+        .withAttributes(Attributes.inputBuffer(1, 1))
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+      val peer = Subscriber()("peer", events)
+      try {
+        publisher.subscribe(again)
+        downstream.ensureSubscription()
+        publisher.subscribe(peer)
+        events.expectMsgPF() { case ("peer", s: JFlow.Subscription) => s }.request(32)
+        start.success(Done)
+        (1 to 32).foreach(n => events.expectMsg("peer" -> n))
+        events.expectMsg("peer" -> Done)
+
+        publisher.subscribe(again)
+        downstream.expectError() shouldBe a[IllegalStateException]
+      } finally start.trySuccess(Done)
+    }
+
+    "send onSubscribe before rejection to a detached pending subscriber when the first registration fails" in {
+      val events = TestProbe()
+      val (input, publisher) = Source
+        .maybe[Int]
+        .toMat(JavaFlowSupport.Sink.asPublisher(fanout = true))(Keep.both)
+        .withAttributes(ActorAttributes.dispatcher("fanout-admission-test-dispatcher"))
+        .run()
+      val occupied = new CountDownLatch(1)
+      val resume = new CountDownLatch(1)
+      val failing = new JFlow.Subscriber[Int] {
+        override def onSubscribe(subscription: JFlow.Subscription): Unit = {
+          events.ref ! "failing onSubscribe"
+          throw new IllegalStateException("test callback")
+        }
+        override def onNext(n: Int): Unit = events.ref ! ("failing" -> n)
+        override def onComplete(): Unit = events.ref ! ("failing" -> Done)
+        override def onError(t: Throwable): Unit = events.ref ! ("failing" -> t)
+      }
+      try {
+        // Both subscribe calls are queued before this single-threaded interpreter can detach the registrations.
+        system.dispatchers.lookup("fanout-admission-test-dispatcher").execute(() => {
+          occupied.countDown()
+          val _ = resume.await(10, TimeUnit.SECONDS)
+        })
+        occupied.await(5, TimeUnit.SECONDS) shouldBe true
+        publisher.subscribe(failing)
+        publisher.subscribe(Subscriber()("next", events))
+        resume.countDown()
+
+        events.expectMsg("failing onSubscribe")
+        events.expectMsgPF() { case ("next", _: JFlow.Subscription) => () }
+        events.expectMsgPF() { case ("next", _: IllegalStateException) => () }
+        events.expectNoMessage(100.millis)
+      } finally {
+        resume.countDown()
+        input.trySuccess(None)
+      }
+    }
+
+    "keep unrelated subscriptions when the duplicate subscriber throws from onError" in {
+      val events = TestProbe()
+      val (input, publisher) =
+        Source.maybe[Int].toMat(JavaFlowSupport.Sink.asPublisher(fanout = true))(Keep.both).run()
+      val receiver = Subscriber()("duplicate", events)
+      val failing = new JFlow.Subscriber[Int] {
+        override def onSubscribe(subscription: JFlow.Subscription): Unit = receiver.onSubscribe(subscription)
+        override def onNext(n: Int): Unit = receiver.onNext(n)
+        override def onComplete(): Unit = receiver.onComplete()
+        override def onError(t: Throwable): Unit = {
+          receiver.onError(t)
+          throw new IllegalStateException("test callback")
+        }
+      }
+      try {
+        publisher.subscribe(failing)
+        events.expectMsgPF() { case ("duplicate", _: JFlow.Subscription) => () }
+        publisher.subscribe(Subscriber()("peer", events))
+        val peer = events.expectMsgPF() { case ("peer", s: JFlow.Subscription) => s }
+
+        publisher.subscribe(failing)
+        events.expectMsgPF() { case ("duplicate", _: IllegalStateException) => () }
+        peer.request(1)
+        input.success(Some(42))
+        events.expectMsg("peer" -> 42)
+        events.expectMsg("peer" -> Done)
+      } finally input.trySuccess(None)
+    }
+
+    "throw synchronously when a null subscriber is passed to Java Flow fan-out" in {
+      val (input, publisher) =
+        Source.maybe[Int].toMat(JavaFlowSupport.Sink.asPublisher(fanout = true))(Keep.both).run()
+      try {
+        intercept[NullPointerException](publisher.subscribe(null))
+        val events = TestProbe()
+        publisher.subscribe(Subscriber()("peer", events))
+        events.expectMsgPF() { case ("peer", s: JFlow.Subscription) => s }.request(1)
+        input.success(Some(42))
+        events.expectMsg("peer" -> 42)
+        events.expectMsg("peer" -> Done)
+      } finally input.trySuccess(None)
     }
 
     "be able to use Publisher in materialized value transformation" in {

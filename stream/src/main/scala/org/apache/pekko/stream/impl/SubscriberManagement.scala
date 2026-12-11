@@ -251,7 +251,10 @@ private[pekko] trait SubscriberManagement[T] extends ResizableMultiReaderRingBuf
         subscriptions.find(sameSubscriber) match {
           case Some(previous) =>
             try ReactiveStreamsCompliance.rejectDuplicateSubscriber(subscriber)
-            finally unregisterSubscriptionInternal(previous, completed = endOfStream eq Completed)
+            catch {
+              // An exception from this subscriber must not terminate the other subscriptions.
+              case _: ReactiveStreamsCompliance.SpecViolation => ()
+            } finally unregisterSubscriptionInternal(previous, completed = endOfStream eq Completed)
             true
           case None => false
         }
