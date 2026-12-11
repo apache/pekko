@@ -68,10 +68,10 @@ import org.reactivestreams.{ Publisher, Subscriber, Subscription }
  * INTERNAL API
  */
 @InternalApi private[pekko] final class CancellingSubscriber[T] extends Subscriber[T] {
-  override def onError(t: Throwable): Unit = ()
+  override def onError(t: Throwable): Unit = ReactiveStreamsCompliance.requireNonNullException(t)
   override def onSubscribe(s: Subscription): Unit = s.cancel()
   override def onComplete(): Unit = ()
-  override def onNext(t: T): Unit = ()
+  override def onNext(t: T): Unit = ReactiveStreamsCompliance.requireNonNullElement(t)
 }
 
 /**
