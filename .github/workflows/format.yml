@@ -28,7 +28,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  classify-changes:
+    uses: ./.github/workflows/classify-pr-changes.yml
+    permissions:
+      contents: read
   build:
+    # Keep emitting this required check; an uncertain classification runs the original job.
+    needs: classify-changes
+    if: always() && !cancelled() && (needs.classify-changes.result != 'success' || (needs.classify-changes.outputs.validation-plan != 'prose' && needs.classify-changes.outputs.validation-plan != 'generated'))
     name: Code is formatted
     runs-on: ubuntu-26.04
     timeout-minutes: 15
