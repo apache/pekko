@@ -203,12 +203,12 @@ object Sink {
   /**
    * A `Sink` that materializes into a [[org.reactivestreams.Publisher]].
    *
-   * If `fanout` is `true`, the materialized `Publisher` will support multiple `Subscriber`s and
+   * If `fanout` is `AsPublisher.WITH_FANOUT`, the materialized `Publisher` will support multiple `Subscriber`s and
    * the size of the `inputBuffer` configured for this operator becomes the maximum number of elements that
    * the fastest [[org.reactivestreams.Subscriber]] can be ahead of the slowest one before slowing
    * the processing down due to back pressure.
    *
-   * If `fanout` is `false` then the materialized `Publisher` will only support a single `Subscriber` and
+   * If `fanout` is `AsPublisher.WITHOUT_FANOUT`, the materialized `Publisher` will only support a single `Subscriber` and
    * reject any additional `Subscriber`s.
    */
   def asPublisher[T](fanout: AsPublisher): Sink[T, Publisher[T]] =

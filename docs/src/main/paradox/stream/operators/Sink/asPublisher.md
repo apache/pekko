@@ -37,8 +37,8 @@ through @scala[`org.apache.pekko.stream.scaladsl.JavaFlowSupport.Sink#asPublishe
 
 ## Example
 
-In the example we are using a source and then creating a Publisher. After that, we see that when `fanout` is true multiple subscribers can subscribe to it, 
-but when it is false only the first subscriber will be able to subscribe and others will be rejected.
+Both examples disable fanout: only the first subscriber is accepted and any subsequent subscriber is rejected.
+To allow multiple subscribers, enable fanout.
 
 Scala
 :   @@snip [AsPublisher.scala](/docs/src/test/scala/docs/stream/operators/sink/AsPublisher.scala) { #asPublisher }
