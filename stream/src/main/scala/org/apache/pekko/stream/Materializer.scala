@@ -56,9 +56,13 @@ abstract class Materializer {
   def materialize[Mat](runnable: Graph[ClosedShape, Mat]): Mat
 
   /**
-   * This method interprets the given Flow description and creates the running
-   * stream using an explicitly provided [[Attributes]] as top level (least specific) attributes that
-   * will be defaults for the materialized stream.
+   * This method interprets the given Flow description and creates the running stream.
+   * The supplied `defaultAttributes` replace this materializer's defaults for this call.
+   * Attributes on the graph are more specific and can override these defaults.
+   *
+   * To add defaults on top of the actor system's settings, supply them when creating
+   * the materializer instead.
+   *
    * The result can be highly implementation specific, ranging from local actor chains to remote-deployed
    * processing networks.
    */
