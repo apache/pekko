@@ -210,7 +210,8 @@ continues; in TLS 1.2 any further handshake stops the drain. Cancellation
 during a handshake or a transport failure can still prevent delivery. The default `legacy-actor`
 engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy if the
 handler needs to continue producing a response after it stops reading.
-@java[From Java, `TLSClosing` exposes `ignoreCancel()` as an instance predicate, not a static factory.]
+@java[In Java, `org.apache.pekko.stream.IgnoreCancel$.MODULE$` refers to the Scala singleton on the JVM.
+`ignoreCancel()` on a `TLSClosing` instance is a Boolean predicate, not a factory.]
 
 The GraphStage drain also applies when plaintext-output cancellation is observed before the peer's
 transport input completes. If transport-input completion is observed first, the existing inbound-close
