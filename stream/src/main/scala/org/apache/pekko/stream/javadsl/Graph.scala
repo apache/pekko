@@ -393,9 +393,8 @@ object Partition {
 }
 
 /**
- * Fan-out the stream to several streams. Each upstream element is emitted to the first available downstream consumer.
- * It will not shutdown until the subscriptions for at least
- * two downstream subscribers have been established.
+ * Each upstream element is emitted to the first available downstream consumer.
+ * A `Balance` has one `in` port and one or more `out` ports.
  *
  * '''Emits when''' any of the outputs stops backpressuring; emits the element to the first available output
  *
