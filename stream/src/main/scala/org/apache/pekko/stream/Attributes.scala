@@ -46,17 +46,18 @@ import pekko.util.LineNumbers
  * The ``attributeList`` is ordered with the most specific attribute first, least specific last.
  * Note that the order was the opposite in Akka 2.4.x.
  *
- * If the only `Name` attributes are on an operator and its enclosing graph, the operator sees:
+ * The diagram shows the lookup results when the two explicit `Name` attributes are the only matches.
+ * Default names supplied by built-in operators (such as `Name("map")`) are omitted.
  * {{{
  * enclosing graph: Name("graph")  <-- getFirst[Name] / getFirstAttribute(Name.class)
  *   |
  *   +-- operator: Name("stage")   <-- get[Name]      / getAttribute(Name.class)
  *
- * attributeList (names only): [Name("stage"), Name("graph")]
+ * attributeList (shown names only): [Name("stage"), Name("graph")]
  * }}}
- * At the same graph level, `a.and(b)` makes `b` more specific than `a`. In either case, "first" in
- * `getFirst` means the least specific match, not the head of `attributeList`. Operators should normally
- * use `get` (Java: `getAttribute`); the least-specific lookup is internal.
+ * At the same graph level, `a.and(b)` makes `b` more specific than `a`. "First" in `getFirst` means
+ * the least specific match, not the head of `attributeList`. Operators should not access
+ * `attributeList` directly; use `get` (Java: `getAttribute`). The least-specific lookup is internal.
  *
  * Constructor is internal API, use factories in companion to create instances.
  */
@@ -108,6 +109,7 @@ final class Attributes private[pekko] (
    * the same attribute was added multiple times to the same graph, the last to be added.
    *
    * This is the expected way for operators to access attributes.
+   * See the diagram on [[Attributes]].
    */
   def getAttribute[T <: Attribute](c: Class[T], default: T): T =
     getAttribute(c).orElse(default)
@@ -132,6 +134,7 @@ final class Attributes private[pekko] (
    * the same attribute was added multiple times to the same graph, the last to be added.
    *
    * This is the expected way for operators to access attributes.
+   * See the diagram on [[Attributes]].
    */
   def get[T <: Attribute: ClassTag](default: T): T =
     get[T] match {
@@ -316,7 +319,8 @@ final class Attributes private[pekko] (
   /**
    *  INTERNAL API
    *
-   * Java API: Get the least specific attribute of the requested type or a subtype. See the diagram on [[Attributes]].
+   * Java API: Get the least specific attribute of the requested type or a subtype
+   * (the last matching element in `attributeList`). See the diagram on [[Attributes]].
    * If no such attribute exists the `default` value is returned.
    */
   @InternalStableApi
@@ -326,7 +330,8 @@ final class Attributes private[pekko] (
   /**
    *  INTERNAL API
    *
-   * Java API: Get the least specific attribute of the requested type or a subtype. See the diagram on [[Attributes]].
+   * Java API: Get the least specific attribute of the requested type or a subtype
+   * (the last matching element in `attributeList`). See the diagram on [[Attributes]].
    */
   @InternalStableApi
   def getFirstAttribute[T <: Attribute](c: Class[T]): Optional[T] =
@@ -335,7 +340,8 @@ final class Attributes private[pekko] (
   /**
    *  INTERNAL API
    *
-   * Scala API: Get the least specific attribute of the requested type or a subtype. See the diagram on [[Attributes]].
+   * Scala API: Get the least specific attribute of the requested type or a subtype
+   * (the last matching element in `attributeList`). See the diagram on [[Attributes]].
    * If no such attribute exists the `default` value is returned.
    */
   @InternalStableApi
@@ -349,7 +355,8 @@ final class Attributes private[pekko] (
   /**
    * INTERNAL API
    *
-   * Scala API: Get the least specific attribute of the requested type or a subtype. See the diagram on [[Attributes]].
+   * Scala API: Get the least specific attribute of the requested type or a subtype
+   * (the last matching element in `attributeList`). See the diagram on [[Attributes]].
    */
   @InternalStableApi
   def getFirst[T <: Attribute: ClassTag]: Option[T] = {
