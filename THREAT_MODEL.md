@@ -286,7 +286,7 @@ Feed this section to scanners and AI triage as a suppression list.
 - **"`hostname-verification` is disabled by default."** Known and documented, with the trade-off spelled out for dynamic-hostname deployments, and warned at runtime under `LogMarker.Security`. A request to change the default is `BY-DESIGN: default-configuration` per §5b.
 - **Findings in `*-tests`, `*-testkit`, `bench-jmh`, `docs`** — `OUT-OF-MODEL: unsupported-component` per §3.
 - **"SHA1PRNG never reseeds."** Documented; the default `random-number-generator` is the platform `SecureRandom` *(documented — `remote-security.md`)*.
-- **"Serializer decompression is unbounded by default."** A compatibility default with a documented opt-in limit (§5a); `BY-DESIGN: default-configuration` per §5b.
+- **"Serializer decompression is unbounded by default."** A compatibility default with a documented opt-in limit (§5a); `BY-DESIGN: default-configuration` per §5b. A report that shows an unauthenticated host taking down a node with a decompression bomb is judged under §14 Q8, not as this non-finding.
 
 ---
 
@@ -357,7 +357,10 @@ The exception is an input that is **completely out of the ordinary**: one crafte
 The test is **disproportionate cost**, not the appearance of the input; an input that looks out of the ordinary is the usual sign of such a path rather than a separate condition to meet. Two notes on applying it:
 
 - Artery already bounds message size by configuration — `maximum-frame-size` defaults to 256 KiB and `maximum-large-frame-size` to 2 MiB, enforced at TCP framing — so the input is bounded on the remoting path. Payload nesting depth (`serialization-max-nesting-depth`) and compression-table advertisements (the local table `max`) are bounded too.
-- **Decompression** can expand a bounded frame far beyond it. While `max-decompressed-size` is `unlimited` (the default) a decompression bomb is `BY-DESIGN: default-configuration` per §5b; a payload that exceeds a **configured** limit and is still decompressed is `VALID`. *(maintainer)*
+- **Decompression** can expand a bounded frame far beyond it. Reports route as follows *(maintainer)*:
+    - the `max-decompressed-size` default should not be `unlimited`, or a decompression bomb from an **authenticated** peer while it is → `BY-DESIGN: default-configuration` per §5b.
+    - a decompression bomb with which an adjacent-network host that holds no operator-granted standing (§7) takes down a node → `VALID` per Q1, even while the limit is `unlimited`. Node loss is disproportionate cost, as below.
+    - a payload that exceeds a **configured** limit and is still decompressed → `VALID`.
 - Exhaustion driven by message **volume** from an authenticated peer is not covered, and remains subject to §7, under which such a peer is trusted.
 - **Disproportionate cost includes node loss.** Framing failures on one Artery TCP connection tear down only that connection, but the decoder and deserializer stages downstream of the `MergeHub` are shared by every inbound connection. They drop messages on `NonFatal` errors; a **fatal** JVM error there (`OutOfMemoryError`, `StackOverflowError`) fails the shared inbound stream, and `ArteryTransport.attachInboundStreamRestart` terminates the whole `ActorSystem` after `inbound-max-restarts` (default 5) failures within `inbound-restart-timeout` (default 5 seconds). A single input that provokes a fatal error on that path therefore costs the node, not the message, and is judged as disproportionate cost under this ruling. *(maintainer)*
 
