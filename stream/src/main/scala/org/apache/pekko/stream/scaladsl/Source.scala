@@ -301,8 +301,9 @@ object Source {
     fromGraphStage(new IteratorSource[T](f, DefaultAttributes.iterableSource))
 
   /**
-   * Creates a source that wraps a Java 8 ``Stream``. ``Source`` uses a stream iterator to get all its
-   * elements and send them downstream on demand.
+   * Creates a source that wraps a Java stream. Pass a supplier that returns a fresh stream when called.
+   * When this source runs as its own stage, it advances the Java stream on demand at that stage.
+   * Other operators or asynchronous boundaries may prefetch.
    *
    * You can use [[Source.async]] to create asynchronous boundaries between synchronous Java ``Stream``
    * and the rest of flow.
