@@ -109,7 +109,8 @@ import pekko.serialization.SerializerWithStringManifest
 
   private def chunkedMessageToProto(chunk: ChunkedMessage): Payload.Builder = {
     val payloadBuilder = ContainerFormats.Payload.newBuilder()
-    payloadBuilder.setEnclosedMessage(ByteStringUtils.toProtoByteStringUnsafe(chunk.serialized.toArrayUnsafe()))
+    // chunks are slices of the serialized message, so toArrayUnsafe would copy each of them
+    payloadBuilder.setEnclosedMessage(ByteStringUtils.toProtoByteStringUnsafe(chunk.serialized))
     payloadBuilder.setMessageManifest(ByteString.copyFromUtf8(chunk.manifest))
     payloadBuilder.setSerializerId(chunk.serializerId)
     payloadBuilder

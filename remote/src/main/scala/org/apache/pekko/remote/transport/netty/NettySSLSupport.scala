@@ -47,6 +47,10 @@ private[pekko] class SSLSettings(config: Config) {
 
   val SSLProtocol = getString("protocol")
 
+  val SSLNamedGroups: Seq[String] =
+    if (config.hasPath("named-groups")) getStringList("named-groups").asScala.toSeq
+    else Seq.empty
+
   val SSLRandomNumberGenerator = getString("random-number-generator")
 
   val SSLRequireMutualAuthentication = getBoolean("require-mutual-authentication")

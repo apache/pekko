@@ -21,6 +21,7 @@ import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.event.{ Logging, LoggingAdapter }
 import pekko.stream._
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
 import pekko.stream.scaladsl._
@@ -44,7 +45,50 @@ class StageErrorLogThrottleSpec extends StreamSpec("""
       }
   }
 
+  private final class RecordingLog(warningsEnabled: Boolean) extends LoggingAdapter {
+    var messages = Vector.empty[(Logging.LogLevel, String)]
+
+    override def isErrorEnabled: Boolean = true
+    override def isWarningEnabled: Boolean = warningsEnabled
+    override def isInfoEnabled: Boolean = false
+    override def isDebugEnabled: Boolean = false
+
+    override protected def notifyError(message: String): Unit = messages :+= Logging.ErrorLevel -> message
+    override protected def notifyError(cause: Throwable, message: String): Unit =
+      fail(s"The suppression summary must not carry a cause: ${cause.getClass.getName}")
+    override protected def notifyWarning(message: String): Unit = messages :+= Logging.WarningLevel -> message
+    override protected def notifyInfo(message: String): Unit = ()
+    override protected def notifyDebug(message: String): Unit = ()
+  }
+
   "Stage error log throttling" must {
+
+    "flush the old window before admitting an error at the next window boundary" in {
+      val log = new RecordingLog(warningsEnabled = true)
+      val throttle = new GraphInterpreter.StageErrorLogThrottle(10L, log)
+
+      throttle.shouldLog(-5L) shouldBe true
+      throttle.shouldLog(-4L) shouldBe false
+      log.messages shouldBe empty
+
+      throttle.shouldLog(5L) shouldBe true
+      log.messages shouldBe Vector(
+        Logging.WarningLevel -> "1 additional stage error(s) were suppressed during throttle period")
+      throttle.flush()
+      log.messages.size shouldBe 1
+    }
+
+    "preserve the summary with ERROR-only logging and flush it once" in {
+      val log = new RecordingLog(warningsEnabled = false)
+      val throttle = new GraphInterpreter.StageErrorLogThrottle(10L, log)
+
+      throttle.shouldLog(40L) shouldBe true
+      throttle.shouldLog(41L) shouldBe false
+      throttle.flush()
+      throttle.flush()
+      log.messages shouldBe Vector(
+        Logging.ErrorLevel -> "1 additional stage error(s) were suppressed during throttle period")
+    }
 
     "suppress repeated errors and flush count on stream finish" in {
       // Use Broadcast to fan-out to 5 independent failing stages sharing one interpreter.

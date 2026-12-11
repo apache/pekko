@@ -32,6 +32,10 @@ Like `mapAsync` but an intermediate partitioning stage is used.
 Up to `parallelism` elements can be processed concurrently, but regardless of their completion time the incoming
 order will be kept when results complete. For use cases where order does not matter, `mapAsyncPartitionedUnordered` can be used.
 
+A synchronous exception from either function is supervised in the same way as a failed
+@scala[`Future`] @java[`CompletionStage`], even if the element had to wait for its partition.
+The default `Stop` strategy fails the stream; `Resume` and `Restart` drop the element without retrying it.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

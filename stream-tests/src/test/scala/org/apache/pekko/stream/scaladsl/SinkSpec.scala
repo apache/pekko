@@ -13,6 +13,8 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicIntegerArray
+
 import scala.annotation.nowarn
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future }
@@ -216,9 +218,16 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
       // provides user-specified routing semantics that would be lost if bypassed.
       // Single-sink Partition goes through the fan-out graph, honoring partitioner semantics.
       implicit val ex: scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.parasitic
+      val routed = new AtomicIntegerArray(3)
+      val partitioner: Int => Int = element => {
+        val _ = routed.incrementAndGet(element - 1)
+        0
+      }
       val result = Source(List(1, 2, 3))
-        .runWith(Sink.combine(Seq(Sink.seq[Int]))(Partition[Int](_, _ => 0)))
+        .runWith(Sink.combine(Seq(Sink.seq[Int]))(Partition[Int](_, partitioner)))
+
       Future.sequence(result).futureValue should ===(List(Seq(1, 2, 3)))
+      List(routed.get(0), routed.get(1), routed.get(2)) should ===(List(1, 1, 1))
     }
 
     "combine single sink with wrapped Broadcast (.named) should still work" in {

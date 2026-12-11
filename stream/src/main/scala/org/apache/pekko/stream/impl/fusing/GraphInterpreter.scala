@@ -66,6 +66,34 @@ import pekko.stream.stage._
     }
   }
 
+  private[fusing] final class StageErrorLogThrottle(periodNanos: Long, log: LoggingAdapter) {
+    require(periodNanos > 0L, "Expected a positive stage error log throttle period")
+    private[this] var lastErrorLogTime: Long = 0L
+    private[this] var initialized: Boolean = false
+    private[this] var suppressed: Long = 0L
+
+    def shouldLog(nowNanos: Long): Boolean =
+      if (!initialized || nowNanos - lastErrorLogTime >= periodNanos) {
+        flush()
+        initialized = true
+        lastErrorLogTime = nowNanos
+        true
+      } else {
+        if (suppressed < Long.MaxValue) suppressed += 1L
+        false
+      }
+
+    def flush(): Unit = {
+      val count = suppressed
+      suppressed = 0L
+      if (count > 0L) {
+        val message = "{} additional stage error(s) were suppressed during throttle period"
+        if (log.isWarningEnabled) log.warning(message, count)
+        else if (log.isErrorEnabled) log.error(message, count)
+      }
+    }
+  }
+
   /**
    * Compile time constant, enable it for debug logging to the console.
    */
@@ -312,7 +340,7 @@ import pekko.stream.stage._
   private var _subFusingMaterializer: Materializer = _
   private lazy val defaultErrorReportingLogLevel = LogLevels.defaultErrorLevel(materializer.system)
 
-  // Throttle state for stage error logging
+  // Read the opt-in once, only when an ERROR could be logged. The disabled path allocates no window.
   private[this] lazy val throttlePeriodNanos: Long = {
     val system =
       try materializer.system
@@ -321,9 +349,7 @@ import pekko.stream.stage._
       }
     if (system eq null) 0L else ErrorThrottleSettings(system).nanos
   }
-  private[this] var lastErrorLogTime: Long = 0L
-  private[this] var errorLogInitialized: Boolean = false
-  private[this] var suppressedErrorCount: Int = 0
+  private[this] var errorLogThrottle: StageErrorLogThrottle = _
 
   def subFusingMaterializer: Materializer = _subFusingMaterializer
 
@@ -454,25 +480,16 @@ import pekko.stream.stage._
   }
 
   private[fusing] def flushSuppressedErrors(): Unit =
-    if (suppressedErrorCount > 0) {
-      log.warning("{} additional stage error(s) were suppressed during throttle period", suppressedErrorCount)
-      suppressedErrorCount = 0
-    }
+    if (errorLogThrottle ne null) errorLogThrottle.flush()
 
-  private def shouldLogError(): Boolean =
-    if (throttlePeriodNanos == 0L) true
+  private def shouldLogError(): Boolean = {
+    val period = throttlePeriodNanos
+    if (period == 0L) true
     else {
-      val now = System.nanoTime()
-      if (!errorLogInitialized || now - lastErrorLogTime >= throttlePeriodNanos) {
-        flushSuppressedErrors()
-        errorLogInitialized = true
-        lastErrorLogTime = now
-        true
-      } else {
-        suppressedErrorCount += 1
-        false
-      }
+      if (errorLogThrottle eq null) errorLogThrottle = new StageErrorLogThrottle(period, log)
+      errorLogThrottle.shouldLog(System.nanoTime())
     }
+  }
 
   // Debug name for a connections input part
   private def inOwnerName(connection: Connection): String =
@@ -924,12 +941,17 @@ import pekko.stream.stage._
 
   @InternalStableApi
   private[stream] def finalizeStage(logic: GraphStageLogic): Unit = {
-    try {
-      logic.postStop()
-      logic.afterPostStop()
-    } catch {
+    try logic.postStop()
+    catch {
       case NonFatal(e) =>
         log.error(e, s"Error during postStop in [{}]: {}", logic.toString, e.getMessage)
+    }
+
+    // A non-fatal failure in the stage's postStop must not skip the internal cleanup.
+    try logic.afterPostStop()
+    catch {
+      case NonFatal(e) =>
+        log.error(e, "Error during cleanup after postStop in [{}]: {}", logic.toString, e.getMessage)
     }
   }
 
@@ -1025,9 +1047,9 @@ import pekko.stream.stage._
         safeLogicSnapshot(connectionInStageId(connection)),
         safeLogicSnapshot(connectionOutStageId(connection)),
         connection.portState match {
-          case InReady | Pushing                                           => ConnectionSnapshot.ShouldPull
-          case OutReady | Pulling                                          => ConnectionSnapshot.ShouldPush
-          case x if (x & (InClosed | OutClosed)) == (InClosed | OutClosed) =>
+          case InReady | Pushing                      => ConnectionSnapshot.ShouldPull
+          case OutReady | Pulling                     => ConnectionSnapshot.ShouldPush
+          case x if (x & (InClosed | OutClosed)) != 0 =>
             // At least one side of the connection is closed: we show it as closed
             ConnectionSnapshot.Closed
           case _ =>
