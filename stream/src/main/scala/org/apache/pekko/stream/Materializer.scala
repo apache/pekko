@@ -60,8 +60,13 @@ abstract class Materializer {
    * The supplied `defaultAttributes` replace this materializer's defaults for this call.
    * Attributes on the graph are more specific and can override these defaults.
    *
-   * To add defaults on top of the actor system's settings, supply them when creating
-   * the materializer instead.
+   * If the effective attributes are missing a required [[Attributes.MandatoryAttribute]],
+   * materialization throws `IllegalStateException`. When materializing a nested graph,
+   * for example, use the inherited attributes supplied to the enclosing stage as defaults.
+   *
+   * For a graph-specific override of this materializer's defaults, attach attributes with
+   * `runnable.addAttributes(...)` and use the one-argument `materialize`. To share additional
+   * defaults on top of the actor system's settings, supply them when creating the materializer.
    *
    * The result can be highly implementation specific, ranging from local actor chains to remote-deployed
    * processing networks.
