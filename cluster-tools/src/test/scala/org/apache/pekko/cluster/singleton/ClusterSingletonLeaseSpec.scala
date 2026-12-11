@@ -846,7 +846,8 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
             s"${leavingSystem.name}-singleton-pekko://${leavingSystem.name}/user/${settings.singletonName}")
         }
         // the acquire is left in progress, the manager stays in AcquiringLease
-        testLease.probe.expectMsg(AcquireReq(leavingCluster.selfAddress.hostPort))
+        val leavingLeaseOwner = leavingCluster.selfAddress.hostPort
+        testLease.probe.expectMsg(AcquireReq(leavingLeaseOwner))
 
         val transitionProbe = TestProbe()(leavingSystem)
         manager ! SubscribeTransitionCallBack(transitionProbe.ref)
@@ -857,9 +858,39 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
         // Without the OldestChanged the manager keeps acquiring until the node is removed, which the
         // cluster-exiting phase of the coordinated shutdown waits for until it times out.
         transitionProbe.expectMsg(Transition(manager, AcquiringLease, WasOldest))
+        // nothing to release until the acquire completes
+        testLease.probe.expectNoMessage(shortDuration)
+        // The acquire succeeds after the manager stepped down. Its lease is released, and no singleton is started.
+        testLease.initialPromise.success(true)
+        testLease.probe.expectMsg(ReleaseReq(leavingLeaseOwner))
         transitionProbe.expectTerminated(manager)
         lifecycleProbe.expectNoMessage(shortDuration)
+        testLease.probe.expectNoMessage(shortDuration)
       } finally shutdown(leavingSystem)
+    }
+
+    "release a lease acquired after the manager stepped down while acquiring it, and not start the singleton" in {
+      val (manager, testLease, lifecycleProbe) = acquiringSingleton(restartable = false)
+      val transitionProbe = TestProbe()
+      manager ! SubscribeTransitionCallBack(transitionProbe.ref)
+      transitionProbe.expectMsg(CurrentState(manager, AcquiringLease))
+
+      // Another node is observed as the oldest while the acquire is in progress, so the manager steps down.
+      val otherNode = UniqueAddress(cluster.selfAddress.copy(port = Some(1)), 1L)
+      manager ! OldestChanged(Some(otherNode))
+      transitionProbe.expectMsg(Transition(manager, AcquiringLease, WasOldest))
+      // nothing to release until the acquire completes
+      testLease.probe.expectNoMessage(shortDuration)
+
+      // the acquire completes normally, its lease is released and its result must not start the singleton
+      testLease.initialPromise.success(true)
+      testLease.probe.expectMsg(ReleaseReq(leaseOwner))
+      lifecycleProbe.expectNoMessage(shortDuration)
+      // the manager has stepped down for good: it stays in WasOldest and doesn't acquire the lease again
+      transitionProbe.expectNoMessage(shortDuration)
+      testLease.probe.expectNoMessage(shortDuration)
+      // the other node doesn't exist, don't leave the manager retrying the take over
+      system.stop(manager)
     }
 
     "release lease when leaving oldest" in {
