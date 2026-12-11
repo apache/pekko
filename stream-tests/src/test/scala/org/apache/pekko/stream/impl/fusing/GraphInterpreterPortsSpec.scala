@@ -19,6 +19,7 @@ import pekko.stream.FlowShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
 import pekko.stream.SubscriptionWithCancelException
+import pekko.stream.snapshot.ConnectionSnapshot
 import pekko.stream.stage.GraphStage
 import pekko.stream.stage.GraphStageLogic
 import pekko.stream.stage.InHandler
@@ -32,9 +33,37 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
 
     // FIXME test failure scenarios
 
+    "keep normal inlet cancellation upstream while a later stage failure reaches the outlet" in new TestSetup {
+      val upstream = new UpstreamProbe[Int]("upstream")
+      val downstream = new DownstreamProbe[Int]("downstream")
+      val failure = new RuntimeException("stage failed after cancellation")
+      val stage = new GraphStage[FlowShape[Int, Int]] {
+        override val shape: FlowShape[Int, Int] = FlowShape(Inlet[Int]("in"), Outlet[Int]("out"))
+
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler with OutHandler {
+            override def onPush(): Unit = push(shape.out, grab(shape.in))
+
+            override def onPull(): Unit = {
+              cancel(shape.in)
+              failStage(failure)
+            }
+
+            setHandlers(shape.in, shape.out, this)
+          }
+      }
+
+      builder(stage).connect(upstream, stage.shape.in).connect(stage.shape.out, downstream).init()
+      downstream.requestOne()
+
+      lastEvents() should be(Set(Cancel(upstream, SubscriptionWithCancelException.NoMoreElementsNeeded),
+        OnError(downstream, failure)))
+    }
+
     for (chasing <- List(false, true)) {
 
       s"properly transition on push and pull (chasing = $chasing)" in new PortTestSetup(chasing) {
+        interpreter.toSnapshot.connections.last.state should ===(ConnectionSnapshot.ShouldPull)
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
         out.isClosed should be(false)
@@ -45,6 +74,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
 
         in.pull()
+        interpreter.toSnapshot.connections.last.state should ===(ConnectionSnapshot.ShouldPush)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -57,6 +87,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
 
         stepAll()
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.ShouldPush)
 
         lastEvents() should be(Set(RequestOne(out)))
         out.isAvailable should be(true)
@@ -68,6 +99,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.grab() }
 
         out.push(0)
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.ShouldPull)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -126,6 +158,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         in.isClosed should be(false)
 
         out.complete()
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -136,6 +169,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { out.push(0) }
 
         stepAll()
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set(OnComplete(in)))
         out.isAvailable should be(false)
@@ -472,6 +506,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         in.isClosed should be(false)
 
         in.cancel()
+        interpreter.toSnapshot.connections.last.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
@@ -1066,6 +1101,7 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         in.isClosed should be(false)
 
         out.fail(TE("test"))
+        interpreter.toSnapshot.connections.head.state should ===(ConnectionSnapshot.Closed)
 
         lastEvents() should be(Set.empty)
         out.isAvailable should be(false)
