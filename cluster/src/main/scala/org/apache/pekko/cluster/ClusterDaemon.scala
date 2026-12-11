@@ -205,6 +205,9 @@ private[cluster] object InternalClusterAction {
 
   sealed trait PublishMessage
   final case class PublishChanges(state: MembershipState) extends PublishMessage
+
+  // Replaces PublishChanges for the first local Exiting snapshot. The publisher completes
+  // the wait-exiting task after applying the snapshot and publishing its events.
   final case class PublishChangesAndCompleteExiting(state: MembershipState, selfExiting: Promise[Done])
       extends PublishMessage
       with NoSerializationVerificationNeeded
