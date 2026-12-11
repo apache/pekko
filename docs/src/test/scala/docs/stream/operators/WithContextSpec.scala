@@ -89,6 +89,43 @@ class WithContextSpec extends PekkoSpec {
     // #asFlowWithContext
   }
 
+  "group within a count or time window while preserving context" in {
+    // #groupedWithinWithContext
+    import scala.concurrent.duration._
+
+    import org.apache.pekko.NotUsed
+    import org.apache.pekko.stream.scaladsl.{ Flow, Source, SourceWithContext }
+
+    val records = SourceWithContext.fromTuples(
+      Source(Seq("same" -> 101, "same" -> 103, "last" -> 200)))
+    val batchPairs = Flow[(String, Int)].groupedWithin(2, 1.second).map(_.unzip)
+    val batches: SourceWithContext[Seq[String], Seq[Int], NotUsed] = records.via(batchPairs)
+    // #groupedWithinWithContext
+
+    import scala.concurrent.Promise
+
+    import org.apache.pekko.stream.scaladsl.Sink
+
+    batches.runWith(Sink.seq).futureValue shouldBe
+    Seq((Seq("same", "same"), Seq(101, 103)), (Seq("last"), Seq(200)))
+
+    val nextRecord = Promise[(String, Int)]()
+    val firstBatch = Promise[(Seq[String], Seq[Int])]()
+    val result = SourceWithContext
+      .fromTuples(Source.single("first" -> 7).concat(Source.future(nextRecord.future)))
+      .via(batchPairs)
+      .asSource
+      .map { batch =>
+        val _ = firstBatch.trySuccess(batch)
+        batch
+      }
+      .runWith(Sink.seq)
+
+    try firstBatch.future.futureValue shouldBe ((Seq("first"), Seq(7)))
+    finally { val _ = nextRecord.trySuccess("next" -> 8) }
+    result.futureValue shouldBe Seq((Seq("first"), Seq(7)), (Seq("next"), Seq(8)))
+  }
+
   "use filtering and truncating operators with context" in {
     // #withContextOperators
     import org.apache.pekko
