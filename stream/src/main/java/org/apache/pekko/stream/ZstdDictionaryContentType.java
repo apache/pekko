@@ -27,7 +27,7 @@ import org.apache.pekko.annotation.ApiMayChange;
  *
  * <p>Any type other than {@link #AUTO} requires zstd-jni 1.5.7-26 or later.
  *
- * @see <a href="https://facebook.github.io/zstd/zstd_manual.html">Zstd C manual</a>
+ * @see <a href="https://meta.github.io/zstd/zstd_manual.html">Zstd C manual</a>
  * @since 2.1.0
  */
 @ApiMayChange
