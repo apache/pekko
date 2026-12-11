@@ -48,16 +48,16 @@ object KillSwitches {
    * Creates a new [[Graph]] of [[FlowShape]] that materializes to an external switch that allows external completion
    * of that unique materialization. Different materializations result in different, independent switches.
    *
-   * For a Bidi version see [[KillSwitch#singleBidi]]
+   * For a Bidi version see [[KillSwitches#singleBidi]]
    */
   def single[T]: Graph[FlowShape[T, T], UniqueKillSwitch] =
     UniqueKillSwitchStage.asInstanceOf[Graph[FlowShape[T, T], UniqueKillSwitch]]
 
   /**
-   * Creates a new [[Graph]] of [[FlowShape]] that materializes to an external switch that allows external completion
+   * Creates a new [[Graph]] of [[BidiShape]] that materializes to an external switch that allows external completion
    * of that unique materialization. Different materializations result in different, independent switches.
    *
-   * For a Flow version see [[KillSwitch#single]]
+   * For a Flow version see [[KillSwitches#single]]
    */
   def singleBidi[T1, T2]: Graph[BidiShape[T1, T1, T2, T2], UniqueKillSwitch] =
     UniqueBidiKillSwitchStage.asInstanceOf[Graph[BidiShape[T1, T1, T2, T2], UniqueKillSwitch]]
