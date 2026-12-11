@@ -22,14 +22,15 @@ Wrap the given @apidoc[Flow] with a @apidoc[Flow] that will restart it when it f
 Wrap the given @apidoc[Flow] with a @apidoc[Flow] that will restart it when it completes or fails using exponential backoff.
 The backoff resets back to `minBackoff` if there hasn't been a restart within `maxRestartsWithin`  (which defaults to `minBackoff`).
 
-This @apidoc[Flow] will not cancel, complete or emit a failure, until the opposite end of it has been cancelled or
-completed. Any termination by the @apidoc[Flow] before that time will be handled by restarting it as long as maxRestarts
-is not reached. Any termination signals sent to this @apidoc[Flow] however will terminate the wrapped @apidoc[Flow], if it's
-running, and then the @apidoc[Flow] will be allowed to terminate without being restarted.
+The wrapped @apidoc[Flow] restarts when the restart settings allow it.
+Once a terminal signal has been propagated without a restart, the other end can still finish,
+but cannot cause the wrapped flow to restart.
+Any termination signal sent to the wrapper is passed to the wrapped flow if it is running, without
+restarting it.
 
-The restart process is inherently lossy, since there is no coordination between cancelling and the sending of
-messages. A termination signal from either end of the wrapped @apidoc[Flow] will cause the other end to be terminated,
-and any in transit messages will be lost. During backoff, this @apidoc[Flow] will backpressure.
+When a restart is scheduled, both ends of the old wrapped @apidoc[Flow] are terminated.
+In-flight elements may be lost because cancellation and element delivery are not coordinated.
+During backoff, the wrapper backpressures.
 
 This uses the same exponential backoff algorithm as @apidoc[BackoffOpts$].
 
