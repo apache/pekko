@@ -680,6 +680,8 @@ private[cluster] final class ClusterDomainEventPublisher
   def receive = {
     case PublishChangesAndCompleteExiting(newState, selfExiting) =>
       publishChanges(newState)
+      // Release the phase only after updating our snapshot and submitting events to the local
+      // event bus. We don't wait for subscribers to process them.
       val _ = selfExiting.trySuccess(Done)
     case PublishChanges(newState)            => publishChanges(newState)
     case currentStats: CurrentInternalStats  => publishInternalStats(currentStats)

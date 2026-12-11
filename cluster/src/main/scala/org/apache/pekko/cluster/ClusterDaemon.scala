@@ -404,6 +404,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     if (latestGossip.members.isEmpty)
       Future.successful(Done) // not joined yet
     else
+      // Normally released by the publisher. The phase's configured timeout and recovery still apply.
       selfExiting.future
   }
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "exiting-completed") {
@@ -496,6 +497,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     failureDetectorReaperTask.cancel()
     leaderActionsTask.cancel()
     publishStatsTask.foreach { _.cancel() }
+    // A forced stop (e.g. Down) may never publish Exiting. Don't strand the shutdown task.
     selfExiting.trySuccess(Done)
   }
 
@@ -1294,8 +1296,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       publishMembershipState(completeSelfExiting = startingExiting)
 
       if (startingExiting) {
-        // ExitingCompleted will be received via CoordinatedShutdown to continue
-        // the leaving process. Meanwhile the gossip state is not marked as seen.
+        // This gossip has already been installed. Don't mark subsequent gossip as seen
+        // while CoordinatedShutdown runs the exiting tasks.
         exitingTasksInProgress = true
         if (coordShutdown.shutdownReason().isEmpty)
           logInfo("Exiting, starting coordinated shutdown")
@@ -1750,8 +1752,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       gossipLogger.logDebug("New gossip published [{}]", membershipState.latestGossip)
 
     if (completeSelfExiting) {
-      // Shutdown may stop the publisher before it dequeues another message. Keep the exiting
-      // phase waiting until this snapshot is applied, so its final removal sees Exiting.
+      // A system stop can overtake queued snapshots. Gate normal shutdown on the first local
+      // Exiting update so the publisher's postStop doesn't report MemberRemoved(Leaving).
       publisher ! PublishChangesAndCompleteExiting(membershipState, selfExiting)
     } else {
       publisher ! PublishChanges(membershipState)

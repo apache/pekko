@@ -21,10 +21,12 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.Done
+import pekko.actor.ActorIdentity
 import pekko.actor.ActorSystem
 import pekko.actor.Address
 import pekko.actor.CoordinatedShutdown
 import pekko.actor.ExtendedActorSystem
+import pekko.actor.Identify
 import pekko.actor.LocalActorRef
 import pekko.actor.Props
 import pekko.cluster.ClusterEvent.MemberEvent
@@ -208,13 +210,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
 
         CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        probe.expectMsgType[MemberExited]
+        val removed = probe.expectMsgType[MemberRemoved]
         removed.previousStatus should ===(MemberStatus.Exiting)
       } finally {
         shutdown(sys2)
@@ -266,8 +263,11 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         publisher.suspend()
         try {
           awaitCond(publisher.underlying.mailbox.isSuspended)
-          cluster2.clusterCore ! LeaderActionsTick
-          awaitCond(publisher.underlying.mailbox.hasMessages || publisher.isTerminated)
+          // A pending unsubscribe could also make the publisher's mailbox non-empty.
+          // Use a same-sender barrier to wait for the core to process this tick.
+          probe.send(cluster2.clusterCore, LeaderActionsTick)
+          probe.send(cluster2.clusterCore, Identify("after-leader-tick"))
+          probe.expectMsg(ActorIdentity("after-leader-tick", Some(cluster2.clusterCore)))
           probe.expectNoMessage(250.millis)
         } finally publisher.resume(null)
 
@@ -303,13 +303,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
 
         CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        probe.expectMsgType[MemberExited]
+        val removed = probe.expectMsgType[MemberRemoved]
         removed.previousStatus should ===(MemberStatus.Exiting)
       } finally {
         shutdown(sys2)
@@ -334,13 +329,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
 
         Cluster(sys2).leave(Cluster(sys2).selfAddress)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        probe.expectMsgType[MemberExited]
+        val removed = probe.expectMsgType[MemberRemoved]
         removed.previousStatus should ===(MemberStatus.Exiting)
         Await.result(sys2.whenTerminated, 10.seconds)
         Cluster(sys2).isTerminated should ===(true)
