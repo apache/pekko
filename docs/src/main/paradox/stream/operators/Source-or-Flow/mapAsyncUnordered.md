@@ -25,7 +25,10 @@ Like `mapAsync` but @scala[`Future`] @java[`CompletionStage`] results are passed
 that triggered them.
 
 If a @scala[`Future`] @java[`CompletionStage`] completes with `null`, element is not passed downstream.
-If a @scala[`Future`] @java[`CompletionStage`] fails, the stream also fails (unless a different supervision strategy is applied)
+If the function returns `null` instead of a @scala[`Future`] @java[`CompletionStage`], the invocation
+fails with `NullPointerException` and the supervision strategy applies. This is distinct from a
+future that completes successfully with a `null` value.
+If a @scala[`Future`] @java[`CompletionStage`] fails, the stream also fails (unless a different supervision strategy is applied).
 
 ## Examples
 

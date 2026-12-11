@@ -35,6 +35,7 @@ import pekko.actor.ActorSystem
 import pekko.event.LogMarker
 import pekko.event.Logging
 import pekko.event.MarkerLoggingAdapter
+import pekko.remote.artery.tcp.ssl.NamedGroupsSupport
 import pekko.remote.artery.tcp.ssl.SSLEngineConfig
 import pekko.stream.TLSRole
 
@@ -65,6 +66,8 @@ class ConfigSSLEngineProvider(protected val config: Config, protected val log: M
   val SSLRandomNumberGenerator: String = sslEngineConfig.SSLRandomNumberGenerator
   val SSLRequireMutualAuthentication: Boolean = sslEngineConfig.SSLRequireMutualAuthentication
   val HostnameVerification: Boolean = sslEngineConfig.HostnameVerification
+
+  NamedGroupsSupport.validate(sslEngineConfig.SSLNamedGroups, "pekko.remote.artery.ssl.config-ssl-engine")
 
   private val defaultPassword = "changeme"
   // log default password warning once
@@ -163,6 +166,7 @@ class ConfigSSLEngineProvider(protected val config: Config, protected val log: M
     engine.setUseClientMode(role == pekko.stream.Client)
     engine.setEnabledCipherSuites(SSLEnabledAlgorithms.toArray)
     engine.setEnabledProtocols(Array(SSLProtocol))
+    NamedGroupsSupport.configure(engine, sslEngineConfig.SSLNamedGroups)
 
     if ((role != pekko.stream.Client) && SSLRequireMutualAuthentication)
       engine.setNeedClientAuth(true)

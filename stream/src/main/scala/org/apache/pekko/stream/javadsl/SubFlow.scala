@@ -2293,7 +2293,7 @@ final class SubFlow[In, Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def prependLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): SubFlow[In, Out, Mat] =
-    new SubFlow(delegate.prepend(sourceGraph(that)))
+    new SubFlow(delegate.prependLazy(sourceGraph(that)))
 
   /**
    * Provides a secondary source that will be consumed if this source completes without any
@@ -2712,8 +2712,8 @@ final class SubFlow[In, Out, Mat](
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -2728,8 +2728,8 @@ final class SubFlow[In, Out, Mat](
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *

@@ -747,6 +747,21 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
       probe2.expectError().getMessage should ===("boom")
     }
 
+    "drop the downstream failure cause at the publisher boundary" in {
+      val failure = new IllegalStateException("downstream failed")
+      val source = Source.single(1).concat(Source.never[Int]).watchTermination(Keep.right)
+      val sink = Sink.foreach[Int](_ => throw failure)
+
+      val (directUpstream, directDownstream) = source.toMat(sink)(Keep.both).run()
+      (directDownstream.failed.futureValue should be).theSameInstanceAs(failure)
+      (directUpstream.failed.futureValue should be).theSameInstanceAs(failure)
+
+      val (bridgedUpstream, bridgedSource) = source.preMaterialize()
+      val bridgedDownstream = bridgedSource.runWith(sink)
+      (bridgedDownstream.failed.futureValue should be).theSameInstanceAs(failure)
+      bridgedUpstream.futureValue shouldBe Done
+    }
+
     "correctly propagate materialization failures" in {
       val matValPoweredSource = Source.empty.mapMaterializedValue(_ => throw new RuntimeException("boom"))
 

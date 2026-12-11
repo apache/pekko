@@ -13,7 +13,11 @@
 
 package org.apache.pekko.cluster.singleton
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
 import scala.collection.immutable
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
@@ -31,9 +35,14 @@ import pekko.actor.ActorRef
 import pekko.actor.ActorSelection
 import pekko.actor.ActorSystem
 import pekko.actor.Address
+import pekko.actor.ClassicActorSystemProvider
 import pekko.actor.CoordinatedShutdown
 import pekko.actor.DeadLetterSuppression
 import pekko.actor.Deploy
+import pekko.actor.ExtendedActorSystem
+import pekko.actor.Extension
+import pekko.actor.ExtensionId
+import pekko.actor.ExtensionIdProvider
 import pekko.actor.FSM
 import pekko.actor.NoSerializationVerificationNeeded
 import pekko.actor.Props
@@ -181,6 +190,66 @@ final class ClusterSingletonManagerSettings(
  */
 @DoNotInherit sealed trait ClusterSingletonMessage extends Serializable
 
+/**
+ * INTERNAL API
+ *
+ * Lease releases that are still in progress, per lease instance. `LeaseProvider` returns the same lease instance
+ * for the same lease name and owner, so a manager that is restarted on the same actor system (or a manager that
+ * acquires the lease again after releasing it) uses the same instance as the release. Acquiring only after the
+ * pending releases have completed ensures a late release cannot release the lease acquired afterwards.
+ */
+@InternalApi
+private[singleton] object PendingLeaseReleases extends ExtensionId[PendingLeaseReleases] with ExtensionIdProvider {
+  override def get(system: ClassicActorSystemProvider): PendingLeaseReleases = super.get(system)
+  override def lookup: PendingLeaseReleases.type = PendingLeaseReleases
+  override def createExtension(system: ExtendedActorSystem): PendingLeaseReleases = new PendingLeaseReleases
+
+  /**
+   * Identifies a lease by instance. A `Lease` implementation may define `equals`, and distinct lease instances
+   * that are equal must not wait for the releases of each other.
+   */
+  private final class LeaseInstance(val lease: Lease) {
+    override def equals(other: Any): Boolean = other match {
+      case that: LeaseInstance => that.lease eq lease
+      case _                   => false
+    }
+    override def hashCode: Int = System.identityHashCode(lease)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi
+private[singleton] final class PendingLeaseReleases extends Extension {
+  import PendingLeaseReleases.LeaseInstance
+
+  private val pending = new ConcurrentHashMap[LeaseInstance, Future[Done]]()
+
+  /** Registers a release of `lease`, the future must not fail. */
+  def register(lease: Lease, release: Future[Done])(implicit ec: ExecutionContext): Unit =
+    if (!release.isCompleted) {
+      val key = new LeaseInstance(lease)
+      var combined: Future[Done] = release
+      pending.compute(
+        key,
+        (_, previous) => {
+          combined = if (previous eq null) release else previous.flatMap(_ => release)
+          combined
+        })
+      combined.onComplete(_ => pending.remove(key, combined))
+    }
+
+  /**
+   * Completes when all the releases of `lease` registered so far have completed. The same future is returned
+   * until it has completed or another release of `lease` is registered.
+   */
+  def completed(lease: Lease): Future[Done] = {
+    val p = pending.get(new LeaseInstance(lease))
+    if (p eq null) Future.successful(Done) else p
+  }
+}
+
 object ClusterSingletonManager {
 
   /**
@@ -294,10 +363,47 @@ object ClusterSingletonManager {
     }
 
     final case class AcquireLeaseResult(holdingLease: Boolean) extends DeadLetterSuppression
+    // no longer sent, release results are logged directly; kept for binary compatibility
     final case class ReleaseLeaseResult(released: Boolean) extends DeadLetterSuppression
     final case class AcquireLeaseFailure(t: Throwable) extends DeadLetterSuppression
+    // no longer sent, release results are logged directly; kept for binary compatibility
     final case class ReleaseLeaseFailure(t: Throwable) extends DeadLetterSuppression
+    // no longer sent, replaced by AcquiredLeaseLost; kept for binary compatibility
     final case class LeaseLost(reason: Option[Throwable]) extends DeadLetterSuppression
+
+    /**
+     * The completion of the lease acquire that was started as the given attempt. The attempt identifies the
+     * acquire, so that the result of an acquire that the manager has abandoned is not taken for the result
+     * of a later acquire.
+     *
+     * @param result `AcquireLeaseResult` or `AcquireLeaseFailure`
+     */
+    final case class AcquireLeaseCompleted(attempt: Long, result: Any) extends DeadLetterSuppression
+
+    /**
+     * The lease that was acquired by the acquire that was started as the given attempt has been lost. The lease
+     * calls back from its own thread, so this can arrive before the `AcquireLeaseCompleted` of that attempt, and
+     * after the manager has acquired the lease again with a later attempt.
+     */
+    final case class AcquiredLeaseLost(attempt: Long, reason: Option[Throwable]) extends DeadLetterSuppression
+
+    /** The `attempt` when no lease acquire is in progress, never the attempt of an acquire. */
+    final val NoLeaseAcquireAttempt = 0L
+
+    /**
+     * The attempts are unique in the JVM, not only in the manager instance. A restarted manager is a new
+     * instance with the same `ActorRef` and mailbox, so it receives the completions of the acquires that the
+     * previous instance started, and must not take them for the completion of its own acquire.
+     */
+    private val leaseAcquireAttempts = new AtomicLong(NoLeaseAcquireAttempt)
+
+    def nextLeaseAcquireAttempt(): Long = leaseAcquireAttempts.incrementAndGet()
+
+    /**
+     * The pending lease releases that the manager waited for have completed. The id identifies the notification
+     * that the manager asked for, it is unique in the JVM like the lease acquire attempts, for the same reason.
+     */
+    final case class PendingLeaseReleasesCompleted(id: Long) extends DeadLetterSuppression
 
     /**
      * Notifications of member events that track oldest member are tunneled
@@ -568,6 +674,22 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
 
   private var restarting = false
 
+  // the lease acquire started by the latest tryAcquireLease, if any
+  private var leaseAcquireInProgress: Option[Future[Boolean]] = None
+  // Identifies the lease acquire whose completion is handled, and in Oldest the acquire that the lease is held
+  // by. Changed when a new acquire is started, when the acquire in progress is abandoned and when leaving
+  // Oldest, so that completions and lease lost notifications of earlier acquires are ignored.
+  private var leaseAcquireAttempt = NoLeaseAcquireAttempt
+  // The attempt of the acquire in progress, when its lease was reported as lost before its result was handled.
+  private var leaseLostAttempt = NoLeaseAcquireAttempt
+  // true while the manager is in AcquiringLease without an acquire in progress, because it waits for the
+  // pending releases of the lease
+  private var waitingForLeaseReleases = false
+  // The pending releases that the manager has asked to be notified of when they complete, and the id of that
+  // notification. Kept when the wait ends, so that the notification is only asked for once per future,
+  // however often the manager checks it or waits for it again.
+  private var leaseReleasesNotification: Option[(Future[Done], Long)] = None
+
   // keep track of previously removed members
   var removed = Map.empty[UniqueAddress, Deadline]
 
@@ -638,7 +760,7 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   }
 
   override def preRestart(reason: Throwable, message: Option[Any]): Unit = {
-    // The default preRestart calls postStop. Preserve lease ownership across that restart.
+    // The default preRestart calls postStop. Preserve the lease ownership of the oldest across that restart.
     restarting = true
     super.preRestart(reason, message)
   }
@@ -648,8 +770,24 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
     cluster.unsubscribe(self)
     memberExitingProgress.trySuccess(Done)
     // A final stop skips onTransition, and the singleton child has already terminated here.
-    if (!restarting && stateName == Oldest)
-      releaseLease()
+    stateName match {
+      case Oldest if lease.nonEmpty && !restarting =>
+        logInfo("Releasing lease as manager stopped")
+        releaseLease()
+      case AcquiringLease =>
+        stateData match {
+          case AcquiringLeaseData(true, _) =>
+            // Also when restarting. The restarted manager is a new instance that doesn't know of this acquire
+            // and ignores its completion, so the lease would otherwise be left held if the restarted manager
+            // doesn't acquire it again. If it does, its acquire waits for this release.
+            logInfo(
+              if (restarting) "Manager restarted while acquiring lease, it will be released if acquired"
+              else "Manager stopped while acquiring lease, it will be released if acquired")
+            releaseLeaseIfAcquired()
+          case _ =>
+        }
+      case _ =>
+    }
     super.postStop()
   }
 
@@ -869,21 +1007,87 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   def tryAcquireLease() = {
     import context.dispatcher
 
-    if (!preparingForFullShutdown) {
-      pipe(lease.get.acquire(reason => self ! LeaseLost(reason)).map[Any](AcquireLeaseResult(_)).recover {
-        case NonFatal(t) => AcquireLeaseFailure(t)
-      }).to(self)
+    // this acquire replaces a scheduled retry
+    cancelTimer(LeaseRetryTimer)
+    waitingForLeaseReleases = false
+    if (preparingForFullShutdown) {
+      leaseAcquireInProgress = None
+      leaseAcquireAttempt = NoLeaseAcquireAttempt
+      goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = true, None))
+    } else {
+      val l = lease.get
+      val releasesCompleted = PendingLeaseReleases(context.system).completed(l)
+      if (releasesCompleted.isCompleted) {
+        val attempt = nextLeaseAcquireAttempt()
+        val acquired = l.acquire(reason => self ! AcquiredLeaseLost(attempt, reason))
+        leaseAcquireInProgress = Some(acquired)
+        leaseAcquireAttempt = attempt
+        pipe(acquired.map[Any](AcquireLeaseResult(_)).recover {
+          case NonFatal(t) => AcquireLeaseFailure(t)
+        }.map(AcquireLeaseCompleted(attempt, _))).to(self)
+        goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = true, None))
+      } else {
+        // Don't acquire before a release in progress completed, it could otherwise release this acquire.
+        // No acquire is started or queued while waiting, so there is nothing to cancel or release if the
+        // manager leaves AcquiringLease or stops in the meantime. The acquire is tried again when the
+        // release completed, and at the retry interval, so that a release that doesn't complete is logged
+        // repeatedly and doesn't leave an acquire in progress that never completes.
+        logInfo("Waiting for lease release in progress to complete before acquiring lease")
+        leaseAcquireInProgress = None
+        leaseAcquireAttempt = NoLeaseAcquireAttempt
+        waitingForLeaseReleases = true
+        // This is run again at every retry interval while the release is in progress, so the notification
+        // is only asked for when it has not yet been asked for these pending releases.
+        if (!leaseReleasesNotification.exists(_._1 eq releasesCompleted)) {
+          val id = nextLeaseAcquireAttempt()
+          leaseReleasesNotification = Some((releasesCompleted, id))
+          releasesCompleted.onComplete(_ => self ! PendingLeaseReleasesCompleted(id))
+        }
+        startSingleTimer(LeaseRetryTimer, LeaseRetry, leaseRetryInterval)
+        goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = false, None))
+      }
     }
-    goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = true, None))
   }
 
-  private def releaseLease(): Unit = {
-    import context.dispatcher
+  private def releaseLease(): Unit =
+    for (l <- lease; release <- leaseReleaser()) {
+      import context.dispatcher
+      PendingLeaseReleases(context.system).register(l, release())
+    }
 
+  /**
+   * Releases the lease when the acquire in progress succeeds, used when the manager stops, restarts or leaves
+   * `AcquiringLease` while acquiring. The result of that acquire is no longer handled, and would otherwise
+   * leave the lease held until it expires. The acquire is abandoned, its completion is ignored also when the
+   * manager is in `AcquiringLease` again when it arrives.
+   */
+  private def releaseLeaseIfAcquired(): Unit = {
+    for (l <- lease; acquired <- leaseAcquireInProgress; release <- leaseReleaser()) {
+      import context.dispatcher
+      // registered right away, so that a later acquire (by this manager or a replacement manager) waits for it
+      PendingLeaseReleases(context.system).register(
+        l,
+        acquired.transformWith {
+          case Success(true) => release()
+          case _             => Future.successful(Done) // not acquired, nothing to release
+        })
+    }
+    leaseAcquireInProgress = None
+    leaseAcquireAttempt = NoLeaseAcquireAttempt
+  }
+
+  /**
+   * Captures what a release needs from the actor, so the returned function can also run after the manager
+   * has stopped. The future returned by the function completes when the release completed, and never fails.
+   */
+  private def leaseReleaser(): Option[() => Future[Done]] = {
+    // Evaluated now, while the actor context is still valid.
+    implicit val ec: ExecutionContext = context.dispatcher
     // This adapter is thread-safe and retains the manager's logger identity after it stops.
     val releaseLog = log
-    lease.foreach { l =>
-      Future.fromTry(Try(l.release())).flatten.onComplete {
+    lease.map { l => () =>
+      val released = Future.fromTry(Try(l.release())).flatten
+      released.onComplete {
         case Success(true) =>
           if (LogInfo) releaseLog.info("Lease released")
         case Success(false) =>
@@ -894,6 +1098,7 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
             t,
             "Failed to release lease. Singleton may not be able to run on another node until lease timeout occurs")
       }
+      released.transform(_ => Success(Done))
     }
   }
 
@@ -910,9 +1115,29 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   }
 
   when(AcquiringLease) {
-    case Event(AcquireLeaseResult(result), _) =>
+    case Event(AcquireLeaseCompleted(attempt, result), _) if attempt != leaseAcquireAttempt =>
+      // The lease of an abandoned acquire is released if it was acquired. Starting the singleton for it
+      // would run the singleton without the lease, before the acquire in progress has succeeded.
+      log.debug("Ignoring result [{}] of abandoned lease acquire", result)
+      stay()
+    case Event(AcquiredLeaseLost(attempt, reason), _)
+        if attempt == leaseAcquireAttempt && attempt != NoLeaseAcquireAttempt =>
+      // The lease only has to complete the acquire before it reports the loss, the result may not have been
+      // received yet. Remembered so that the result of this acquire doesn't start the singleton.
+      log.warning("Lease has been lost before the result of its acquire was handled. Reason: {}", reason)
+      leaseLostAttempt = attempt
+      stay()
+    case Event(AcquireLeaseCompleted(attempt, AcquireLeaseResult(result)), _) =>
       logInfo("Acquire lease result {}", result)
-      if (result) {
+      if (result && attempt == leaseLostAttempt) {
+        log.warning("Not starting singleton as the acquired lease has already been lost. Trying to re-acquire lease")
+        leaseAcquireInProgress = None
+        leaseAcquireAttempt = NoLeaseAcquireAttempt
+        // as when the lease is lost in Oldest: release it, and acquire it again after that release
+        releaseLease()
+        self ! LeaseRetry
+        stay().using(AcquiringLeaseData(leaseRequestInProgress = false, None))
+      } else if (result) {
         gotoOldest()
       } else {
         startSingleTimer(LeaseRetryTimer, LeaseRetry, leaseRetryInterval)
@@ -924,15 +1149,23 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
         "Singleton actor terminated. Trying to acquire lease again before re-creating.")
       // tryAcquireLease sets the state to None for singleton actor
       tryAcquireLease()
-    case Event(AcquireLeaseFailure(t), _) =>
+    case Event(AcquireLeaseCompleted(_, AcquireLeaseFailure(t)), _) =>
       log.error(t, "failed to get lease (will be retried)")
       startSingleTimer(LeaseRetryTimer, LeaseRetry, leaseRetryInterval)
       stay().using(AcquiringLeaseData(leaseRequestInProgress = false, None))
-    case Event(LeaseRetry, _) =>
-      // If lease was lost (so previous state was oldest) then we don't try and get the lease
-      // until the old singleton instance has been terminated so we know there isn't an
-      // instance in this case
+    case Event(PendingLeaseReleasesCompleted(id), _)
+        if waitingForLeaseReleases && leaseReleasesNotification.exists(_._2 == id) =>
+      leaseReleasesNotification = None
       tryAcquireLease()
+    case Event(LeaseRetry, AcquiringLeaseData(false, None)) =>
+      tryAcquireLease()
+    case Event(LeaseRetry, _) =>
+      // A retry must not start another acquire while one is in progress, that would replace the acquire
+      // that is tracked and its result would no longer be handled. If the lease was lost (so previous
+      // state was oldest) then we don't try and get the lease until the old singleton instance has been
+      // terminated, so we know there isn't an instance in this case.
+      log.debug("Ignoring lease retry, as lease acquire is in progress or old singleton has not terminated")
+      stay()
     case Event(OldestChanged(oldestOption), AcquiringLeaseData(_, singleton)) =>
       handleOldestChanged(singleton, oldestOption)
     case Event(HandOverToMe, AcquiringLeaseData(_, singleton)) =>
@@ -1033,14 +1266,18 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
     case Event(event: MemberEvent, _) =>
       handleMemberEvent(event)
 
-    case Event(LeaseLost(reason), OldestData(singleton)) =>
+    // a lease lost notification of an earlier acquire, not of the lease that is held now, is ignored below
+    case Event(AcquiredLeaseLost(attempt, reason), OldestData(singleton)) if attempt == leaseAcquireAttempt =>
       log.warning("Lease has been lost. Reason: {}. Terminating singleton and trying to re-acquire lease", reason)
       singleton match {
         case Some(s) =>
           s ! singletonTerminationMessage(leaseLost = true)
           goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = false, singleton))
         case None =>
-          tryAcquireLease()
+          // The lease is released in the transition. Acquire it again after that, an acquire started here
+          // would be followed by that release.
+          self ! LeaseRetry
+          goto(AcquiringLease).using(AcquiringLeaseData(leaseRequestInProgress = false, None))
       }
 
     case Event(HandOverDone, _) =>
@@ -1234,6 +1471,24 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       stay()
     case Event(_: MemberEvent, _) =>
       stay() // silence
+    case Event(AcquireLeaseCompleted(_, result), _) =>
+      // the acquire was abandoned when leaving AcquiringLease, and the lease is released if it was acquired
+      log.debug("Ignoring result [{}] of abandoned lease acquire in [{}]", result, stateName)
+      stay()
+    case Event(AcquiredLeaseLost(attempt, reason), _) =>
+      // The lease of that acquire is no longer held: it was abandoned or released, and the manager may have
+      // acquired the lease again since. Stopping the singleton for it would stop it while its lease is held.
+      log.debug("Ignoring loss of lease of earlier acquire [{}] in [{}]. Reason: {}", attempt, stateName, reason)
+      stay()
+    case Event(PendingLeaseReleasesCompleted(id), _) =>
+      // The manager no longer waits for these releases: it has left AcquiringLease, or has waited for and
+      // acquired after later releases since, or the notification was asked for by the manager instance
+      // before a restart.
+      if (leaseReleasesNotification.exists(_._2 == id)) leaseReleasesNotification = None
+      stay()
+    case Event(LeaseRetry, _) =>
+      // sent when the lease was lost, the manager has left AcquiringLease since
+      stay()
   }
 
   onTransition {
@@ -1250,11 +1505,20 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   }
 
   onTransition {
+    // a retry scheduled for a failed acquire must not fire when the manager is acquiring again later
+    case (AcquiringLease, to) if to != AcquiringLease =>
+      cancelTimer(LeaseRetryTimer)
+      waitingForLeaseReleases = false
+  }
+
+  onTransition {
     case (AcquiringLease, to) if to != Oldest =>
       stateData match {
         case AcquiringLeaseData(true, _) =>
-          logInfo("Releasing lease as leaving AcquiringLease going to [{}]", to)
-          releaseLease()
+          // The acquire may still be in progress, or waiting for a pending release, so release once it completed.
+          // Releasing right away could be followed by a successful acquire that is no longer handled.
+          logInfo("Releasing lease once acquire in progress completed as leaving AcquiringLease going to [{}]", to)
+          releaseLeaseIfAcquired()
         case _ =>
       }
   }
@@ -1264,6 +1528,9 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
       if (lease.nonEmpty) {
         logInfo("Releasing lease as leaving Oldest")
         releaseLease()
+        // the lease of that acquire is no longer held, a later lease lost notification for it is ignored
+        leaseAcquireInProgress = None
+        leaseAcquireAttempt = NoLeaseAcquireAttempt
       }
   }
 

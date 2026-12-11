@@ -26,7 +26,6 @@ import pekko.Done
 import pekko.actor.ActorPath
 import pekko.actor.Address
 import pekko.actor.testkit.typed.scaladsl.ActorTestKit
-import pekko.actor.testkit.typed.scaladsl.FishingOutcomes
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.TestProbe
 import pekko.actor.typed.ActorRef
@@ -70,7 +69,12 @@ object ShardedDaemonProcessRemoteRescaleSpec {
       """).withFallback(ActorTestKit.ApplicationTestConfig)
   private sealed trait WorkerCommand
   private case object Stop extends WorkerCommand
-  private final case class WorkerStarted(address: Address, ref: ActorRef[WorkerCommand], size: Int, revision: Long)
+  private final case class WorkerStarted(
+      address: Address,
+      ref: ActorRef[WorkerCommand],
+      id: Int,
+      size: Int,
+      revision: Long)
 }
 
 class ShardedDaemonProcessRemoteRescaleSpec extends AnyWordSpec with Matchers with LogCapturing {
@@ -102,7 +106,8 @@ class ShardedDaemonProcessRemoteRescaleSpec extends AnyWordSpec with Matchers wi
       process =>
         Behaviors.setup[WorkerCommand] { ctx =>
           started !
-          WorkerStarted(Cluster(ctx.system).selfMember.address, ctx.self, process.totalProcesses, process.revision)
+          WorkerStarted(Cluster(ctx.system).selfMember.address, ctx.self, process.processNumber, process.totalProcesses,
+            process.revision)
           Behaviors.receiveMessage[WorkerCommand] {
             case Stop => Behaviors.stopped
           }
@@ -168,29 +173,31 @@ class ShardedDaemonProcessRemoteRescaleSpec extends AnyWordSpec with Matchers wi
         clientCluster.selfMember.roles.intersect(expectedRoles) should ===(Set.empty[String])
 
         val started = TestProbe[WorkerStarted]()(workers)
+        val stopped = TestProbe[Nothing]()(workers)
+        def expectWorkers(size: Int, revision: Long): Seq[WorkerStarted] = {
+          val batch = started.receiveMessages(size, operationTimeout)
+          val address = workerCluster.selfMember.address
+          batch.map(w => (w.id, w.size, w.revision, w.address)).toSet should ===(
+            (0 until size).map(id => (id, size, revision, address)).toSet)
+          batch
+        }
         // Only the first member hosts the daemon coordinator; only the worker member hosts its shards.
         val _ = startOn(control, started.ref)
         val workerProxy = startOn(workers, started.ref)
         val clientProxy = startOn(client, started.ref)
 
-        val initial = started.receiveMessage(operationTimeout)
-        initial.address should ===(workerCluster.selfMember.address)
-        initial.size should ===(1)
-        initial.revision should ===(0L)
+        val initial = expectWorkers(1, 0L).head
         expectCompleted(client, clientProxy, 1, 0L)
 
         changeSize(client, clientProxy, 3)
         expectCompleted(workers, workerProxy, 3, 1L)
-        TestProbe[Nothing]()(workers).expectTerminated(initial.ref, operationTimeout)
-        val replacement = started.fishForMessage(operationTimeout, "a worker from the new revision") { worker =>
-          if (worker.revision == 1L) FishingOutcomes.complete
-          else FishingOutcomes.continueAndIgnore
-        }.last
-        replacement.address should ===(workerCluster.selfMember.address)
-        replacement.size should ===(3)
+        stopped.expectTerminated(initial.ref, operationTimeout)
+        val expanded = expectWorkers(3, 1L)
 
         changeSize(workers, workerProxy, 2)
         expectCompleted(client, clientProxy, 2, 2L)
+        expanded.foreach(worker => stopped.expectTerminated(worker.ref, operationTimeout))
+        val _ = expectWorkers(2, 2L)
       }.get
     }
   }
