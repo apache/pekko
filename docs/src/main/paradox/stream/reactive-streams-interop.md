@@ -75,7 +75,8 @@ The `Publisher` is used as an input `Source` to the flow and the
 
 A `Flow` can also be converted to a `RunnableGraph[Processor[In, Out]]` which
 materializes to a `Processor` when `run()` is called. `run()` itself can be called multiple
-times, resulting in a new `Processor` instance each time.
+times, resulting in a new `Processor` instance each time. Each instance supports
+only one downstream subscription.
 
 Scala
 :   @@snip [ReactiveStreamsDocSpec.scala](/docs/src/test/scala/docs/stream/ReactiveStreamsDocSpec.scala) { #flow-publisher-subscriber }
