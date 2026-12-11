@@ -4435,7 +4435,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * is [[pekko.stream.Supervision.Resume]] or [[pekko.stream.Supervision.Restart]]
    * the element is dropped and the stream and substreams continue.
    *
-   * '''Emits when''' an element for which the provided predicate is true, opening and emitting a new substream for subsequent element
+   * '''Emits when''' the first input element arrives or a later element satisfies the predicate.
+   * That element is the first element of the new substream.
    *
    * '''Backpressures when''' there is an element pending for the next substream, but the previous is not fully consumed yet, or the substream backpressures
    *
