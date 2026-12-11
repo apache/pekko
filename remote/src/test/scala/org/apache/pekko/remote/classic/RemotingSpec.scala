@@ -784,11 +784,11 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
             override def notify(ev: HandleEvent): Unit = inboundHandleProbe.ref ! ev
           })
 
+          // TestTransport registers the read handler before marking the handle writable.
+          // A false write sends nothing, so wait for the handshake to be accepted.
           awaitAssert {
-            registry.getRemoteReadHandlerFor(inboundHandle).get
+            inboundHandle.write(originalHandshakePacket) should ===(true)
           }
-
-          inboundHandle.write(originalHandshakePacket)
           associationEventProbe.fishForMessage(3.seconds, "passive association") {
             case AssociatedEvent(`localAddress`, `remoteAddress`, true) => true
             case _                                                      => false
