@@ -172,6 +172,42 @@ class FlowRecoverWithSpec
       awaitAssert(closes.get() shouldBe 1)
     }
 
+    "close the Java recovery stream after downstream cancellation" in {
+      val closed = Promise[Unit]()
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream.of(1, 2, 3).onClose(() => {
+          val _ = closed.trySuccess(())
+        }))
+      val probe = Source.failed[Int](ex)
+        .recoverWith { case `ex` => replacement }
+        .runWith(TestSink[Int]())
+
+      probe.request(1).expectNext(1)
+      closed.isCompleted shouldBe false
+      probe.cancel()
+      val _ = closed.future.futureValue
+    }
+
+    "close the Java recovery stream after a traversal failure" in {
+      val closed = Promise[Unit]()
+      val failure = new IllegalArgumentException("Java stream traversal")
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream
+          .of(1, 2, 3)
+          .map[Int](i => if (i == 2) throw failure else i)
+          .onClose(() => {
+            val _ = closed.trySuccess(())
+          }))
+      val probe = Source.failed[Int](ex)
+        .recoverWith { case `ex` => replacement }
+        .runWith(TestSink[Int]())
+
+      probe.request(1).expectNext(1)
+      closed.isCompleted shouldBe false
+      probe.request(1).expectError(failure)
+      val _ = closed.future.futureValue
+    }
+
     "recover with single source" in {
       Source(1 to 4)
         .map { a =>

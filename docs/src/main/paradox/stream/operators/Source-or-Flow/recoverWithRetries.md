@@ -30,7 +30,7 @@ Since the underlying failure signal onError arrives out-of-band, it might jump o
 This operators can recover the failure signal, but not the skipped elements, which will be dropped.
 
 If the alternative comes from @ref[`fromJavaStream`](../Source/fromJavaStream.md), its Java stream is closed when the
-alternative source completes.
+alternative source stops, including on failure or cancellation.
 
 ## Reactive Streams semantics
 

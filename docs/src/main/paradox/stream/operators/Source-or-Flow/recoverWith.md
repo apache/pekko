@@ -26,7 +26,7 @@ Allow switching to alternative Source when a failure has happened upstream.
 Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
 
 If the alternative comes from @ref[`fromJavaStream`](../Source/fromJavaStream.md), its Java stream is closed when the
-alternative source completes.
+alternative source stops, including on failure or cancellation.
 
 ## Reactive Streams semantics
 
