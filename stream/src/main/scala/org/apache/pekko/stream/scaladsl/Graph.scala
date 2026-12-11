@@ -346,17 +346,27 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
   require(priorities.nonEmpty, "A Merge must have one or more input ports")
   require(priorities.forall(_ > 0), "Priorities should be positive integers")
 
-  private val indexedPriorities = priorities.toIndexedSeq
+  // An indexed input needs no copy. Non-indexed weights are copied once and never mutated.
+  private val cachedPriorities = priorities match {
+    case _: immutable.IndexedSeq[?] => Array.emptyIntArray
+    case _                          =>
+      val weights = new Array[Int](priorities.size)
+      priorities.copyToArray(weights)
+      weights
+  }
 
-  val in: immutable.IndexedSeq[Inlet[T]] = Vector.tabulate(priorities.size)(i => Inlet[T]("MergePrioritized.in" + i))
+  val in: immutable.IndexedSeq[Inlet[T]] = {
+    val count = if (cachedPriorities.length == 0) priorities.length else cachedPriorities.length
+    Vector.tabulate(count)(i => Inlet[T]("MergePrioritized.in" + i))
+  }
   val out: Outlet[T] = Outlet[T]("MergePrioritized.out")
   override def initialAttributes: Attributes = DefaultAttributes.mergePrioritized
   override val shape: UniformFanInShape[T, T] = UniformFanInShape(out, in: _*)
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = {
-    val weights = indexedPriorities
+    val weights = cachedPriorities
     new GraphStageLogic(shape) with OutHandler {
-      private var runningUpstreams = priorities.size
+      private var runningUpstreams = in.length
       private val randomGen = new SplittableRandom
 
       override def preStart(): Unit = in.foreach(tryPull)
@@ -405,13 +415,15 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
 
       private def upstreamsClosed: Boolean = runningUpstreams == 0
 
+      private def weightAt(i: Int): Int = if (weights.length == 0) priorities(i) else weights(i)
+
       private def select(): Inlet[T] = {
         var tp = 0
         var ix = 0
 
         while (ix < in.length) {
           if (isAvailable(in(ix))) {
-            tp += weights(ix)
+            tp += weightAt(ix)
           }
           ix += 1
         }
@@ -426,7 +438,7 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
 
           while (ix < in.length && (next eq null)) {
             if (isAvailable(in(ix))) {
-              r -= weights(ix)
+              r -= weightAt(ix)
               if (r < 0) next = in(ix)
             }
             ix += 1

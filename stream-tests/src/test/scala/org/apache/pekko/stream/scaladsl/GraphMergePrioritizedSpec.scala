@@ -13,11 +13,13 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.testkit.TestSubscriber.ManualProbe
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.{ TestSubscriber, TwoStreamsSetup }
 import pekko.stream.{ ClosedShape, Inlet, Outlet }
 
@@ -58,6 +60,42 @@ class GraphMergePrioritizedSpec extends TwoStreamsSetup {
 
       collected.toSet should be(Set(1, 2, 3, 4, 5, 6, 7, 8, 9))
       probe.expectComplete()
+    }
+
+    Seq("List" -> List(1, 8), "Vector" -> Vector(1, 8)).foreach { case (kind, priorities) =>
+      s"reuse a ${kind}-backed stage across independent materializations" in {
+        val stage = MergePrioritized[Int](priorities)
+        stage.asInstanceOf[MergePrioritized[Int]].priorities shouldBe theSameInstanceAs(priorities)
+        val input = Source.maybe[Int].watchTermination(Keep.both)
+        val graph = RunnableGraph.fromGraph(
+          GraphDSL.createGraph(input, input, TestSink[Int]())((_, _, _)) {
+            implicit b => (low, high, sink) =>
+              val merge = b.add(stage)
+              low       ~> merge.in(0)
+              high      ~> merge.in(1)
+              merge.out ~> sink
+              ClosedShape
+          })
+
+        val (low1, high1, out1) = graph.run()
+        val (low2, high2, out2) = graph.run()
+        // Both inlets have delivered their element before either subscriber requests. The weighted
+        // selection runs, but neither of its possible winners is a contractual first element.
+        Seq(low1 -> 11, high1 -> 12, low2 -> 21, high2 -> 22).foreach { case ((offer, finished), elem) =>
+          offer.success(Some(elem))
+          Await.result(finished, remainingOrDefault)
+        }
+
+        out2.request(1)
+        val first2 = out2.expectNext()
+        out1.request(2)
+        Set(out1.expectNext(), out1.expectNext()) shouldBe Set(11, 12)
+        out1.expectComplete()
+
+        out2.request(1)
+        Set(first2, out2.expectNext()) shouldBe Set(21, 22)
+        out2.expectComplete()
+      }
     }
 
     "stream data with priority" in {
