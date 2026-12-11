@@ -1633,7 +1633,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' both upstreams complete if `eagerClose` is `false`, otherwise when either completes.
    *
    * '''Cancels when''' downstream cancels
    */
