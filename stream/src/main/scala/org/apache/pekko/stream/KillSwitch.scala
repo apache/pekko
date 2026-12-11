@@ -270,6 +270,7 @@ final class SharedKillSwitch private[stream] (val name: String) extends KillSwit
   /**
    * Returns a typed flow linked to this switch. If materialized after the switch has accepted a termination signal,
    * it cancels upstream and completes or fails downstream according to that signal.
+   * You can use the materialized switch instead of passing it around separately.
    *
    * @tparam T Type of the elements the flow will forward
    * @return   A reusable [[Graph]] that is linked with the switch. The materialized value provided is this switch itself.
