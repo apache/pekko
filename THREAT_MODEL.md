@@ -5,7 +5,7 @@
 | | |
 | --- | --- |
 | **Project** | Apache Pekko (core toolkit) |
-| **Written against** | commit `0fb37bfd`, `main` |
+| **Written against** | commit `77145655`, `main`. Statements about Pekko's current code and defaults describe that commit. |
 | **Owner** | Apache Pekko PMC |
 | **Version binding** | This model is versioned alongside the project. A report against Pekko version *N* is triaged against the model as it stood at *N*, not at `main`. |
 | **Reporting** | Findings that violate a §8 property should be reported per [`SECURITY.md`](SECURITY.md). Findings that fall under §3 or §9 will be closed citing this document. |
@@ -112,7 +112,7 @@ Confirmed against the main sources *(maintainer — §14 Q7)*:
 - Installs no signal handlers and spawns no child processes — no `sun.misc.Signal`/`SignalHandler`, `Runtime.exec` or `ProcessBuilder` in the main sources. It does register **two JVM shutdown hooks**: one via `CoordinatedShutdown`, and one in Artery's `ArteryTransport` on transport start. The second is conditional on `pekko.jvm-shutdown-hooks`, which ships `on`, so both are present under default configuration on any node running Artery.
 - Opens no listening socket of its own accord. Remoting binds when configured; `org.apache.pekko.io.Tcp`/`Udp` (in `pekko-actor`) and `stream.scaladsl.Tcp` (in `pekko-stream`) bind only on an explicit application call. Pekko never binds a port the application did not ask for.
 - **Reads environment variables during configuration startup, but never modifies them** *(maintainer — §14 Q7)*. Pekko itself calls neither `System.getenv` nor `sys.env` anywhere in the main sources; environment values reach it only through HOCON `${?VAR}` substitution when `ConfigFactory.load` resolves the configuration (`ActorSystem`). That path is deliberate and documented — it is how the docs tell operators to supply passwords (§10.8).
-- Writes to logging via the configured logger. One exception: `StandardOutLogger` (`event/Logging.scala`) prints to stdout with `println`. It carries the very early startup log, before the configured loggers are running, and is bounded by `pekko.stdout-loglevel`, which defaults to `WARNING`.
+- Writes to logging via the configured logger, except around startup, shutdown and failures. Before the configured loggers are running, and again while they are stopped, `StandardOutLogger` (`event/Logging.scala`) prints log events to stdout; `pekko.stdout-loglevel` (default `WARNING`) filters those events. It is not a limit on all console output: for example, errors for an unknown `pekko.loglevel` or `pekko.stdout-loglevel` are printed to stdout directly, and logger startup failures and fatal errors are printed to stderr.
 - Does not mutate process-global state at initialization — no `System.setProperty`, `Locale.setDefault` or `TimeZone.setDefault` in the main sources.
 
 ---
@@ -232,7 +232,7 @@ These are the assumptions integrators most often bring with them, and each is wr
 - **Untrusted mode is not a security boundary.** *"Untrusted mode does not give full protection against attacks by itself. It makes it slightly harder to perform malicious or unintended actions"* *(documented — `remote-security.md`)*. It is hardening. Treating it as a substitute for network isolation is a §11 misuse.
 - **`PossiblyHarmful` is a marker, not an authorization mechanism.** It is a compile-time trait that untrusted mode consults. It confers no protection when untrusted mode is off.
 - **A service mesh is not a substitute for remoting security.** *"Encryption and authentication via a service mesh is not a replacement for Pekko Cluster remoting security"* — Pekko's peer-to-peer addressing has requirements a mesh does not satisfy *(documented — `remote-security.md`; **2.0+ only**, absent from the released 1.x docs — [snapshot](https://pekko.apache.org/docs/pekko/snapshot/general/remoting.html#service-mesh))*.
-- **TLS mutual authentication does not give per-node identity guarantees by default**, because `hostname-verification` ships `off` — any cert from the trusted PKI authenticates as any node. Enable verification, or scope accepted certificates in `SSLEngineProvider.verifyClientSession` / `verifyServerSession` *(documented — `remote-security.md`)*.
+- **TLS mutual authentication does not give per-node identity guarantees by default**, because `hostname-verification` ships `off` — any cert from the trusted PKI authenticates as any node. Enable verification or, for Artery `tls-tcp`, scope accepted certificates in `SSLEngineProvider.verifyClientSession` / `verifyServerSession`; the classic remoting `SSLEngineProvider` has no such callbacks *(documented — `remote-security.md`)*.
 - **The actor boundary is not a security boundary.** Message-passing isolation is a concurrency property, not a confidentiality one.
 
 ### Well-known attack classes left to the caller
