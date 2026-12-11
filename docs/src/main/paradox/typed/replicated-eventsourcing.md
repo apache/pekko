@@ -423,5 +423,7 @@ The following plugins support Replicated Event Sourcing:
 
 * [Pekko Persistence Cassandra]($pekko.doc.dns$/docs/pekko-persistence-cassandra/current/index.html)
 * [Pekko Persistence JDBC]($pekko.doc.dns$/docs/pekko-persistence-jdbc/current/)
-* [Pekko Persistence R2DBC]($pekko.doc.dns$/docs/pekko-persistence-r2dbc/current/) requires journal metadata columns,
-  plus snapshot metadata columns when using the R2DBC snapshot store. Use the schema for your database provider.
+* [Pekko Persistence R2DBC]($pekko.doc.dns$/docs/pekko-persistence-r2dbc/current/). Choose a
+  [plugin release]($pekko.doc.dns$/download.html#pekko-persistence-r2dbc) that supports your Pekko Core version.
+  Use that release's schema for your database, including the journal metadata columns. If you use the R2DBC
+  snapshot store, install its snapshot schema with metadata columns too.
