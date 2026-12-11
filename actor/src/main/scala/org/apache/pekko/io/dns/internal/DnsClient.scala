@@ -64,7 +64,15 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       extends DnsAnswer
 
   private[internal] def isFallbackQuestion(actual: Seq[Question], expected: Seq[Question]): Boolean =
-    actual.isEmpty || isSameQuestion(actual, expected)
+    actual.isEmpty || isSameQuestionIgnoringAsciiCase(actual, expected)
+
+  private def isSameQuestionIgnoringAsciiCase(actual: Seq[Question], expected: Seq[Question]): Boolean = {
+    // RFC 4343, section 3: DNS labels compare ASCII letters without regard to case.
+    def foldAscii(question: Question): Question =
+      question.copy(name = question.name.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c))
+
+    isSameQuestion(actual.map(foldAscii), expected.map(foldAscii))
+  }
 
   private def isSameQuestion(q1s: Seq[Question], q2s: Seq[Question]): Boolean = {
     @tailrec
@@ -240,7 +248,8 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
     case answer: TcpDnsAnswer =>
       if (tcpFallbackRequests.contains(answer.id)) {
         inflightRequests.get(answer.id) match {
-          case Some((reply, orig)) if answer.questions.isEmpty || isSameTcpQuestion(answer.questions, orig.questions) =>
+          case Some((reply, orig))
+              if answer.questions.isEmpty || isSameQuestionIgnoringAsciiCase(answer.questions, orig.questions) =>
             completeRequest(answer, reply)
           case Some(_) =>
             log.debug("Ignoring TCP DNS response whose question does not match pending request id {}", answer.id)
@@ -270,14 +279,6 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       log.warning("Received duplicate message [{}] with id [{}]", msg, msg.id)
       theSender ! DuplicateId(msg.id)
     }
-  }
-
-  // DNS names are case-insensitive for ASCII letters (RFC 4343, section 3).
-  private def isSameTcpQuestion(actual: Seq[Question], expected: Seq[Question]): Boolean = {
-    def foldAscii(question: Question): Question =
-      question.copy(name = question.name.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c))
-
-    isSameQuestion(actual.map(foldAscii), expected.map(foldAscii))
   }
 
   private def question(msg: DnsQuestion): Question =

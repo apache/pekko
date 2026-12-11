@@ -36,6 +36,30 @@ import pekko.io.{ SimpleDnsCache, Tcp, Udp }
 import pekko.testkit.{ ImplicitSender, PekkoSpec, TestProbe }
 
 import com.typesafe.config.ConfigFactory
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.wordspec.AnyWordSpec
+
+class DnsClientQuestionMatchingSpec extends AnyWordSpec with Matchers {
+  "The DNS fallback question comparison" should {
+    val expected = Question("pekko.io", RecordType.A, RecordClass.IN)
+
+    "match the same name with different ASCII case and a trailing dot" in {
+      val actual = expected.copy(name = "PeKkO.iO.")
+      DnsClient.isFallbackQuestion(im.Seq(actual), im.Seq(expected)) shouldBe true
+    }
+
+    "still require the original record type and class" in {
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(qType = RecordType.AAAA)), im.Seq(expected)) shouldBe false
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(qClass = RecordClass.CH)), im.Seq(expected)) shouldBe false
+    }
+
+    "not change label boundaries or fold letters outside ASCII" in {
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(name = "pe.kko.io")), im.Seq(expected)) shouldBe false
+      val accented = expected.copy(name = "pékko.io")
+      DnsClient.isFallbackQuestion(im.Seq(accented.copy(name = "pÉkko.io")), im.Seq(accented)) shouldBe false
+    }
+  }
+}
 
 class DnsClientSpec extends PekkoSpec with ImplicitSender {
   "The async DNS client" should {
