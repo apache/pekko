@@ -50,7 +50,8 @@ Java
 
 @@@div { .callout }
 
-**emits** when the delimiter function returns a different value than the previous element's result,  or exceeds the `maxWeight`.
+**emits** a chunk when the grouping key changes or when the configured weight limit requires a split based on
+the accumulated weight.
 
 **backpressures** when a chunk has been assembled and downstream backpressures
 
