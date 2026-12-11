@@ -79,6 +79,56 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void javaFlowProcessorShouldBeCreatedForEachMaterialization() throws Exception {
+    final var calls = new AtomicInteger();
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer>fromProcessor(
+            () -> {
+              final int id = calls.incrementAndGet();
+              return JavaFlowSupport.Flow.toProcessor(Flow.of(Integer.class).map(n -> n + id))
+                  .run(system);
+            });
+    final var graph = Source.single(10).via(flow).toMat(Sink.head(), Keep.right());
+    assertEquals(0, calls.get());
+    assertEquals(11, graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(12, graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  public void javaFlowProcessorMatShouldKeepEachProcessorsMaterializedValue() throws Exception {
+    final var calls = new AtomicInteger();
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer, Integer>fromProcessorMat(
+            () -> {
+              final int id = calls.incrementAndGet();
+              return Pair.create(
+                  JavaFlowSupport.Flow.toProcessor(Flow.of(Integer.class).map(n -> n + id))
+                      .run(system),
+                  id);
+            });
+    final var graph = Source.single(10).viaMat(flow, Keep.right()).toMat(Sink.head(), Keep.both());
+    for (int id = 1; id <= 2; id++) {
+      final var run = graph.run(system);
+      assertEquals(id, run.first());
+      assertEquals(10 + id, run.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  public void javaFlowProcessorFactoryFailureShouldOccurAtMaterialization() throws Exception {
+    final Exception failure = new Exception("processor creation failed");
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer>fromProcessor(
+            () -> {
+              throw failure;
+            });
+    final var graph = Source.single(10).via(flow).to(Sink.ignore());
+    assertSame(failure, assertThrows(Exception.class, () -> graph.run(system)));
+  }
+
+  @Test
   public void mustBeAbleToUseSimpleOperators() {
     final TestKit probe = new TestKit(system);
     final String[] lookup = {"a", "b", "c", "d", "e", "f"};
