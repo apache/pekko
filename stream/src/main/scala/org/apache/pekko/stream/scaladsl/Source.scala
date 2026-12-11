@@ -1114,8 +1114,8 @@ object Source {
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
    * @param create - function that is called on stream start and creates/opens resource.
-   * @param read - function that reads data from opened resource. It is called each time backpressure signal
-   *             is received. Stream calls close and completes when `Future` from read function returns None.
+   * @param read - reads from the opened resource on demand. If its `Future` yields `None`, the stream invokes
+   *             `close` and completes only after the close `Future` succeeds.
    * @param close - function that closes resource
    * @tparam T the element type
    * @tparam R the resource type
