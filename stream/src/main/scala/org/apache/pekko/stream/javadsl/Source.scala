@@ -3388,31 +3388,32 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.groupedAdjacentByWeighted(f.apply, maxWeight)(costFn.apply).map(_.asJava))
 
   /**
-   * Ensure stream boundedness by limiting the number of elements from upstream.
-   * If the number of incoming elements exceeds max, it will signal
-   * upstream failure `StreamLimitReachedException` downstream.
-   *
-   * Due to input buffering some elements may have been
-   * requested from upstream publishers that will then not be processed downstream
-   * of this step.
-   *
-   * '''Emits when''' upstream emits and the number of emitted elements has not reached max
-   *
-   * '''Backpressures when''' downstream backpressures
-   *
-   * '''Completes when''' upstream completes and the number of emitted elements has not reached max
-   *
-   * '''Errors when''' the total number of incoming elements exceeds max
-   *
-   * '''Cancels when''' downstream cancels
-   *
-   * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
+   * Limits the number of elements from upstream, as in `limit(long)`.
    */
   @deprecated("Use limit(long) instead.", since = "2.1.0")
   def limit(n: Int): javadsl.Source[Out, Mat] = limit(n.toLong)
 
   /**
-   * Limits the number of elements from upstream to the given 64-bit limit.
+   * Pass at most `n` elements downstream. If upstream emits another element,
+   * the stream fails with a [[pekko.stream.StreamLimitReachedException]].
+   * Unlike [[Flow.take]], reaching the limit alone does not complete the stream.
+   *
+   * Due to input buffering, upstream may have already been asked for elements
+   * that will not be processed downstream of this operator.
+   *
+   * '''Emits when''' upstream emits and fewer than `n` elements have been emitted
+   *
+   * '''Backpressures when''' downstream backpressures
+   *
+   * '''Completes when''' upstream completes without exceeding the limit
+   *
+   * '''Errors when''' the number of incoming elements exceeds the limit
+   *
+   * '''Cancels when''' downstream cancels
+   *
+   * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
+   *
+   * @since 2.1.0
    */
   def limit(n: Long): javadsl.Source[Out, Mat] = new Source(delegate.limit(n))
 

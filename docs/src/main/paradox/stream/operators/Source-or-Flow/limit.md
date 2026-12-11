@@ -15,7 +15,8 @@ Limit number of elements from upstream to given `max` number.
 
 ## Signature
 
-@apidoc[Flow.limit](Flow$) { scala="#limit(max:Long):FlowOps.this.Repr[Out]" java="#limit(long)" } 
+@apidoc[Source.limit](Source) { scala="#limit(max:Long):FlowOps.this.Repr[Out]" java="#limit(long)" }
+@apidoc[Flow.limit](Flow) { scala="#limit(max:Long):FlowOps.this.Repr[Out]" java="#limit(long)" }
 
 ## Description
 
@@ -47,6 +48,8 @@ Java
 
 **backpressures** when downstream backpressures
 
-**completes** when upstream completes and the number of emitted elements has not reached max
+**completes** when upstream completes without exceeding the limit
+
+**fails** when upstream emits more than `max` elements
 
 @@@
