@@ -172,17 +172,18 @@ object StreamConverters {
   }
 
   /**
-   * Creates a sink which materializes into Java 8 ``Stream`` that can be run to trigger demand through the sink.
-   * Elements emitted through the stream will be available for reading through the Java 8 ``Stream``.
+   * Creates a sink that materializes into a sequential Java [[java.util.stream.Stream]].
    *
-   * The Java 8 ``Stream`` will be ended when the stream flowing into this ``Sink`` completes, and closing the Java
-   * ``Stream`` will cancel the inflow of this ``Sink``.
+   * Traversing the Java stream may block the calling thread while waiting for elements from upstream.
+   * Wait for materialization to return before traversing the Java stream. Do not traverse it in a
+   * `mapMaterializedValue` callback, which runs during materialization.
+   * Do not consume it on a dispatcher that must also run the upstream. The sink stage uses the dispatcher
+   * configured by `pekko.stream.materializer.blocking-io-dispatcher` by default, but this does not move
+   * Java stream traversal to that dispatcher.
    *
-   * If the Java 8 ``Stream`` throws exception the Pekko stream is cancelled.
-   *
-   * Be aware that Java ``Stream`` blocks current thread while waiting on next element from downstream.
-   * As it is interacting with blocking API the implementation runs on a separate dispatcher
-   * configured through the ``pekko.stream.blocking-io-dispatcher``.
+   * An upstream failure is propagated to the Java consumer. Always close the Java stream, for example with
+   * `scala.util.Using.resource`, even after a short-circuit or an exception in the Java stream. Closing
+   * cancels the upstream if it is still active.
    */
   def asJavaStream[T](): Sink[T, java.util.stream.Stream[T]] = {
     // TODO removing the QueueSink name, see issue #22523
