@@ -618,6 +618,20 @@ object Attributes {
    * this strategy might significantly delay the propagation of a cancellation signal because each upstream stage might impose
    * such a delay. During this time, the stream will be mostly "silent", i.e. it cannot make progress because of backpressure,
    * but you might still be able observe a long delay at the ultimate source.
+   *
+   * To configure the delay with a `java.time.Duration`, convert it with `DurationConverters.toScala`.
+   * Pass the resulting attributes to `addAttributes` on the graph you want to configure.
+   *
+   * {{{
+   * import java.time.Duration;
+   * import org.apache.pekko.stream.Attributes;
+   * import scala.jdk.javaapi.DurationConverters;
+   *
+   * var strategy = Attributes.cancellationStrategyAfterDelay(
+   *     DurationConverters.toScala(Duration.ofMillis(100)),
+   *     Attributes.cancellationStrategyPropagateFailure());
+   * var attributes = Attributes.none().and(new Attributes.CancellationStrategy(strategy));
+   * }}}
    */
   def cancellationStrategyAfterDelay(
       delay: FiniteDuration,
