@@ -243,7 +243,9 @@ class ActorLifeCycleSpec extends PekkoSpec with BeforeAndAfterEach with Implicit
         val childProps =
           Props(new CreationTestActor(attempts, Vector(interruption), interruptInConstructor = inConstructor))
             .withDeploy(Deploy.local)
-        val strategy = OneForOneStrategy(maxNrOfRetries = 1) {
+        // Only Restart spends this allowance, even if Resume requests a fresh creation.
+        val maxNrOfRetries = if (directive == SupervisorStrategy.Resume) 0 else 1
+        val strategy = OneForOneStrategy(maxNrOfRetries = maxNrOfRetries) {
           case failure: ActorInitializationException =>
             failures.add(failure)
             directive
@@ -271,6 +273,40 @@ class ActorLifeCycleSpec extends PekkoSpec with BeforeAndAfterEach with Implicit
           }
         } finally system.stop(supervisor)
       }
+    }
+
+    "replace a child created by an interrupted preStart before reusing its name" in {
+      val firstWorker = Promise[ActorRef]()
+      val props = Props(new Actor {
+        override def preStart(): Unit = {
+          val worker = context.actorOf(TestActors.echoActorProps, "worker")
+          if (firstWorker.trySuccess(worker)) throw new InterruptedException("first preStart")
+        }
+
+        override def receive: Receive = { case "worker" => sender() ! context.child("worker").get }
+      }).withDeploy(Deploy.local)
+      val strategy = OneForOneStrategy(maxNrOfRetries = 1) {
+        case _: ActorInitializationException => SupervisorStrategy.Restart
+      }
+      val supervisor = system.actorOf(Props(classOf[Supervisor], strategy))
+
+      try {
+        filterEvents(
+          EventFilter[ActorInitializationException](occurrences = 1),
+          EventFilter.error(start = "changing Recreate into Create after", occurrences = 1)) {
+          val supervised = Await.result((supervisor ? props).mapTo[ActorRef], timeout.duration)
+          val oldWorker = Await.result(firstWorker.future, timeout.duration)
+          watch(oldWorker)
+          val newWorker = Await.result((supervised ? "worker").mapTo[ActorRef], timeout.duration)
+          // Reusing the path must not keep the previous worker incarnation alive.
+          newWorker.path shouldBe oldWorker.path
+          assert(newWorker != oldWorker)
+          expectTerminated(oldWorker)
+          newWorker ! "ping"
+          expectMsg("ping")
+          lastSender shouldBe newWorker
+        }
+      } finally system.stop(supervisor)
     }
 
     "terminate the child when the retry allowance is exhausted after interrupted creation" in {

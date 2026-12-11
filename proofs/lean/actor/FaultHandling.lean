@@ -15,8 +15,6 @@
  * limitations under the License.
  -/
 
-import Lean
-
 /-!
 # Classic actor failure handling
 
@@ -64,10 +62,11 @@ Open obligations, not results or assertions about reachability:
 * #4024: model finishRecreate recovery and show when a successfully initialized
   replacement may become healthy. Active is not enough; clearFailed deliberately models its
   current inability to clear a fatal marker.
-* #4025: extend report accounting across repeated or exceptional invocations and
-  child/supervisor transitions. A premarked self failure can still need its
-  first notification. Count holds by provenance and prove balance only once
-  the protocol has progressed to quiescence, not merely after a callback.
+* #4025: this branch stamps a creation failure before its first report. A
+  successful call of handleInvokeFailure still suspends and notifies even if
+  already marked. The target is to preserve that first report but not add a
+  hold or notification for a cascade or during termination. This model does
+  not establish that target or system-wide balance at quiescence.
 * #4026: model handleFailure's envelope lifetime on normal and exceptional
   return. Keep a child envelope available for exceptional attribution as
   needed; do not equate normal cleanup with the exceptional path.
@@ -146,6 +145,26 @@ def releaseSelf : List Owner → List Owner
   | .self :: rest => rest
   | .child ref :: rest => .child ref :: releaseSelf rest
 
+-- A self hold can occur behind holds added by children. Even then the total
+-- drops by exactly one, and no occurrence of any other owner is removed.
+theorem releaseSelfPreservesOtherHolds (xs : List Owner) (held : .self ∈ xs) :
+    (releaseSelf xs).length + 1 = xs.length ∧
+      ∀ owner, owner ≠ .self → (releaseSelf xs).count owner = xs.count owner := by
+  induction xs with
+  | nil => cases held
+  | cons head rest ih =>
+    cases head with
+    | self =>
+      refine ⟨rfl, ?_⟩
+      intro owner other
+      exact (List.count_cons_of_ne (Ne.symm other)).symm
+    | child ref =>
+      obtain ⟨size, counts⟩ := ih (by simpa using held)
+      refine ⟨?_, ?_⟩
+      · simpa [releaseSelf] using congrArg Nat.succ size
+      · intro owner other
+        simp only [releaseSelf, List.count_cons, counts owner other]
+
 structure Cell where
   self : Ref
   phase : Phase
@@ -195,22 +214,25 @@ structure Step where
 
 structure Reporting where
   marker : Failure
-  owner : Owner
   exceptChild : Option Ref
 
 def reporting (cell : Cell) : Reporting :=
   match cell.failure with
-  | .owned owner => ⟨cell.failure, owner, none⟩
-  | marker => ⟨Failure.set cell.envelope.owner marker, cell.envelope.owner, cell.envelope.failedChildRef⟩
+  | .owned _ => ⟨cell.failure, none⟩
+  | marker => ⟨Failure.set cell.envelope.owner marker, cell.envelope.failedChildRef⟩
 
--- One successful handleInvokeFailure invocation. An owned marker is not a
--- notification flag: initial creation stamps self before this invocation.
-def reportFailure (cell : Cell) (cause : ReportedCause) : Step :=
+-- One successful invocation before #4025, not a deduplication policy.
+-- The marker and child exclusion follow the Scala branches. By contrast,
+-- the hold label is proof bookkeeping for this event, not the saved marker.
+-- Use the envelope only for the invocation it describes. If the failure is
+-- known independently (as in direct creation), supply its origin explicitly.
+def reportFailure (cell : Cell) (cause : ReportedCause)
+    (holdOwner : Owner := cell.envelope.owner) : Step :=
   let plan := reporting cell
   { cell := { cell with
       failure := plan.marker
-      holds := { cell.holds with failures := plan.owner :: cell.holds.failures } }
-    effects := [.suspendMailbox plan.owner, .suspendChildrenExcept plan.exceptChild,
+      holds := { cell.holds with failures := holdOwner :: cell.holds.failures } }
+    effects := [.suspendMailbox holdOwner, .suspendChildrenExcept plan.exceptChild,
       .notifyParentFailed cell.self cause] }
 
 def ownerOf (cell : Cell) (ref : Ref) : Owner :=
@@ -239,7 +261,7 @@ theorem newCellIsCreating (self : Ref) : CreationEntry (newCell self) :=
   ⟨rfl, rfl, rfl⟩
 
 def reportDirectInterruption (cell : Cell) (cause : CauseId) : Step :=
-  let result := reportFailure (prepareCreationFailure cell) (.initialization cause)
+  let result := reportFailure (prepareCreationFailure cell) (.initialization cause) .self
   { result with effects := .restoreInterrupt :: result.effects }
 
 -- Logical scope plus the two faultCreate assertions. An absent instance alone
@@ -264,19 +286,24 @@ theorem firstCreateReportUsesOriginalCause (cell : Cell) (cause : CauseId)
   simp [reportDirectInterruption, reportFailure, prepareCreationFailure, prepareCreation,
     reporting, Failure.set, entry.2.1]
 
--- A premarked self-owned failure still plans one parent notice in this invocation.
-theorem stampedSelfStillSendsOneNotice (cell : Cell) (cause : ReportedCause)
-    (owned : cell.failure = .owned .self) :
-    cell.failure.isFailed = true ∧ (reportFailure cell cause).effects =
-      [.suspendMailbox .self, .suspendChildrenExcept none, .notifyParentFailed cell.self cause] := by
-  simp [Failure.isFailed, reportFailure, reporting, owned]
+-- A previous child may remain the stored perpetrator while a new user/empty
+-- envelope incurs a self hold. This describes the current single call only;
+-- it does not require duplicate reports to continue after #4025.
+theorem pre4025ReportSeparatesMarkerAndHold (cell : Cell) (stored : Owner)
+    (cause : ReportedCause) (marked : cell.failure = .owned stored) :
+    let step := reportFailure cell cause
+    step.cell.failure = .owned stored ∧
+      step.cell.holds = ⟨cell.envelope.owner :: cell.holds.failures, cell.holds.inherited⟩ ∧
+      step.effects = [.suspendMailbox cell.envelope.owner, .suspendChildrenExcept none,
+        .notifyParentFailed cell.self cause] := by
+  simp [reportFailure, reporting, marked]
 
 -- Ordinary constructor failure keeps the same report when no failed-child message is active.
 theorem priorOrdinaryConstructorReportUnchanged (cell : Cell) (cause : ReportedCause)
     (entry : CreationEntry cell) (absent : cell.currentInstance = none)
     (empty : cell.envelope = .empty) :
-    reportFailure (priorOrdinaryPreparation cell cell.self) cause =
-      reportFailure (prepareCreationFailure cell) cause := by
+    reportFailure (priorOrdinaryPreparation cell cell.self) cause .self =
+      reportFailure (prepareCreationFailure cell) cause .self := by
   simp [priorOrdinaryPreparation, prepareCreationFailure, prepareCreation, reportFailure,
     reporting, Failure.set, Envelope.owner, Envelope.failedChildRef, absent, empty, entry.2.1]
 
@@ -284,8 +311,9 @@ theorem priorOrdinaryConstructorReportUnchanged (cell : Cell) (cause : ReportedC
 theorem priorOrdinaryPreStartReportUnchanged (cell : Cell) (actorSelf : Ref)
     (cause : ReportedCause) (present : cell.currentInstance.isSome = true)
     (same : actorSelf = cell.self) :
-    reportFailure (priorOrdinaryPreparation cell actorSelf) cause =
-      reportFailure (prepareCreationFailure cell) cause := by
+    reportFailure (priorOrdinaryPreparation cell actorSelf) cause .self =
+      reportFailure (prepareCreationFailure cell) cause .self := by
+  congr 1
   simp [priorOrdinaryPreparation, prepareCreationFailure, ownerOf, present, same]
 
 -- The missing instance of a stopped cell is not a failed-creation retry.
@@ -310,6 +338,8 @@ inductive FreshDirective where
   | restart
   | resume
 
+-- Local stop-request setup. With no children, this is not a schedulable wait:
+-- NextStep.fresh includes finishCreate and the outcome of create(None) in the same step.
 def beginFreshRetry (cell : Cell) (directive : FreshDirective) : Step :=
   let conversion := match directive with
     | .restart => Effect.recreateIntoCreate
@@ -321,7 +351,7 @@ def requestFreshRetry (cell : Cell) (directive : FreshDirective) : Option Step :
   if FreshRetryGate cell then some (beginFreshRetry cell directive)
   else none
 
--- Either allowed supervisor decision enters the same fresh-creation wait.
+-- Either supervisor directive passes the same local fresh-creation gate.
 theorem permittedInitialDirectiveRequestsFreshCreation (cell : Cell) (cause : CauseId)
     (entry : CreationEntry cell) (directive : FreshDirective) :
     let after := (reportDirectInterruption cell cause).cell
@@ -369,17 +399,24 @@ theorem pendingChildrenPreventFinishingCreate (cell : Cell)
     (pending : cell.pendingTermination ≠ []) : finishCreate cell = none := by
   simp [finishCreate, ReadyToFinishCreate, pending]
 
--- Finishing creation recovery drops one self hold, without releasing other holds.
-theorem finishCreateClearsOnlyItsOwnHold (cell : Cell) (rest : List Owner)
-    (ready : ReadyToFinishCreate cell) (owner : cell.holds.failures = .self :: rest) :
+-- Every permitted finishCreate drops exactly one local self hold. Parent
+-- suspensions and every child's holds survive, regardless of insertion order.
+theorem finishCreateClearsOnlyItsOwnHold (cell : Cell) (ready : ReadyToFinishCreate cell) :
     finishCreate cell = some ⟨finishCreateState cell, [.releaseOwnMailboxHold]⟩ ∧
       (finishCreateState cell).failure = .clear ∧
-      (finishCreateState cell).holds = ⟨rest, cell.holds.inherited⟩ := by
-  rcases ready with ⟨phase, pending, absent, owned, suspended⟩
-  simp [finishCreate, ReadyToFinishCreate, finishCreateState, Failure.clearOwned, releaseSelf,
-    phase, pending, absent, owned, suspended, owner]
+      (finishCreateState cell).holds.total + 1 = cell.holds.total ∧
+      (finishCreateState cell).holds.inherited = cell.holds.inherited ∧
+      ∀ owner, owner ≠ .self →
+        (finishCreateState cell).holds.failures.count owner = cell.holds.failures.count owner := by
+  refine ⟨by simp [finishCreate, ready], ?_⟩
+  obtain ⟨_, _, _, owned, held⟩ := ready
+  obtain ⟨size, counts⟩ := releaseSelfPreservesOtherHolds _ held
+  refine ⟨?_, ?_, rfl, counts⟩
+  · simp [finishCreateState, owned, Failure.clearOwned]
+  · dsimp [finishCreateState, Holds.total]
+    omega
 
--- Delivery of the last expected child termination removes the final wait.
+-- Local child removal only. NextStep.retryChild also runs finishCreate on the last removal.
 theorem lastChildTerminationClearsWait (cell : Cell) (child : Ref)
     (last : cell.pendingTermination = [child]) :
     (childTerminated cell child).pendingTermination = [] := by
@@ -398,8 +435,10 @@ theorem noMailboxHoldsAtLocalQuiescence (cell : Cell) (ready : ReadyToFinishCrea
     (owned : cell.holds.failures = [.self]) (inherited : cell.holds.inherited = 0) :
     finishCreate cell = some ⟨finishCreateState cell, [.releaseOwnMailboxHold]⟩ ∧
       (finishCreateState cell).holds.total = 0 := by
-  have result := finishCreateClearsOnlyItsOwnHold cell [] ready owned
-  exact ⟨result.1, by simp [Holds.total, result.2.2, inherited]⟩
+  have result := finishCreateClearsOnlyItsOwnHold cell ready
+  have initial : cell.holds.total = 1 := by simp [Holds.total, owned, inherited]
+  have balance := result.2.2.1
+  exact ⟨result.1, by omega⟩
 
 -- A successfully constructed replacement gets the next generation, not a new ActorRef.
 theorem recoveryUsesNewGenerationBehindSameRef (cell : Cell)
@@ -462,5 +501,214 @@ def restartAllowance : Nat → Option Nat
 -- With one restart allowed and no time window, the second decision is Stop.
 theorem oneRestartThenStop : restartAllowance 1 = some 0 ∧ restartAllowance 0 = none :=
   ⟨rfl, rfl⟩
+
+/-!
+## Whole messages in the initial-creation protocol
+
+The functions above also describe *local* points inside a callback. Only
+`NextStep` below is a scheduling boundary. In particular, neither an empty
+child wait nor the call from `finishCreate` to `create(None)` can be
+interleaved with another message. An attempt may create children before its
+constructor or `preStart` fails. The snapshot lists the distinct registered
+refs, as in `ChildrenContainer`. Parentage (including self-exclusion), name
+reservation and ordering are not modeled; the trace uses two actual child refs.
+
+The second component belongs to the supervisor's `ChildRestartStats`, not
+the child. We model delivery of a decision for this child with a finite
+OneForOne allowance and no time window. No claim is made about delivery,
+dispatcher fairness, or the fatal *live* replacement path (`finishRecreate`,
+#4024). During shutdown we track child cleanup, not the detached mailbox.
+-/
+
+inductive AttemptResult where
+  | started
+  | constructorInterrupted (cause : CauseId)
+  | preStartInterrupted (cause : CauseId)
+
+structure Attempt where
+  result : AttemptResult
+  children : List Ref
+  distinct : children.Nodup
+
+private def attemptCreate (c : Cell) (a : Attempt) : Cell :=
+  let during := { c with children := a.children }
+  match a.result with
+  | .started => completePreStart (assignInstance during)
+  | .constructorInterrupted cause => (reportDirectInterruption during cause).cell
+  | .preStartInterrupted cause => (reportDirectInterruption (assignInstance during) cause).cell
+
+-- The result of stopping children in this callback. Only a nonempty wait may escape it.
+inductive RetryBoundary (localState : Cell) : Cell → Prop where
+  | waiting (remaining : localState.pendingTermination ≠ []) : RetryBoundary localState localState
+  | finished (ready : ReadyToFinishCreate localState) (a : Attempt) :
+      RetryBoundary localState (attemptCreate (finishCreateState localState) a)
+
+private def stopBoundary (c : Cell) : Cell :=
+  if c.children.isEmpty then
+    { c with phase := .stopped, currentInstance := none, envelope := .empty, pendingTermination := [] }
+  else
+    { c with phase := .terminating, pendingTermination := c.children }
+
+structure ProtocolState where
+  cell : Cell
+  remainingRestarts : Nat
+
+private def permission : FreshDirective → Nat → Option Nat
+  | .resume, n => some n
+  | .restart, n => restartAllowance n
+
+inductive Action where
+  | create | fresh (directive : FreshDirective) | restartDenied | childStopped (ref : Ref)
+  | userFailure | ordinaryResume
+
+private def failUserMessage (cell : Cell) (cause : CauseId) : Cell :=
+  (reportFailure { cell with envelope := .userMessage } (.liveFailure cause)).cell
+
+-- `fresh` and `retryChild` use the *same* boundary: the last ChildTerminated
+-- invokes finishCreate before handleChildTerminated returns, just as a
+-- childless faultCreate does before faultRecreate/faultResume returns.
+inductive NextStep : ProtocolState → Action → ProtocolState → Prop where
+  | create (entry : CreationEntry c) (a : Attempt) :
+      NextStep ⟨c, n⟩ .create ⟨attemptCreate c a, n⟩
+  | fresh (gate : FreshRetryGate c) (allowed : permission d n = some m)
+      (boundary : RetryBoundary (beginFreshRetry c d).cell result) :
+      NextStep ⟨c, n⟩ (.fresh d) ⟨result, m⟩
+  | retryChild (waiting : c.phase = .waitingForRetryChildren) (known : ref ∈ c.pendingTermination)
+      (boundary : RetryBoundary (childTerminated c ref) result) :
+      NextStep ⟨c, n⟩ (.childStopped ref) ⟨result, n⟩
+  | denied (gate : FreshRetryGate c) (spent : restartAllowance n = none) :
+      NextStep ⟨c, n⟩ .restartDenied ⟨stopBoundary c, n⟩
+  | stopChild (stopping : c.phase = .terminating) (known : ref ∈ c.pendingTermination) :
+      NextStep ⟨c, n⟩ (.childStopped ref) ⟨stopBoundary (childTerminated c ref), n⟩
+  | userFailure (healthy : Healthy c) (cause : CauseId) :
+      NextStep ⟨c, n⟩ .userFailure ⟨failUserMessage c cause, n⟩
+  | ordinaryResume (ok : resumeLive c = some resumed) :
+      NextStep ⟨c, n⟩ .ordinaryResume ⟨resumed.cell, n⟩
+
+inductive Reachable (self : Ref) (budget : Nat) : ProtocolState → Prop where
+  | start : Reachable self budget ⟨newCell self, budget⟩
+  | step : Reachable self budget before → NextStep before action next → Reachable self budget next
+
+-- The checked facts concern *all* traces of this protocol, not arbitrary Cells.
+-- In particular erasing a child once is sufficient, and no empty wait is schedulable.
+private def Safe (c : Cell) : Prop :=
+  c.failure ≠ .fatal ∧ c.children.Nodup ∧ c.pendingTermination.Nodup ∧
+    (c.phase = .waitingForRetryChildren → c.pendingTermination ≠ [])
+
+private theorem attemptSafe (a : Attempt) (clean : c.failure = .clear) (idle : c.pendingTermination = []) :
+    Safe (attemptCreate c a) := by
+  rcases a with ⟨outcome, children, distinct⟩
+  cases outcome <;> simp [Safe, attemptCreate, completePreStart, assignInstance, reportDirectInterruption,
+    reportFailure, prepareCreationFailure, prepareCreation, reporting, Failure.set, clean, idle, distinct]
+
+private theorem boundarySafe (boundary : RetryBoundary c result) (marker : c.failure ≠ .fatal)
+    (children : c.children.Nodup) (pending : c.pendingTermination.Nodup) : Safe result := by
+  cases boundary with
+  | waiting remains => exact ⟨marker, children, pending, fun _ => remains⟩
+  | finished ready a =>
+    have h := (finishCreateReentersCleanCreation c ready).2
+    exact attemptSafe a h.2.1 h.2.2
+
+private theorem stopSafe (marker : c.failure ≠ .fatal) (children : c.children.Nodup) :
+    Safe (stopBoundary c) := by
+  unfold stopBoundary
+  split <;> simp [Safe, marker, children]
+
+private theorem safeStep (ok : Safe before.cell) (step : NextStep before action next) : Safe next.cell := by
+  cases step with
+  | create entry a => exact attemptSafe a entry.2.1 entry.2.2
+  | fresh _ _ b => exact boundarySafe b ok.1 ok.2.1 ok.2.1
+  | retryChild _ _ b => exact boundarySafe b ok.1 (ok.2.1.erase _) (ok.2.2.1.erase _)
+  | denied _ _ => exact stopSafe ok.1 ok.2.1
+  | stopChild _ _ => exact stopSafe ok.1 (ok.2.1.erase _)
+  | @userFailure c _ healthy cause =>
+    obtain ⟨active, _, clear, _, _⟩ := healthy
+    simpa [Safe, failUserMessage, reportFailure, reporting, clear, Failure.set, Envelope.owner, active]
+      using And.intro ok.2.1 ok.2.2.1
+  | @ordinaryResume c resumed _ accepted =>
+    unfold resumeLive at accepted
+    split at accepted
+    next gate =>
+      have owned := gate.2.2.1
+      cases accepted
+      exact ⟨by simp [owned, Failure.clearOwned], ok.2⟩
+    next => contradiction
+
+theorem initialCreationProtocolInvariant (path : Reachable self budget s) :
+    s.cell.failure ≠ .fatal ∧ s.cell.children.Nodup ∧ s.cell.pendingTermination.Nodup ∧
+      (s.cell.phase = .waitingForRetryChildren → s.cell.pendingTermination ≠ []) := by
+  induction path with
+  | start => simp [newCell]
+  | step _ move ih => exact safeStep ih move
+
+-- This trace derives the ordinary Resume gate from an actual first attempt,
+-- not by assuming a manually constructed active cell has an owner or a hold.
+theorem retryThenOrdinaryResume (self : Ref) (first later : CauseId) :
+    ∃ failed recovered, Reachable self 1 failed ∧ NextStep failed .ordinaryResume recovered ∧
+      Reachable self 1 recovered ∧ Healthy recovered.cell ∧
+      recovered.cell.currentInstance = failed.cell.currentInstance ∧ recovered.cell.currentInstance = some 1 ∧
+      recovered.cell.self = self ∧ recovered.remainingRestarts = 0 := by
+  let initial := newCell self
+  let failed := attemptCreate initial ⟨.preStartInterrupted first, [], .nil⟩
+  let w := (beginFreshRetry failed .restart).cell
+  let live := attemptCreate (finishCreateState w) ⟨.started, [], .nil⟩
+  let laterFailure := failUserMessage live later
+  have firstStep : Reachable self 1 ⟨failed, 1⟩ :=
+    .step .start (.create (newCellIsCreating self) _)
+  have gate : FreshRetryGate failed :=
+    interruptedCreateReportEnablesFreshRetry (assignInstance initial) first ⟨rfl, rfl, rfl⟩
+  have ready : ReadyToFinishCreate w := ⟨rfl, rfl, rfl, rfl, .head _⟩
+  have retried : Reachable self 1 ⟨live, 0⟩ :=
+    .step firstStep (.fresh gate rfl (.finished ready _))
+  have liveHealthy : Healthy live := ⟨rfl, rfl, rfl, rfl, rfl⟩
+  have reported : Reachable self 1 ⟨laterFailure, 0⟩ := .step retried (.userFailure liveHealthy later)
+  let resumed := { laterFailure with failure := .clear, holds := ⟨[], 0⟩ }
+  have resume : NextStep ⟨laterFailure, 0⟩ .ordinaryResume ⟨resumed, 0⟩ :=
+    .ordinaryResume (resumed := ⟨resumed, [.releaseOwnMailboxHold, .resumeChildren .self]⟩) (by rfl)
+  exact ⟨_, _, reported, resume, .step reported resume, liveHealthy, rfl, rfl, rfl, rfl⟩
+
+-- Connect the finite allowance to a real creation trace: the replacement's
+-- interruption is a new report. A second Restart is refused; no third attempt runs.
+theorem twiceInterruptedStopsWithOneRestart (self : Ref) (first second : CauseId) :
+    ∃ stopped, Reachable self 1 stopped ∧ stopped.cell.phase = .stopped ∧ stopped.remainingRestarts = 0 := by
+  let failed := attemptCreate (newCell self) ⟨.constructorInterrupted first, [], .nil⟩
+  let w := (beginFreshRetry failed .restart).cell
+  let failedAgain := attemptCreate (finishCreateState w) ⟨.preStartInterrupted second, [], .nil⟩
+  have firstStep : Reachable self 1 ⟨failed, 1⟩ := .step .start (.create (newCellIsCreating self) _)
+  have gate : FreshRetryGate failed := interruptedCreateReportEnablesFreshRetry _ first (newCellIsCreating self)
+  have ready : ReadyToFinishCreate w := ⟨rfl, rfl, rfl, rfl, .head _⟩
+  have again : Reachable self 1 ⟨failedAgain, 0⟩ := .step firstStep (.fresh gate rfl (.finished ready _))
+  have gateAgain : FreshRetryGate failedAgain := ⟨rfl, rfl, rfl, Nat.zero_lt_succ _⟩
+  exact ⟨_, .step again (.denied gateAgain rfl), rfl, rfl⟩
+
+-- With two children, the first acknowledgement leaves a nonempty wait; the
+-- second both removes that child and creates the replacement. Fresh Resume
+-- takes this route even with *zero* permitted Restarts.
+theorem twoChildrenThenFreshResume (self left right : Ref) (distinct : left ≠ right) (cause : CauseId) :
+    ∃ wait one live, Reachable self 0 wait ∧ wait.cell.pendingTermination = [left, right] ∧
+      NextStep wait (.childStopped left) one ∧ one.cell.pendingTermination = [right] ∧
+      NextStep one (.childStopped right) live ∧ Reachable self 0 live ∧
+      Healthy live.cell ∧ live.remainingRestarts = 0 := by
+  let attempt : Attempt := ⟨.preStartInterrupted cause, [left, right], by simp [distinct]⟩
+  let failed := attemptCreate (newCell self) attempt
+  let wait := (beginFreshRetry failed .resume).cell
+  let one := childTerminated wait left
+  let empty := childTerminated one right
+  let live := attemptCreate (finishCreateState empty) ⟨.started, [], .nil⟩
+  have bad : Reachable self 0 ⟨failed, 0⟩ := .step .start (.create (newCellIsCreating self) attempt)
+  have gate : FreshRetryGate failed := ⟨rfl, rfl, rfl, Nat.zero_lt_succ _⟩
+  have w : Reachable self 0 ⟨wait, 0⟩ :=
+    .step bad (.fresh gate (d := .resume) rfl (.waiting (List.cons_ne_nil _ _)))
+  have remaining : one.pendingTermination = [right] := by
+    change [left, right].erase left = [right]
+    exact List.erase_cons_head _ _
+  have next : NextStep ⟨wait, 0⟩ (.childStopped left) ⟨one, 0⟩ :=
+    .retryChild rfl (.head _) (.waiting (by rw [remaining]; exact List.cons_ne_nil _ _))
+  have ready : ReadyToFinishCreate empty :=
+    ⟨rfl, by change one.pendingTermination.erase right = []; rw [remaining, List.erase_cons_head], rfl, rfl, .head _⟩
+  have last : NextStep ⟨one, 0⟩ (.childStopped right) ⟨live, 0⟩ :=
+    .retryChild rfl (by rw [remaining]; exact .head _) (.finished ready _)
+  exact ⟨_, _, _, w, rfl, next, remaining, last, .step (.step w next) last,
+    successfulQuiescentRetryIsHealthy empty ready rfl rfl, rfl⟩
 
 end Pekko.Actor.FaultHandling

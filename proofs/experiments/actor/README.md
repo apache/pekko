@@ -15,82 +15,52 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Checking a small state machine with TLC and Apalache
+# Checking Classic actor creation and fresh retry
 
-This optional experiment demonstrates how to tell whether a verification check
-can distinguish correct and incorrect behavior. It uses a synthetic receipt
-protocol: preparation and checking can finish in either order, but publication
-must wait for both. The checked condition is `ready => prepared && checked`.
-The intentionally broken input is confined to the example and is never used
-by Pekko.
+`ClassicCreation.tla` is a small model of the **fixed** #4022 lifecycle at
+system-message boundaries. It follows one supervisor, its child ActorRef, and
+at most one helper that the child's first `preStart` registered. The initial
+attempt can succeed or report a local creation failure. An allowed Restart or
+Resume starts fresh immediately if no helper is pending; otherwise the
+termination notification must arrive first. A normal probe can be queued at
+any phase but must be answered by a usable instance.
 
-## What this says about #4022
+The safety checks cover ownership of the local failure, the corresponding
+suspend count, helper retirement before fresh creation, and delivery only when
+the instance is ready. TLC also checks that the probe eventually gets an
+answer **assuming** weak fairness for control, submission, and delivery and
+that the permitted fresh attempt succeeds. These are assumptions of this
+finite model, not promises about arbitrary dispatcher schedules.
 
-The connection is a modeling technique, not a code equivalence claim: distinguish
-an intermediate milestone from the condition that makes a later action legal.
-For the actual Classic actor scope and source mapping, start in
-[`FaultHandling.lean`](../../lean/actor/FaultHandling.lean). The Pekko
-`ActorLifeCycleSpec` exercises the real code; this example does not invoke it.
-This experiment does not model mailboxes, supervision decisions or scheduler
-fairness, and does not show that any listed actor property was violated or fixed.
+## Run the checks
 
-## Run the experiment
-
-Use JDK 21 and these standalone, opt-in tools. Nothing is added to sbt or CI.
-
-- [TLA+ tools 1.7.4 (TLC)](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
-- [Apalache 0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0)
-
-Run from this directory after setting `TLC_JAR` to the absolute path of
-`tla2tools.jar` and putting `apalache-mc` on your PATH:
-
-The commands keep generated files outside the checkout. The first command prints
-where to find logs and traces for this run.
+Use JDK 21, [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4)
+and [Apalache 0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0).
+Run from this directory. Set `TLC_JAR` to the absolute path to
+`tla2tools.jar` and put `apalache-mc` on your PATH. The commands leave the
+checkout clean; the printed directory contains any logs and traces.
 
 ```sh
 run_dir=$(mktemp -d "${TMPDIR:-/tmp}/pekko-verification.XXXXXXXX")
 printf 'Verification output: %s\n' "$run_dir"
 
-# Check the annotated model's types before exploring its behavior.
-apalache-mc --out-dir="$run_dir/apalache-types" typecheck CompletionReceipts.tla
-
-# Positive baseline: both commands should complete without an invariant error.
-java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir "$run_dir/tlc-baseline" -config CompletionReceipts.cfg CompletionReceipts.tla
-apalache-mc --out-dir="$run_dir/apalache-baseline" check --config=CompletionReceipts.cfg --length=4 CompletionReceipts.tla
-
-# Negative control: both commands should report that BothReceipts was violated.
-java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir "$run_dir/tlc-demo" -config Demo.cfg CompletionReceipts.tla
-apalache-mc --out-dir="$run_dir/apalache-demo" check --config=Demo.cfg --length=4 CompletionReceipts.tla
+apalache-mc --out-dir="$run_dir/apalache-types" typecheck ClassicCreation.tla
+java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir "$run_dir/tlc" -config ClassicCreation.cfg ClassicCreation.tla
+apalache-mc --out-dir="$run_dir/apalache-bmc" check --init=Init --next=Next --inv=Safety --length=8 ClassicCreation.tla
 ```
 
-`Demo.cfg` selects a deliberately weaker publication guard in the example.
-The counterexample is a publication with preparation recorded but no check
-recorded. A nonzero exit on its own is not evidence: check that the tool reports
-an invariant violation rather than a parser, type, or configuration error.
-
-## Recorded local result
-
-TLC completed the baseline with 5 distinct states; Apalache found no violation
-through 4 transitions. Both rejected the weakened guard in 2 transitions.
-
-## How to interpret the result
-
-- **TLC** enumerates reachable states of this finite model. A failed invariant
-  returns a sequence of model actions; a clean run covers the declared finite
-  model, not unmodeled states.
-- **Apalache** checks the same specification symbolically. With `--length=4`,
-  a clean bounded run excludes violations up to four transitions, not in an
-  arbitrary execution. The negative control confirms that this bound is enough
-  to exercise the check.
-
-For a small finite Actor or Stream model, use TLC to explore interleavings,
-deadlocks, and any explicitly stated liveness property under documented
-fairness assumptions. This example does not state a liveness property.
-
-Use Apalache for bounded symbolic checks when explicit enumeration becomes
-expensive, for example with large numeric parameters. For a safety result
-without a step limit, check that the initial state satisfies an inductive
-invariant, that one arbitrary transition preserves it, and that it implies
-the desired safety property. A bounded run alone is not that proof.
+TLC checked 27 distinct reachable states and the stated progress property.
+Apalache typechecked the annotations and found no safety violation through
+8 transitions. Ordinary bounded checking is not an unbounded proof. To check
+a separate inductive invariant, prove initialization, preservation by one
+arbitrary step, and implication of the safety property.
 See [Apalache's induction guide](https://apalache-mc.org/docs/apalache/running.html#15-checking-an-inductive-invariant).
-Keep these model checks distinct from Lean proofs and executable regression tests.
+
+## Scope
+
+This is not a JVM mailbox or scheduler model. It allows one permitted retry
+and does not model exhausted retry budgets, inherited suspensions, arbitrary
+termination, a `currentMessage` lifetime, or #4024–#4026. For the source
+mapping and proof obligations, see [the Lean model](../../lean/actor/FaultHandling.lean).
+`ActorLifeCycleSpec` separately exercises the production implementation.
+None of the model checking commands is part of sbt or CI.
