@@ -3482,8 +3482,8 @@ trait FlowOps[+Out, +Mat] {
   }
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3506,8 +3506,8 @@ trait FlowOps[+Out, +Mat] {
     }
 
   /**
-   * Merge the given [[Source]]s to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -4253,8 +4253,8 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
     viaMat(zipLatestWithGraph(that, eagerComplete)(combine))(matF)
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * @see [[#merge]].
    *

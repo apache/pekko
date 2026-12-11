@@ -3586,8 +3586,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   }
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3601,8 +3601,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     merge(sourceGraph(that), eagerComplete = false)
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3616,8 +3616,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.merge(sourceGraph(that), eagerComplete))
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3630,8 +3630,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     mergeMat(sourceGraph(that), matF, eagerComplete = false)
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3645,8 +3645,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.mergeMat(sourceGraph(that), eagerComplete)(combinerToScala(matF)))
 
   /**
-   * Merge the given [[Source]]s to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
