@@ -23,7 +23,7 @@ import pekko.annotation.{ DoNotInherit, InternalApi }
 import pekko.pattern.ask
 import pekko.stream.SystemMaterializer
 import pekko.stream.impl.fusing.ActorGraphInterpreter
-import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
+import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor, SubFusingActorMaterializerImpl }
 import pekko.stream.{ Attributes, Materializer }
 import pekko.util.Timeout
 
@@ -50,11 +50,16 @@ object MaterializerState {
 
   /**
    * Dump stream snapshots of all streams of the given materializer.
+   *
+   * For a sub-fusing materializer, this includes all streams of its backing materializer,
+   * not just substreams of the current graph stage.
    */
   def streamSnapshots(mat: Materializer): Future[Seq[StreamSnapshot]] = {
     mat match {
       case impl: PhasedFusingActorMaterializer =>
         requestFromSupervisor(impl.supervisor)(impl.system.dispatchers.internalDispatcher)
+      case impl: SubFusingActorMaterializerImpl =>
+        streamSnapshots(impl.delegate)
       case other => throw new IllegalArgumentException(s"Unsupported Materializer type ${other.getClass}")
     }
   }
