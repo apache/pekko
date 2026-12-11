@@ -229,7 +229,10 @@ private[stream] object InputStreamSinkStage {
 
   private def waitIfNotInitialized(): Unit = {
     if (!isInitialized) {
-      sharedBuffer.poll(readTimeout.toMillis, TimeUnit.MILLISECONDS) match {
+      val first =
+        try sharedBuffer.poll(readTimeout.toMillis, TimeUnit.MILLISECONDS)
+        catch { case ex: InterruptedException => throw new IOException(ex) }
+      first match {
         case Initialized => isInitialized = true
         case null        => throw new IOException(s"Timeout after $readTimeout waiting for Initialized message from stage")
         case entry       => require(false, s"First message must be Initialized notification, got $entry")
