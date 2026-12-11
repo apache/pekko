@@ -145,7 +145,7 @@ import pekko.util.OptionVal
       push(externalOut, result)
       if (isClosed(externalIn) || isClosed(internalOut)) {
         completeStage()
-      } else if (isAvailable(internalOut)) {
+      } else if (isAvailable(internalOut) && !wrappedInputClosed) {
         pull(externalIn)
       }
     }

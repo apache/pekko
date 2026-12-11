@@ -586,12 +586,14 @@ private object RetryFlowLifecycleSpec {
   sealed trait Command
   case object Read extends Command
   final case class Respond(value: Int) extends Command
+  final case class RespondAndFailInput(value: Int) extends Command
   case object CancelInput extends Command
   final case class CloseBoth(afterCancel: () => Unit) extends Command
   case object CompleteOutput extends Command
   case object FailOutput extends Command
   case object ResponseDemand
   case object InputDemand
+  case object InputCancelled
 }
 
 class RetryFlowLifecycleSpec extends StreamSpec(
@@ -611,9 +613,12 @@ class RetryFlowLifecycleSpec extends StreamSpec(
     override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, AsyncCallback[Command]) = {
       class Logic extends GraphStageLogic(shape) {
         val control: AsyncCallback[Command] = getAsyncCallback {
-          case Read                   => pull(in)
-          case Respond(value)         => push(out, value)
-          case CancelInput            => cancel(in, NoMoreElementsNeeded)
+          case Read                       => pull(in)
+          case Respond(value)             => push(out, value)
+          case CancelInput                => cancel(in, NoMoreElementsNeeded)
+          case RespondAndFailInput(value) =>
+            push(out, value)
+            cancel(in, failure)
           case CloseBoth(afterCancel) =>
             cancel(in, NoMoreElementsNeeded)
             afterCancel()
@@ -648,6 +653,10 @@ class RetryFlowLifecycleSpec extends StreamSpec(
           afterPush()
         }
         override def onPull(): Unit = events ! InputDemand
+        override def onDownstreamFinish(cause: Throwable): Unit = {
+          events ! InputCancelled
+          super.onDownstreamFinish(cause)
+        }
         setHandler(out, this)
       }
       val logic = new Logic
@@ -830,6 +839,39 @@ class RetryFlowLifecycleSpec extends StreamSpec(
       bench.send(FailOutput)
       bench.downstream.expectError(failure)
       bench.upstream.expectCancellation()
+    }
+
+    "propagate a queued input failure when the final response is emitted" in assertAllStagesStopped {
+      val bench = new Bench(attributes = ActorAttributes.fuzzingMode(false))
+      bench.startAttempt()
+      bench.send(Read)
+      bench.send(RespondAndFailInput(10))
+      // A failure can overtake a buffered result, but must never become normal completion.
+      bench.downstream.expectNextOrError() match {
+        case Left(cause)  => cause shouldBe failure
+        case Right(value) =>
+          value shouldBe 10
+          bench.downstream.expectError(failure)
+      }
+      bench.upstream.expectCancellationWithCause(failure)
+    }
+
+    "not request another input after delivering the last response from a prefetched wrapped flow" in
+    assertAllStagesStopped {
+      val outer = TestProbe()
+      val inner = Flow[Int].buffer(1, OverflowStrategy.backpressure).take(1)
+      val retry = RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 1, inner)((_, _) => None)
+      val (send, downstream) = Source.fromGraph(new ControlledUpstream(outer.ref, () => ()))
+        .via(retry)
+        .toMat(TestSink[Int]())(Keep.both)
+        .withAttributes(ActorAttributes.fuzzingMode(false))
+        .run()
+
+      downstream.request(2)
+      outer.expectMsg(InputDemand)
+      send.invoke(10)
+      downstream.expectNext(10).expectComplete()
+      outer.expectMsg(InputCancelled)
     }
 
     "emit the result of take even when it would otherwise be retried" in assertAllStagesStopped {
