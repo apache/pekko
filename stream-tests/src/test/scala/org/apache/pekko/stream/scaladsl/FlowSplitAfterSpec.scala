@@ -16,6 +16,7 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.Await
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -24,6 +25,7 @@ import pekko.stream.StreamSubscriptionTimeoutTerminationMode
 import pekko.stream.Supervision.{ Decider, resumingDecider }
 import pekko.stream._
 import pekko.stream.impl.SubscriptionTimeoutException
+import pekko.stream.impl.fusing.Split
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
@@ -144,6 +146,53 @@ class FlowSplitAfterSpec extends StreamSpec("""
           .grouped(10)
           .runWith(Sink.head),
         3.second) should ===(1 to 10)
+    }
+
+    "keep consecutive split elements in nonempty ordered substreams" in {
+      val groups = Source(List(1, 2, 4, 5))
+        .splitAfter(_ % 2 == 0)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      Await.result(groups, 3.seconds) shouldBe Seq(Seq(1, 2), Seq(4), Seq(5))
+    }
+
+    "not start an empty substream when completion follows a single split element" in {
+      val groups = Source.unfold(false) {
+        case false => Some((true, 2))
+        case true  => None
+      }.splitAfter(_ => true)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      Await.result(groups, 3.seconds) shouldBe Seq(Seq(2))
+    }
+
+    "allow the next group after a substream cancels without pulling" in {
+      val boundary = Promise[Unit]()
+      val timeout = 150.millis
+      val split = Split.after[Int] { elem =>
+        if (elem == 2) {
+          val _ = boundary.trySuccess(())
+        }
+        elem == 2
+      }
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 2, 3))
+        .via(split)
+        .withAttributes(ActorAttributes.supervisionStrategy(resumingDecider) and
+          ActorAttributes.streamSubscriptionTimeout(timeout, StreamSubscriptionTimeoutTerminationMode.cancel))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      Await.result(boundary.future, 3.seconds)
+      master.expectNoMessage(timeout * 3)
+      master.request(1)
+      Await.result(master.expectNext().runWith(Sink.seq), 3.seconds) shouldBe Seq(3)
+      master.expectComplete()
     }
 
     "support cancelling substreams" in {
