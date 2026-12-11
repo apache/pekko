@@ -205,6 +205,9 @@ private[cluster] object InternalClusterAction {
 
   sealed trait PublishMessage
   final case class PublishChanges(state: MembershipState) extends PublishMessage
+  final case class PublishChangesAndCompleteExiting(state: MembershipState, selfExiting: Promise[Done])
+      extends PublishMessage
+      with NoSerializationVerificationNeeded
   final case class PublishEvent(event: ClusterDomainEvent) extends PublishMessage
 
   case object ExitingCompleted
@@ -1286,16 +1289,16 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         }
       }
 
-      publishMembershipState()
-
       val selfStatus = latestGossip.member(selfUniqueAddress).status
-      if (selfStatus == Exiting && !exitingTasksInProgress) {
+      val startingExiting = selfStatus == Exiting && !exitingTasksInProgress
+      publishMembershipState(completeSelfExiting = startingExiting)
+
+      if (startingExiting) {
         // ExitingCompleted will be received via CoordinatedShutdown to continue
         // the leaving process. Meanwhile the gossip state is not marked as seen.
         exitingTasksInProgress = true
         if (coordShutdown.shutdownReason().isEmpty)
           logInfo("Exiting, starting coordinated shutdown")
-        selfExiting.trySuccess(Done)
         coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
       }
 
@@ -1524,17 +1527,6 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         val newGossip =
           latestGossip.update(changedMembers).removeAll(removed, System.currentTimeMillis())
 
-        if (!exitingTasksInProgress && newGossip.member(selfUniqueAddress).status == Exiting) {
-          // Leader is moving itself from Leaving to Exiting.
-          // ExitingCompleted will be received via CoordinatedShutdown to continue
-          // the leaving process. Meanwhile the gossip state is not marked as seen.
-          exitingTasksInProgress = true
-          if (coordShutdown.shutdownReason().isEmpty)
-            logInfo("Exiting (leader), starting coordinated shutdown")
-          selfExiting.trySuccess(Done)
-          coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
-        }
-
         exitingConfirmed = exitingConfirmed.filterNot(removedExitingConfirmed)
 
         changedMembers.foreach { m =>
@@ -1573,8 +1565,17 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
     val pruned = updatedGossip.pruneTombstones(System.currentTimeMillis() - PruneGossipTombstonesAfter.toMillis)
     if (pruned ne latestGossip) {
+      val startingExiting = !exitingTasksInProgress && pruned.member(selfUniqueAddress).status == Exiting
+      if (startingExiting) {
+        // Leader is moving itself from Leaving to Exiting.
+        // Don't mark the gossip as seen until ExitingCompleted arrives.
+        exitingTasksInProgress = true
+        if (coordShutdown.shutdownReason().isEmpty)
+          logInfo("Exiting (leader), starting coordinated shutdown")
+        coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
+      }
       updateLatestGossip(pruned)
-      publishMembershipState()
+      publishMembershipState(completeSelfExiting = startingExiting)
       gossipExitingMembersToOldest(changedMembers.filter(_.status == Exiting))
     }
   }
@@ -1742,11 +1743,19 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     if (Cluster.isAssertInvariantsEnabled && latestGossip.version.versions.size > latestGossip.members.size)
       throw new IllegalStateException(s"Too many vector clock entries in gossip state $latestGossip")
 
-  def publishMembershipState(): Unit = {
+  def publishMembershipState(): Unit = publishMembershipState(completeSelfExiting = false)
+
+  private def publishMembershipState(completeSelfExiting: Boolean): Unit = {
     if (cluster.settings.Debug.VerboseGossipLogging)
       gossipLogger.logDebug("New gossip published [{}]", membershipState.latestGossip)
 
-    publisher ! PublishChanges(membershipState)
+    if (completeSelfExiting) {
+      // Shutdown may stop the publisher before it dequeues another message. Keep the exiting
+      // phase waiting until this snapshot is applied, so its final removal sees Exiting.
+      publisher ! PublishChangesAndCompleteExiting(membershipState, selfExiting)
+    } else {
+      publisher ! PublishChanges(membershipState)
+    }
     if (PublishStatsInterval == Duration.Zero) publishInternalStats()
   }
 
