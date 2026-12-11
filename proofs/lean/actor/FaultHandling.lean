@@ -46,11 +46,12 @@ Source map:
   the replacement. Its fatal marker is retired separately, after both postRestart
   and receive-timeout setup return normally. An inherited hold is not ours to release.
 * A later ordinary faultResume leaves the current generation in place.
-* FaultHandling.handleFailure installs a child envelope before the decision.
-  Normal return clears it; on escalation systemInvoke passes the failure to
-  handleInvokeFailure while the child is still the sender. SupervisorMiscSpec
-  checks the sender in the decider, at stop after normal return, and in
-  preRestart after escalation.
+* FaultHandling.handleFailure installs the child's system envelope while the
+  decider runs. On normal return the envelope is cleared; on escalation it
+  carries attribution into systemInvoke/handleInvokeFailure. A local Resume
+  now retires only the internal Failed envelope, unlike an inherited Resume.
+  SupervisorMiscSpec observes the sender in the real decider, after normal
+  return and after escalation (both the Restart and Resume outcomes).
 
 The effects list only the relevant local actions, not every JVM side effect.
 Child suspend and resume effects describe requests, not the children's actual
@@ -140,6 +141,15 @@ def Envelope.failedChildRef : Envelope → Option Ref
   | .failedChild ref => some ref
   | _ => none
 
+-- faultResume's ordinary live branch: the cause distinguishes the local
+-- supervisor reply from a recursive Resume; the payload distinguishes the
+-- internal Failed context from a real user envelope. Other branches (fresh
+-- creation or a fatal replacement) do not pass through this operation.
+def Envelope.afterResume (envelope : Envelope) (causedByFailure : Bool) : Envelope :=
+  match causedByFailure, envelope with
+  | true, .failedChild _ => .empty
+  | _, other => other
+
 structure Holds where
   failures : List Owner
   inherited : Nat
@@ -201,6 +211,7 @@ def Healthy (cell : Cell) : Prop :=
 inductive ReportedCause where
   | initialization (original : CauseId)
   | liveFailure (original : CauseId)
+  | postRestart (original : CauseId)
   deriving DecidableEq
 
 inductive Effect where
@@ -473,6 +484,7 @@ def resumeLive (cell : Cell) : Option Step :=
   then some
     { cell := { cell with
         failure := cell.failure.clearOwned
+        envelope := cell.envelope.afterResume true
         holds := { cell.holds with failures := releaseSelf cell.holds.failures } }
       effects := [.releaseOwnMailboxHold, .resumeChildren .self] }
   else none
@@ -487,6 +499,7 @@ theorem laterOrdinaryResumeRetainsTheInstance (cell : Cell)
       resumed.effects = [.releaseOwnMailboxHold, .resumeChildren .self] := by
   let next := { cell with
     failure := .clear
+    envelope := cell.envelope.afterResume true
     holds := { cell.holds with failures := releaseSelf cell.holds.failures } }
   refine ⟨⟨next, [.releaseOwnMailboxHold, .resumeChildren .self]⟩, ?_, rfl, rfl, rfl, rfl⟩
   simp [resumeLive, Failure.clearOwned, next, active, present, owned, suspended]
@@ -594,7 +607,7 @@ theorem oneRestartThenStop : restartAllowance 1 = some 0 ∧ restartAllowance 0 
   ⟨rfl, rfl⟩
 
 /-!
-## Whole messages in the initial-creation protocol
+## Whole messages in creation and childless live replacement
 
 The functions above also describe *local* points inside a callback. Only
 `NextStep` below is a scheduling boundary. In particular, neither an empty
@@ -607,8 +620,11 @@ reservation and ordering are not modeled; the trace uses two actual child refs.
 The second component belongs to the supervisor's `ChildRestartStats`, not
 the child. We model delivery of a decision for this child with a finite
 OneForOne allowance and no time window. No claim is made about delivery,
-dispatcher fairness, or the fatal *live* replacement path (`finishRecreate`,
-#4024). During shutdown we track child cleanup, not the detached mailbox.
+dispatcher fairness, or arbitrary user hook behavior. For #4024 we model a
+childless, normally supervised live actor and the catch in `finishRecreate`.
+Each replacement success or caught failure is one message boundary, not an
+invitation to interleave other messages halfway through the JVM callback.
+During shutdown we track child cleanup, not the detached mailbox.
 -/
 
 inductive AttemptResult where
@@ -649,9 +665,87 @@ def permission : FreshDirective → Nat → Option Nat
   | .resume, n => some n
   | .restart, n => restartAllowance n
 
+-- A caught allocation failure retains the previous actor slot; a caught hook
+-- or timeout failure retains the newly assigned slot. clearActorFields clears
+-- the behavior stack and the current envelope, not ActorCell._actor itself.
+inductive ReplacementResult where
+  | started | allocationFailed | postRestartFailed | timeoutFailed
+
+private def failedReplacement (c : Cell) (cause : CauseId) : Cell :=
+  (reportFailure { c with phase := .recreating, failure := .fatal, envelope := .empty }
+    (.postRestart cause) .self).cell
+
+private def attemptReplacement (c : Cell) (outcome : ReplacementResult) (cause : CauseId) : Cell :=
+  let released := prepareOwnedRecreation { c with phase := .recreating, envelope := .empty }
+  match outcome with
+  | .allocationFailed => failedReplacement released cause
+  | .postRestartFailed | .timeoutFailed => failedReplacement (assignInstance released) cause
+  | .started => completeRecreation (assignInstance released)
+
+-- No child termination wait in this live-restart slice. At a message boundary,
+-- .recreating means a caught replacement failure awaiting a new decision;
+-- intermediate progress inside the callback is described by RecreateProgress.
+def LiveRestartEntry (c : Cell) : Prop :=
+  ((c.phase = .active ∧ c.failure = .owned .self) ∨ (c.phase = .recreating ∧ c.failure = .fatal)) ∧
+  c.currentInstance.isSome = true ∧ c.children = [] ∧ .self ∈ c.holds.failures
+
+/-- A child system message is distinct from a user invocation. The supervisor
+    first sees the child as sender, even if the entry envelope was nonempty. -/
+def beginChildFailure (cell : Cell) (child : Ref) : Cell :=
+  { cell with envelope := .failedChild child }
+
+inductive ChildFailureExit where
+  | returned
+  | raised
+
+/-- The caller consumes exceptional context. An ordinary return (including an
+    ignored notification) releases it instead of restoring an old sender.
+    The callback's other state changes are not rolled back. -/
+def finishChildFailure (cell : Cell) : ChildFailureExit → Cell
+  | .returned => { cell with envelope := .empty }
+  | .raised => cell
+
+private def escalateNotice (c : Cell) (child : Ref) (cause : CauseId) : Cell :=
+  (reportFailure (finishChildFailure (beginChildFailure c child) .raised) (.liveFailure cause)).cell
+
+private def resumeChildCause (c : Cell) (child : Ref) : Cell :=
+  { c with
+    failure := c.failure.clearOwned
+    envelope := c.envelope.afterResume true
+    holds := { c.holds with failures := c.holds.failures.erase (.child child) } }
+
+private def suspendInherited (c : Cell) : Cell :=
+  { c with holds := { c.holds with inherited := c.holds.inherited + 1 } }
+
+private def resumeInherited (c : Cell) : Cell :=
+  { c with
+    envelope := c.envelope.afterResume false
+    holds := { c.holds with inherited := c.holds.inherited - 1 } }
+
+inductive NoticeEvent where
+  | returned (sender : Ref) | escalated (child : Ref) | causeResume (child : Ref)
+  | inheritedSuspend | inheritedResume
+
+-- Each transition is one system-message boundary, not a separately schedulable
+-- point between installing an envelope and returning/raising. Returned includes
+-- ignored notifications. Escalation here requires a known, matching child;
+-- overlapping reports (#4025) and child-side outcomes are not modeled.
+inductive NoticeStep : Cell → NoticeEvent → Cell → Prop where
+  | returned (ready : Healthy c) (sender : Ref) :
+      NoticeStep c (.returned sender) (finishChildFailure (beginChildFailure c sender) .returned)
+  | escalated (ready : Healthy c) (known : child ∈ c.children) (cause : CauseId) :
+      NoticeStep c (.escalated child) (escalateNotice c child cause)
+  | causeResume (active : c.phase = .active) (owner : c.failure = .owned (.child child)) :
+      NoticeStep c (.causeResume child) (resumeChildCause c child)
+  | inheritedSuspend (active : c.phase = .active) (owner : c.failure = .owned (.child child)) :
+      NoticeStep c .inheritedSuspend (suspendInherited c)
+  | inheritedResume (active : c.phase = .active) (debt : c.holds.inherited > 0) :
+      NoticeStep c .inheritedResume (resumeInherited c)
+
 inductive Action where
   | create | fresh (directive : FreshDirective) | restartDenied | childStopped (ref : Ref)
-  | userFailure | ordinaryResume
+  | userFailure | ordinaryResume | liveRestart (outcome : ReplacementResult) (preRestartTarget : Option Generation)
+  | childNotice (event : NoticeEvent)
 
 private def failUserMessage (cell : Cell) (cause : CauseId) : Cell :=
   (reportFailure { cell with envelope := .userMessage } (.liveFailure cause)).cell
@@ -677,13 +771,24 @@ inductive NextStep : ProtocolState → Action → ProtocolState → Prop where
   | ordinaryResume (ok : resumeLive c = some resumed) :
       NextStep ⟨c, n⟩ .ordinaryResume ⟨resumed.cell, n⟩
 
+  | liveRestart (entry : LiveRestartEntry c) (allowed : restartAllowance n = some m)
+      (result : ReplacementResult) (cause : CauseId) :
+      NextStep ⟨c, n⟩ (.liveRestart result (normalRestartHookTarget c)) ⟨attemptReplacement c result cause, m⟩
+  | deniedLive (entry : LiveRestartEntry c) (spent : restartAllowance n = none) :
+      NextStep ⟨c, n⟩ .restartDenied ⟨stopBoundary c, n⟩
+
+  | childNotice (step : NoticeStep c event result) :
+      NextStep ⟨c, n⟩ (.childNotice event) ⟨result, n⟩
+
 inductive Reachable (self : Ref) (budget : Nat) : ProtocolState → Prop where
   | start : Reachable self budget ⟨newCell self, budget⟩
   | step : Reachable self budget before → NextStep before action next → Reachable self budget next
 
 -- Failure holds are proof labels for the mailbox count, not JVM fields. These
--- exact shapes apply only to NextStep: it has no inherited suspension or
--- overlapping child failure. No balance is claimed for the detached mailbox.
+-- exact shapes apply only to NextStep. Inherited holds can overlap this
+-- child's escalation, not the initial-creation or childless-replacement
+-- slices. Concurrent independent failure reports and the detached mailbox
+-- are outside this balance claim.
 def OwnsCreationHold (c : Cell) : Prop :=
   c.currentInstance = none ∧ c.failure = .owned .self ∧ c.holds = ⟨[.self], 0⟩
 
@@ -692,13 +797,18 @@ def LocalBalance (c : Cell) : Prop :=
   | .creating => c.holds = ⟨[], 0⟩
   | .awaitingFreshRetry | .waitingForRetryChildren => OwnsCreationHold c
   | .active => c.currentInstance.isSome = true ∧
-      ((c.failure = .clear ∧ c.holds = ⟨[], 0⟩) ∨
-       (c.failure = .owned .self ∧ c.holds = ⟨[.self], 0⟩))
-  | .recreating | .terminating | .stopped => True
+      ((c.failure = .clear ∧ c.holds.failures = []) ∨
+       (c.failure = .owned .self ∧ c.holds = ⟨[.self], 0⟩) ∨
+       (∃ child, c.failure = .owned (.child child) ∧ c.envelope = .failedChild child ∧
+         c.holds.failures = [.child child]))
+  | .recreating => c.currentInstance.isSome = true ∧ c.failure = .fatal ∧ c.holds = ⟨[.self], 0⟩
+  | .terminating | .stopped => True
 
 -- These facts hold along every finite trace of this protocol, not for arbitrary Cells.
 structure Safe (c : Cell) : Prop where
-  notFatal : c.failure ≠ .fatal
+  -- A caught live restart may be fatal while awaiting a new decision, or at shutdown.
+  -- In particular a failed *initial* creation never uses that marker.
+  fatalScope : c.failure = .fatal → c.phase = .recreating ∨ c.phase = .terminating ∨ c.phase = .stopped
   distinctChildren : c.children.Nodup
   distinctPending : c.pendingTermination.Nodup
   nonemptyWait : c.phase = .waitingForRetryChildren → c.pendingTermination ≠ []
@@ -722,10 +832,63 @@ private theorem boundarySafe (boundary : RetryBoundary c result) (wait : c.phase
     have entry := (finishCreateReentersCleanCreation c ready).2
     exact attemptSafe a entry.2.1 entry.2.2 (by simp [finishCreateState, own.2.2, releaseSelf])
 
-private theorem stopSafe (marker : c.failure ≠ .fatal) (children : c.children.Nodup) :
+private theorem stopSafe (children : c.children.Nodup) :
     Safe (stopBoundary c) := by
   unfold stopBoundary
-  split <;> constructor <;> simp [LocalBalance, marker, children]
+  split <;> constructor <;> simp [LocalBalance, children]
+
+private theorem replacementSafe (ok : Safe c) (entry : LiveRestartEntry c)
+    (outcome : ReplacementResult) (cause : CauseId) : Safe (attemptReplacement c outcome cause) := by
+  obtain ⟨origin, present, _, _⟩ := entry
+  rcases origin with ⟨active, owned⟩ | ⟨recreating, fatal⟩
+  · have held : c.holds = ⟨[.self], 0⟩ := by
+      simpa [LocalBalance, active, present, owned] using ok.balance
+    cases outcome <;> constructor <;>
+      simp [attemptReplacement, failedReplacement, reportFailure, reporting, prepareOwnedRecreation,
+        completeRecreation, assignInstance, Failure.clearOwned, Failure.set, Failure.clearFatal,
+        releaseSelf, LocalBalance, present, owned, held, ok.distinctChildren, ok.distinctPending]
+  · have held : c.holds = ⟨[.self], 0⟩ := by
+      simpa [LocalBalance, recreating, present, fatal] using ok.balance
+    cases outcome <;> constructor <;>
+      simp [attemptReplacement, failedReplacement, reportFailure, reporting, prepareOwnedRecreation,
+        completeRecreation, assignInstance, Failure.clearOwned, Failure.set, Failure.clearFatal,
+        releaseSelf, LocalBalance, present, fatal, held, ok.distinctChildren, ok.distinctPending]
+
+private theorem zeroHolds {h : Holds} (total : h.total = 0) : h = ⟨[], 0⟩ := by
+  rcases h with ⟨xs, n⟩
+  cases xs <;> simp_all [Holds.total]
+
+private theorem noticeSafe (ok : Safe c) (move : NoticeStep c event result) : Safe result := by
+  cases move with
+  | returned ready sender =>
+    obtain ⟨active, present, clear, total, _⟩ := ready
+    constructor <;> simp [finishChildFailure, beginChildFailure, active, present, clear,
+      zeroHolds total, LocalBalance, ok.distinctChildren, ok.distinctPending]
+  | @escalated child ready _ cause =>
+    obtain ⟨active, present, clear, total, _⟩ := ready
+    constructor <;> simp [escalateNotice, finishChildFailure, beginChildFailure, reportFailure,
+      reporting, Failure.set, Envelope.owner, LocalBalance, active, present, clear, zeroHolds total,
+      ok.distinctChildren, ok.distinctPending]
+  | @causeResume child active owner =>
+    have b := ok.balance
+    simp [LocalBalance, active, owner] at b
+    constructor <;> simp [resumeChildCause, LocalBalance, Failure.clearOwned, active, owner, b,
+      ok.distinctChildren, ok.distinctPending]
+  | @inheritedSuspend child active owner =>
+    have b := ok.balance
+    simp [LocalBalance, active, owner] at b
+    constructor <;> simp [suspendInherited, LocalBalance, active, owner, b,
+      ok.distinctChildren, ok.distinctPending]
+  | inheritedResume active debt =>
+    have b := ok.balance
+    simp [LocalBalance, active] at b
+    obtain ⟨present, rest⟩ := b
+    rcases rest with ⟨clear, free⟩ | ⟨owned, selfOnly⟩ | ⟨child, owned, envelope, held⟩
+    · constructor <;> simp [resumeInherited, LocalBalance, Envelope.afterResume, active, present, clear, free,
+        ok.distinctChildren, ok.distinctPending]
+    · simp [selfOnly] at debt
+    · constructor <;> simp [resumeInherited, LocalBalance, Envelope.afterResume, active, present, owned, envelope,
+        held, ok.distinctChildren, ok.distinctPending]
 
 private theorem safeStep (ok : Safe before.cell) (step : NextStep before action next) : Safe next.cell := by
   cases step with
@@ -737,12 +900,11 @@ private theorem safeStep (ok : Safe before.cell) (step : NextStep before action 
   | retryChild wait _ b =>
     exact boundarySafe b wait (by simpa [LocalBalance, wait] using ok.balance)
       (ok.distinctChildren.erase _) (ok.distinctPending.erase _)
-  | denied _ _ => exact stopSafe ok.notFatal ok.distinctChildren
-  | stopChild _ _ => exact stopSafe ok.notFatal (ok.distinctChildren.erase _)
+  | denied _ _ => exact stopSafe ok.distinctChildren
+  | stopChild _ _ => exact stopSafe (ok.distinctChildren.erase _)
   | @userFailure c _ healthy cause =>
-    obtain ⟨active, present, clear, _, _⟩ := healthy
-    have free : c.holds = ⟨[], 0⟩ := by
-      simpa [LocalBalance, active, clear, present] using ok.balance
+    obtain ⟨active, present, clear, total, _⟩ := healthy
+    have free := zeroHolds total
     constructor <;> simp [failUserMessage, reportFailure, reporting, clear, Failure.set, Envelope.owner,
       active, present, free, LocalBalance, ok.distinctChildren, ok.distinctPending]
   | @ordinaryResume c resumed _ accepted =>
@@ -756,6 +918,10 @@ private theorem safeStep (ok : Safe before.cell) (step : NextStep before action 
       constructor <;> simp [active, present, owned, held, releaseSelf, Failure.clearOwned, LocalBalance,
         ok.distinctChildren, ok.distinctPending]
     next => contradiction
+  | liveRestart entry _ result cause => exact replacementSafe ok entry result cause
+  | deniedLive => exact stopSafe ok.distinctChildren
+
+  | childNotice move => exact noticeSafe ok move
 
 theorem initialCreationProtocolInvariant (path : Reachable self budget s) : Safe s.cell := by
   induction path with
@@ -772,10 +938,11 @@ theorem reachableRetryOwnsCreationHold (path : Reachable self budget s)
   · simpa [LocalBalance, awaiting] using balance
   · simpa [LocalBalance, waiting] using balance
 
--- Clear is a marker check, not an assumption that the mailbox is already balanced.
-theorem reachableCleanActiveHasNoHolds (path : Reachable self budget s)
+-- Clearing a local failure releases its own hold, not a remaining inherited
+-- suspension. At this boundary the only possible count is the inherited one.
+theorem reachableCleanActiveHasOnlyInheritedHolds (path : Reachable self budget s)
     (active : s.cell.phase = .active) (clear : s.cell.failure = .clear) :
-    s.cell.currentInstance.isSome = true ∧ s.cell.holds.total = 0 := by
+    s.cell.currentInstance.isSome = true ∧ s.cell.holds.total = s.cell.holds.inherited := by
   have balance := (initialCreationProtocolInvariant path).balance
   simp [LocalBalance, active, clear] at balance
   exact ⟨balance.1, by simp [balance.2, Holds.total]⟩
@@ -877,21 +1044,41 @@ theorem twoChildrenThenFreshResume (self left right : Ref) (distinct : left ≠ 
   exact ⟨_, _, _, w, rfl, next, remaining, last, .step (.step w next) last,
     successfulQuiescentRetryIsHealthy empty ready rfl rfl, rfl⟩
 
-/-- A child system message is distinct from a user invocation. The supervisor
-    first sees the child as sender, even if the entry envelope was nonempty. -/
-def beginChildFailure (cell : Cell) (child : Ref) : Cell :=
-  { cell with envelope := .failedChild child }
-
-inductive ChildFailureExit where
-  | returned
-  | raised
-
-/-- The caller consumes exceptional context. An ordinary return (including an
-    ignored notification) releases it instead of restoring an old sender.
-    The callback's other state changes are not rolled back. -/
-def finishChildFailure (cell : Cell) : ChildFailureExit → Cell
-  | .returned => { cell with envelope := .empty }
-  | .raised => cell
+-- The first replacement installs generation 1 but its postRestart fails. The
+-- next admitted Restart skips that generation's preRestart. After generation 2
+-- commits, a further ordinary failure and permitted Restart invoke its hook.
+-- Each Restart consumes exactly one permission; none is assumed implicitly.
+theorem failedLiveReplacementThenRecovery (self : Ref) (cause extra : Nat) :
+    ∃ first failed recovered later final,
+      Reachable self (extra + 3) first ∧
+      NextStep first (.liveRestart .postRestartFailed (some 0)) failed ∧
+      failed.cell.currentInstance = some 1 ∧ failed.cell.failure = .fatal ∧
+      NextStep failed (.liveRestart .started none) recovered ∧
+      Reachable self (extra + 3) recovered ∧ Healthy recovered.cell ∧
+      NextStep recovered .userFailure later ∧
+      NextStep later (.liveRestart .started (some 2)) final ∧
+      Reachable self (extra + 3) final ∧ final.remainingRestarts = extra := by
+  let started := attemptCreate (newCell self) ⟨.started, [], .nil⟩
+  let first := failUserMessage started cause
+  let failed := attemptReplacement first .postRestartFailed cause
+  let recovered := attemptReplacement failed .started cause
+  let later := failUserMessage recovered cause
+  have running : Reachable self (extra + 3) ⟨started, extra + 3⟩ :=
+    .step .start (.create (newCellIsCreating self) _)
+  have reported : Reachable self (extra + 3) ⟨first, extra + 3⟩ :=
+    .step running (.userFailure ⟨rfl, rfl, rfl, rfl, rfl⟩ cause)
+  have miss : NextStep ⟨first, extra + 3⟩ (.liveRestart .postRestartFailed (some 0)) ⟨failed, extra + 2⟩ :=
+    .liveRestart ⟨.inl ⟨rfl, rfl⟩, rfl, rfl, .head _⟩ rfl _ cause
+  have hit : NextStep ⟨failed, extra + 2⟩ (.liveRestart .started none) ⟨recovered, extra + 1⟩ :=
+    .liveRestart ⟨.inr ⟨rfl, rfl⟩, rfl, rfl, .head _⟩ rfl _ cause
+  have healthy : Healthy recovered := ⟨rfl, rfl, rfl, rfl, rfl⟩
+  have live := Reachable.step (.step reported miss) hit
+  have ordinary : NextStep ⟨recovered, extra + 1⟩ .userFailure ⟨later, extra + 1⟩ :=
+    .userFailure healthy cause
+  have last : NextStep ⟨later, extra + 1⟩ (.liveRestart .started (some 2)) ⟨_, extra⟩ :=
+    .liveRestart ⟨.inl ⟨rfl, rfl⟩, rfl, rfl, .head _⟩ rfl .started cause
+  exact ⟨_, _, _, _, _, reported, miss, rfl, rfl, hit, live, healthy, ordinary, last,
+    .step (.step live ordinary) last, rfl⟩
 
 theorem childIsSenderDuringDecision (cell : Cell) (child : Ref) :
     (beginChildFailure cell child).envelope.failedChildRef = some child := rfl
@@ -942,5 +1129,84 @@ theorem escapingDecisionReportsAttributedEffects (cell : Cell) (child : Ref)
         .notifyParentFailed cell.self cause] := by
   simp [reportFailure, reporting, finishChildFailure, beginChildFailure, clear,
     Failure.set, Envelope.owner, Envelope.failedChildRef]
+
+-- Unlike a blanket reset, an inherited Resume never consumes an envelope,
+-- and the actual user-message context survives even a local failure Resume.
+theorem resumePreservesUnrelatedEnvelopes (e : Envelope) :
+    e.afterResume false = e ∧ Envelope.userMessage.afterResume true = .userMessage := by
+  cases e <;> exact ⟨rfl, rfl⟩
+
+-- An inherited control action changes only the inherited debt in this slice.
+-- It does not retire a pending failure, erase its sender, or replace the actor.
+theorem inheritedResumeKeepsLocalContext
+    (step : NextStep before (.childNotice .inheritedResume) after) :
+    after.cell.failure = before.cell.failure ∧ after.cell.envelope = before.cell.envelope ∧
+      after.cell.holds.failures = before.cell.holds.failures ∧
+      after.cell.currentInstance = before.cell.currentInstance ∧
+      after.cell.holds.inherited + 1 = before.cell.holds.inherited := by
+  cases step with
+  | childNotice move =>
+    cases move with
+    | inheritedResume _ positive =>
+      refine ⟨rfl, (resumePreservesUnrelatedEnvelopes _).1, rfl, rfl, ?_⟩
+      dsimp [resumeInherited]
+      omega
+
+-- A normal return, including an ignored notice, has no exceptional context
+-- to pass to handleInvokeFailure. This also holds at a shared protocol boundary.
+theorem normalNoticeBoundaryReleasesSender
+    (step : NextStep before (.childNotice (.returned sender)) after) :
+    after.cell.envelope = .empty ∧ after.cell.holds = before.cell.holds := by
+  cases step with
+  | childNotice move => cases move; exact ⟨rfl, rfl⟩
+
+-- For every reachable local reply, the synthetic sender disappears, exactly
+-- one child-attributed local hold is retired, and the actor and any inherited
+-- suspension are unchanged. The parent decision need not ultimately arrive.
+theorem reachableEscalationResume (path : Reachable self n before)
+    (reply : NextStep before (.childNotice (.causeResume child)) after) :
+    before.cell.envelope = .failedChild child ∧ after.cell.envelope = .empty ∧
+      after.cell.failure = .clear ∧ after.cell.currentInstance = before.cell.currentInstance ∧
+      after.cell.holds.total + 1 = before.cell.holds.total ∧
+      after.cell.holds.inherited = before.cell.holds.inherited := by
+  cases reply with
+  | childNotice move =>
+    cases move with
+    | causeResume active owner =>
+      have b := (initialCreationProtocolInvariant path).balance
+      simp [LocalBalance, active, owner] at b
+      simp [resumeChildCause, Envelope.afterResume, Failure.clearOwned, owner, b, Holds.total, Nat.add_comm 1]
+
+-- A trace from newCell exercises both Resume branches without first delivering
+-- a user message. An outer recursive Suspend/Resume pair releases its own hold;
+-- the child stays the sender until the distinct, failure-caused Resume.
+theorem escalatedChildThenBothResumes (self child : Ref) (cause budget : Nat) :
+    ∃ reported held unheld done,
+      Reachable self budget reported ∧ reported.cell.envelope = .failedChild child ∧
+      NextStep reported (.childNotice .inheritedSuspend) held ∧
+      NextStep held (.childNotice .inheritedResume) unheld ∧ unheld.cell.envelope = .failedChild child ∧
+      NextStep unheld (.childNotice (.causeResume child)) done ∧ Reachable self budget done ∧
+      Healthy done.cell ∧ done.cell.envelope = .empty ∧ done.cell.currentInstance = some 0 ∧
+      done.remainingRestarts = budget := by
+  let live := attemptCreate (newCell self) ⟨.started, [child], by simp⟩
+  let reported := escalateNotice live child cause
+  let held := suspendInherited reported
+  let unheld := resumeInherited held
+  let done := resumeChildCause unheld child
+  have started : Reachable self budget ⟨live, budget⟩ := .step .start (.create (newCellIsCreating self) _)
+  have caught : Reachable self budget ⟨reported, budget⟩ :=
+    .step started (.childNotice (.escalated ⟨rfl, rfl, rfl, rfl, rfl⟩ (.head _) cause))
+  have suspend : NextStep ⟨reported, budget⟩ (.childNotice .inheritedSuspend) ⟨held, budget⟩ :=
+    .childNotice (.inheritedSuspend (child := child) rfl rfl)
+  have inherited : NextStep ⟨held, budget⟩ (.childNotice .inheritedResume) ⟨unheld, budget⟩ :=
+    .childNotice (.inheritedResume rfl (by change 0 < 1; decide))
+  have localReply : NextStep ⟨unheld, budget⟩ (.childNotice (.causeResume child)) ⟨done, budget⟩ :=
+    .childNotice (.causeResume rfl rfl)
+  exact ⟨_, _, _, _, caught, rfl, suspend, inherited, rfl, localReply,
+    .step (.step (.step caught suspend) inherited) localReply,
+    ⟨rfl, rfl, rfl, by simp [done, unheld, held, reported, resumeChildCause, resumeInherited,
+      suspendInherited, escalateNotice, finishChildFailure, beginChildFailure, reportFailure,
+      live, attemptCreate, completePreStart, assignInstance, newCell, Holds.total, Envelope.owner], rfl⟩,
+    rfl, rfl, rfl⟩
 
 end Pekko.Actor.FaultHandling

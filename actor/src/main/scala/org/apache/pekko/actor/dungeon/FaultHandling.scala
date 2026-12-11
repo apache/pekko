@@ -147,7 +147,11 @@ private[pekko] trait FaultHandling { this: ActorCell =>
       // done always to keep that suspend counter balanced
       // must happen “atomically”
       try resumeNonRecursive()
-      finally if (causedByFailure ne null) clearFailed()
+      finally if (causedByFailure ne null) {
+          clearFailed()
+          // Retire only the child failure retained by handleFailure, not an ordinary user envelope.
+          if ((currentMessage ne null) && currentMessage.message.isInstanceOf[Failed]) currentMessage = null
+        }
       resumeChildren(causedByFailure, perp)
     }
   }

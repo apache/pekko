@@ -14,14 +14,14 @@
 \* limitations under the License.
 
 --------------------- MODULE ClassicFailureEnvelope ---------------------
-\* Reads with FaultHandling.handleFailure / handleInvokeFailure and
-\* ActorCell.systemInvoke / sender. Follow one system-message dispatch: the
-\* sender during a strategy call, then EITHER the sender visible to a later
-\* control callback OR the failure identity observed by the outer catcher.
-\* Steps within a dispatch represent source order, not concurrent deliveries.
-\* This is a model check, not execution of the Scala code. Run the adjacent
-\* .cfg with TLC. For Apalache typecheck this module and check with
-\* --init=Init --next=Next --inv=Safety --length=9, writing outputs in a temp dir.
+\* How long does a Failed system message provide the actor's sender? A
+\* normal handleFailure forgets it. On escalation, systemInvoke first needs
+\* it to identify the child; only the later local Resume retires it. An
+\* unrelated Resume(null) must not acknowledge that still-pending failure.
+\* Source: FaultHandling.{handleFailure,handleInvokeFailure,faultResume}
+\* and ActorCell.{systemInvoke,sender}. Only a live, nonfatal actor with no
+\* pre-existing owner is modeled. States within a dispatch show source
+\* order; controls from outside can interleave only after the report.
 VARIABLES
     \* @type: Str;
     phase,
@@ -36,66 +36,97 @@ VARIABLES
     \* @type: Str;
     result,
     \* @type: Str;
+    catcherOwner,
+    \* @type: Str;
+    inherited,
+    \* @type: Str;
     observed
 
-\* @type: <<Str, Str, Str, Str, Str, Str, Str>>;
-vars == <<phase, child, lookup, envelope, strategySender, result, observed>>
+\* @type: <<Str, Str, Str, Str, Str, Str, Str, Str, Str>>;
+vars == <<phase, child, lookup, envelope, strategySender, result, catcherOwner, inherited, observed>>
+
 \* ActorCell.sender: a null currentMessage maps to system.deadLetters.
 Sender == IF envelope = "none" THEN "deadLetters" ELSE envelope
+Escaping == result \in {"escalated", "strategyThrew"}
 
 Init ==
     /\ phase = "entry" /\ child \in {"childA", "childB"}
     /\ lookup \in {"matchingUid", "otherUid", "unknown"}
-    /\ envelope = "none" /\ strategySender = "notCalled"
-    /\ result = "pending" /\ observed = "none"
+    /\ envelope = "none" /\ strategySender = "notCalled" /\ result = "pending"
+    /\ catcherOwner = "none" /\ inherited = "unused" /\ observed = "none"
 
 InstallEnvelope ==
     /\ phase = "entry" /\ phase' = "lookup" /\ envelope' = child
-    /\ UNCHANGED <<child, lookup, strategySender, result, observed>>
+    /\ UNCHANGED <<child, lookup, strategySender, result, catcherOwner, inherited, observed>>
 
 CallStrategy ==
     /\ phase = "lookup" /\ lookup = "matchingUid" /\ phase' = "deciding"
     /\ strategySender' = Sender
-    /\ UNCHANGED <<child, lookup, envelope, result, observed>>
+    /\ UNCHANGED <<child, lookup, envelope, result, catcherOwner, inherited, observed>>
 
-\* Both a stale UID and an unknown child bypass the strategy and share the
-\* same ordinary return, as does a matching strategy that accepts the failure.
+\* A stale UID or unknown child bypasses the strategy. All normal exits
+\* share the same cleanup, including a strategy that handles the failure.
 NormalReturn ==
     /\ ((phase = "lookup" /\ lookup # "matchingUid") \/ phase = "deciding")
     /\ phase' = "returned" /\ envelope' = "none"
     /\ result' = IF phase = "deciding" THEN "handled" ELSE "ignored"
-    /\ UNCHANGED <<child, lookup, strategySender, observed>>
+    /\ UNCHANGED <<child, lookup, strategySender, catcherOwner, inherited, observed>>
 
-\* Throwing the reported cause or a strategy exception transfers control to
-\* systemInvoke's catcher; neither goes through the normal-return cleanup.
 ExceptionalExit ==
     /\ phase = "deciding" /\ phase' = "catching" /\ result' \in {"escalated", "strategyThrew"}
-    /\ UNCHANGED <<child, lookup, envelope, strategySender, observed>>
+    /\ UNCHANGED <<child, lookup, envelope, strategySender, catcherOwner, inherited, observed>>
 
+\* The catcher chooses the perpetrator from currentMessage before it sends
+\* Failed to its own supervisor. Keep that observation distinct from the
+\* later callback's sender; one must be the child and the other deadLetters.
+ReportFailure ==
+    /\ phase = "catching" /\ phase' = "reported"
+    /\ catcherOwner' = IF envelope = "none" THEN "self" ELSE envelope
+    /\ UNCHANGED <<child, lookup, envelope, strategySender, result, inherited, observed>>
+
+\* One optional, separate inherited suspension can overlap the local one.
+\* Its null-cause Resume can arrive either before or after the local response.
+SuspendInherited ==
+    /\ phase = "reported" /\ inherited = "unused" /\ inherited' = "held"
+    /\ UNCHANGED <<phase, child, lookup, envelope, strategySender, result, catcherOwner, observed>>
+
+ResumeInherited ==
+    /\ phase \in {"reported", "resumeQueued", "resumed"} /\ inherited = "held" /\ inherited' = "released"
+    /\ UNCHANGED <<phase, child, lookup, envelope, strategySender, result, catcherOwner, observed>>
+
+\* Sending a decision and processing the Resume system message in the cell
+\* are different events. The fixed live faultResume handles a non-null cause.
+QueueLocalResume ==
+    /\ phase = "reported" /\ phase' = "resumeQueued"
+    /\ UNCHANGED <<child, lookup, envelope, strategySender, result, catcherOwner, inherited, observed>>
+
+DeliverLocalResume ==
+    /\ phase = "resumeQueued" /\ phase' = "resumed" /\ envelope' = "none"
+    /\ UNCHANGED <<child, lookup, strategySender, result, catcherOwner, inherited, observed>>
+
+\* A later control callback reads sender() without a user message first
+\* overwriting currentMessage. Termination itself is outside this slice.
 Observe ==
-    /\ phase \in {"returned", "catching"} /\ phase' = "observed"
-    /\ observed' = IF phase = "returned" THEN Sender
-                    ELSE IF envelope = "none" THEN "self" ELSE envelope
-    /\ UNCHANGED <<child, lookup, envelope, strategySender, result>>
+    /\ phase \in {"returned", "resumed"} /\ phase' = "observed" /\ observed' = Sender
+    /\ UNCHANGED <<child, lookup, envelope, strategySender, result, catcherOwner, inherited>>
 
-Advance == InstallEnvelope \/ CallStrategy \/ NormalReturn \/ ExceptionalExit \/ Observe
+Advance == InstallEnvelope \/ CallStrategy \/ NormalReturn \/ ExceptionalExit \/ ReportFailure
+           \/ SuspendInherited \/ ResumeInherited \/ QueueLocalResume \/ DeliverLocalResume \/ Observe
 Next == Advance \/ (phase = "observed" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance)
 
-\* At the catcher only, assume an initially unowned failure marker: the
-\* Failed envelope selects its child rather than this ActorCell. We do not
-\* model existing marker owners, mailbox suspension, retries or termination.
 Safety ==
-    /\ (phase \in {"returned", "catching", "observed"} =>
-        result \in IF lookup = "matchingUid" THEN {"handled", "escalated", "strategyThrew"} ELSE {"ignored"})
-    /\ (phase = "returned" => result \in {"handled", "ignored"} /\ envelope = "none")
-    /\ (phase = "catching" => result \in {"escalated", "strategyThrew"} /\ envelope = child)
+    /\ (phase \notin {"entry", "lookup", "deciding"} =>
+          result \in IF lookup = "matchingUid" THEN {"handled", "escalated", "strategyThrew"} ELSE {"ignored"})
     /\ (lookup # "matchingUid" => strategySender = "notCalled")
     /\ (lookup = "matchingUid" /\ phase \notin {"entry", "lookup"} => strategySender = child)
-    /\ (phase = "observed" /\ result \in {"handled", "ignored"} => observed = "deadLetters")
-    /\ (phase = "observed" /\ result \in {"escalated", "strategyThrew"} => observed = child)
+    /\ (phase \in {"catching", "reported", "resumeQueued"} => Escaping /\ envelope = child)
+    /\ (phase \in {"reported", "resumeQueued", "resumed"} \/ (phase = "observed" /\ Escaping) => catcherOwner = child)
+    /\ (phase = "returned" => result \in {"handled", "ignored"})
+    /\ (phase \in {"returned", "resumed", "observed"} => envelope = "none")
+    /\ (phase = "observed" => observed = "deadLetters")
 
-\* Progress of this finite dispatch assuming the selected callback returns
-\* or throws. No actor-system-wide safety or scheduler liveness is implied.
+\* Finite, conditional protocol progress only: the strategy returns or
+\* throws, and the selected local Resume is issued and delivered fairly.
 EventuallyObserved == <>(phase = "observed")
 =========================================================================
