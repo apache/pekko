@@ -20,7 +20,10 @@ Creates a flow that deflate-decompresses a stream of ByteStrings.
 
 ## Description
 
-Creates a flow that deflate-decompresses a stream of ByteStrings.
+By default (`nowrap = false`), the flow expects a [zlib stream](https://www.rfc-editor.org/rfc/rfc1950.html).
+Set `nowrap = true` for [raw DEFLATE](https://www.rfc-editor.org/rfc/rfc1951.html), without the zlib header or
+checksum. Use @ref:[Compression.gzipDecompress](gzipDecompress.md) for the
+[gzip format](https://www.rfc-editor.org/rfc/rfc1952.html).
 
 In Scala, `Compression.inflate()` uses a maximum output chunk size of 64 KiB.
 In Java, `Compression.inflate(64 * 1024)` uses the same size. Both calls read zlib-wrapped DEFLATE data.
@@ -29,7 +32,7 @@ In Java, `Compression.inflate(64 * 1024)` uses the same size. Both calls read zl
 
 @@@div { .callout }
 
-**emits** when the compression algorithm produces output for the received `ByteString` (the emitted `ByteString` is of `maxBytesPerChunk` maximum length)
+**emits** when the decompression algorithm produces output for the received `ByteString` (the emitted `ByteString` is of `maxBytesPerChunk` maximum length)
 
 **backpressures** when downstream backpressures
 
