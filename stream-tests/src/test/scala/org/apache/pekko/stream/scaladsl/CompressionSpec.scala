@@ -30,6 +30,62 @@ class CompressionSpec extends StreamSpec {
 
   val data = "hello world"
 
+  "Auto-flushing compression" must {
+    val level = java.util.zip.Deflater.NO_COMPRESSION
+    val encoders = Seq(
+      ("Scala deflate", Compression.deflate(level, nowrap = false), false),
+      ("Scala gzip", Compression.gzip(level), true),
+      ("Java deflate", pekko.stream.javadsl.Compression.deflate(level, false).asScala, false),
+      ("Java gzip", pekko.stream.javadsl.Compression.gzip(level).asScala, true))
+
+    encoders.foreach {
+      case (name, encoder, gzip) =>
+        s"flush each complete element with ${name}" in {
+          val first = ByteString.fromArray(Array.fill[Byte](2048)('a'.toByte))
+          val second = ByteString("the next element")
+          val (upstream, downstream) = pekko.stream.testkit.scaladsl.TestSource[ByteString]()
+            .via(encoder)
+            .toMat(pekko.stream.testkit.scaladsl.TestSink[ByteString]())(Keep.both)
+            .run()
+          val inflater = new java.util.zip.Inflater(gzip)
+
+          def verifyPrefix(bytes: ByteString, expected: ByteString): Unit = {
+            inflater.setInput(bytes.toArray)
+            val decompressed = new Array[Byte](expected.length + 1)
+            val count = inflater.inflate(decompressed)
+            count shouldBe expected.length
+            ByteString.fromArray(decompressed, 0, count) shouldBe expected
+          }
+
+          try {
+            downstream.request(1)
+            upstream.sendNext(first)
+            val firstEncoded = downstream.expectNext()
+            // Check the prefix before sending another input or completing upstream.
+            // A GZIP stream emitted by this flow starts with a fixed ten-byte header.
+            verifyPrefix(if (gzip) firstEncoded.drop(10) else firstEncoded, first)
+
+            downstream.request(1)
+            upstream.sendNext(second)
+            val secondEncoded = downstream.expectNext()
+            verifyPrefix(secondEncoded, second)
+
+            upstream.sendComplete()
+            val tail = downstream.requestNext()
+            downstream.expectComplete()
+            val encoded = new java.io.ByteArrayInputStream((firstEncoded ++ secondEncoded ++ tail).toArray)
+            val decoded =
+              if (gzip) new java.util.zip.GZIPInputStream(encoded) else new java.util.zip.InflaterInputStream(encoded)
+            try ByteString.fromArray(decoded.readNBytes(first.length + second.length + 1)) shouldBe first ++ second
+            finally decoded.close()
+          } finally {
+            inflater.end()
+            downstream.cancel()
+          }
+        }
+    }
+  }
+
   "Gzip decompression" must {
     "be able to decompress a gzipped stream" in {
       val source =
