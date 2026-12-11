@@ -21,6 +21,7 @@ import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.NotUsed
+import pekko.stream.{ ActorAttributes, Attributes }
 import pekko.stream.impl.TraversalTestUtils
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.scaladsl.TestSink
@@ -30,6 +31,29 @@ case class Message(data: String, offset: Long)
 class SourceWithContextSpec extends StreamSpec {
 
   "A SourceWithContext" must {
+
+    "keep the context DSL after setting graph attributes" in {
+      val dispatcher = "pekko.actor.default-dispatcher"
+      val blockingDispatcher = "pekko.actor.default-blocking-io-dispatcher"
+      val source = SourceWithContext.fromTuples(Source.single((1, "ctx")))
+        .addAttributes(Attributes.name("first")).named("second")
+        .async.async(blockingDispatcher).async(dispatcher, 4)
+      val flow = FlowWithContext[Int, String].map(_ + 1)
+        .addAttributes(Attributes.name("first")).named("second")
+        .async.async(blockingDispatcher).async(dispatcher, 4)
+
+      for (attrs <- List(source.getAttributes, flow.getAttributes)) {
+        attrs.get[Attributes.Name] shouldBe Some(Attributes.Name("second"))
+        attrs.contains(Attributes.Name("first")) shouldBe true
+        attrs.attributeList.count(_ == Attributes.AsyncBoundary) shouldBe 3
+        attrs.attributeList.collect { case ActorAttributes.Dispatcher(id) => id } shouldBe
+        List(dispatcher, blockingDispatcher)
+        attrs.get[Attributes.InputBuffer] shouldBe Some(Attributes.InputBuffer(4, 4))
+      }
+
+      source.mapContext(_ + "-source").via(flow.mapContext(_ + "-flow")).runWith(TestSink[(Int, String)]())
+        .request(1).expectNext((2, "ctx-source-flow")).expectComplete()
+    }
 
     "get created from Source.asSourceWithContext" in {
       val msg = Message("a", 1L)

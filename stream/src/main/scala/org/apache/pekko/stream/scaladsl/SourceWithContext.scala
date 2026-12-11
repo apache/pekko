@@ -141,6 +141,22 @@ final class SourceWithContext[+Out, +Ctx, +Mat] private[stream] (delegate: Sourc
   override def withAttributes(attr: Attributes): SourceWithContext[Out, Ctx, Mat] =
     new SourceWithContext(delegate.withAttributes(attr))
 
+  // Each Graph attribute helper delegates to the covariant withAttributes above.
+  override def addAttributes(attr: Attributes): SourceWithContext[Out, Ctx, Mat] =
+    super.addAttributes(attr).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+
+  override def named(name: String): SourceWithContext[Out, Ctx, Mat] =
+    super.named(name).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+
+  override def async: SourceWithContext[Out, Ctx, Mat] =
+    super.async.asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+
+  override def async(dispatcher: String): SourceWithContext[Out, Ctx, Mat] =
+    super.async(dispatcher).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+
+  override def async(dispatcher: String, inputBufferSize: Int): SourceWithContext[Out, Ctx, Mat] =
+    super.async(dispatcher, inputBufferSize).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+
   /**
    * Context-preserving variant of [[pekko.stream.scaladsl.Source.mapMaterializedValue]].
    *

@@ -137,6 +137,22 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   override def withAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
     viaScala(_.withAttributes(attr))
 
+  // Each Graph attribute helper delegates to the covariant withAttributes above.
+  override def addAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.addAttributes(attr).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  override def named(name: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.named(name).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  override def async: FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.async.asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  override def async(dispatcher: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.async(dispatcher).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  override def async(dispatcher: String, inputBufferSize: Int): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.async(dispatcher, inputBufferSize).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
   /**
    * Context-preserving variant of [[pekko.stream.javadsl.Flow.mapError]].
    *

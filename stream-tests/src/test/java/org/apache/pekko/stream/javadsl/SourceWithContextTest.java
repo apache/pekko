@@ -24,8 +24,10 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.pf.PFBuilder;
+import org.apache.pekko.stream.Attributes;
 import org.apache.pekko.stream.ClosedShape;
 import org.apache.pekko.stream.StreamTestJupiter;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
@@ -42,6 +44,52 @@ public class SourceWithContextTest extends StreamTestJupiter {
   @RegisterExtension
   static PekkoJUnitJupiterActorSystemResource actorSystemResource =
       new PekkoJUnitJupiterActorSystemResource("SourceWithContextTest", PekkoSpec.testConf());
+
+  @Test
+  public void mustKeepTheContextDslAndExistingPairStageAttributes() throws Exception {
+    final String dispatcher = "pekko.actor.default-dispatcher";
+    final var source =
+        SourceWithContext.fromPairs(
+                Source.<Pair<Integer, String>, NotUsed>fromMaterializer(
+                        (mat, attrs) -> {
+                          assertEquals(
+                              new Attributes.InputBuffer(8, 8),
+                              attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                          return Source.single(Pair.create(1, "ctx"));
+                        })
+                    .withAttributes(Attributes.inputBuffer(8, 8)))
+            .withAttributes(Attributes.inputBuffer(4, 4))
+            .addAttributes(Attributes.name("source"))
+            .named("pair-source")
+            .async()
+            .async(dispatcher)
+            .async(dispatcher, 4);
+    final var flow =
+        FlowWithContext.fromPairs(
+                Flow.<Pair<Integer, String>, Pair<Integer, String>, NotUsed>fromMaterializer(
+                        (mat, attrs) -> {
+                          assertEquals(
+                              new Attributes.InputBuffer(2, 2),
+                              attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                          return Flow.create();
+                        })
+                    .withAttributes(Attributes.inputBuffer(2, 2)))
+            .withAttributes(Attributes.inputBuffer(4, 4))
+            .addAttributes(Attributes.name("flow"))
+            .named("pair-flow")
+            .async()
+            .async(dispatcher)
+            .async(dispatcher, 4);
+
+    Pair<Integer, String> result =
+        source
+            .mapContext(ctx -> ctx + "-source")
+            .via(flow.map(n -> n + 1).mapContext(ctx -> ctx + "-flow"))
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(Pair.create(2, "ctx-source-flow"), result);
+  }
 
   @Test
   public void mustPassContextThroughAdditionalFilteringOperators() throws Exception {
