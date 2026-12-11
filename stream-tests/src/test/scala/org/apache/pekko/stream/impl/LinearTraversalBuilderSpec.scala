@@ -13,14 +13,24 @@
 
 package org.apache.pekko.stream.impl
 
+import scala.concurrent.{ Await, Promise }
+import scala.concurrent.duration._
+
 import org.apache.pekko
-import pekko.NotUsed
+import pekko.{ Done, NotUsed }
 import pekko.stream._
 import pekko.stream.impl.TraversalTestUtils._
-import pekko.stream.scaladsl.Keep
+import pekko.stream.scaladsl.{ Flow, GenericGraph, GraphDSL, Keep, RunnableGraph, Sink, Source }
+import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.testkit.PekkoSpec
 
 class LinearTraversalBuilderSpec extends PekkoSpec {
+
+  private def islandSteps(traversal: Traversal): List[Traversal] = traversal match {
+    case Concat(first, next)                  => islandSteps(first) ::: islandSteps(next)
+    case step @ (EnterIsland(_) | ExitIsland) => step :: Nil
+    case _                                    => Nil
+  }
 
   "LinearTraversalBuilder" must {
     val source = new LinearTestSource
@@ -169,6 +179,57 @@ class LinearTraversalBuilderSpec extends PekkoSpec {
       mat.connections should ===(1)
       mat.outlets(0) should ===(flow1.out)
       mat.inlets(0) should ===(flow1.in)
+    }
+
+    "emit a single async boundary for an imported composite-backed source" in {
+      val leaf =
+        Source.fromMaterializer((_, inherited) => Source.single(inherited)).withAttributes(Attributes.name("leaf"))
+      val composite = Source
+        .fromGraph(GraphDSL.create() { builder => builder.add(leaf) })
+        .named("composite")
+        .async
+      val graph = RunnableGraph.fromGraph(GraphDSL.createGraph(Sink.head[Attributes]) { implicit builder => sink =>
+        import GraphDSL.Implicits._
+        builder.add(composite) ~> sink
+        ClosedShape
+      })
+
+      val attributes = Await.result(graph.run()(Materializer(system)), 5.seconds)
+      attributes.nameLifted shouldBe Some("composite-leaf")
+      islandSteps(graph.traversalBuilder.traversal) shouldBe List(EnterIsland(GraphStageTag), ExitIsland)
+    }
+
+    "emit a single attribute scope and async boundary for a directly self-wired composite flow" in {
+      val stopped = Promise[Done]()
+      val leaf = new GraphStageWithMaterializedValue[FlowShape[Int, Int], Attributes] {
+        val in = Inlet[Int]("selfWire.in")
+        val out = Outlet[Int]("selfWire.out")
+        override val shape = FlowShape(in, out)
+        override def createLogicAndMaterializedValue(inherited: Attributes): (GraphStageLogic, Attributes) = {
+          val logic = new GraphStageLogic(shape) with InHandler with OutHandler {
+            override def onPull(): Unit = pull(in)
+            override def onPush(): Unit = push(out, grab(in))
+            override def preStart(): Unit = completeStage()
+            override def postStop(): Unit = {
+              val _ = stopped.trySuccess(Done)
+            }
+            setHandlers(in, out, this)
+          }
+          logic -> inherited
+        }
+      }
+      val composite = Flow
+        .fromGraph(GraphDSL.createGraph(Flow.fromGraph(leaf).named("leaf")) { _ => shape => shape })
+        .named("composite")
+        .async
+
+      // GraphDSL wiring would go through CompositeTraversalBuilder.assign.
+      val wired = composite.traversalBuilder.wire(composite.shape.out, composite.shape.in)
+      val graph = RunnableGraph.fromGraph(new GenericGraph[ClosedShape, Attributes](ClosedShape, wired))
+      val attributes = graph.run()(Materializer(system))
+      Await.result(stopped.future, 5.seconds)
+      attributes.nameLifted shouldBe Some("composite-leaf")
+      islandSteps(wired.traversal) shouldBe List(EnterIsland(GraphStageTag), ExitIsland)
     }
 
     "work with a two Flows wired back to self" in {

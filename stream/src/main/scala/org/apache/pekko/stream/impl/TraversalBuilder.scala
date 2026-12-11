@@ -858,14 +858,12 @@ import pekko.util.OptionVal
     else internalSetAttributes(attributes)
   }
 
-  private def applyIsland(t: Traversal): Traversal =
-    islandTag match {
+  private def applyIslandAndAttributes(t: Traversal): Traversal = {
+    val withIslandTag = islandTag match {
       case OptionVal.Some(tag) => EnterIsland(tag).concat(t).concat(ExitIsland)
       case _                   => t
     }
 
-  private def applyIslandAndAttributes(t: Traversal): Traversal = {
-    val withIslandTag = applyIsland(t)
     if (attributes eq Attributes.none) withIslandTag
     else PushAttributes(attributes).concat(withIslandTag).concat(PopAttributes)
   }
@@ -893,10 +891,9 @@ import pekko.util.OptionVal
           copy(
             inPort = OptionVal.None,
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder
-                .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
-                .concat(traversalSoFar)),
+            traversalSoFar = beforeBuilder
+              .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
+              .concat(traversalSoFar),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
@@ -934,9 +931,9 @@ import pekko.util.OptionVal
         case OptionVal.Some(composite) =>
           copy(
             outPort = OptionVal.None,
-            // traversal will apply this builder's attributes when the assigned subgraph is materialized.
-            traversalSoFar = applyIsland(
-              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar))),
+            // The completed traversal wraps this builder's scope exactly once.
+            traversalSoFar =
+              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar)),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
