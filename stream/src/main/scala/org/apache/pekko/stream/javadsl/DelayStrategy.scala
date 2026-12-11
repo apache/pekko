@@ -81,7 +81,7 @@ object DelayStrategy {
    * @param increaseStep step by which delay is increased
    * @param needsIncrease if `true` delay increases, if `false` delay resets to `initialDelay`
    * @param initialDelay initial delay for each of elements
-   * @param maxDelay limits maximum delay
+   * @param maxDelay inclusive upper bound; may equal `initialDelay`
    */
   def linearIncreasingDelay[T](
       increaseStep: java.time.Duration,

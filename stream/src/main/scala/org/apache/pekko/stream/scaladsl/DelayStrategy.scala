@@ -46,7 +46,7 @@ object DelayStrategy {
    * @param increaseStep step by which delay is increased
    * @param needsIncrease if `true` delay increases, if `false` delay resets to `initialDelay`
    * @param initialDelay initial delay for each of elements
-   * @param maxDelay limits maximum delay
+   * @param maxDelay inclusive upper bound; may equal `initialDelay`
    */
   def linearIncreasingDelay[T](
       increaseStep: FiniteDuration,
@@ -54,9 +54,13 @@ object DelayStrategy {
       initialDelay: FiniteDuration = Duration.Zero,
       maxDelay: Duration = Duration.Inf): DelayStrategy[T] = {
     require(increaseStep > Duration.Zero, "Increase step must be positive")
-    require(maxDelay > initialDelay, "Max delay must be bigger than initial delay")
+    require(maxDelay >= initialDelay, "Initial delay may not exceed max delay")
 
-    new DelayStrategy[T] {
+    if (initialDelay == maxDelay) { elem =>
+      // The delay is fixed, but the user predicate may still have effects or fail.
+      val _ = needsIncrease(elem)
+      initialDelay
+    } else new DelayStrategy[T] {
 
       private var delay: FiniteDuration = initialDelay
 

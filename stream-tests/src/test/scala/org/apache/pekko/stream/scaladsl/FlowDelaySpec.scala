@@ -348,6 +348,32 @@ class FlowDelaySpec extends StreamSpec {
 
     }
 
+    "allow the initial linear delay to equal its maximum" in {
+      for (cap <- List(Duration.Zero, 1.second, Long.MaxValue.nanos)) {
+        val seen = List.newBuilder[Boolean]
+        val strategy = DelayStrategy.linearIncreasingDelay[Boolean](
+          1.nano,
+          increase => { seen += increase; increase },
+          initialDelay = cap,
+          maxDelay = cap)
+
+        List(true, false, true).map(strategy.nextDelay) shouldBe List(cap, cap, cap)
+        seen.result() shouldBe List(true, false, true)
+      }
+    }
+
+    "propagate predicate failures at the linear delay maximum" in {
+      val failure = new IllegalStateException("predicate")
+      val strategy = DelayStrategy.linearIncreasingDelay[Int](1.nano, _ => throw failure, 1.nano, 1.nano)
+      (intercept[IllegalStateException](strategy.nextDelay(1)) should be).theSameInstanceAs(failure)
+    }
+
+    "reject a linear delay maximum below its initial delay" in {
+      intercept[IllegalArgumentException] {
+        DelayStrategy.linearIncreasingDelay[Boolean](1.nano, identity, initialDelay = 2.nanos, maxDelay = 1.nano)
+      }
+    }
+
     "fail with stop supervision when delay strategy throws" in {
       val ex = new RuntimeException("boom-stop") with NoStackTrace
       val failed = Source(1 to 3)
