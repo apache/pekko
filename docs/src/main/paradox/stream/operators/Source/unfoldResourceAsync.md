@@ -62,6 +62,6 @@ Java
 
 **emits** when there is demand and @scala[`Future`] @java[`CompletionStage`] from read function returns value
 
-**completes** when @scala[`Future`] @java[`CompletionStage`] from read function returns `None`
+**completes** after `read` yields @scala[`None`]@java[`Optional.empty()`] and `close` completes successfully
 
 @@@
