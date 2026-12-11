@@ -252,8 +252,9 @@ object TLSProtocol {
   object NegotiateNewSession extends NegotiateNewSession(None, None, None, None) {
 
     /**
-     * Java API: obtain the default value (which will leave the SSLEngine’s
-     * settings unchanged).
+     * Obtain the default value (which will leave the SSLEngine’s settings unchanged).
+     *
+     * For Java source compatible with both Scala 2.13 and Scala 3 artifacts, use `TLSProtocol.negotiateNewSession()`.
      */
     def withDefaults: NegotiateNewSession = this
 
