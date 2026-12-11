@@ -553,7 +553,8 @@ structure ProtocolState where
   cell : Cell
   remainingRestarts : Nat
 
-private def permission : FreshDirective → Nat → Option Nat
+-- A fresh Resume does not consume the supervisor’s restart allowance.
+def permission : FreshDirective → Nat → Option Nat
   | .resume, n => some n
   | .restart, n => restartAllowance n
 
@@ -589,57 +590,131 @@ inductive Reachable (self : Ref) (budget : Nat) : ProtocolState → Prop where
   | start : Reachable self budget ⟨newCell self, budget⟩
   | step : Reachable self budget before → NextStep before action next → Reachable self budget next
 
--- The checked facts concern *all* traces of this protocol, not arbitrary Cells.
--- In particular erasing a child once is sufficient, and no empty wait is schedulable.
-private def Safe (c : Cell) : Prop :=
-  c.failure ≠ .fatal ∧ c.children.Nodup ∧ c.pendingTermination.Nodup ∧
-    (c.phase = .waitingForRetryChildren → c.pendingTermination ≠ [])
+-- Failure holds are proof labels for the mailbox count, not JVM fields. These
+-- exact shapes apply only to NextStep: it has no inherited suspension or
+-- overlapping child failure. No balance is claimed for the detached mailbox.
+def OwnsCreationHold (c : Cell) : Prop :=
+  c.currentInstance = none ∧ c.failure = .owned .self ∧ c.holds = ⟨[.self], 0⟩
 
-private theorem attemptSafe (a : Attempt) (clean : c.failure = .clear) (idle : c.pendingTermination = []) :
-    Safe (attemptCreate c a) := by
+def LocalBalance (c : Cell) : Prop :=
+  match c.phase with
+  | .creating => c.holds = ⟨[], 0⟩
+  | .awaitingFreshRetry | .waitingForRetryChildren => OwnsCreationHold c
+  | .active => c.currentInstance.isSome = true ∧
+      ((c.failure = .clear ∧ c.holds = ⟨[], 0⟩) ∨
+       (c.failure = .owned .self ∧ c.holds = ⟨[.self], 0⟩))
+  | .recreating | .terminating | .stopped => True
+
+-- These facts hold along every finite trace of this protocol, not for arbitrary Cells.
+structure Safe (c : Cell) : Prop where
+  notFatal : c.failure ≠ .fatal
+  distinctChildren : c.children.Nodup
+  distinctPending : c.pendingTermination.Nodup
+  nonemptyWait : c.phase = .waitingForRetryChildren → c.pendingTermination ≠ []
+  balance : LocalBalance c
+
+private theorem attemptSafe (a : Attempt) (clean : c.failure = .clear) (idle : c.pendingTermination = [])
+    (free : c.holds = ⟨[], 0⟩) : Safe (attemptCreate c a) := by
   rcases a with ⟨outcome, children, distinct⟩
-  cases outcome <;> simp [Safe, attemptCreate, completePreStart, assignInstance, reportDirectInterruption,
-    reportFailure, prepareCreationFailure, prepareCreation, reporting, Failure.set, clean, idle, distinct]
+  cases outcome <;> constructor <;>
+    simp [attemptCreate, completePreStart, assignInstance, reportDirectInterruption, reportFailure,
+      prepareCreationFailure, prepareCreation, reporting, Failure.set, LocalBalance, OwnsCreationHold,
+      clean, idle, free, distinct]
 
-private theorem boundarySafe (boundary : RetryBoundary c result) (marker : c.failure ≠ .fatal)
-    (children : c.children.Nodup) (pending : c.pendingTermination.Nodup) : Safe result := by
+private theorem boundarySafe (boundary : RetryBoundary c result) (wait : c.phase = .waitingForRetryChildren)
+    (own : OwnsCreationHold c) (children : c.children.Nodup) (pending : c.pendingTermination.Nodup) :
+    Safe result := by
   cases boundary with
-  | waiting remains => exact ⟨marker, children, pending, fun _ => remains⟩
+  | waiting remains =>
+    exact ⟨by simp [own.2.1], children, pending, fun _ => remains, by simpa [LocalBalance, wait] using own⟩
   | finished ready a =>
-    have h := (finishCreateReentersCleanCreation c ready).2
-    exact attemptSafe a h.2.1 h.2.2
+    have entry := (finishCreateReentersCleanCreation c ready).2
+    exact attemptSafe a entry.2.1 entry.2.2 (by simp [finishCreateState, own.2.2, releaseSelf])
 
 private theorem stopSafe (marker : c.failure ≠ .fatal) (children : c.children.Nodup) :
     Safe (stopBoundary c) := by
   unfold stopBoundary
-  split <;> simp [Safe, marker, children]
+  split <;> constructor <;> simp [LocalBalance, marker, children]
 
 private theorem safeStep (ok : Safe before.cell) (step : NextStep before action next) : Safe next.cell := by
   cases step with
-  | create entry a => exact attemptSafe a entry.2.1 entry.2.2
-  | fresh _ _ b => exact boundarySafe b ok.1 ok.2.1 ok.2.1
-  | retryChild _ _ b => exact boundarySafe b ok.1 (ok.2.1.erase _) (ok.2.2.1.erase _)
-  | denied _ _ => exact stopSafe ok.1 ok.2.1
-  | stopChild _ _ => exact stopSafe ok.1 (ok.2.1.erase _)
+  | create entry a =>
+    exact attemptSafe a entry.2.1 entry.2.2 (by simpa [LocalBalance, entry.1] using ok.balance)
+  | fresh gate _ b =>
+    exact boundarySafe b rfl (by simpa [LocalBalance, gate.1] using ok.balance)
+      ok.distinctChildren ok.distinctChildren
+  | retryChild wait _ b =>
+    exact boundarySafe b wait (by simpa [LocalBalance, wait] using ok.balance)
+      (ok.distinctChildren.erase _) (ok.distinctPending.erase _)
+  | denied _ _ => exact stopSafe ok.notFatal ok.distinctChildren
+  | stopChild _ _ => exact stopSafe ok.notFatal (ok.distinctChildren.erase _)
   | @userFailure c _ healthy cause =>
-    obtain ⟨active, _, clear, _, _⟩ := healthy
-    simpa [Safe, failUserMessage, reportFailure, reporting, clear, Failure.set, Envelope.owner, active]
-      using And.intro ok.2.1 ok.2.2.1
+    obtain ⟨active, present, clear, _, _⟩ := healthy
+    have free : c.holds = ⟨[], 0⟩ := by
+      simpa [LocalBalance, active, clear, present] using ok.balance
+    constructor <;> simp [failUserMessage, reportFailure, reporting, clear, Failure.set, Envelope.owner,
+      active, present, free, LocalBalance, ok.distinctChildren, ok.distinctPending]
   | @ordinaryResume c resumed _ accepted =>
     unfold resumeLive at accepted
     split at accepted
     next gate =>
-      have owned := gate.2.2.1
+      obtain ⟨active, present, owned, _⟩ := gate
+      have held : c.holds = ⟨[.self], 0⟩ := by
+        simpa [LocalBalance, active, present, owned] using ok.balance
       cases accepted
-      exact ⟨by simp [owned, Failure.clearOwned], ok.2⟩
+      constructor <;> simp [active, present, owned, held, releaseSelf, Failure.clearOwned, LocalBalance,
+        ok.distinctChildren, ok.distinctPending]
     next => contradiction
 
-theorem initialCreationProtocolInvariant (path : Reachable self budget s) :
-    s.cell.failure ≠ .fatal ∧ s.cell.children.Nodup ∧ s.cell.pendingTermination.Nodup ∧
-      (s.cell.phase = .waitingForRetryChildren → s.cell.pendingTermination ≠ []) := by
+theorem initialCreationProtocolInvariant (path : Reachable self budget s) : Safe s.cell := by
   induction path with
-  | start => simp [newCell]
+  | start => constructor <;> simp [newCell, LocalBalance]
   | step _ move ih => exact safeStep ih move
+
+-- The positive count in a reachable retry gate is this actor's own failure
+-- hold, not an unrelated child's or parent's suspension.
+theorem reachableRetryOwnsCreationHold (path : Reachable self budget s)
+    (retry : s.cell.phase = .awaitingFreshRetry ∨ s.cell.phase = .waitingForRetryChildren) :
+    OwnsCreationHold s.cell := by
+  have balance := (initialCreationProtocolInvariant path).balance
+  rcases retry with awaiting | waiting
+  · simpa [LocalBalance, awaiting] using balance
+  · simpa [LocalBalance, waiting] using balance
+
+-- Clear is a marker check, not an assumption that the mailbox is already balanced.
+theorem reachableCleanActiveHasNoHolds (path : Reachable self budget s)
+    (active : s.cell.phase = .active) (clear : s.cell.failure = .clear) :
+    s.cell.currentInstance.isSome = true ∧ s.cell.holds.total = 0 := by
+  have balance := (initialCreationProtocolInvariant path).balance
+  simp [LocalBalance, active, clear] at balance
+  exact ⟨balance.1, by simp [balance.2, Holds.total]⟩
+
+-- An admitted callback either waits for a nonempty set of children or can finish
+-- in this callback. Existence of a successor does not promise message delivery,
+-- successful startup or eventual termination. The attempt is a witness of one
+-- possible outcome; it is not a promise that the application will start.
+private theorem retryBoundaryEnabled (wait : c.phase = .waitingForRetryChildren)
+    (own : OwnsCreationHold c) : ∃ result, RetryBoundary c result := by
+  by_cases empty : c.pendingTermination = []
+  · exact ⟨_, .finished ⟨wait, empty, own.1, own.2.1, by simp [own.2.2]⟩ ⟨.started, [], .nil⟩⟩
+  · exact ⟨_, .waiting empty⟩
+
+theorem reachableFreshDecisionHasSuccessor (path : Reachable self budget s)
+    (awaiting : s.cell.phase = .awaitingFreshRetry) (allowed : permission d s.remainingRestarts = some m) :
+    ∃ next, NextStep s (.fresh d) next := by
+  rcases s with ⟨c, n⟩
+  have own : OwnsCreationHold c := reachableRetryOwnsCreationHold path (Or.inl awaiting)
+  have gate : FreshRetryGate c := ⟨awaiting, own.1, own.2.1, by simp [Holds.total, own.2.2]⟩
+  obtain ⟨_, boundary⟩ := retryBoundaryEnabled (c := (beginFreshRetry c d).cell) rfl own
+  exact ⟨_, .fresh gate allowed boundary⟩
+
+theorem reachableChildAcknowledgementHasSuccessor (path : Reachable self budget s)
+    (waiting : s.cell.phase = .waitingForRetryChildren) (known : child ∈ s.cell.pendingTermination) :
+    ∃ next, NextStep s (.childStopped child) next := by
+  rcases s with ⟨c, n⟩
+  have own : OwnsCreationHold c := reachableRetryOwnsCreationHold path (Or.inr waiting)
+  obtain ⟨_, boundary⟩ := retryBoundaryEnabled (c := childTerminated c child) waiting own
+  exact ⟨_, .retryChild waiting known boundary⟩
 
 -- This trace derives the ordinary Resume gate from an actual first attempt,
 -- not by assuming a manually constructed active cell has an owner or a hold.
