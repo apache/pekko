@@ -1000,8 +1000,15 @@ import org.reactivestreams.Subscription
         }
     }
 
+  private def hasConnection(connections: Array[Connection]): Boolean = {
+    var i = 0
+    while (i < connections.length && (connections(i) eq null)) i += 1
+    i < connections.length
+  }
+
   override def preStart(): Unit = {
-    tryInit(_initial)
+    // An empty initial shell may still have a null connection slot, but has no stream work.
+    if (_initial.logics.length != 0 || hasConnection(_initial.connections)) tryInit(_initial)
     // Release reference to initial shell to avoid keeping it alive after it is shut down
     // when the actor is still alive hosting other subfused interpreters
     _initial = null
