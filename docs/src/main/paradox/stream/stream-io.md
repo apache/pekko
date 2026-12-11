@@ -208,9 +208,9 @@ a renegotiation request is discarded, and draining stops if a new handshake is r
 post-handshake message such as a KeyUpdate is not a new handshake, so the response is sent and draining
 continues; in TLS 1.2 any further handshake stops the drain. Cancellation
 during a handshake or a transport failure can still prevent delivery. The default `legacy-actor`
-engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy
-(`TLSClosing.ignoreCancel()` in Java) if the handler needs to continue producing a response after it
-stops reading.
+engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy if the
+handler needs to continue producing a response after it stops reading.
+@java[From Java, `TLSClosing` exposes `ignoreCancel()` as an instance predicate, not a static factory.]
 
 The GraphStage drain also applies when plaintext-output cancellation is observed before the peer's
 transport input completes. If transport-input completion is observed first, the existing inbound-close
