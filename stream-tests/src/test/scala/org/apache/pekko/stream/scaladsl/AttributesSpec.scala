@@ -322,6 +322,27 @@ class AttributesSpec
       leastSpecificName shouldBe Some(Name("whole-graph"))
     }
 
+    "apply the attributes of an imported composite-backed source once" in {
+      val leaf = Source
+        .fromMaterializer((_, inherited) => Source.single(inherited))
+        .withAttributes(Attributes.name("leaf") and whateverAttribute("shared") and whateverAttribute("leaf"))
+      val composite = Source
+        .fromGraph(GraphDSL.create() { builder => builder.add(leaf) })
+        .withAttributes(Attributes.name("composite") and whateverAttribute("shared") and whateverAttribute("composite"))
+      val graph = RunnableGraph.fromGraph(GraphDSL.createGraph(Sink.head[Attributes]) { implicit builder => sink =>
+        import GraphDSL.Implicits._
+        builder.add(composite) ~> sink
+        ClosedShape
+      })
+      val attributes = graph.run().futureValue
+
+      val expected = List("leaf", "shared", "composite", "shared").map(WhateverAttribute.apply)
+      val javaValues =
+        attributes.getAttributeList(classOf[WhateverAttribute]).toArray(Array.empty[WhateverAttribute]).toList
+      (attributes.nameLifted, attributes.filtered[WhateverAttribute], javaValues) shouldBe
+      ((Some("composite-leaf"), expected, expected))
+    }
+
     "use the initial attributes for dispatcher" in {
       val dispatcher =
         Source.fromGraph(new ThreadNameSnitchingStage("my-dispatcher")).runWith(Sink.head).futureValue

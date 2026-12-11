@@ -858,12 +858,14 @@ import pekko.util.OptionVal
     else internalSetAttributes(attributes)
   }
 
-  private def applyIslandAndAttributes(t: Traversal): Traversal = {
-    val withIslandTag = islandTag match {
+  private def applyIsland(t: Traversal): Traversal =
+    islandTag match {
       case OptionVal.Some(tag) => EnterIsland(tag).concat(t).concat(ExitIsland)
       case _                   => t
     }
 
+  private def applyIslandAndAttributes(t: Traversal): Traversal = {
+    val withIslandTag = applyIsland(t)
     if (attributes eq Attributes.none) withIslandTag
     else PushAttributes(attributes).concat(withIslandTag).concat(PopAttributes)
   }
@@ -932,7 +934,8 @@ import pekko.util.OptionVal
         case OptionVal.Some(composite) =>
           copy(
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
+            // traversal will apply this builder's attributes when the assigned subgraph is materialized.
+            traversalSoFar = applyIsland(
               beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar))),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
