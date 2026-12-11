@@ -112,6 +112,26 @@ class SourceWithContextSpec extends StreamSpec {
       }
     }
 
+    "not add element-processing stages when configuring Java context graphs" in {
+      val source = Source.single(1).asSourceWithContext(_.toString).asJava
+      val flow = FlowWithContext[Int, String].map(_ + 1).asJava[Int, String, Int, String, NotUsed]
+      val dispatcher = "pekko.actor.default-dispatcher"
+
+      val configuredSource =
+        source.withAttributes(Attributes.name("source")).addAttributes(Attributes.name("first")).named("second")
+          .async.async(dispatcher).async(dispatcher, 4)
+      val configuredFlow =
+        flow.withAttributes(Attributes.name("flow")).addAttributes(Attributes.name("first")).named("second")
+          .async.async(dispatcher).async(dispatcher, 4)
+
+      def stages(graph: Source[?, ?]): Int =
+        TraversalTestUtils.testMaterialize(graph.to(Sink.ignore).traversalBuilder).attributesAssignments.size
+
+      val original = source.asSource().asScala
+      stages(configuredSource.asSource().asScala) shouldBe stages(original)
+      stages(original.via(configuredFlow.asFlow().asScala)) shouldBe stages(original.via(flow.asFlow().asScala))
+    }
+
     "pass through contexts using map and filter" in {
       Source(Vector(Message("A", 1L), Message("B", 2L), Message("D", 3L), Message("C", 4L)))
         .asSourceWithContext(_.offset)

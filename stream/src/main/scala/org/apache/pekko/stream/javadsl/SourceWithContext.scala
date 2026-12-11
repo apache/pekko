@@ -105,8 +105,12 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
   def via[Out2, Ctx2, Mat2](
       viaFlow: Graph[? <: FlowShape[? >: Pair[Out @uncheckedVariance, Ctx @uncheckedVariance], ? <: Pair[Out2, Ctx2]],
         Mat2])
-      : SourceWithContext[Out2, Ctx2, Mat] =
-    SourceWithContext.fromPairs(asSource().via(flowGraph(viaFlow)))
+      : SourceWithContext[Out2, Ctx2, Mat] = {
+    // Like Source.via with Keep.left, composing with the canonical identity does not add a graph scope.
+    if (viaFlow.traversalBuilder eq scaladsl.Flow.identityTraversalBuilder)
+      this.asInstanceOf[SourceWithContext[Out2, Ctx2, Mat]]
+    else SourceWithContext.fromPairs(asSource().via(flowGraph(viaFlow)))
+  }
 
   /**
    * Transform this flow by the regular flow. The given flow works on the data portion of the stream and
@@ -133,21 +137,43 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
   override def withAttributes(attr: Attributes): SourceWithContext[Out, Ctx, Mat] =
     viaScala(_.withAttributes(attr))
 
-  // Each Graph attribute helper delegates to the covariant withAttributes above.
+  // The enclosing Pair conversion is not the graph configured by withAttributes.
+  override def getAttributes: Attributes = delegate.getAttributes
+
+  /**
+   * Adds attributes to this graph while retaining the context DSL.
+   * @since 2.1.0
+   */
   override def addAttributes(attr: Attributes): SourceWithContext[Out, Ctx, Mat] =
-    super.addAttributes(attr).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+    viaScala(_.addAttributes(attr))
 
+  /**
+   * Adds a name while retaining the context DSL.
+   * @since 2.1.0
+   */
   override def named(name: String): SourceWithContext[Out, Ctx, Mat] =
-    super.named(name).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+    viaScala(_.named(name))
 
+  /**
+   * Adds an asynchronous boundary while retaining the context DSL.
+   * @since 2.1.0
+   */
   override def async: SourceWithContext[Out, Ctx, Mat] =
-    super.async.asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+    viaScala(_.async)
 
+  /**
+   * Adds an asynchronous boundary on the given dispatcher while retaining the context DSL.
+   * @since 2.1.0
+   */
   override def async(dispatcher: String): SourceWithContext[Out, Ctx, Mat] =
-    super.async(dispatcher).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+    viaScala(_.async(dispatcher))
 
+  /**
+   * Adds an asynchronous boundary with the given dispatcher and input buffer size while retaining the context DSL.
+   * @since 2.1.0
+   */
   override def async(dispatcher: String, inputBufferSize: Int): SourceWithContext[Out, Ctx, Mat] =
-    super.async(dispatcher, inputBufferSize).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
+    viaScala(_.async(dispatcher, inputBufferSize))
 
   /**
    * Context-preserving variant of [[pekko.stream.javadsl.Source.mapError]].
