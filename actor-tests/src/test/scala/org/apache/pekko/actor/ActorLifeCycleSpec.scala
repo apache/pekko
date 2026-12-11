@@ -44,18 +44,21 @@ object ActorLifeCycleSpec {
       messageFailure: Option[Throwable] = None)
       extends Actor {
     private val generation = attempts.getAndIncrement()
+    private var started = false
 
     private def interruptIfRequested(): Unit =
       interruptions.lift(generation).foreach { throw _ }
 
     if (interruptInConstructor) interruptIfRequested()
 
-    override def preStart(): Unit =
+    override def preStart(): Unit = {
       if (!interruptInConstructor) interruptIfRequested()
+      started = true
+    }
 
     override def receive: Receive = {
-      case "generation" => sender() ! generation
-      case "fail"       => messageFailure.foreach { throw _ }
+      case "creation-state" => sender() ! ((generation, started))
+      case "fail"           => messageFailure.foreach { throw _ }
     }
   }
 
@@ -214,45 +217,60 @@ class ActorLifeCycleSpec extends PekkoSpec with BeforeAndAfterEach with Implicit
           EventFilter.warning(message = laterFailure.getMessage, occurrences = 1)) {
           val child = Await.result((supervisor ? childProps).mapTo[ActorRef], timeout.duration)
           val failure = Await.result(observedInitializationFailure.future, timeout.duration)
+          failure.getActor shouldBe child
           assert(failure.getCause eq interruption)
           failure.getMessage should include("interruption during creation")
-          Await.result((child ? "generation").mapTo[Int], timeout.duration) shouldBe 1
+          Await.result((child ? "creation-state").mapTo[(Int, Boolean)], timeout.duration) shouldBe ((1, true))
 
           child ! "fail"
           assert(Await.result(observedLaterFailure.future, timeout.duration) eq laterFailure)
-          Await.result((child ? "generation").mapTo[Int], timeout.duration) shouldBe 1
+          Await.result((child ? "creation-state").mapTo[(Int, Boolean)], timeout.duration) shouldBe ((1, true))
           attempts.get() shouldBe 2
         }
       } finally system.stop(supervisor)
     }
 
-    "try fresh creation when the constructor is interrupted and the supervisor resumes the child" in {
-      val attempts = new AtomicInteger(0)
-      val interruption = new InterruptedException("interrupted constructor")
-      val observedFailure = Promise[ActorInitializationException]()
-      val childProps =
-        Props(new CreationTestActor(attempts, Vector(interruption), interruptInConstructor = true)).withDeploy(
-          Deploy.local)
-      val strategy = OneForOneStrategy(maxNrOfRetries = 1) {
-        case failure: ActorInitializationException =>
-          observedFailure.trySuccess(failure)
-          SupervisorStrategy.Resume
-        case _ => SupervisorStrategy.Escalate
-      }
-      val supervisor = system.actorOf(Props(classOf[Supervisor], strategy))
-
-      try {
-        filterEvents(
-          EventFilter.warning(message = interruption.getMessage, occurrences = 1),
-          EventFilter.error(start = "changing Resume into Create after", occurrences = 1)) {
-          val child = Await.result((supervisor ? childProps).mapTo[ActorRef], timeout.duration)
-          val failure = Await.result(observedFailure.future, timeout.duration)
-          assert(failure.getCause eq interruption)
-          failure.getMessage should include("interruption during creation")
-          Await.result((child ? "generation").mapTo[Int], timeout.duration) shouldBe 1
-          attempts.get() shouldBe 2
+    // The fourth combination (preStart / Restart) also verifies a later ordinary Resume above.
+    // These are observable controls for the fresh-creation properties in FaultHandling.lean.
+    for ((phase, inConstructor, decision, directive, conversion) <- List(
+        ("constructor", true, "Resume", SupervisorStrategy.Resume, "Resume"),
+        ("constructor", true, "Restart", SupervisorStrategy.Restart, "Recreate"),
+        ("preStart", false, "Resume", SupervisorStrategy.Resume, "Resume"))) {
+      s"try fresh creation when $phase is interrupted and the supervisor chooses $decision" in {
+        val attempts = new AtomicInteger(0)
+        val interruption = new InterruptedException(s"interrupted $phase before $decision")
+        val failures = new ConcurrentLinkedQueue[ActorInitializationException]()
+        val childProps =
+          Props(new CreationTestActor(attempts, Vector(interruption), interruptInConstructor = inConstructor))
+            .withDeploy(Deploy.local)
+        val strategy = OneForOneStrategy(maxNrOfRetries = 1) {
+          case failure: ActorInitializationException =>
+            failures.add(failure)
+            directive
+          case _ => SupervisorStrategy.Escalate
         }
-      } finally system.stop(supervisor)
+        val supervisor = system.actorOf(Props(classOf[Supervisor], strategy))
+
+        val failureLog = directive match {
+          case SupervisorStrategy.Restart => EventFilter[ActorInitializationException](occurrences = 1)
+          case _                          => EventFilter.warning(message = interruption.getMessage, occurrences = 1)
+        }
+        try {
+          filterEvents(
+            failureLog,
+            EventFilter.error(start = s"changing $conversion into Create after", occurrences = 1)) {
+            val child = Await.result((supervisor ? childProps).mapTo[ActorRef], timeout.duration)
+            Await.result((child ? "creation-state").mapTo[(Int, Boolean)], timeout.duration) shouldBe ((1, true))
+            attempts.get() shouldBe 2
+
+            failures.size() shouldBe 1
+            val failure = failures.remove()
+            failure.getActor shouldBe child
+            assert(failure.getCause eq interruption)
+            failure.getMessage should include("interruption during creation")
+          }
+        } finally system.stop(supervisor)
+      }
     }
 
     "terminate the child when the retry allowance is exhausted after interrupted creation" in {

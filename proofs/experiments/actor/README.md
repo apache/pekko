@@ -46,6 +46,9 @@ Run from this directory after setting `TLC_JAR` to the absolute path of
 `tla2tools.jar` and putting `apalache-mc` and `stainless` on your PATH:
 
 ```sh
+# Check the annotated model's types before exploring its behavior.
+apalache-mc typecheck CompletionReceipts.tla
+
 # Positive baseline: both commands should complete without an invariant error.
 java -cp "$TLC_JAR" tlc2.TLC -workers 1 -metadir states-baseline -config CompletionReceipts.cfg CompletionReceipts.tla
 apalache-mc check --config=CompletionReceipts.cfg --length=4 CompletionReceipts.tla
@@ -93,6 +96,14 @@ changed copy had 5 valid and 1 invalid (no unknown results in either run).
   analyze the production ActorCell. Keep it for pure logic worth verifying in
   Scala, not as an additional checker for the same TLA+ spec.
 
-For a small finite lifecycle abstraction, start with TLC for readable traces;
-try Apalache if enumerating the model becomes the limiting factor. Keep the
-Lean proof and runtime checks separate from the experimental comparison.
+For a small finite Actor or Stream model, use TLC to explore interleavings,
+deadlocks, and any explicitly stated liveness property under documented
+fairness assumptions. This example does not state a liveness property.
+
+Use Apalache for bounded symbolic checks when explicit enumeration becomes
+expensive, for example with large numeric parameters. For a safety result
+without a step limit, check that the initial state satisfies an inductive
+invariant, that one arbitrary transition preserves it, and that it implies
+the desired safety property. A bounded run alone is not that proof.
+See [Apalache's induction guide](https://apalache-mc.org/docs/apalache/running.html#15-checking-an-inductive-invariant).
+Keep these model checks distinct from Lean proofs and executable regression tests.

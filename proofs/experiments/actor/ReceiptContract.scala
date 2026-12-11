@@ -34,7 +34,7 @@ object ReceiptContract {
       case Publish =>
         if (s.prepared && s.checked) State(s.prepared, s.checked, true) else s
     }
-  } ensuring { next =>
+  }.ensuring { next =>
     (!next.ready || (next.prepared && next.checked)) &&
     (next.ready == (s.ready || (event == Publish && s.prepared && s.checked)))
   }
