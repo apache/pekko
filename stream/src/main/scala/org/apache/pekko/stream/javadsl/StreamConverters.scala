@@ -191,8 +191,9 @@ object StreamConverters {
   def asJavaStream[T](): Sink[T, java.util.stream.Stream[T]] = new Sink(scaladsl.StreamConverters.asJavaStream())
 
   /**
-   * Creates a source that wraps a Java 8 ``Stream``. ``Source`` uses a stream iterator to get all its
-   * elements and send them downstream on demand.
+   * Creates a source that wraps a Java stream. Pass a supplier that returns a fresh stream when called.
+   * When this source runs as its own stage, it advances the Java stream on demand at that stage.
+   * Other operators or asynchronous boundaries may prefetch.
    *
    * Example usage: `Source.fromJavaStream(() -> IntStream.rangeClosed(1, 10))`
    *
