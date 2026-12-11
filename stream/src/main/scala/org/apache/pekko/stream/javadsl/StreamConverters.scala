@@ -36,11 +36,11 @@ object StreamConverters {
   /**
    * Sink which writes incoming [[pekko.util.ByteString]]s to an [[OutputStream]] created by the given function.
    *
-   * Materializes a [[CompletionStage]] of [[IOResult]] that will be completed with the size of the file (in bytes) at the streams completion,
+   * Materializes a [[CompletionStage]] of [[IOResult]] that reports the number of bytes written to the [[OutputStream]] at stream completion,
    * and a possible exception if IO operation was not completed successfully.
    *
-   * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
-   * set it for a given Source by using [[pekko.stream.ActorAttributes]].
+   * You can configure the default dispatcher for this [[Sink]] by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
+   * set it for a given [[Sink]] by using [[pekko.stream.ActorAttributes]].
    *
    * This method uses no auto flush for the [[java.io.OutputStream]] @see [[#fromOutputStream(function.Creator, Boolean)]] if you want to override it.
    *
@@ -55,11 +55,11 @@ object StreamConverters {
   /**
    * Sink which writes incoming [[pekko.util.ByteString]]s to an [[OutputStream]] created by the given function.
    *
-   * Materializes a [[CompletionStage]] of [[IOResult]] that will be completed with the size of the file (in bytes) at the streams completion,
+   * Materializes a [[CompletionStage]] of [[IOResult]] that reports the number of bytes written to the [[OutputStream]] at stream completion,
    * and a possible exception if IO operation was not completed successfully.
    *
-   * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
-   * set it for a given Source by using [[pekko.stream.ActorAttributes]].
+   * You can configure the default dispatcher for this [[Sink]] by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
+   * set it for a given [[Sink]] by using [[pekko.stream.ActorAttributes]].
    *
    * The [[OutputStream]] will be closed when the stream flowing into this [[Sink]] is completed. The [[Sink]]
    * will cancel the stream when the [[OutputStream]] is no longer writable.
