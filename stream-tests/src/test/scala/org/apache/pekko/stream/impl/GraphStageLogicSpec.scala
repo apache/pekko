@@ -135,6 +135,14 @@ class GraphStageLogicSpec extends StreamSpec with GraphInterpreterSpecKit with S
     override def toString = "GraphStageLogicSpec.emitEmptyIterable"
   }
 
+  private abstract class EmissionSource extends GraphStage[SourceShape[Int]] {
+    protected val out = Outlet[Int]("out")
+    override val shape = SourceShape(out)
+    protected abstract class Logic extends GraphStageLogic(shape) {
+      setHandler(out, eagerTerminateOutput)
+    }
+  }
+
   private case class ReadNEmitN(n: Int) extends GraphStage[FlowShape[Int, Int]] {
     override val shape = FlowShape(Inlet[Int]("readN.in"), Outlet[Int]("readN.out"))
 
@@ -242,6 +250,153 @@ class GraphStageLogicSpec extends StreamSpec with GraphInterpreterSpecKit with S
             emit(out, 1)
             complete(out)
             completeStage()
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 1), OnComplete(sink)))
+    }
+
+    for (finishStage <- List(false, true)) {
+      val finish = if (finishStage) "completeStage" else "complete"
+      s"drain earlier emissions before $finish from a callback" in new TestSetup {
+        val stage = new EmissionSource {
+          override def createLogic(attr: Attributes): GraphStageLogic = new Logic {
+            override def preStart(): Unit = {
+              emit(out, 1,
+                () => {
+                  assert(getHandler(out) eq eagerTerminateOutput)
+                  if (finishStage) completeStage() else complete(out)
+                })
+              emit(out, 2)
+            }
+          }
+        }
+        val sink = new DownstreamProbe[Int]("sink")
+        builder(stage).connect(stage.shape.out, sink).init()
+        sink.requestOne()
+        lastEvents() should ===(Set(OnNext(sink, 1)))
+        sink.requestOne()
+        lastEvents() should ===(Set(OnNext(sink, 2), OnComplete(sink)))
+      }
+
+      for (abortFirst <- List(false, true)) {
+        val order = if (abortFirst) "after" else "before"
+        s"deliver $finish requested $order abortEmitting in the same callback" in new TestSetup {
+          val stage = new EmissionSource {
+            override def createLogic(attr: Attributes): GraphStageLogic = new Logic {
+              override def preStart(): Unit = {
+                emit(out, 1,
+                  () => {
+                    if (abortFirst) abortEmitting(out)
+                    if (finishStage) completeStage() else complete(out)
+                    if (!abortFirst) abortEmitting(out)
+                  })
+                emit(out, 2)
+              }
+            }
+          }
+          val sink = new DownstreamProbe[Int]("sink")
+          builder(stage).connect(stage.shape.out, sink).init()
+          sink.requestOne()
+          lastEvents() should ===(Set(OnNext(sink, 1), OnComplete(sink)))
+        }
+      }
+    }
+
+    "abort older emissions from a callback without dropping later emissions" in new TestSetup {
+      val stage = new EmissionSource {
+        override def createLogic(attr: Attributes): GraphStageLogic = new Logic {
+          override def preStart(): Unit = {
+            emit(out, 1,
+              () => {
+                abortEmitting(out)
+                emit(out, 3)
+              })
+            emit(out, 2)
+            complete(out)
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 1)))
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 3), OnComplete(sink)))
+    }
+
+    "preserve a handler installed inside a callback as the queue drains" in new TestSetup {
+      val stage: GraphStage[SourceShape[Int]] = new GraphStage[SourceShape[Int]] {
+        val out = Outlet[Int]("out")
+        override val shape = SourceShape(out)
+        override def createLogic(attr: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          val replacement = new OutHandler {
+            override def onPull(): Unit = {
+              push(out, 3)
+              completeStage()
+            }
+          }
+          setHandler(out, eagerTerminateOutput)
+          override def preStart(): Unit = {
+            emit(out, 1,
+              () => {
+                assert(getHandler(out) eq eagerTerminateOutput)
+                setHandler(out, replacement)
+                assert(getHandler(out) eq replacement)
+                ()
+              })
+            emit(out, 2)
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+      (1 to 2).foreach { n =>
+        sink.requestOne()
+        lastEvents() should ===(Set(OnNext(sink, n)))
+      }
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 3), OnComplete(sink)))
+    }
+
+    "hand an exhausted spliterator's pull to queued emissions without overtaking them" in new TestSetup {
+      val stage = new EmissionSource {
+        override def createLogic(attr: Attributes): GraphStageLogic = new Logic {
+          override def preStart(): Unit = {
+            emitMultiple(out, java.util.stream.Stream.of(1).spliterator(), () => emit(out, 4))
+            emitMultiple(out, java.util.stream.Stream.empty[Int]().spliterator(),
+              () => {
+                emitMultiple(out, Iterator(5, 6))
+                emitMultiple(out, java.util.stream.Stream.of(7).spliterator(), () => ())
+                emit(out, 8)
+              })
+            emit(out, 2)
+            emit(out, 3, () => completeStage())
+          }
+        }
+      }
+      val sink = new DownstreamProbe[Int]("sink")
+      builder(stage).connect(stage.shape.out, sink).init()
+      (1 to 7).foreach { n =>
+        sink.requestOne()
+        lastEvents() should ===(Set(OnNext(sink, n)))
+      }
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, 8), OnComplete(sink)))
+    }
+
+    "reuse a single pull across queued empty spliterators" in new TestSetup {
+      val stage = new EmissionSource {
+        override def createLogic(attr: Attributes): GraphStageLogic = new Logic {
+          override def preStart(): Unit = {
+            (1 to 16).foreach { _ =>
+              emitMultiple(out, java.util.stream.Stream.empty[Int]().spliterator(), () => ())
+            }
+            emit(out, 1)
+            complete(out)
           }
         }
       }
