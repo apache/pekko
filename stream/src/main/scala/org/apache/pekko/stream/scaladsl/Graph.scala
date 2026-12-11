@@ -959,7 +959,7 @@ final class Partition[T](val outputPorts: Int, val partitioner: T => Int, val ea
                   else if (outPendingElem != null && idx == outPendingIdx) {
                     outPendingElem = null
                     if (isClosed(in))
-                      cancelStage(cause)
+                      completeStage()
                     else if (!hasBeenPulled(in))
                       pull(in)
                   }
