@@ -509,7 +509,8 @@ private final case class SavedIslandData(
 
     var current: Traversal = graph.traversalBuilder.traversal
     val attributesStack = new java.util.ArrayDeque[Attributes](8)
-    attributesStack.addLast(defaultAndGraphAttributes)
+    // The traversal itself pushes the root graph's attributes.
+    attributesStack.addLast(defaultAttributes)
 
     val traversalStack = new java.util.ArrayDeque[Traversal](16)
     traversalStack.addLast(current)
