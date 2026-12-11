@@ -240,6 +240,27 @@ private[pekko] trait SubscriberManagement[T] extends ResizableMultiReaderRingBuf
     case eos                          => eos(subscriber)
   }
 
+  // A Java Flow subscriber gets a new RS adapter on every invocation of subscribe.
+  protected final def rejectDuplicateJavaFlowSubscriber(subscriber: Subscriber[? >: T]): Boolean =
+    subscriber match {
+      case incoming: JavaFlowSubscriberToRsAdapter[?] =>
+        def sameSubscriber(s: S): Boolean = s.subscriber match {
+          case existing: JavaFlowSubscriberToRsAdapter[?] => existing.delegate eq incoming.delegate
+          case _                                          => false
+        }
+        subscriptions.find(sameSubscriber) match {
+          case Some(previous) =>
+            try ReactiveStreamsCompliance.rejectDuplicateSubscriber(subscriber)
+            catch {
+              // An exception from this subscriber must not terminate the other subscriptions.
+              case _: ReactiveStreamsCompliance.SpecViolation => ()
+            } finally unregisterSubscriptionInternal(previous, completed = endOfStream eq Completed)
+            true
+          case None => false
+        }
+      case _ => false
+    }
+
   private def addSubscription(subscriber: Subscriber[? >: T]): Unit = {
     import ReactiveStreamsCompliance._
     val newSubscription = createSubscription(subscriber)
@@ -259,7 +280,7 @@ private[pekko] trait SubscriberManagement[T] extends ResizableMultiReaderRingBuf
     unregisterSubscriptionInternal(subscription)
 
   // must be idempotent
-  private def unregisterSubscriptionInternal(subscription: S): Unit = {
+  private def unregisterSubscriptionInternal(subscription: S, completed: Boolean = false): Unit = {
     @tailrec def removeFrom(remaining: Subscriptions, result: Subscriptions = Nil): Subscriptions =
       remaining match {
         case head :: tail => if (head eq subscription) result.reverse_:::(tail) else removeFrom(tail, head :: result)
@@ -274,7 +295,7 @@ private[pekko] trait SubscriberManagement[T] extends ResizableMultiReaderRingBuf
           endOfStream = ShutDown
           cancelUpstream()
         }
-        shutdown(completed = false)
+        shutdown(completed)
       } else requestFromUpstreamIfRequired() // we might have removed a "blocking" subscriber and can continue now
     } // else ignore, we need to be idempotent
   }

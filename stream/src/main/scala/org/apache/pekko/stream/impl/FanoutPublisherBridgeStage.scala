@@ -83,7 +83,18 @@ import org.reactivestreams.{ Publisher, Subscriber }
       var materializedPublisher: FanoutPublisherBridgePublisher[T] = null
 
       private val registerPendingSubscribers = getAsyncCallback[Unit] { _ =>
-        materializedPublisher.takePendingSubscribers().foreach(registerSubscriber)
+        @tailrec def registerPending(pending: Seq[Subscriber[? >: T]]): Unit =
+          if (pending.nonEmpty) {
+            val subscriber = pending.head
+            val duplicate = rejectDuplicateJavaFlowSubscriber(subscriber)
+            if (!duplicate) registerSubscriber(subscriber)
+            // Shutdown cannot see entries already detached from the publisher's pending queue.
+            if (terminationSignalled)
+              pending.tail.foreach(materializedPublisher.reportSubscriptionAfterShutdown)
+            else registerPending(pending.tail)
+          }
+
+        registerPending(materializedPublisher.takePendingSubscribers())
         tryPullIfNeeded()
       }
 
@@ -201,7 +212,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
 
     @tailrec def doSubscribe(): Unit = {
       val current = pendingSubscribers.get()
-      if (current eq null) reportSubscribeFailure(subscriber)
+      if (current eq null) reportSubscriptionAfterShutdown(subscriber)
       else if (pendingSubscribers.compareAndSet(current, subscriber +: current)) registerPendingSubscribers.invoke(())
       else doSubscribe()
     }
@@ -226,11 +237,11 @@ import org.reactivestreams.{ Publisher, Subscriber }
       pendingSubscribers.getAndSet(null) match {
         case null    => // already shut down
         case pending =>
-          pending.foreach(reportSubscribeFailure)
+          pending.foreach(reportSubscriptionAfterShutdown)
       }
     }
 
-  private def reportSubscribeFailure(subscriber: Subscriber[? >: T]): Unit =
+  private[impl] def reportSubscriptionAfterShutdown(subscriber: Subscriber[? >: T]): Unit =
     try shutdownReason match {
         case Some(_: ReactiveStreamsCompliance.SpecViolation) => // ok, not allowed to call onError
         case Some(e)                                          =>
