@@ -17,17 +17,199 @@
 
 package org.apache.pekko.remote.artery
 
-import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicLongArray }
+import java.util.concurrent.locks.LockSupport
+
+import scala.concurrent.{ Await, Future, Promise }
+import scala.concurrent.duration._
+import scala.util.control.NonFatal
 
 import org.HdrHistogram.Histogram
+
+import org.apache.pekko
+import pekko.Done
+import pekko.actor.{ Actor, ActorRef, ActorSystem, Props }
+import pekko.dispatch.Dispatchers
+import pekko.stream.{ KillSwitches, SystemMaterializer, ThrottleMode, UniqueKillSwitch }
+import pekko.stream.scaladsl.{ Keep, Sink, Source }
 
 object LatencyMeasurements {
 
   /** A fixed cadence: a delayed send does not move subsequent deadlines. */
   final class SendSchedule(origin: Long, messagesPerSecond: Int) {
     require(messagesPerSecond > 0 && messagesPerSecond <= 1000000000)
-    private val interval = 1000000000L / messagesPerSecond
-    def deadline(index: Int): Long = origin + (index.toLong + 1) * interval
+    // The largest Int index still fits in Long before division. Round each deadline, not each interval.
+    def deadline(index: Int): Long = origin + (index.toLong + 1) * 1000000000L / messagesPerSecond
+  }
+
+  private[artery] def echoProps(): Props =
+    Props(new Actor {
+      // Each round has a fresh receiver. Reply to this message's sender even if a prior round's
+      // last messages are still in the mailbox after its local generator has stopped.
+      override def receive: Receive = { case message => sender() ! message }
+    }).withDispatcher(Dispatchers.InternalDispatcherId)
+
+  /**
+   * Run a single benchmark round. Reporting runs only after the receiver validates all echoes
+   * and the round's generator and warm-up have finished.
+   */
+  private[artery] def run[A](
+      system: ActorSystem,
+      echo: ActorRef,
+      name: String,
+      messageRate: Int,
+      payloadSize: Int,
+      totalMessages: Int,
+      timeout: FiniteDuration,
+      warmupMessages: Int = 30)(
+      message: Int => AnyRef,
+      onReceive: Int => Unit)(
+      report: (LatencyMeasurements, Long) => A): A = {
+    val measurements = new LatencyMeasurements(totalMessages)
+    val echoes = Promise[Long]()
+    val receiverStopped = Promise[Unit]()
+    val sent = Promise[Unit]()
+    val cancelled = new AtomicBoolean
+    val receiver = system.actorOf(
+      Props(new Receiver(payloadSize, totalMessages, measurements, onReceive, echoes, receiverStopped))
+        .withDispatcher(Dispatchers.InternalDispatcherId))
+
+    def generatorFailed(ex: Throwable): Unit = {
+      sent.tryFailure(ex)
+      echoes.tryFailure(ex)
+      ()
+    }
+
+    // Own the thread so shutdown can wake a parked generator without interrupting dispatcher work.
+    val generator = new Thread(
+      () => {
+        try {
+          val schedule = new SendSchedule(System.nanoTime(), messageRate)
+          var index = 0
+          while (index < totalMessages && !cancelled.get()) {
+            val planned = schedule.deadline(index)
+            var remaining = planned - System.nanoTime()
+            // Catch up without changing the cadence. parkNanos may return before the deadline.
+            while (remaining > 0 && !cancelled.get()) {
+              LockSupport.parkNanos(remaining)
+              if (Thread.currentThread().isInterrupted && !cancelled.get())
+                throw new InterruptedException("Latency generator interrupted")
+              remaining = planned - System.nanoTime()
+            }
+            if (!cancelled.get()) {
+              // Preserve the RTT start point before message construction and sending.
+              measurements.recordSend(index, planned, System.nanoTime())
+              val payload = message(index)
+              if (!cancelled.get()) echo.tell(payload, receiver)
+              index += 1
+            }
+          }
+          if (index == totalMessages) {
+            println(f"Measured send rate ${measurements.sendRate}%,.0f msg/s (target: $messageRate msg/s)")
+            sent.success(())
+          }
+        } catch {
+          case ex: InterruptedException => generatorFailed(ex)
+          case NonFatal(ex)             => generatorFailed(ex)
+        }
+      },
+      "artery-latency-generator")
+    generator.setDaemon(true)
+
+    var failed: Throwable = null
+    var warmupSwitch: UniqueKillSwitch = null
+    var warmupDone: Future[Done] = null
+    val deadline = timeout.fromNow
+    val elapsed = try {
+      val (kill, warming) = Source(1 to warmupMessages)
+        .throttle(10, 1.second, 10, ThrottleMode.Shaping)
+        .viaMat(KillSwitches.single)(Keep.right)
+        .toMat(Sink.foreach(_ => echo.tell(Array.emptyByteArray, receiver)))(Keep.both)
+        .run()(SystemMaterializer(system).materializer)
+      warmupSwitch = kill
+      warmupDone = warming
+      await(warming, deadline, s"Latency round '$name' did not finish warming up within $timeout")
+      generator.start()
+      val duration = await(
+        echoes.future,
+        deadline,
+        s"Latency round '$name' incomplete: received ${measurements.receivedCount}/$totalMessages echoes within $timeout")
+      await(sent.future, deadline, s"Latency round '$name' did not finish sending within $timeout")
+      duration
+    } catch {
+      case ex: Throwable =>
+        failed = ex
+        throw ex
+    } finally {
+      cancelled.set(true)
+      generator.interrupt()
+      if (warmupSwitch != null) warmupSwitch.shutdown()
+      system.stop(receiver)
+      try {
+        val cleanupTimeout = 5.seconds.fromNow
+        generator.join(5.seconds.toMillis)
+        if (generator.isAlive)
+          throw new IllegalStateException(s"Latency round '$name' could not stop its generator")
+        if (warmupDone != null) Await.ready(warmupDone, cleanupTimeout.timeLeft.max(Duration.Zero))
+        await(receiverStopped.future, cleanupTimeout, s"Latency round '$name' could not stop its receiver")
+      } catch {
+        case ex: InterruptedException if failed != null =>
+          failed.addSuppressed(ex)
+          Thread.currentThread().interrupt()
+        case NonFatal(ex) if failed != null =>
+          failed.addSuppressed(ex)
+      }
+    }
+    report(measurements, elapsed)
+  }
+
+  private def await[A](future: Future[A], deadline: Deadline, onTimeout: => String): A = {
+    // Propagate a TimeoutException thrown *by* the benchmark work as its original cause.
+    try Await.ready(future, deadline.timeLeft.max(Duration.Zero))
+    catch { case ex: TimeoutException => throw new IllegalStateException(onTimeout, ex) }
+    future.value.get.get
+  }
+
+  private final class Receiver(
+      payloadSize: Int,
+      totalMessages: Int,
+      measurements: LatencyMeasurements,
+      onReceive: Int => Unit,
+      echoes: Promise[Long],
+      stopped: Promise[Unit])
+      extends Actor {
+    private var firstEcho = 0L
+
+    override def postStop(): Unit = {
+      stopped.success(())
+    }
+
+    override def receive: Receive = {
+      case bytes: Array[Byte] =>
+        // Empty raw messages warm up the transport, even in real-message mode.
+        if (bytes.nonEmpty) record(measurements.receivedCount, bytes.length)
+      case message: TestMessage =>
+        record(message.id, message.payload.length)
+    }
+
+    private def record(id: Long, size: Int): Unit = {
+      try {
+        require(size == payloadSize, "Invalid payload size")
+        val now = System.nanoTime()
+        if (measurements.receivedCount == 0) firstEcho = now
+        measurements.recordEcho(id, now)
+        onReceive(size)
+        if (measurements.receivedCount == totalMessages) {
+          echoes.success(now - firstEcho)
+          context.stop(self)
+        }
+      } catch {
+        case NonFatal(ex) =>
+          echoes.tryFailure(ex)
+          context.stop(self)
+      }
+    }
   }
 }
 
@@ -38,7 +220,8 @@ final class LatencyMeasurements(totalMessages: Int) {
   private val plannedTimes = new Array[Long](totalMessages)
   // Publishing the actual send time also publishes the corresponding planned time.
   private val sendTimes = new AtomicLongArray(totalMessages)
-  private var received = 0
+  // The round runner also reads this for diagnostics if a round does not complete.
+  @volatile private var received = 0
 
   val roundTrip = newHistogram()
   val scheduledToEcho = newHistogram()
