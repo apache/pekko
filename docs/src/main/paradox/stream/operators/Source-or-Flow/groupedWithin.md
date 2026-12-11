@@ -35,8 +35,8 @@ See also:
 
 @@@div { .callout }
 
-**emits** when the configured time elapses since the last group has been emitted,
-but not if no elements has been grouped (i.e: no empty groups), or when limit has been reached.
+**emits** with downstream demand when the group contains the configured number of elements, including when a buffered
+element starts the next group, or when the time window elapses for a non-empty group.
 
 **backpressures** when downstream backpressures, and there are *n+1* buffered elements
 
