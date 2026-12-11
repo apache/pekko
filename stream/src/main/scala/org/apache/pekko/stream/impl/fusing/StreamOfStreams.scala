@@ -698,9 +698,6 @@ import pekko.util.OptionVal
               if (!substreamCancelled) {
                 substreamSource.push(currentElem)
                 substreamSource.complete()
-              } else {
-                // A child can cancel before its first pull would cancel the subscription timer.
-                cancelTimer(SubscriptionTimer)
               }
             case SplitBefore =>
               handler.firstElem = currentElem
@@ -722,6 +719,12 @@ import pekko.util.OptionVal
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
+          // This child cannot request its first element once it has cancelled.
+          cancelTimer(SubscriptionTimer)
+          if (hasInitialElement) {
+            firstElem = null.asInstanceOf[T]
+            setKeepGoing(false)
+          }
           substreamCancelled = true
           if (isClosed(in) || propagateSubstreamCancel(cause)) {
             cancelStage(cause)
@@ -762,7 +765,7 @@ import pekko.util.OptionVal
         override def onUpstreamFinish(): Unit =
           if (hasInitialElement) willCompleteAfterInitialElement = true
           else {
-            substreamSource.complete()
+            if (!substreamCancelled) substreamSource.complete()
             completeStage()
           }
 

@@ -195,6 +195,18 @@ class FlowSplitAfterSpec extends StreamSpec("""
       master.expectComplete()
     }
 
+    "complete after a child cancels before pulling and no later element matches" in {
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 3))
+        .via(Split.after[Int](_ == 2))
+        .withAttributes(ActorAttributes.supervisionStrategy(resumingDecider))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      master.expectComplete()
+    }
+
     "support cancelling substreams" in {
       new SubstreamsSupport(splitAfter = 5, elementCount = 8) {
         val s1 = StreamPuppet(expectSubFlow().runWith(Sink.asPublisher(false)))

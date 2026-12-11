@@ -2958,13 +2958,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * operator itself—and thereby all substreams—once all internal or
    * explicit buffers are filled.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision.Stop]] the stream and substreams will be completed
-   * with failure.
+   * If the predicate throws a non-fatal exception, [[pekko.stream.Supervision.Resume]] drops that element
+   * without treating it as a split point. [[pekko.stream.Supervision.Stop]] and
+   * [[pekko.stream.Supervision.Restart]] fail the stream.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision.Resume]] or [[pekko.stream.Supervision.Restart]]
-   * the element is dropped and the stream and substreams continue.
+   * If downstream cancels the current substream before it reaches a split, [[pekko.stream.Supervision.Stop]]
+   * propagates the cancellation to the outer stream. [[pekko.stream.Supervision.Resume]] and
+   * [[pekko.stream.Supervision.Restart]] drain the rest of that substream and continue at the next split.
    *
    * '''Emits when''' an element passes through. When the provided predicate is true it emits the element
    * and opens a new substream for subsequent element
@@ -2974,7 +2974,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels and substreams cancel
+   * '''Cancels when''' an active substream propagates cancellation, or downstream cancels with no active substream
    *
    * See also [[Flow.splitWhen]].
    */
