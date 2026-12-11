@@ -138,6 +138,26 @@ object LatencySpec extends MultiNodeConfig {
 
 }
 
+// The suite thread owns the report. Construct it only when the measuring role needs it.
+private[artery] final class LatencyRunReport(isOwner: Boolean, create: () => BenchmarkFileReporter) {
+  private var opened: Option[BenchmarkFileReporter] = None
+
+  def get(): BenchmarkFileReporter = {
+    require(isOwner, "only the measuring node can open a latency report")
+    opened.getOrElse {
+      val reporter = create()
+      opened = Some(reporter)
+      reporter
+    }
+  }
+
+  def close(): Unit = {
+    val reporter = opened
+    opened = None
+    reporter.foreach(_.close())
+  }
+}
+
 class LatencySpecMultiJvmNode1 extends LatencySpec
 class LatencySpecMultiJvmNode2 extends LatencySpec
 
@@ -153,6 +173,8 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
 
   override def initialParticipants = roles.size
 
+  private val latencyRunReport = new LatencyRunReport(isNode(first), () => BenchmarkFileReporter("LatencySpec", system))
+
   lazy val reporterExecutor = Executors.newFixedThreadPool(1)
   def reporter(name: String): TestRateReporter = {
     val r = new TestRateReporter(name)
@@ -161,13 +183,17 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
   }
 
   override def afterAll(): Unit = {
-    reporterExecutor.shutdown()
-    runOn(first) {
-      println(plots.plot50.csv(system.name + "50"))
-      println(plots.plot90.csv(system.name + "90"))
-      println(plots.plot99.csv(system.name + "99"))
+    try {
+      reporterExecutor.shutdown()
+      runOn(first) {
+        println(plots.plot50.csv(system.name + "50"))
+        println(plots.plot90.csv(system.name + "90"))
+        println(plots.plot99.csv(system.name + "99"))
+      }
+    } finally {
+      try latencyRunReport.close()
+      finally super.afterAll()
     }
-    super.afterAll()
   }
 
   def identifyEcho(name: String = "echo", r: RoleName = second): ActorRef = {
@@ -208,7 +234,7 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
       repeat = repeatCount,
       realMessage))
 
-  def test(testSettings: TestSettings, BenchmarkFileReporter: BenchmarkFileReporter): Unit = {
+  private def test(testSettings: TestSettings): Unit = {
     import testSettings._
 
     runOn(first) {
@@ -217,6 +243,7 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
       val totalMessages = (2 * messageRate * totalMessagesFactor).toInt
       require(totalMessages >= 2, "LatencySpec requires at least two messages per round")
       val echo = identifyEcho()
+      val fileReporter = latencyRunReport.get()
       val rep = reporter(testName)
 
       try for (n <- 1 to repeat) {
@@ -239,9 +266,9 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
                   items = Vector(TestMessage.Item(1, "A"), TestMessage.Item(2, "B")))
               else payload,
             size => rep.onMessage(1, size)) { (measurements, elapsed) =>
-            val p = printTotal(testName, measurements.roundTrip, elapsed, BenchmarkFileReporter)
-            reportDistribution(testName, "Scheduled-to-echo", measurements.scheduledToEcho, BenchmarkFileReporter)
-            reportDistribution(testName, "Send lateness", measurements.sendLateness, BenchmarkFileReporter)
+            val p = printTotal(testName, measurements.roundTrip, elapsed, fileReporter)
+            reportDistribution(testName, "Scheduled-to-echo", measurements.scheduledToEcho, fileReporter)
+            reportDistribution(testName, "Send lateness", measurements.sendLateness, fileReporter)
             p
           }
           // Only use the last successful repeat for the plots.
@@ -259,8 +286,6 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
   }
 
   "Latency of Artery" must {
-    val reporter = BenchmarkFileReporter("LatencySpec", system)
-
     "start echo" in {
       runOn(second) {
         // just echo back
@@ -271,7 +296,7 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
 
     for (s <- scenarios) {
       s"be low for ${s.testName}, at ${s.messageRate} msg/s, payloadSize = ${s.payloadSize}, realMessage = $realMessage" in
-      test(s, reporter)
+      test(s)
     }
 
     // TODO add more tests
