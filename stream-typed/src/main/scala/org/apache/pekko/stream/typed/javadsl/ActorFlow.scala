@@ -96,9 +96,9 @@ object ActorFlow {
    * Do not forget to include the expected response type in the method call, like so:
    *
    * {{{
-   * flow.via(ActorFlow.<String, AskMe, String>ask(ref, timeout, (msg, replyTo) -> new AskMe(msg, replyTo)))
+   * flow.via(ActorFlow.<String, AskMe, String>ask(4, ref, timeout, (msg, replyTo) -> new AskMe(msg, replyTo)));
    * // or simply
-   * flow.via(ActorFlow.ask(ref, timeout, AskMe::new))
+   * flow.via(ActorFlow.ask(4, ref, timeout, AskMe::new));
    * }}}
    *
    * otherwise `Nothing` will be assumed, which is most likely not what you want.
