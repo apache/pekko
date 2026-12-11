@@ -28,6 +28,10 @@ pass through unchanged. Note that the `FlowMonitor` inserts a memory barrier eve
 event, and may therefore affect performance. The provided `FlowMonitor` contains a `state` field you can use to peek
 and get information about the stream. 
 
+When the monitored stage receives an upstream failure or a failure carried by downstream cancellation,
+the monitor records `Failed` with the original cause. Successful completion and cancellation without
+a failure are recorded as `Finished`.
+
 ## Example
 
 The example below uses the `monitorMat` variant of `monitor`. The only difference between the two operators is 
