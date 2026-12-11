@@ -69,9 +69,15 @@ class SinkWatchTerminationSpec extends StreamSpec {
       }
     }
 
-    for (asyncStop <- List(false, true); watched <- List(false, true)) {
-      s"run cleanup when postStop throws (async self-stop: $asyncStop, watched: $watched)" in {
-        val ex = new RuntimeException("postStop failed") with NoStackTrace
+    for {
+      asyncStop <- List(false, true)
+      watched <- List(false, true)
+      throwsCancellationMarker <- List(false, true)
+    } {
+      s"run cleanup when postStop throws (async self-stop: $asyncStop, watched: $watched, cancellation marker: $throwsCancellationMarker)" in {
+        val ex =
+          if (throwsCancellationMarker) SubscriptionWithCancelException.StageWasCompleted
+          else new RuntimeException("postStop failed") with NoStackTrace
         val cleanedUp = Promise[Done]()
         val stage = new GraphStage[SinkShape[Int]] {
           val in = Inlet[Int]("postStopFailure.in")
@@ -102,6 +108,34 @@ class SinkWatchTerminationSpec extends StreamSpec {
           cleanedUp.future.futureValue shouldBe Done
         }
       }
+    }
+
+    "report an upstream onError even if its cause is also a non-failure cancellation marker" in {
+      val marker = SubscriptionWithCancelException.StageWasCompleted
+      val (original, stopped) = Source.failed[Int](marker).runWith(Sink.ignore.watchTermination(Keep.both))
+      (original.failed.futureValue should be).theSameInstanceAs(marker)
+      (stopped.failed.futureValue should be).theSameInstanceAs(marker)
+    }
+
+    "keep the first explicit failure when the stopping hook also fails" in {
+      val first = SubscriptionWithCancelException.StageWasCompleted
+      val later = new IllegalStateException("cleanup failed later") with NoStackTrace
+      val stage = new GraphStage[SinkShape[Int]] {
+        val in = Inlet[Int]("stopFailureOrder.in")
+        override val shape = SinkShape(in)
+        override def createLogic(attributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler {
+            override def preStart(): Unit = pull(in)
+            override def onPush(): Unit = {
+              grab(in)
+              failStage(first)
+            }
+            override def postStop(): Unit = throw later
+            setHandler(in, this)
+          }
+      }
+      val done = Source.single(1).runWith(Sink.fromGraph(stage).watchTermination(Keep.right))
+      (done.failed.futureValue should be).theSameInstanceAs(first)
     }
 
     "record a failure from a handler installed in preStart" in {

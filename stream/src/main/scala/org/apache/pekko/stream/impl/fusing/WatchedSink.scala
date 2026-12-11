@@ -198,8 +198,7 @@ import org.apache.pekko.util.OptionVal
   protected[stream] override def afterPostStop(): Unit = inner.afterPostStop()
 
   def recordFailure(cause: Throwable): Unit = {
-    if ((failure eq null) && !cause.isInstanceOf[SubscriptionWithCancelException.NonFailureCancellation])
-      failure = cause
+    if (failure eq null) failure = cause
     inner match {
       case watched: TerminationReporterLogic => watched.recordFailure(cause)
       case _                                 =>

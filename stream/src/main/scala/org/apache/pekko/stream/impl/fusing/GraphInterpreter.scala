@@ -25,6 +25,7 @@ import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
 import pekko.event.LoggingAdapter
 import pekko.stream.Attributes.LogLevels
+import pekko.stream.SubscriptionWithCancelException.NonFailureCancellation
 import pekko.stream._
 import pekko.stream.snapshot._
 import pekko.stream.stage._
@@ -673,7 +674,7 @@ import pekko.stream.stage._
       completeConnection(connection.outOwner.stageId)
       val cause = connection.slot.asInstanceOf[Cancelled].cause
       connection.slot = Empty
-      recordStageFailure(activeStage, cause)
+      recordStageCancellation(activeStage, cause)
       connection.outHandler.onDownstreamFinish(cause)
     } else if ((code & (OutClosed | InClosed)) == OutClosed) {
       // COMPLETIONS
@@ -888,6 +889,10 @@ import pekko.stream.stage._
     } finally if (watched ne null) watched.reportTermination()
   }
 
+  private def recordStageCancellation(logic: GraphStageLogic, cause: Throwable): Unit =
+    // A non-failure marker is only benign when delivered as cancellation, not as onError or a hook exception.
+    if (!cause.isInstanceOf[NonFailureCancellation]) recordStageFailure(logic, cause)
+
   private[stream] def recordStageFailure(logic: GraphStageLogic, cause: Throwable): Unit =
     logics(logic.stageId) match {
       case watched: TerminationReporterLogic => watched.recordFailure(cause)
@@ -959,7 +964,7 @@ import pekko.stream.stage._
       }
     }
     if ((currentState & InClosed) == 0 && (connection.inOwner ne null)) {
-      recordStageFailure(connection.inOwner, cause)
+      recordStageCancellation(connection.inOwner, cause)
       completeConnection(connection.inOwner.stageId)
     }
   }
