@@ -14,9 +14,14 @@
 \* limitations under the License.
 
 ------------------------ MODULE CompletionReceipts ------------------------
-\* This tool demonstration is not an ActorCell model. Two independent steps
-\* each issue a receipt. A visible success must have both receipts.
-\* Readiness alone says nothing about when either step will be scheduled.
+\* Read the model as a small state machine: Prepare and Check can happen in
+\* either order; Publish is the observable result. Neither receipt alone is
+\* enough to publish.
+\*
+\* CompletionReceipts.cfg selects the intended Next relation. With --length=4,
+\* Apalache checks executions of up to four transitions. A clean run does not
+\* prove that a receipt eventually arrives or say anything about ActorCell.
+\* See README.md for the commands and the link to the separate Lean model.
 
 VARIABLES
     \* @type: Bool;
@@ -35,15 +40,19 @@ Publish(allow) ==
     /\ allow /\ ~ready /\ ready' = TRUE
     /\ UNCHANGED prepared /\ UNCHANGED checked
 
-\* Stutter only when the positive protocol has completed.
+\* After successful publication, allow an idle transition so the completed
+\* protocol is not treated as a deadlock. No progress or fairness is assumed.
 Done ==
     /\ prepared /\ checked /\ ready
     /\ UNCHANGED prepared /\ UNCHANGED checked /\ UNCHANGED ready
 
 Next == Prepare \/ Check \/ Publish(prepared /\ checked) \/ Done
 
-\* Deliberately wrong guard, used only as a sensitivity check of this model.
+\* Demo.cfg selects this negative control. It should report Prepare followed
+\* by Publish with ready = TRUE and checked = FALSE. The weaker guard exists
+\* only to demonstrate what an invariant violation looks like.
 DemoNext == Prepare \/ Check \/ Publish(prepared) \/ Done
 
+\* Safety condition: every observed publication must have both receipts.
 BothReceipts == ready => (prepared /\ checked)
 =============================================================================
