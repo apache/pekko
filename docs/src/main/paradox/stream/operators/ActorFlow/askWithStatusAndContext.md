@@ -69,7 +69,9 @@ The flow keeps the original context and emits replies in input order. `getValue(
 
 **completes** when upstream completes and all futures have been completed and all elements have been emitted
 
-**fails** when the target actor terminates, or under the default supervision strategy when an ask times out or the actor replies with `StatusReply.error`
+**fails** when the flow receives the target actor's termination notification while it is still watching the actor.
+The flow stops watching when it observes upstream completion, but pending asks without replies can still time out.
+With the default supervision strategy, an ask timeout or a `StatusReply.error` fails the stream.
 
 **cancels** when downstream cancels
 
