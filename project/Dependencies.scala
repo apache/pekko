@@ -23,7 +23,7 @@ object Dependencies {
     // The protoc version can be inferred from the Protobuf Java minor version number.
     // Example: Protobuf Java version 3.25.x uses protoc version 25.x.
     val protobufJavaVersion = "4.37.0"
-    val protocVersion = "36.0"
+    val protocVersion = "37.0"
   }
 
   val junitVersion = "4.13.2"
@@ -84,7 +84,7 @@ object Dependencies {
     // reactive streams
     val reactiveStreams = "org.reactivestreams" % "reactive-streams" % reactiveStreamsVersion
 
-    val lmdb = "org.lmdbjava" % "lmdbjava" % "0.9.3"
+    val lmdb = "org.lmdbjava" % "lmdbjava" % "0.9.4"
 
     val junit = "junit" % "junit" % junitVersion
     val junit6 = "org.junit.jupiter" % "junit-jupiter-engine" % junit6Version
