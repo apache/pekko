@@ -404,7 +404,8 @@ private[remote] class Association(
   }
   @volatile private var queuesVisibility = false
 
-  private def controlQueue: SendQueue.ProducerApi[OutboundEnvelope] = queues(ControlQueueIndex)
+  /** The published producer of the control queue. Visible for tests, which hold on to it like a sender does. */
+  private[artery] def controlQueue: SendQueue.ProducerApi[OutboundEnvelope] = queues(ControlQueueIndex)
 
   @volatile private var _outboundControlIngress: OptionVal[OutboundControlIngress] = OptionVal.None
   @volatile private var materializing = new CountDownLatch(1)
@@ -1003,6 +1004,33 @@ private[remote] class Association(
     // The remote UID this stream incarnation was associated with, pinned by the first postStop to run.
     val stoppedUid = Promise[Option[Long]]()
     val quarantineHandled = new AtomicBoolean
+    // Set when the handling of the stopped stream has replaced the control queue and is about to read
+    // pendingSystemMessages. The SendQueue also passes messages to the postStopAction after that: a sender
+    // may still hold the producer of the stopped stream, and a message that it offers is drained by that
+    // sender. Such a system message is accounted for by the sender itself.
+    val pendingAccounted = new AtomicBoolean
+
+    // The replacement of the control queue has been installed, so the notifications of the quarantine are
+    // not offered to the stopped queue. The system messages were offered for the current incarnation, a
+    // quarantine by the handling of the stopped stream may have been for an older one.
+    def quarantineLateSystemMessages(count: Int, uid: Long): Unit =
+      if (!transport.isShutdown && !isRemovedAfterQuarantined()) {
+        val current = associationState
+        current.uniqueRemoteAddress() match {
+          case Some(peer) if peer.uid == uid =>
+            if (!current.isQuarantined(uid))
+              quarantine(
+                s"Outbound control stream had stopped when [$count] system messages were offered to it.",
+                Some(uid),
+                harmless = false)
+          case _ =>
+            log.debug(
+              "Quarantine of [{}] for system messages offered to the stopped outbound control stream ignored, " +
+              "UID [{}] is not the current UID.",
+              remoteAddress,
+              uid)
+        }
+      }
 
     def postStopAction(stopped: Promise[Done])(pending: Vector[OutboundEnvelope], uid: Option[Long]): Unit = {
       try {
@@ -1014,6 +1042,10 @@ private[remote] class Association(
             pendingSystemMessages.updateAndGet(counts => counts.updated(u, counts.getOrElse(u, 0) + count))
           }
         sendToDeadLetters(pending)
+        // The count is added before pendingAccounted is read, and pendingAccounted is set before the counts
+        // are read, so the system messages are seen here or by quarantinePendingSystemMessages.
+        if (count > 0 && pendingAccounted.get)
+          uid.foreach(quarantineLateSystemMessages(count, _))
       } finally stopped.trySuccess(Done)
     }
 
@@ -1081,7 +1113,10 @@ private[remote] class Association(
       controlQueueSize,
       stopped,
       () => runOutboundControlStream(),
-      () => quarantinePendingSystemMessages(),
+      quarantinePending => {
+        pendingAccounted.set(true)
+        if (quarantinePending) quarantinePendingSystemMessages()
+      },
       reason =>
         stoppedUid.future.value match {
           case Some(Success(Some(uid))) => quarantineStoppedStream(reason, uid)
@@ -1277,7 +1312,7 @@ private[remote] class Association(
       queueCapacity: Int,
       streamCompleted: Future[Done],
       restart: () => Unit,
-      afterRestart: () => Unit = () => (),
+      afterRestart: Boolean => Unit = _ => (),
       quarantineAfterFailure: String => Unit = reason => quarantine(reason)): Unit = {
 
     def lazyRestart(notifyPending: Boolean = true): Unit = {
@@ -1291,7 +1326,8 @@ private[remote] class Association(
         restartCoordinator.streamStopped()
 
       queuesVisibility = true // volatile write for visibility of the queues array
-      if (notifyPending) afterRestart()
+      // also called when the pending messages are not notified, it marks that they have been accounted for
+      afterRestart(notifyPending)
     }
 
     // Every queue of the stream must be replaced, otherwise messages offered to a queue of the stopped
