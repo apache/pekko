@@ -1004,8 +1004,14 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    */
   def viaMat[T, M, M2](
       flow: Graph[? <: FlowShape[? >: Out, ? <: T], M],
-      combine: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Source[T, M2] =
-    new Source(delegate.viaMat(flowGraph(flow))(combinerToScala(combine)))
+      combine: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Source[T, M2] = {
+    val scalaFlow = flowGraph(flow)
+    val scalaCombine =
+      if ((combine eq Keep.none) && (scalaFlow.traversalBuilder eq scaladsl.Flow.identityTraversalBuilder))
+        scaladsl.Keep.none.asInstanceOf[(Mat, M) => M2]
+      else combinerToScala[Mat, M, M2](combine)
+    new Source(delegate.viaMat(scalaFlow)(scalaCombine))
+  }
 
   /**
    * Connect this [[Source]] to a [[Sink]], concatenating the processing steps of both.

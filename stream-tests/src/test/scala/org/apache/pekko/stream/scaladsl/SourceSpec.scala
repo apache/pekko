@@ -39,6 +39,47 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
 
   implicit val config: PatienceConfig = PatienceConfig(timeout = Span(timeout.duration.toMillis, Millis))
 
+  "Java Source.viaMat" must {
+    "elide only an unadorned identity flow with Keep.none" in {
+      def stages(t: pekko.stream.impl.Traversal): Int = t match {
+        case pekko.stream.impl.Concat(first, next)     => stages(first) + stages(next)
+        case pekko.stream.impl.MaterializeAtomic(_, _) => 1
+        case _                                         => 0
+      }
+
+      val sourceMats = new java.util.concurrent.atomic.AtomicInteger
+      val flowMats = new java.util.concurrent.atomic.AtomicInteger
+      val source = pekko.stream.javadsl.Source.single(17).mapMaterializedValue { _ =>
+        val _ = sourceMats.incrementAndGet()
+        "source materialized value"
+      }
+      val identity = pekko.stream.javadsl.Flow.create[Int]()
+      val sink = pekko.stream.javadsl.Sink.head[Int]()
+      val discard = pekko.stream.javadsl.Keep.none[String, NotUsed]
+      val result = pekko.stream.javadsl.Keep.both[NotUsed, java.util.concurrent.CompletionStage[Int]]
+      val bare = source.viaMat(identity, discard).toMat(sink, result)
+      val named = source.viaMat(identity.named("keep-this-flow"), discard).toMat(sink, result)
+      val withMat = identity.mapMaterializedValue { m =>
+        val _ = flowMats.incrementAndGet()
+        m
+      }
+      val effectful = source.viaMat(withMat, discard).toMat(sink, result)
+
+      // These assertions test the internal optimization, not a public stage-count contract.
+      stages(bare.traversalBuilder.traversal) shouldBe 2
+      stages(named.traversalBuilder.traversal) shouldBe 3
+      stages(effectful.traversalBuilder.traversal) shouldBe 3
+      List(bare, named, effectful).foreach { graph =>
+        val mat = graph.run(system)
+        mat.first shouldBe NotUsed
+        mat.second.toCompletableFuture.get(timeout.duration.toMillis,
+          java.util.concurrent.TimeUnit.MILLISECONDS) shouldBe 17
+      }
+      sourceMats.get() shouldBe 3
+      flowMats.get() shouldBe 1
+    }
+  }
+
   "Single Source" must {
 
     "produce exactly one element" in {
