@@ -21,6 +21,9 @@ End the current substream whenever a predicate returns `true`, starting a new su
 The `splitAfter` operator adheres to the ActorAttributes.SupervisionStrategy attribute with the caveat that
 `Supervision.restart` behaves the same way as `Supervision.resume` since `Supervision.restart` for `SubFlow`s semantically doesn't make sense.
 
+With `Supervision.resume`, an element whose predicate throws is dropped, even at the start of
+the stream or immediately after a split. That element does not start or end a substream.
+
 ## Description
 
 End the current substream whenever a predicate returns `true`, starting a new substream for the next element.
