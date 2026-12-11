@@ -263,12 +263,34 @@ class InputStreamSinkSpec extends StreamSpec(UnboundedMailboxConfig) {
       val (probe, inputStream: InputStream) =
         TestSource[ByteString]().toMat(StreamConverters.asInputStream(readTimeout))(Keep.both).run()
       val error = new RuntimeException("failure")
-      probe.sendError(error)
-      val buffer = Array.ofDim[Byte](5)
-      val thrown = intercept[IOException] {
-        inputStream.read(buffer) should !==(-1)
-      }
-      thrown.getCause should ===(error)
+      try {
+        probe.sendError(error)
+        val thrown = intercept[IOException] {
+          inputStream.read(new Array[Byte](5))
+        }
+        (thrown.getCause should be).theSameInstanceAs(error)
+        inputStream.read() should ===(-1)
+      } finally inputStream.close()
+    }
+
+    "remain at EOF after a read that observed failure after copying bytes" in {
+      val sinkProbe = TestProbe()
+      val (probe, inputStream) = TestSource[ByteString]().toMat(testSink(sinkProbe))(Keep.both).run()
+      val error = new RuntimeException("failure")
+      try {
+        probe.sendNext(ByteString(11, 22))
+        sinkProbe.expectMsg(GraphStageMessages.Push)
+        probe.sendError(error)
+        sinkProbe.expectMsg(GraphStageMessages.Failure(error))
+
+        val buffer = Array.fill[Byte](5)(99)
+        val thrown = intercept[IOException] {
+          inputStream.read(buffer, 1, 4)
+        }
+        (thrown.getCause should be).theSameInstanceAs(error)
+        buffer.toList should ===(List[Byte](99, 11, 22, 99, 99))
+        inputStream.read() should ===(-1)
+      } finally inputStream.close()
     }
 
     "a read of length 0 should not request bytes from upstream" in {
