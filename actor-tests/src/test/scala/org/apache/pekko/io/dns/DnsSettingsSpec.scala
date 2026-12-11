@@ -119,7 +119,7 @@ class DnsSettingsSpec extends PekkoSpec {
     }
 
     "normalize search suffixes from the host configuration after parsing" in {
-      val hostConfig = ResolvConfParser.parseLines(Iterator("search .example.net example.org example.net"))
+      val hostConfig = ResolvConfParser.parseLines(Iterator("search .example.net .. example.org example.net"))
       val config = ConfigFactory.parseString("search-domains = \"default\"")
 
       DnsSettings.configuredSearchDomains(config, hostConfig.search) shouldEqual List("example.net", "example.org")
@@ -136,7 +136,7 @@ class DnsSettingsSpec extends PekkoSpec {
         eas,
         ConfigFactory.parseString("""
           nameservers = "127.0.0.1"
-          search-domains = [ ".", ".example.net", "", "example.org.", "example.net", "", "." ]
+          search-domains = [ ".", ".example.net", "..", "", "example.org.", "example.net", "", "." ]
         """).withFallback(defaultConfig))
 
       dnsSettings.SearchDomains shouldEqual List("example.net", "", "example.org.")

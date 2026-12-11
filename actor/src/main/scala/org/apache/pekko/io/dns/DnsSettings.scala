@@ -169,9 +169,9 @@ object DnsSettings {
         config.getStringList("search-domains").asScala.toList
       case _ => throw new IllegalArgumentException("Invalid type for search-domains. Must be a string or string list.")
     }
-    // Some resolv.conf providers use the root to indicate that there is no search suffix.
-    // Keep the first occurrence and preserve explicit empty suffixes and trailing dots.
-    configured.iterator.filterNot(_ == ".").map(_.stripPrefix(".")).distinct.toList
+    // Some resolv.conf providers use "." to indicate that there is no search suffix.
+    // Drop it before and after stripping a leading dot, while preserving explicit empty suffixes.
+    configured.iterator.filterNot(_ == ".").map(_.stripPrefix(".")).filterNot(_ == ".").distinct.toList
   }
 
   private final val DnsFallbackPort = 53
