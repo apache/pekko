@@ -25,23 +25,29 @@ Combines elements from multiple sources through a `combine` function and passes 
 
 Combines elements from each of multiple sources through a `combine` function and passes the returned value downstream, picking always the latest element of each.
 
-No element is emitted until at least one element from each Source becomes available. Whenever a new
-element appears, the `combine` function is invoked with the new element and the last seen element of the other stream.
+No element is emitted until every input has supplied at least one value. For each output, the `combine` function
+receives the latest value from each input.
 
-By default the stream completes as soon as any upstream completes. Use the overload with `eagerComplete` set to `false`
-to keep running until all upstreams have completed (the stream still completes immediately if an upstream
-completes before it has emitted any element).
+With `eagerComplete = true` (the default), the stream completes when the first upstream finishes,
+unless new input values are waiting to be combined. In that case, the stage waits for every input to have a value
+and for downstream demand, emits one final combination, then completes.
+
+With `eagerComplete = false`, the stage keeps the last value from a completed input and continues combining
+updates from the other inputs. It completes after all inputs finish and any final combination is emitted.
+
+In either mode, an upstream that completes without ever emitting an element ends the stream immediately.
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** all of the inputs have at least an element available, and then each time an element becomes
-          available on either of the inputs
+**emits** when downstream has demand, every input has supplied a value, and there is a new element to combine
 
 **backpressures** when downstream backpressures
 
-**completes** when any upstream completes, or when all upstreams complete if `eagerComplete` is `false`
+**completes** immediately if an upstream completes without ever emitting an element. Otherwise, the first
+              upstream completion (default), or the last if `eagerComplete = false`, ends the stream.
+              If a combination is pending, it is emitted before completion.
 
 **cancels** when downstream cancels
 

@@ -1165,11 +1165,7 @@ object ZipWith extends ZipWithApply
 
 /**
  * Combine the elements of multiple streams into a stream of combined elements using a combiner function,
- * picking always the latest of the elements of each source. The combined stream completes immediately if
- * some upstreams have already completed while some upstreams did not emitted any value yet.
- * If all upstreams produced some value and the optional parameter `eagerComplete` is true (default),
- * the combined stream completes when any of the upstreams completes, otherwise, the combined stream
- * will wait for all upstreams to complete.
+ * picking always the latest of the elements of each source.
  *
  * No element is emitted until at least one element from each Source becomes available. Whenever a new
  * element appears, the zipping function is invoked with a tuple containing the new element
@@ -1180,7 +1176,9 @@ object ZipWith extends ZipWithApply
  *
  *   '''Backpressures when''' downstream backpressures
  *
- *   '''Completes when''' any of the upstreams completes
+ *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+ *   completion ends the stream if `eagerComplete` is true (the default), or the last if it is false.
+ *   If a combination is pending, it is emitted before completion.
  *
  *   '''Cancels when''' downstream cancels
  */
