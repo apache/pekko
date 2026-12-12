@@ -25,6 +25,7 @@ import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
 import pekko.event.LoggingAdapter
 import pekko.stream.Attributes.LogLevels
+import pekko.stream.SubscriptionWithCancelException.NonFailureCancellation
 import pekko.stream._
 import pekko.stream.snapshot._
 import pekko.stream.stage._
@@ -366,8 +367,9 @@ import pekko.stream.stage._
         logic.preStart()
       } catch {
         case NonFatal(e) =>
-          log.error(e, "Error during preStart in [{}]: {}", logic.toString, e.getMessage)
-          logic.failStage(e)
+          val stage = underlyingLogic(logic)
+          log.error(e, "Error during preStart in [{}]: {}", stage.toString, e.getMessage)
+          stage.failStage(e)
       }
       initializedStages = i + 1
       afterStageHasRun(logic)
@@ -670,6 +672,7 @@ import pekko.stream.stage._
       completeConnection(connection.outOwner.stageId)
       val cause = connection.slot.asInstanceOf[Cancelled].cause
       connection.slot = Empty
+      // The inlet recorded its cancellation in cancel(). The outlet's handler decides how this stage stops.
       connection.outHandler.onDownstreamFinish(cause)
     } else if ((code & (OutClosed | InClosed)) == OutClosed) {
       // COMPLETIONS
@@ -757,8 +760,11 @@ import pekko.stream.stage._
       markStageFinalized(logic)
       runningStages -= 1
       if (pendingFinalizations > 0) pendingFinalizations -= 1
-      finalizeStage(logic)
-      releaseStage(logic)
+      // Events belong to the inner logic of a watched stage. Finalize and release
+      // the registered logic, which delegates all lifecycle hooks.
+      val registeredLogic = logics(logic.stageId)
+      finalizeStage(registeredLogic)
+      releaseStage(registeredLogic)
     }
 
     // O(n) scan: only entered when other stages also completed (cascading completion).
@@ -803,11 +809,11 @@ import pekko.stream.stage._
     while (i < logic.portToConn.length) {
       val connection = logic.portToConn(i)
       if (connection ne null) {
-        if (connection.inOwner eq logic) {
+        if ((connection.inOwner ne null) && connection.inOwner.stageId == logic.stageId) {
           connection.inOwner = null
           connection.inHandler = null
         }
-        if (connection.outOwner eq logic) {
+        if ((connection.outOwner ne null) && connection.outOwner.stageId == logic.stageId) {
           connection.outOwner = null
           connection.outHandler = null
         }
@@ -818,7 +824,7 @@ import pekko.stream.stage._
       }
       i += 1
     }
-    if (activeStage eq logic) activeStage = null
+    if ((activeStage ne null) && activeStage.stageId == logic.stageId) activeStage = null
     logics(logic.stageId) = null
   }
 
@@ -856,21 +862,45 @@ import pekko.stream.stage._
       }
     }
 
+  private def underlyingLogic(logic: GraphStageLogic): GraphStageLogic = logic match {
+    case watched: TerminationReporterLogic => watched.underlyingLogic
+    case _                                 => logic
+  }
+
   @InternalStableApi
   private[stream] def finalizeStage(logic: GraphStageLogic): Unit = {
+    val watched = logic match {
+      case reporter: TerminationReporterLogic => reporter
+      case _                                  => null
+    }
+    if ((watched ne null) && !isStageCompleted(logic))
+      watched.recordFailure(new AbruptStageTerminationException(watched.underlyingLogic))
+
     try logic.postStop()
     catch {
       case NonFatal(e) =>
-        log.error(e, s"Error during postStop in [{}]: {}", logic.toString, e.getMessage)
+        if (watched ne null) watched.recordFailure(e)
+        log.error(e, "Error during postStop in [{}]: {}", underlyingLogic(logic).toString, e.getMessage)
     }
 
     // A non-fatal failure in the stage's postStop must not skip the internal cleanup.
     try logic.afterPostStop()
     catch {
       case NonFatal(e) =>
-        log.error(e, "Error during cleanup after postStop in [{}]: {}", logic.toString, e.getMessage)
-    }
+        if (watched ne null) watched.recordFailure(e)
+        log.error(e, "Error during cleanup after postStop in [{}]: {}", underlyingLogic(logic).toString, e.getMessage)
+    } finally if (watched ne null) watched.reportTermination()
   }
+
+  private def recordStageCancellation(logic: GraphStageLogic, cause: Throwable): Unit =
+    // A non-failure marker is only benign when delivered as cancellation, not as onError or a hook exception.
+    if (!cause.isInstanceOf[NonFailureCancellation]) recordStageFailure(logic, cause)
+
+  private[stream] def recordStageFailure(logic: GraphStageLogic, cause: Throwable): Unit =
+    logics(logic.stageId) match {
+      case watched: TerminationReporterLogic => watched.recordFailure(cause)
+      case _                                 =>
+    }
 
   private[stream] def chasePush(connection: Connection): Unit = {
     if (chaseCounter > 0 && chasedPush == NoEvent) {
@@ -936,7 +966,10 @@ import pekko.stream.stage._
         enqueue(connection)
       }
     }
-    if ((currentState & InClosed) == 0 && (connection.inOwner ne null)) completeConnection(connection.inOwner.stageId)
+    if ((currentState & InClosed) == 0 && (connection.inOwner ne null)) {
+      recordStageCancellation(connection.inOwner, cause)
+      completeConnection(connection.inOwner.stageId)
+    }
   }
 
   /**

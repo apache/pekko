@@ -24,6 +24,9 @@ Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be complet
 Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be completed with Done or failed depending whether the upstream of the operator has been completed or failed.
 The operator otherwise passes through elements unchanged.
 
+To wait for the sink's own synchronous cleanup, including `postStop`, use
+@ref[Sink.watchTermination](../Sink/watchTermination.md).
+
 ## Examples
 
 Scala

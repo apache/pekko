@@ -32,8 +32,10 @@ import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.SinkShape;
 import org.apache.pekko.stream.StreamTestJupiter;
 import org.apache.pekko.stream.UniformFanOutShape;
+import org.apache.pekko.stream.testkit.TestPublisher;
 import org.apache.pekko.stream.testkit.TestSubscriber;
 import org.apache.pekko.stream.testkit.javadsl.TestSink;
+import org.apache.pekko.stream.testkit.javadsl.TestSource;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
 import org.apache.pekko.testkit.PekkoSpec;
 import org.apache.pekko.testkit.javadsl.TestKit;
@@ -423,5 +425,139 @@ public class SinkTest extends StreamTestJupiter {
             .runWith(totalLength, system)
             .toCompletableFuture()
             .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustBeAbleToUseWatchTermination() throws Exception {
+    final Pair<CompletionStage<Integer>, CompletionStage<Done>> result =
+        Source.range(1, 4).runWith(Sink.<Integer>head().watchTermination(Keep.both()), system);
+    assertEquals(1, result.first().toCompletableFuture().get(1, TimeUnit.SECONDS).intValue());
+    assertEquals(Done.done(), result.second().toCompletableFuture().get(1, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationAcceptsACombinerWithWiderInputTypes() throws Exception {
+    final Function2<Object, Object, CompletableFuture<Done>> observe =
+        (mat, done) -> {
+          assertTrue(mat instanceof CompletionStage<?>);
+          assertTrue(done instanceof CompletionStage<?>);
+          return ((CompletionStage<?>) done).thenApply(Done.class::cast).toCompletableFuture();
+        };
+    final Sink<Integer, CompletionStage<Done>> watched =
+        Sink.<Integer>head().watchTermination(observe);
+    assertEquals(
+        Done.done(),
+        Source.single(1).runWith(watched, system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationMustWorkWithCompositeSinks() throws Exception {
+    final CompletionStage<Done> done =
+        Source.range(1, 4)
+            .runWith(Sink.<Integer>foreach(x -> {}).watchTermination(Keep.right()), system);
+    assertEquals(Done.done(), done.toCompletableFuture().get(1, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationMustWatchCancelled() throws Exception {
+    final Sink<Integer, CompletionStage<Done>> watched =
+        Sink.<Integer>cancelled().watchTermination(Keep.right());
+    final Pair<CompletionStage<Done>, CompletionStage<Done>> result =
+        Source.<Integer>maybe()
+            .watchTermination(Keep.right())
+            .toMat(watched, Keep.both())
+            .run(system);
+    assertEquals(Done.done(), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Done.done(), result.first().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Done.done(),
+        Source.<Integer>empty()
+            .runWith(watched, system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Done.done(),
+        Source.<Integer>failed(new RuntimeException("upstream"))
+            .runWith(watched, system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationMustPreserveEmptyCombineResult() throws Exception {
+    final Sink<Integer, List<NotUsed>> empty =
+        Sink.<Integer, Integer, NotUsed>combine(List.of(), Broadcast::create);
+    final Pair<TestPublisher.Probe<Integer>, Pair<List<NotUsed>, CompletionStage<Done>>> result =
+        TestSource.<Integer>create(system)
+            .toMat(empty.watchTermination(Keep.both()), Keep.both())
+            .run(system);
+    assertEquals(List.of(), result.second().first());
+    assertEquals(
+        Done.done(), result.second().second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    result.first().expectCancellation();
+  }
+
+  @Test
+  public void watchTerminationMustObserveSiblingOfCancelled() throws Exception {
+    final List<Integer> seen = new ArrayList<>();
+    final Sink<Integer, NotUsed> sink =
+        Sink.combine(
+            Sink.<Integer>foreach(seen::add), Sink.cancelled(), List.of(), Broadcast::create);
+    final CompletionStage<Done> done =
+        Source.range(1, 3).runWith(sink.watchTermination(Keep.right()), system);
+    assertEquals(Done.done(), done.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(List.of(1, 2, 3), seen);
+  }
+
+  @Test
+  public void watchTerminationMustRejectUnsupportedSinkModules() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Sink.asPublisher(AsPublisher.WITHOUT_FANOUT).watchTermination(Keep.right()));
+  }
+
+  @Test
+  public void watchTerminationMustObserveBothCombinedSinks() throws Exception {
+    final List<Integer> left = new ArrayList<>();
+    final List<Integer> right = new ArrayList<>();
+    final Sink<Integer, NotUsed> combined =
+        Sink.combine(
+            Sink.<Integer>foreach(left::add),
+            Sink.<Integer>foreach(right::add),
+            List.of(),
+            Broadcast::create);
+
+    final Pair<NotUsed, CompletionStage<Done>> result =
+        Source.range(1, 3).runWith(combined.watchTermination(Keep.both()), system);
+
+    assertSame(NotUsed.getInstance(), result.first());
+    assertEquals(Done.done(), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(List.of(1, 2, 3), left);
+    assertEquals(List.of(1, 2, 3), right);
+  }
+
+  @Test
+  public void watchTerminationMustReportFailure() {
+    final RuntimeException failure = new RuntimeException("sink failed");
+    final CompletionStage<Done> done =
+        Source.<Integer>failed(failure)
+            .runWith(Sink.<Integer>ignore().watchTermination(Keep.right()), system);
+    final ExecutionException result =
+        assertThrows(
+            ExecutionException.class, () -> done.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertSame(failure, result.getCause());
+  }
+
+  @Test
+  public void watchTerminationMustSucceedWhenWrappedSinkRecovers() throws Exception {
+    final Sink<Integer, CompletionStage<List<Integer>>> sink =
+        Flow.of(Integer.class)
+            .recover(IllegalStateException.class, 42)
+            .toMat(Sink.seq(), Keep.right());
+    final Pair<CompletionStage<List<Integer>>, CompletionStage<Done>> result =
+        Source.<Integer>failed(new IllegalStateException("recovered upstream failure"))
+            .runWith(sink.watchTermination(Keep.both()), system);
+    assertEquals(List.of(42), result.first().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Done.done(), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 }
