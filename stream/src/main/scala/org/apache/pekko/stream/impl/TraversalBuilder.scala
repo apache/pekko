@@ -958,7 +958,17 @@ import pekko.util.OptionVal
   def append(toAppend: LinearTraversalBuilder, matCompose: AnyFunction2): LinearTraversalBuilder = {
 
     if (toAppend.isEmpty) {
-      copy(traversalSoFar = PushNotUsed.concat(LinearTraversalBuilder.addMatCompose(traversalSoFar, matCompose)))
+      if (pendingBuilder.isEmpty) {
+        copy(traversalSoFar = PushNotUsed.concat(LinearTraversalBuilder.addMatCompose(traversalSoFar, matCompose)))
+      } else if (matCompose eq Keep.left) {
+        this
+      } else {
+        // The pending composite and the existing tail produce the left value before the empty right value.
+        val composed =
+          if ((matCompose eq Keep.right) || (matCompose eq Keep.none)) traversalSoFar.concat(Pop).concat(PushNotUsed)
+          else traversalSoFar.concat(PushNotUsed).concat(Compose(matCompose))
+        copy(traversalSoFar = composed)
+      }
     } else if (this.isEmpty) {
       toAppend.copy(
         traversalSoFar = toAppend.traversalSoFar.concat(LinearTraversalBuilder.addMatCompose(traversal, matCompose)))
