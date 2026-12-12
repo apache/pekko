@@ -52,12 +52,10 @@ trait RetrySupport {
   /**
    * Given a function from Unit to Future, returns an internally retrying Future.
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Returns [[scala.None]] for no delay.
+   * While retries remain, `shouldRetry` receives the result and a `null` exception on success, or the exception
+   * on a non-fatal failure. Returning `false` keeps that outcome; returning `true` retries immediately.
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent
    * tries and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -65,8 +63,9 @@ trait RetrySupport {
    *
    * {{{
    * def possiblyFailing(): Future[Something] = ???
-   * val shouldRetry: (Something, Throwable) => throwable ne null
-   * val withRetry: Future[Something] = retry(attempt = possiblyFailing, shouldRetry, attempts = 10)
+   * val shouldRetry: (Something, Throwable) => Boolean = (_, error) => error ne null
+   * val withRetry: Future[Something] =
+   *   retry(attempt = () => possiblyFailing(), shouldRetry = shouldRetry, attempts = 10)
    * }}}
    *
    * @param attempt     the function to be attempted
@@ -105,8 +104,7 @@ trait RetrySupport {
    * )
    * }}}
    *
-   * @param minBackoff   minimum (initial) duration until the child actor will
-   *                     started again, if it is terminated
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
    * @param maxBackoff   the exponential back-off is capped to this duration
    * @param randomFactor after calculation of the exponential back-off an additional
    *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
@@ -130,12 +128,10 @@ trait RetrySupport {
   /**
    * Given a function from Unit to Future, returns an internally retrying Future.
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Returns [[scala.None]] for no delay.
+   * While retries remain, `shouldRetry` receives the result and a `null` exception on success, or the exception
+   * on a non-fatal failure. Returning `false` keeps that outcome; returning `true` retries using the configured backoff.
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent
    * tries and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -143,10 +139,10 @@ trait RetrySupport {
    *
    * {{{
    * protected val sendAndReceive: HttpRequest => Future[HttpResponse]
-   * protected val shouldRetry: (HttpResponse, Throwable) => throwable ne null
+   * protected val shouldRetry: (HttpResponse, Throwable) => Boolean = (_, error) => error ne null
    * private val sendReceiveRetry: HttpRequest => Future[HttpResponse] = (req: HttpRequest) => retry[HttpResponse](
    *   attempt = () => sendAndReceive(req),
-   *   shouldRetry,
+   *   shouldRetry = shouldRetry,
    *   attempts = 10,
    *   minBackoff = 1.seconds,
    *   maxBackoff = 2.seconds,
@@ -157,8 +153,7 @@ trait RetrySupport {
    * @param attempt     the function to be attempted
    * @param shouldRetry the predicate to determine if the attempt should be retried
    * @param attempts    the maximum number of retry attempts after the initial attempt
-   * @param minBackoff   minimum (initial) duration until the child actor will
-   *                     started again, if it is terminated
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
    * @param maxBackoff   the exponential back-off is capped to this duration
    * @param randomFactor after calculation of the exponential back-off an additional
    *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
@@ -217,12 +212,10 @@ trait RetrySupport {
   /**
    * Given a function from Unit to Future, returns an internally retrying Future.
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Returns [[scala.None]] for no delay.
+   * While retries remain, `shouldRetry` receives the result and a `null` exception on success, or the exception
+   * on a non-fatal failure. Returning `false` keeps that outcome; returning `true` retries after `delay`.
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent
    * tries and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -230,10 +223,10 @@ trait RetrySupport {
    *
    * {{{
    * protected val sendAndReceive: HttpRequest => Future[HttpResponse]
-   * protected val shouldRetry: (HttpResponse, Throwable) => throwable ne null
+   * protected val shouldRetry: (HttpResponse, Throwable) => Boolean = (_, error) => error ne null
    * private val sendReceiveRetry: HttpRequest => Future[HttpResponse] = (req: HttpRequest) => retry[HttpResponse](
    *   attempt = () => sendAndReceive(req),
-   *   shouldRetry,
+   *   shouldRetry = shouldRetry,
    *   attempts = 10,
    *   delay = 2.seconds
    * )
@@ -265,8 +258,8 @@ trait RetrySupport {
    * Returns [[scala.None]] for no delay.
    *
    * A scheduler (eg context.system.scheduler) must be provided to delay each retry.
-   * You could provide a function to generate the next delay duration after first attempt,
-   * this function should never return `null`, otherwise a [[java.lang.IllegalArgumentException]] will be through.
+   * If `delayFunction` returns `null` instead of an `Option`, the returned future fails with
+   * an [[java.lang.IllegalArgumentException]].
    *
    * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
    * Note that the attempt function will be invoked on the given execution context for subsequent
@@ -280,7 +273,7 @@ trait RetrySupport {
    * private val sendReceiveRetry: HttpRequest => Future[HttpResponse] = (req: HttpRequest) => retry[HttpResponse](
    *   attempt = () => sendAndReceive(req),
    *   attempts = 10,
-   *   delayFunction = attempted => Option(2.seconds * attempted)
+   *   delayFunction = (attempted: Int) => Option(2.seconds * attempted)
    * )
    * }}}
    */
@@ -294,16 +287,15 @@ trait RetrySupport {
   /**
    * Given a function from Unit to Future, returns an internally retrying Future.
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Returns [[scala.None]] for no delay.
+   * While retries remain, `shouldRetry` receives the result and a `null` exception on success, or the exception
+   * on a non-fatal failure. Returning `false` keeps that outcome. When the predicate returns `true`, `delayFunction`
+   * receives the retry number (starting at 1); `None` retries without a delay.
    *
    * A scheduler (eg context.system.scheduler) must be provided to delay each retry.
-   * You could provide a function to generate the next delay duration after first attempt,
-   * this function should never return `null`, otherwise a [[java.lang.IllegalArgumentException]] will be through.
+   * If `delayFunction` returns `null` instead of an `Option`, the returned future fails with
+   * an [[java.lang.IllegalArgumentException]].
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent
    * tries and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -312,12 +304,12 @@ trait RetrySupport {
    * //retry with back off
    * {{{
    * protected val sendAndReceive: HttpRequest => Future[HttpResponse]
-   * protected val shouldRetry: (HttpResponse, Throwable) => throwable ne null
+   * protected val shouldRetry: (HttpResponse, Throwable) => Boolean = (_, error) => error ne null
    * private val sendReceiveRetry: HttpRequest => Future[HttpResponse] = (req: HttpRequest) => retry[HttpResponse](
    *   attempt = () => sendAndReceive(req),
-   *   shouldRetry,
+   *   shouldRetry = shouldRetry,
    *   attempts = 10,
-   *   delayFunction = attempted => Option(2.seconds * attempted)
+   *   delayFunction = (attempted: Int) => Option(2.seconds * attempted)
    * )
    * }}}
    *
