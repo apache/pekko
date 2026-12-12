@@ -66,15 +66,15 @@ private[stream] object MapAsyncPartitioned {
     override def toString = s"Holder($in, $out)"
   }
 
-  abstract class PartitionLogic(stageShape: Shape, attributes: Attributes)
+  abstract class PartitionLogic(stageShape: Shape, inheritedAttributes: Attributes)
       extends GraphStageLogic(stageShape) with InHandler with OutHandler with StageLogging {
     protected val contextPropagation = pekko.stream.impl.ContextPropagation()
-    protected lazy val decider = attributes.mandatoryAttribute[SupervisionStrategy].decider
+    protected lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 
     override protected def logSource: Class[?] = classOf[MapAsyncPartitioned[?, ?, ?]]
 
     protected final def logSupervisionFailure(ex: Throwable): Unit = {
-      val logAt: LogLevel = attributes.get[LogLevels] match {
+      val logAt: LogLevel = inheritedAttributes.get[LogLevels] match {
         case Some(levels) => levels.onFailure
         case None         => LogLevels.defaultErrorLevel(materializer.system)
       }
