@@ -2970,6 +2970,24 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.mapAsyncPartitioned(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
 
   /**
+   * Like `mapAsyncPartitioned`, but permits up to `perPartition` concurrent
+   * operations for the same key. Calls start in input order within a key; results retain global input
+   * order. A completed operation frees its key permit even if its result is waiting for downstream.
+   * Successful null results are dropped. Supervision follows `mapAsyncPartitioned`.
+   * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
+   * and `perPartition` must be less than `parallelism`, except that (1, 1) is also allowed.
+   *
+   * @since 2.1.0
+   */
+  def mapAsyncPartitionedWithLimit[T, P](
+      parallelism: Int,
+      perPartition: Int,
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: T]]): javadsl.Source[T, Mat] =
+    new Source(delegate.mapAsyncPartitionedWithLimit(parallelism, perPartition)(partitioner(_))((a, b) =>
+      stageToScala(f(a, b))))
+
+  /**
    * Transforms this stream. Works very similarly to [[#mapAsyncUnordered]] but with an additional
    * partition step before the transform step. The transform function receives the an individual
    * stream entry and the calculated partition value for that entry.The max parallelism of per partition is 1.

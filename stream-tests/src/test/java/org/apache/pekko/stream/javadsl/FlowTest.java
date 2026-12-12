@@ -1147,6 +1147,28 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustAllowConcurrentOperationsForOnePartitionAndKeepOrder() throws Exception {
+    final CompletableFuture<Integer> first = new CompletableFuture<>();
+    final CompletableFuture<Integer> secondStarted = new CompletableFuture<>();
+    final Flow<Integer, Integer, NotUsed> flow =
+        Flow.of(Integer.class)
+            .mapAsyncPartitionedWithLimit(
+                3,
+                2,
+                n -> 0,
+                (n, key) -> {
+                  if (n == 1) return first;
+                  secondStarted.complete(n);
+                  return CompletableFuture.completedFuture(n);
+                });
+    final CompletionStage<List<Integer>> result =
+        Source.from(List.of(1, 2)).via(flow).runWith(Sink.seq(), system);
+    assertEquals(2, secondStarted.get(3, TimeUnit.SECONDS));
+    first.complete(1);
+    assertEquals(List.of(1, 2), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseMapAsyncPartitionedUnordered() throws Exception {
     final TestKit probe = new TestKit(system);
     final Iterable<String> input = List.of("1a", "1b", "2c");

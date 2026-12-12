@@ -320,6 +320,21 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
   }
 
   /**
+   * Context-preserving variant of `mapAsyncPartitionedWithLimit`. A null result drops its context too.
+   * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
+   * and `perPartition` must be less than `parallelism`, except that (1, 1) is also allowed.
+   *
+   * @since 2.1.0
+   */
+  def mapAsyncPartitionedWithLimit[Out2, P](
+      parallelism: Int,
+      perPartition: Int,
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: Out2]]): SourceWithContext[Out2, Ctx, Mat] = {
+    viaScala(_.mapAsyncPartitionedWithLimit(parallelism, perPartition)(partitioner(_))((a, b) => stageToScala(f(a, b))))
+  }
+
+  /**
    * Context-preserving variant of [[pekko.stream.javadsl.Source.mapAsyncPartitionedUnordered]].
    *
    * @since 1.1.0
