@@ -43,6 +43,11 @@ object PersistenceTestKitDurableStateStore {
   val Identifier = "pekko.persistence.testkit.state"
 }
 
+/**
+ * In-memory durable state store for tests. Each materialization of `currentChanges` or
+ * `currentChangesBySlices` reads the latest matching change per persistence id and completes,
+ * even if no changes match. Use `changes` or `changesBySlices` to follow later writes.
+ */
 class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
     extends DurableStateUpdateStore[A]
     with DurableStateStoreQuery[A]
@@ -130,32 +135,36 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       .map(_.toDurableStateChange)
   }
 
-  override def currentChanges(tag: String, offset: Offset): Source[DurableStateChange[A], pekko.NotUsed] =
-    this.synchronized {
-      val currentGlobalOffset = lastGlobalOffset.get()
-      changes(tag, offset).takeWhile(
-        _.offset match {
-          case Sequence(fromOffset) =>
-            fromOffset < currentGlobalOffset
-          case offset =>
-            throw new UnsupportedOperationException(s"$offset not supported in PersistenceTestKitDurableStateStore.")
-        }, inclusive = true)
+  // A live query may never see the store's highest offset: that record can be outside the filter.
+  // Capture the immutable map at materialization, not when the source is built or first pulled.
+  private def currentSnapshot(offset: Offset)(matches: Record[A] => Boolean): Source[DurableStateChange[A], NotUsed] = {
+    val fromOffset = offset match {
+      case NoOffset             => EarliestOffset
+      case Sequence(fromOffset) => fromOffset
+      case offset               =>
+        throw new UnsupportedOperationException(s"$offset not supported in PersistenceTestKitDurableStateStore.")
     }
+    Source.single(()).statefulMapConcat { () =>
+      val snapshot = this.synchronized(store)
+      val records = snapshot.valuesIterator
+        .filter(record => record.globalOffset > fromOffset && matches(record))
+        .toVector
+        .sortBy(_.globalOffset)
+      _ => records.iterator.map(_.toDurableStateChange)
+    }
+  }
+
+  override def currentChanges(tag: String, offset: Offset): Source[DurableStateChange[A], pekko.NotUsed] =
+    currentSnapshot(offset)(_.tag == tag)
 
   override def currentChangesBySlices(
       entityType: String,
       minSlice: Int,
       maxSlice: Int,
       offset: Offset): Source[DurableStateChange[A], NotUsed] =
-    this.synchronized {
-      val currentGlobalOffset = lastGlobalOffset.get()
-      changesBySlices(entityType, minSlice, maxSlice, offset).takeWhile(
-        _.offset match {
-          case Sequence(fromOffset) =>
-            fromOffset < currentGlobalOffset
-          case offset =>
-            throw new UnsupportedOperationException(s"$offset not supported in PersistenceTestKitDurableStateStore.")
-        }, inclusive = true)
+    currentSnapshot(offset) { record =>
+      val slice = persistence.sliceForPersistenceId(record.persistenceId)
+      PersistenceId.extractEntityType(record.persistenceId) == entityType && slice >= minSlice && slice <= maxSlice
     }
 
   override def changesBySlices(
