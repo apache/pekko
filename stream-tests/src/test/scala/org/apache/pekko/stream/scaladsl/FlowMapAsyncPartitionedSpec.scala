@@ -225,6 +225,61 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       results.futureValue should ===(0 until size)
     }
 
+    "emit a burst of reverse-order completions across multiple callback turns" in {
+      val size = 32
+      val pending = Array.fill(size - 1)(Promise[Int]())
+      val results = Source(0 until size)
+        .mapAsyncPartitioned(size, 2)(identity) { (n, _) =>
+          if (n < pending.length) pending(n).future
+          else {
+            // All earlier callbacks are registered. Complete them inside the last invocation,
+            // before the stage can handle any notification. The output head comes last.
+            pending.indices.reverse.foreach(i => pending(i).success(i))
+            Future.successful(n)
+          }
+        }
+        .runWith(Sink.seq)
+
+      results.futureValue should ===(0 until size)
+    }
+
+    "pick up a new completion posted while refilling a key" in {
+      val pending = Array.fill(4)(Promise[Int]())
+      val results = Source(0 until 5)
+        .mapAsyncPartitioned(5, 2) { n =>
+          if (n == 4) pending(0).success(0) // The first two operations have started and 2 and 3 are waiting.
+          0
+        } { (n, _) =>
+          // Each queued invocation completes the other active operation after its predecessor
+          // emptied the inbox. No later upstream element is available to wake the stage.
+          if (n >= 2) pending(n - 1).success(n - 1)
+          if (n < pending.length) pending(n).future else Future.successful(n)
+        }
+        .runWith(Sink.seq)
+
+      results.futureValue should ===(0 until 5)
+    }
+
+    "cancel upstream after one result with more completions pending" in {
+      val pending = Array.fill(3)(Promise[Int]())
+      val (upstream, downstream) = TestSource[Int]()
+        .mapAsyncPartitioned(4, 2)(identity) { (n, _) =>
+          if (n < pending.length) pending(n).future
+          else {
+            pending.indices.foreach(i => pending(i).success(i))
+            Future.successful(n)
+          }
+        }
+        .take(1)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      upstream.sendNext(0).sendNext(1).sendNext(2).sendNext(3)
+      downstream.expectNext(0).expectComplete()
+      upstream.expectCancellation()
+    }
+
     "preserve context and skip null results" in {
       val results = Source(List((1, "one"), (2, "two"), (3, "three")))
         .asSourceWithContext(_._2)

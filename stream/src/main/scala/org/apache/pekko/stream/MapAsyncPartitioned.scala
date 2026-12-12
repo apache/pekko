@@ -352,8 +352,37 @@ private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
 
       private val ordered = mutable.Queue.empty[Slot]
       private val lanes = mutable.Map.empty[Partition, Lane]
-      private val completed = getAsyncCallback[(Partition, Slot, Try[Out])] {
-        case (key, slot, result) =>
+      // Only the inbox crosses threads. Neither user code nor invoke runs under its monitor.
+      // Each pending slot can post once, so the inbox is bounded by the existing global window.
+      private type Completion = (Partition, Slot, Try[Out])
+      private val inbox = new java.util.ArrayDeque[Completion](1)
+      private var stopped = false // guarded by inbox
+      private val completed = getAsyncCallback[Unit](_ => drain())
+
+      private def post(event: Completion): Unit = {
+        val wake = inbox.synchronized {
+          if (stopped) false
+          else {
+            val first = inbox.isEmpty
+            inbox.addLast(event)
+            first
+          }
+        }
+        if (wake) completed.invoke(())
+      }
+
+      private def drain(): Unit = {
+        var remaining = 8
+        var more = true
+        while (more && remaining > 0 && !isClosed(out)) {
+          // When we empty the queue, a concurrent poster owns the next wake. Do not poll
+          // again in that case, even if it posts before the current completion settles.
+          val event = inbox.synchronized {
+            val next = inbox.removeFirst()
+            more = !inbox.isEmpty
+            next
+          }
+          val (key, slot, result) = event
           val lane = lanes(key)
           lane.active -= 1
           settle(slot, result)
@@ -366,6 +395,11 @@ private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
           }
           if (lane.active == 0) lanes.remove(key)
           advance()
+          // Yield for downstream cancellation after a push and for any outstanding pull.
+          if (!isAvailable(out) || hasBeenPulled(in)) remaining = 0
+          else remaining -= 1
+        }
+        if (more && !isClosed(out)) completed.invoke(())
       }
 
       override def onPush(): Unit = {
@@ -398,7 +432,7 @@ private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
             future.value match {
               case Some(value) => value
               case None        =>
-                future.onComplete(value => completed.invoke((key, slot, value)))(ExecutionContext.parasitic)
+                future.onComplete(value => post((key, slot, value)))(ExecutionContext.parasitic)
                 lane.active += 1
                 return
             }
@@ -445,6 +479,10 @@ private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
       override def onUpstreamFinish(): Unit = advance()
 
       override def postStop(): Unit = {
+        inbox.synchronized {
+          stopped = true
+          inbox.clear()
+        }
         lanes.clear()
         ordered.clear()
       }
