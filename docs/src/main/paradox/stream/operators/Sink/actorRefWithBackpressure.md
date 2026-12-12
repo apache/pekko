@@ -23,6 +23,10 @@ Send the elements from the stream to an `ActorRef` which must then acknowledge r
 to provide back pressure onto the sink.
 There is also a variant without a concrete acknowledge message accepting any message as such.
 
+When upstream completes successfully, the sink waits for acknowledgements of the initialization
+message and all elements before sending the completion message. The initialization message
+also needs to be acknowledged if the stream is empty. An upstream failure does not wait for an acknowledgement.
+
 See also:
 
 * @ref[`Sink.actorRef`](../Sink/actorRef.md) Send elements to an actor, without considering backpressure
@@ -52,7 +56,7 @@ Java
 
 @@@div { .callout }
 
-**cancels** when the actor terminates
+**cancels** when the actor terminates, without invoking the failure message function
 
 **backpressures** when the actor acknowledgement has not arrived
 
