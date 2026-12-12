@@ -79,6 +79,8 @@ The Async DNS provider has the following advantages:
 * Exposes `SRV`, `A` and `AAAA` records.
 
 Async DNS starts each lookup over UDP and falls back to TCP when the response is truncated.
+After the switch, a later UDP response cannot complete that attempt. The resolver waits for the TCP
+answer within the original timeout for that name server. Switching transports does not reset the timeout.
 
 
 ## SRV Records

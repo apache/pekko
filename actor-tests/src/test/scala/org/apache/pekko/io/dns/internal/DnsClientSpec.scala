@@ -21,7 +21,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.Status.Failure
-import pekko.actor.{ ActorRef, ExtendedActorSystem, Props }
+import pekko.actor.{ ActorIdentity, ActorRef, ActorSystem, ExtendedActorSystem, Identify, Props }
 import pekko.io.dns.internal.DnsClient.{
   DropRequest,
   Dropped,
@@ -33,7 +33,7 @@ import pekko.io.dns.internal.DnsClient.{
 }
 import pekko.io.dns.{ ARecord, CachePolicy, DnsProtocol, DnsSettings, IdGenerator, RecordClass, RecordType }
 import pekko.io.{ SimpleDnsCache, Tcp, Udp }
-import pekko.testkit.{ ImplicitSender, PekkoSpec, TestProbe }
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, ImplicitSender, PekkoSpec, TestKit, TestProbe }
 
 import com.typesafe.config.ConfigFactory
 import org.scalatest.matchers.should.Matchers
@@ -180,13 +180,23 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
     }
 
     "complete a fresh lookup after resolver timeout drops a closed TCP lookup" in {
+      // Only the client and resolver use virtual time. Keep the suite's probes and their deadlines independent.
+      val config = ConfigFactory
+        .parseString("""pekko.scheduler.implementation = "org.apache.pekko.testkit.ExplicitlyTriggeredScheduler"""")
+        .withFallback(PekkoSpec.testConf)
+      val timedSystem = ActorSystem("DnsClientTimeout", config)
+      try checkResolverTimeout(timedSystem)
+      finally TestKit.shutdownActorSystem(timedSystem, verifySystemShutdown = true)
+    }
+
+    def checkResolverTimeout(timedSystem: ActorSystem): Unit = {
       val udpExtensionProbe = TestProbe()
       val udpSocketProbe = TestProbe()
       val tcpExtensionProbe = TestProbe()
       val firstConnection = TestProbe()
       val nextConnection = TestProbe()
       val droppedProbe = TestProbe()
-      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+      val client = timedSystem.actorOf(Props(new DnsClient(dnsServerAddress) {
         override val udp = udpExtensionProbe.ref
         override val tcp = tcpExtensionProbe.ref
 
@@ -203,10 +213,10 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
           observed
         }
       }))
-      val settings = new DnsSettings(system.asInstanceOf[ExtendedActorSystem],
+      val settings = new DnsSettings(timedSystem.asInstanceOf[ExtendedActorSystem],
         ConfigFactory.parseString("""
           nameservers = ["one"]
-          resolve-timeout = 2s
+          resolve-timeout = 1 minute
           search-domains = []
           ndots = 1
           positive-ttl = never
@@ -221,7 +231,7 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
         }
       }
       val resolver =
-        system.actorOf(Props(new AsyncDnsResolver(settings, new SimpleDnsCache(), (_, _) => List(client), ids)))
+        timedSystem.actorOf(Props(new AsyncDnsResolver(settings, new SimpleDnsCache(), (_, _) => List(client), ids)))
       val request = DnsProtocol.Resolve(exampleRequest.name, DnsProtocol.Ip(ipv4 = true, ipv6 = false))
       val localAddress = InetSocketAddress.createUnresolved("localhost", 41325)
 
@@ -240,10 +250,14 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
 
       // An orderly close leaves the pending lookup for the resolver's timeout/drop path.
       firstConnection.send(tcpClient, Tcp.PeerClosed)
+      // Observe the close on the same mailbox before advancing the real resolver's timer.
+      firstConnection.send(tcpClient, Identify("closed"))
+      firstConnection.expectMsg(ActorIdentity("closed", Some(tcpClient)))
+      timedSystem.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(settings.ResolveTimeout)
       expectMsgPF(5.seconds) {
         case Failure(_: AsyncDnsResolver.ResolveFailedException) =>
       }
-      droppedProbe.expectMsg(DropRequest(exampleRequest))
+      droppedProbe.expectMsg(5.seconds, DropRequest(exampleRequest))
 
       resolver ! request
       val freshSend = udpSocketProbe.expectMsgType[Udp.Send]
