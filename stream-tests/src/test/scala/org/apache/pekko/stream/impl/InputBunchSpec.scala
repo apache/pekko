@@ -45,6 +45,8 @@ class InputBunchSpec extends AnyWordSpec with Matchers {
       inputs.markInput(0)
       inputs.markInput(2)
       receive(FanIn.OnNext(2, "queued"))
+      // Completion does not deplete an inlet until its queued element is consumed.
+      receive(FanIn.OnComplete(2))
       receive(FanIn.OnComplete(3))
       inputs.cancel(4)
 
@@ -55,7 +57,7 @@ class InputBunchSpec extends AnyWordSpec with Matchers {
           |  marked:    ${flags(0, 2)}
           |  pending:   ${flags(2)}
           |  depleted:  ${flags(3)}
-          |  completed: ${flags(3)}
+          |  completed: ${flags(2, 3)}
           |  cancelled: ${flags(4)}
           |
           |    mark=2 pend=1 depl=0 pref=0""".stripMargin
