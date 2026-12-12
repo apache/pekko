@@ -1083,6 +1083,14 @@ private[remote] class Association(
         quarantineStoppedStream(s"Outbound control stream stopped with [$count] pending system messages.", uid)
       }
 
+    // The stream was stopped because of a quarantine, and that incarnation is not notified again. A new
+    // incarnation may have completed its handshake before the control queue was replaced, and its system
+    // messages may have been offered to the stopped stream. That incarnation is quarantined.
+    def quarantinePendingSystemMessagesOfCurrentIncarnation(): Unit =
+      pendingSystemMessages.get().foreach { case (uid, count) =>
+        quarantineLateSystemMessages(count, uid)
+      }
+
     val (queueValue, (control, completed)) =
       Source
         .fromGraph(new SendQueue[OutboundEnvelope](pending =>
@@ -1116,6 +1124,7 @@ private[remote] class Association(
       quarantinePending => {
         pendingAccounted.set(true)
         if (quarantinePending) quarantinePendingSystemMessages()
+        else quarantinePendingSystemMessagesOfCurrentIncarnation()
       },
       reason =>
         stoppedUid.future.value match {
