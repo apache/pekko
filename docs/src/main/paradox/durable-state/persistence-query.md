@@ -38,7 +38,7 @@ query side or read side in the popular CQRS architecture pattern - in which the 
 application implemented using Pekko persistence, is completely separated from the query side.
 
 For an alternative to asynchronous projection, see
-[storing a query representation with Pekko Persistence R2DBC 2.0.0-M1]($pekko.doc.dns$/docs/pekko-persistence-r2dbc/2.0.0-M1/durable-state-store.html#storing-query-representation).
+[storing a query representation with Pekko Persistence R2DBC]($pekko.doc.dns$/docs/pekko-persistence-r2dbc/2.0/durable-state-store.html#storing-query-representation).
 Additional columns can store selected fields, or a change handler can update a separate table. Both run in the
 same transaction as the durable state update, trading extra work on the write path for an atomic update.
 
