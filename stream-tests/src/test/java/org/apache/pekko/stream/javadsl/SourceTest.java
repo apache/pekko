@@ -940,6 +940,78 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustBeAbleToUseGather() throws Exception {
+    final CompletionStage<String> result =
+        Source.from(Arrays.asList(1, 2, 3, 4, 5))
+            .gather(
+                () ->
+                    new Gatherer<Integer, Integer>() {
+                      private int sum = 0;
+
+                      @Override
+                      public void apply(Integer elem, GatherCollector<Integer> collector) {
+                        sum += elem;
+                        collector.push(sum);
+                      }
+                    })
+            .runFold("", (acc, elem) -> acc + elem, system);
+
+    Assertions.assertEquals("1361015", result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustBeAbleToUseOneToOneGatherOnSubSource() throws Exception {
+    final CompletionStage<List<Integer>> result =
+        Source.from(List.of(1, 2, 3))
+            .groupBy(1, ignored -> 0)
+            .gather(() -> Gatherers.oneToOne(elem -> elem + 10))
+            .mergeSubstreams()
+            .runWith(Sink.seq(), system);
+
+    Assertions.assertEquals(
+        List.of(11, 12, 13), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustRejectMissingGatherer() {
+    Assertions.assertThrows(NullPointerException.class, () -> Source.single(1).gather(null));
+
+    final ExecutionException failure =
+        Assertions.assertThrows(
+            ExecutionException.class,
+            () ->
+                Source.single(1)
+                    .gather(() -> null)
+                    .runWith(Sink.ignore(), system)
+                    .toCompletableFuture()
+                    .get(3, TimeUnit.SECONDS));
+
+    Assertions.assertInstanceOf(IllegalStateException.class, failure.getCause());
+    Assertions.assertEquals(
+        "Gatherer factory must not return null", failure.getCause().getMessage());
+  }
+
+  @Test
+  public void mustBeAbleToUseGatherAsZipWithIndex() throws Exception {
+    final CompletionStage<String> result =
+        Source.from(Arrays.asList("A", "B", "C", "D"))
+            .gather(
+                () ->
+                    new Gatherer<String, String>() {
+                      private long index = 0L;
+
+                      @Override
+                      public void apply(String elem, GatherCollector<String> collector) {
+                        collector.push(elem + ":" + index);
+                        index += 1;
+                      }
+                    })
+            .runFold("", (acc, elem) -> acc + elem, system);
+
+    Assertions.assertEquals("A:0B:1C:2D:3", result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseMapWithAutoCloseableResource() throws Exception {
     final TestKit probe = new TestKit(system);
     final AtomicInteger closed = new AtomicInteger();
