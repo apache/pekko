@@ -38,13 +38,15 @@ itself, the materialized @scala[`Future`] @java[`CompletionStage`] waits for syn
 a final commit in `postStop`. It does not replace the sink's own materialized result. Use `Keep.both`
 to retain that result, for example to check errors reported only in an `IOResult`.
 
-Supports sinks built from GraphStages, including composite sinks such as `Sink.foreach`, `Sink.fold`,
-non-empty `Sink.combine` and GraphDSL graphs. The future completes only after every stage in the wrapped graph
-has run its `postStop` and internal cleanup, including stages in separate async islands.
+Supports sinks built from GraphStages and `Sink.cancelled`, including `Sink.foreach`, `Sink.fold`,
+`Sink.combine` and GraphDSL graphs of supported stages. An empty `Sink.combine` cancels its input like
+`Sink.cancelled` and retains its empty materialized collection. A watched `Sink.cancelled` requests cancellation
+on startup, subject to the stream's cancellation strategy. The future waits for every stage in the wrapped
+graph to run its `postStop` and internal cleanup, including stages in separate async islands. It does not
+wait for upstream stages outside that graph to observe cancellation.
 Wrapping a sink containing other module types throws an `IllegalArgumentException`. Examples include
 `Sink.fromSubscriber`, the sink returned by `preMaterialize`, and
 @scala[`Sink.asPublisher(fanout = false)`] @java[`Sink.asPublisher(AsPublisher.WITHOUT_FANOUT)`].
-`Sink.cancelled` is also unsupported, including the empty-collection case of `Sink.combine`.
 
 The future fails if a stage fails, including an exception from `postStop`, or if the stream is abruptly
 terminated. Cancellation with a non-failure cause completes it successfully; cancellation with

@@ -89,11 +89,13 @@ final class Sink[-In, +Mat](override val traversalBuilder: LinearTraversalBuilde
    * [[Flow#watchTermination]], which only observes termination before the sink, this allows waiting for any
    * cleanup or final commits performed by the sink itself.
    *
-   * Supports sinks built from GraphStages, including composite sinks such as `Sink.foreach`, `Sink.fold`,
-   * non-empty `Sink.combine` and GraphDSL graphs, and waits for all their stages to stop.
+   * Supports sinks built from GraphStages and `Sink.cancelled`, including `Sink.foreach`, `Sink.fold`,
+   * `Sink.combine` (even with an empty collection) and GraphDSL graphs of supported stages.
+   * Waits for all their stages to stop. A watched `Sink.cancelled` requests cancellation on startup
+   * according to the stream's cancellation strategy; the watch does not wait for upstream stages
+   * outside the sink to observe it.
    * Sinks containing other module types throw an [[IllegalArgumentException]]. These include
-   * `Sink.fromSubscriber`, the sink returned by `preMaterialize`, `Sink.asPublisher(fanout = false)`,
-   * and `Sink.cancelled` (also used by `Sink.combine` with an empty collection).
+   * `Sink.fromSubscriber`, the sink returned by `preMaterialize`, and `Sink.asPublisher(fanout = false)`.
    *
    * The termination future fails if a stage fails, including failures in `postStop`, or if the stream
    * is abruptly terminated. An upstream failure handled by the wrapped sink does not fail this future.

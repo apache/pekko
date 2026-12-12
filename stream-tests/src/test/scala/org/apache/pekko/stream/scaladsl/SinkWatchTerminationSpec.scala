@@ -525,13 +525,71 @@ class SinkWatchTerminationSpec extends StreamSpec {
       done.failed.futureValue shouldBe ex
     }
 
-    "reject sinks containing non-GraphStage modules" in {
-      val subscriber = TestSubscriber.manualProbe[Int]()
-      intercept[IllegalArgumentException](Sink.fromSubscriber(subscriber).watchTermination(Keep.right))
-      intercept[IllegalArgumentException](Sink.cancelled[Int].watchTermination(Keep.right))
-      intercept[IllegalArgumentException](Sink.asPublisher[Int](fanout = false).watchTermination(Keep.right))
+    "watch Sink.cancelled and keep its materialized value" in {
+      val sink = Sink.cancelled[Int]
+      val (pending, (original, done)) = Source.maybe[Int].toMat(sink.watchTermination(Keep.both))(Keep.both).run()
+      original shouldBe pekko.NotUsed
+      done.futureValue shouldBe Done
+      pending.future.futureValue shouldBe None
+
+      val watched = sink.watchTermination(Keep.right)
+      Source.empty[Int].runWith(watched).futureValue shouldBe Done
+      Source.failed[Int](new RuntimeException("upstream")).runWith(watched).futureValue shouldBe Done
+    }
+
+    "watch empty Sink.combine like Sink.cancelled without losing its empty collection" in {
       val empty = Sink.combine[Int, Int, Future[Done]](Seq.empty)(Broadcast[Int](_))
-      intercept[IllegalArgumentException](empty.watchTermination(Keep.right))
+      val (pending, (results, done)) = Source.maybe[Int].toMat(empty.watchTermination(Keep.both))(Keep.both).run()
+      results shouldBe Seq.empty
+      done.futureValue shouldBe Done
+      pending.future.futureValue shouldBe None
+    }
+
+    "watch Sink.cancelled alongside a sibling and preserve the sibling's failure" in {
+      val ex = new RuntimeException("sibling failed") with NoStackTrace
+      val other = Sink.foreach[Int](_ => throw ex)
+      val sink = Sink.combine(other, Sink.cancelled[Int])(Broadcast[Int](_))
+      (Source.single(1).runWith(sink.watchTermination(Keep.right)).failed.futureValue should be).theSameInstanceAs(ex)
+    }
+
+    "wait for cleanup upstream of Sink.cancelled and report a late postStop failure" in {
+      val ex = new RuntimeException("upstream cleanup failed") with NoStackTrace
+      val received = Promise[Throwable]()
+      val finish = Promise[pekko.stream.stage.AsyncCallback[Unit]]()
+      val flow = new GraphStage[FlowShape[Int, Int]] {
+        val in = Inlet[Int]("cleanup.in")
+        val out = Outlet[Int]("cleanup.out")
+        override val shape = FlowShape(in, out)
+        override def createLogic(attributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler with OutHandler {
+            override def onPush(): Unit = push(out, grab(in))
+            override def onPull(): Unit = pull(in)
+            override def onDownstreamFinish(cause: Throwable): Unit = {
+              received.success(cause)
+              setKeepGoing(true)
+              cancel(in, cause)
+              finish.success(getAsyncCallback[Unit](_ => completeStage()))
+            }
+            override def postStop(): Unit = throw ex
+            setHandlers(in, out, this)
+          }
+      }
+      val sink = Flow.fromGraph(flow).to(Sink.cancelled[Int]).watchTermination(Keep.right)
+      val done = Source.maybe[Int].runWith(sink)
+      val callback = finish.future.futureValue
+      try {
+        received.future.futureValue shouldBe SubscriptionWithCancelException.NoMoreElementsNeeded
+        done.isCompleted shouldBe false
+      } finally callback.invoke(())
+      (done.failed.futureValue should be).theSameInstanceAs(ex)
+    }
+
+    "reject sinks containing unsupported modules, even alongside Sink.cancelled" in {
+      val subscriber = Sink.fromSubscriber(TestSubscriber.manualProbe[Int]())
+      intercept[IllegalArgumentException](subscriber.watchTermination(Keep.right))
+      val mixed = Sink.combine(subscriber, Sink.cancelled[Int])(Broadcast[Int](_))
+      intercept[IllegalArgumentException](mixed.watchTermination(Keep.right))
+      intercept[IllegalArgumentException](Sink.asPublisher[Int](fanout = false).watchTermination(Keep.right))
       val (result, preMaterialized) = Sink.ignore.preMaterialize()
       intercept[IllegalArgumentException](preMaterialized.watchTermination(Keep.right))
       Source.empty[Int].runWith(preMaterialized)

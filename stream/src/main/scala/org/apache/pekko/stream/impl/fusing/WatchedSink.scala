@@ -31,7 +31,7 @@ import org.apache.pekko.util.OptionVal
 /**
  * INTERNAL API
  *
- * Observes every GraphStage in the sink, including stages in separate async islands.
+ * Observes all stages in the sink, including cancellation and separate async islands.
  * The materialized-value stack is local to each traversal, so failed, concurrent and
  * reentrant materializations never share a tracker.
  */
@@ -48,7 +48,13 @@ import org.apache.pekko.util.OptionVal
       step match {
         case EmptyTraversal        =>
         case Concat(first, second) => pending = first :: second :: pending
-        case other                 => steps += other
+        // CancelSink owns no external subscriber. Adapt it only here, so it participates
+        // in the same materialized-value stack and termination tracking as ordinary stages.
+        case MaterializeAtomic(cancel: CancelSink, outToSlots) =>
+          val stage = new CancelledSinkStage(cancel.shape)
+          steps += MaterializeAtomic(GraphStageModule(cancel.shape, cancel.attributes, stage), outToSlots)
+        case EnterIsland(SinkModuleIslandTag) => steps += EnterIsland(GraphStageTag)
+        case other                            => steps += other
       }
     }
     val allSteps = steps.result()
@@ -56,7 +62,7 @@ import org.apache.pekko.util.OptionVal
       case MaterializeAtomic(_: GraphStageModule[?, ?], _) => true
       case MaterializeAtomic(other, _)                     =>
         throw new IllegalArgumentException(
-          s"Sink.watchTermination is only supported for sinks built from GraphStages, but [$sink] contains [$other].")
+          s"Sink.watchTermination requires GraphStages or Sink.cancelled, but [$sink] contains [$other].")
       case _ => false
     }
     require(stageCount > 0, "Sink.watchTermination requires at least one GraphStage")
@@ -92,7 +98,22 @@ import org.apache.pekko.util.OptionVal
       val materialization = value.asInstanceOf[Materialization]
       matF(materialization.values.removeLast().asInstanceOf[Mat], materialization.tracker.future)
     })
-    new Sink(builder.copy(traversalSoFar = result), sink.shape)
+    // Composite sinks enter islands in the traversal above. A standalone Sink.cancelled
+    // (also used by empty Sink.combine) carries its island on the builder instead.
+    // Both must use the GraphStage materializer; all other SinkModules were rejected.
+    val islandTag = builder.islandTag match {
+      case OptionVal.Some(SinkModuleIslandTag) => OptionVal.Some(GraphStageTag)
+      case other                               => other
+    }
+    new Sink(builder.copy(traversalSoFar = result, islandTag = islandTag), sink.shape)
+  }
+
+  private final class CancelledSinkStage(override val shape: SinkShape[Any]) extends GraphStage[SinkShape[Any]] {
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new GraphStageLogic(shape) {
+        setHandler(shape.in, eagerTerminateInput)
+        override def preStart(): Unit = cancel(shape.in)
+      }
   }
 
   private class Materialization(stageCount: Int) {

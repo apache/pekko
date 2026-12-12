@@ -24,7 +24,7 @@ A reporter supplies its first local failure after GraphInterpreter.finalizeStage
 has attempted both hooks. We model the order in which reports take the monitor,
 NOT wall-clock failure order. Publication happens after leaving the monitor.
 
-See SinkWatchTerminationSpec (outlet handler, cleanup failures, lazySink) and
+See SinkWatchTerminationSpec (Sink.cancelled, cleanup failures, lazySink) and
 GraphInterpreterSpec (nested reporters and callbacks outside the monitor).
 The two-stage interleavings are in proofs/experiments/stream/SinkTermination.tla.
 This is a safety model, not a proof of Scala equivalence or scheduler progress.
@@ -146,6 +146,53 @@ theorem decisionWinsBeforeSender (sender handler : Nat) :
     let last := report first 0 (outcome (.cancel (some sender)) none none)
     first.published = false ∧ last.published = false ∧
       (publish last).published = true ∧ (publish last).winner = some handler := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+-- Project the flattened traversal to its atomic modules. WatchedSink replaces
+-- CancelSink with one GraphStage, even under Sink.combine. A foreign module
+-- rejects the entire traversal before materialization. Island tags, port
+-- wiring and the materialized-value stack are exercised by the DSL tests.
+inductive Atom where
+  | stage | cancelled | foreign
+  deriving DecidableEq
+
+def registrations : List Atom → Option Nat
+  | [] => some 0
+  | .foreign :: _ => none
+  | .stage :: xs | .cancelled :: xs => (registrations xs).map Nat.succ
+
+-- Relate the registration pass to the independent length of the input,
+-- not to the number of elements or the number of non-cancelling branches.
+theorem registrationCount (xs : List Atom) :
+    registrations xs = if .foreign ∈ xs then none else some xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    cases x <;> simp [registrations, ih] <;> split <;> rfl
+
+-- A sink must have at least one reporter. Start the existing monitor model
+-- from the accepted count; its invariant now applies to the original graph.
+theorem acceptedInvariant {xs : List Atom} {n : Nat} {s : Tracker}
+    (accepted : registrations xs = some (n + 1)) (h : Reachable n s) :
+    .foreign ∉ xs ∧ Safe n s ∧ s.remaining + s.reports.length = xs.length := by
+  rw [registrationCount] at accepted
+  split at accepted
+  · contradiction
+  · rename_i supported
+    have safe := invariant h
+    exact ⟨supported, safe, safe.2.2.1.trans (Option.some.inj accepted).symm⟩
+
+-- Sink.cancelled initiates ordinary cancellation, not a terminal result
+-- for the entire sink. In either report order a late postStop failure from
+-- the other watched stage still wins. See the gated cleanup test in Scala.
+theorem cancelledWithCleanupFailure (e : Nat) :
+    let cancel := outcome (.cancel none) none none
+    let cleanup := outcome .complete (some e) none
+    let d := report (start 1) 0 cancel
+    let u := report (start 1) 1 cleanup
+    (publish d).published = false ∧ (publish u).published = false ∧
+    (publish (report d 1 cleanup)).winner = some e ∧
+    (publish (report u 0 cancel)).winner = some e := by
   exact ⟨rfl, rfl, rfl, rfl⟩
 
 end SinkTermination
