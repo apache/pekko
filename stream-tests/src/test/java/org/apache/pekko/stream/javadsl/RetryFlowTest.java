@@ -120,6 +120,33 @@ public class RetryFlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void withBackoffShouldEmitTheLastResultWhenTheFlowStops() {
+    final Flow<Integer, Integer, NotUsed> retryFlow =
+        RetryFlow.withBackoff(
+            Duration.ZERO,
+            Duration.ofSeconds(1),
+            0d,
+            1,
+            Flow.<Integer>create().take(1),
+            (in, out) -> Optional.of(in + 1));
+
+    final Pair<TestPublisher.Probe<Integer>, TestSubscriber.Probe<Integer>> probes =
+        TestSource.<Integer>create(system)
+            .via(retryFlow)
+            .toMat(TestSink.create(system), Keep.both())
+            .run(system);
+
+    final TestPublisher.Probe<Integer> source = probes.first();
+    final TestSubscriber.Probe<Integer> sink = probes.second();
+
+    sink.request(1);
+    source.sendNext(10);
+    assertEquals(10, sink.expectNext().intValue());
+    sink.expectComplete();
+    source.expectCancellation();
+  }
+
+  @Test
   public void withBackoffAndContextShouldRetry() {
     final Duration minBackoff = Duration.ofMillis(10);
     final Duration maxBackoff = Duration.ofSeconds(5);

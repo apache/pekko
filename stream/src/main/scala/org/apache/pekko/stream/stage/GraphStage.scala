@@ -1010,6 +1010,12 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   final protected def isClosed[T](out: Outlet[T]): Boolean = (conn(out).portState & OutClosed) != 0
 
   /**
+   * INTERNAL API: The connected inlet can close before cancellation is delivered to this outlet.
+   */
+  @InternalApi private[stream] final def isDownstreamInletClosed(out: Outlet[?]): Boolean =
+    (conn(out).portState & InClosed) != 0
+
+  /**
    * Read a number of elements from the given inlet and continue with the given function,
    * suspending execution if necessary. This action replaces the [[InHandler]]
    * for the given inlet if suspension is needed and reinstalls the current

@@ -61,7 +61,12 @@ import pekko.util.OptionVal
 
   override def createLogic(attributes: Attributes): GraphStageLogic = new TimerGraphStageLogic(shape) {
 
+    import RetryFlowCoordinator.RetryCurrentElement
+
     private var elementInProgress: OptionVal[In] = OptionVal.none
+    // Keep the latest result until the retry is sent; closing the wrapped flow can make the retry impossible.
+    private var pendingRetryResult: OptionVal[Out] = OptionVal.none
+    private var retryReady = false
     private var retryNo = 0
 
     setHandler(
@@ -69,9 +74,12 @@ import pekko.util.OptionVal
       new InHandler {
         override def onPush(): Unit = {
           val element = grab(externalIn)
-          elementInProgress = OptionVal.Some(element)
-          retryNo = 0
-          pushInternal(element)
+          if (!wrappedInputClosed) {
+            elementInProgress = OptionVal.Some(element)
+            retryNo = 0
+            push(internalOut, element)
+          }
+          // An already-queued cancellation will finish the stage; no attempt was sent.
         }
 
         override def onUpstreamFinish(): Unit =
@@ -85,20 +93,21 @@ import pekko.util.OptionVal
       new OutHandler {
 
         override def onPull(): Unit = {
-          if (elementInProgress.isEmpty) {
-            if (!hasBeenPulled(externalIn) && !isClosed(externalIn)) {
-              pull(externalIn)
-            }
+          if (retryReady) {
+            trySendRetry()
+          } else if (elementInProgress.isEmpty && !hasBeenPulled(externalIn) && !isClosed(externalIn)) {
+            pull(externalIn)
           }
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
           if (elementInProgress.isEmpty || !cause.isInstanceOf[NonFailureCancellation]) {
+            if (pendingRetryResult.isDefined) cancelTimer(RetryCurrentElement)
             super.onDownstreamFinish(cause)
-          } else {
-            // emit elements before finishing
-            setKeepGoing(true)
+          } else if (pendingRetryResult.isDefined) {
+            finishWrappedFlow()
           }
+          // Otherwise, an element already sent to the flow can still produce its final result.
         }
       })
 
@@ -107,19 +116,21 @@ import pekko.util.OptionVal
       new InHandler {
         override def onPush(): Unit = {
           val result = grab(internalIn)
-          elementInProgress match {
-            case OptionVal.Some(_) if retryNo == maxRetries => pushExternal(result)
-            case OptionVal.Some(in)                         =>
-              decideRetry(in, result) match {
-                case None          => pushExternal(result)
-                case Some(element) => planRetry(element)
-              }
-            case _ =>
-              failStage(
-                new IllegalStateException(
-                  s"inner flow emitted unexpected element $result; the flow must be one-in one-out"))
+          if (elementInProgress.isEmpty || pendingRetryResult.isDefined) {
+            failStage(
+              new IllegalStateException(
+                s"inner flow emitted unexpected element $result; the flow must be one-in one-out"))
+          } else if (retryNo == maxRetries || isClosed(internalOut)) {
+            pushExternal(result)
+          } else {
+            decideRetry(elementInProgress.get, result) match {
+              case None          => pushExternal(result)
+              case Some(element) => planRetry(element, result)
+            }
           }
         }
+
+        override def onUpstreamFinish(): Unit = finishWrappedFlow()
       })
 
     setHandler(externalOut,
@@ -129,29 +140,50 @@ import pekko.util.OptionVal
           if (!hasBeenPulled(internalIn)) pull(internalIn)
       })
 
-    private def pushInternal(element: In): Unit = {
-      push(internalOut, element)
-    }
-
     private def pushExternal(result: Out): Unit = {
       elementInProgress = OptionVal.none
       push(externalOut, result)
-      if (isClosed(externalIn)) {
+      if (isClosed(externalIn) || isClosed(internalOut)) {
         completeStage()
-      } else if (isAvailable(internalOut)) {
+      } else if (isAvailable(internalOut) && !wrappedInputClosed) {
         pull(externalIn)
       }
     }
 
-    private def planRetry(element: In): Unit = {
+    private def planRetry(element: In, result: Out): Unit = {
       val delay = RetrySupport.calculateDelay(retryNo, minBackoff, maxBackoff, randomFactor)
       elementInProgress = OptionVal.Some(element)
+      pendingRetryResult = OptionVal.Some(result)
       retryNo += 1
       pull(internalIn)
-      scheduleOnce(RetryFlowCoordinator.RetryCurrentElement, delay)
+      scheduleOnce(RetryCurrentElement, delay)
     }
 
-    override def onTimer(timerKey: Any): Unit = pushInternal(elementInProgress.get)
+    // With fused ports, the wrapped inlet can be closed before our cancellation notification arrives.
+    // GraphStageLogic.push would discard an element sent in that interval.
+    private def wrappedInputClosed: Boolean = isDownstreamInletClosed(internalOut)
+
+    private def trySendRetry(): Unit = {
+      if (isAvailable(internalOut) && !wrappedInputClosed) {
+        pendingRetryResult = OptionVal.none
+        retryReady = false
+        push(internalOut, elementInProgress.get)
+      } else retryReady = true
+    }
+
+    private def finishWrappedFlow(): Unit = {
+      if (pendingRetryResult.isDefined) {
+        cancelTimer(RetryCurrentElement)
+        val result = pendingRetryResult.get
+        pendingRetryResult = OptionVal.none
+        retryReady = false
+        elementInProgress = OptionVal.none
+        push(externalOut, result)
+      }
+      completeStage()
+    }
+
+    override def onTimer(timerKey: Any): Unit = trySendRetry()
 
   }
 }
