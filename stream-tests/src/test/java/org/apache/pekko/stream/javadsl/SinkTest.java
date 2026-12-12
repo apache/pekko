@@ -457,6 +457,35 @@ public class SinkTest extends StreamTestJupiter {
   }
 
   @Test
+  public void watchTerminationMustRejectUnsupportedSinkModules() {
+    assertThrows(
+        IllegalArgumentException.class, () -> Sink.cancelled().watchTermination(Keep.right()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Sink.asPublisher(AsPublisher.WITHOUT_FANOUT).watchTermination(Keep.right()));
+  }
+
+  @Test
+  public void watchTerminationMustObserveBothCombinedSinks() throws Exception {
+    final List<Integer> left = new ArrayList<>();
+    final List<Integer> right = new ArrayList<>();
+    final Sink<Integer, NotUsed> combined =
+        Sink.combine(
+            Sink.<Integer>foreach(left::add),
+            Sink.<Integer>foreach(right::add),
+            List.of(),
+            Broadcast::create);
+
+    final Pair<NotUsed, CompletionStage<Done>> result =
+        Source.range(1, 3).runWith(combined.watchTermination(Keep.both()), system);
+
+    assertSame(NotUsed.getInstance(), result.first());
+    assertEquals(Done.done(), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(List.of(1, 2, 3), left);
+    assertEquals(List.of(1, 2, 3), right);
+  }
+
+  @Test
   public void watchTerminationMustReportFailure() {
     final RuntimeException failure = new RuntimeException("sink failed");
     final CompletionStage<Done> done =

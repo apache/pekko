@@ -108,17 +108,19 @@ private theorem appendCause (xs : List Cause) (c : Cause) :
 
 theorem reportSafe {n : Nat} {s : Tracker} (h : Safe n s) (i : Nat) (c : Cause) :
     Safe n (report s i c) := by
-  by_cases mem : i ∈ s.pending
-  · obtain ⟨unique, count, total, winner, published⟩ := h
+  unfold report
+  split
+  · rename_i mem
+    obtain ⟨unique, count, total, winner, published⟩ := h
     have nonempty : s.pending ≠ [] := by intro e; simp [e] at mem
     have pos : 0 < s.pending.length := by
       cases he : s.pending with
       | nil => exact False.elim (nonempty he)
       | cons => simp
-    simp only [report, if_pos mem, Safe, List.length_erase_of_mem mem,
+    simp only [Safe, List.length_erase_of_mem mem,
       List.length_append, List.length_cons, List.length_nil, appendCause]
     exact ⟨unique.erase i, by omega, by omega, by rw [winner], fun pub => False.elim (nonempty (published pub))⟩
-  · simpa [report, mem] using h
+  · exact h
 
 inductive Reachable (n : Nat) : Tracker → Prop where
   | startHere : Reachable n (start n)
@@ -132,11 +134,12 @@ theorem invariant {n : Nat} {s : Tracker} (h : Reachable n s) : Safe n s := by
   | startHere => simp [Safe, start, List.nodup_range]
   | stopped _ i c ih => exact reportSafe ih i c
   | @published s _ ih =>
-    by_cases done : s.remaining = 0
-    · obtain ⟨unique, count, total, winner, _⟩ := ih
-      simp only [publish, if_pos done, Safe]
+    unfold publish
+    split
+    · rename_i done
+      obtain ⟨unique, count, total, winner, _⟩ := ih
       exact ⟨unique, count, total, winner, fun _ => List.length_eq_zero_iff.mp (count.symm.trans done)⟩
-    · simpa [publish, done] using ih
+    · exact ih
 
 theorem decisionWinsBeforeSender (sender handler : Nat) :
     let first := report (start 1) 1 (outcome (.fail handler) none none)

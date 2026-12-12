@@ -22,6 +22,8 @@ EXTENDS Integers
 \* handler and hook tests in SinkWatchTerminationSpec, and the duplicate and
 \* callback tests in GraphInterpreterSpec. The Lean companion proves the
 \* reporter accounting for any positive stage count.
+\* The model starts after a sink is accepted. See javadsl/SinkTest for the
+\* combined sink and for modules rejected before materialization.
 \*
 \* Run in a temporary directory containing the .tla and .cfg:
 \*   apalache-mc typecheck SinkTermination.tla
