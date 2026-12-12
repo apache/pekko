@@ -412,8 +412,11 @@ lazy val protobufV3 = pekkoModule("protobuf-v3")
     // redefining the fullClasspath with just what we need to avoid the cyclic task dependency
     assembly / fullClasspath := (Runtime / managedClasspath).value ++ (Compile / products).value.map(Attributed.blank),
     assembly / test := {}, // assembly runs tests for unknown reason which introduces another cyclic dependency to packageBin via exportedJars
-    description :=
-      s"Apache Pekko Protobuf V3 is a shaded version of the protobuf runtime. Original POM: https://github.com/protocolbuffers/protobuf/blob/v${Dependencies.Protobuf.protobufJavaVersion}/java/pom.xml")
+    description := {
+      val version = Dependencies.Protobuf.protobufJavaVersion
+      "Apache Pekko Protobuf V3 is a shaded version of the protobuf runtime. Original POM: " +
+      s"https://repo.maven.apache.org/maven2/com/google/protobuf/protobuf-java/$version/protobuf-java-$version.pom"
+    })
 
 lazy val pki =
   pekkoModule("pki")
