@@ -48,8 +48,20 @@ import pekko.util.{ ByteString, ByteStringBuilder }
     drainDeflater(deflater, buffer)
   }
   protected def flushWithBuffer(buffer: Array[Byte]): ByteString = {
-    val written = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)
-    ByteString.fromArray(buffer, 0, written)
+    var written = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)
+    val first = ByteString.fromArray(buffer, 0, written)
+    if (written < buffer.length) first
+    else {
+      // A full buffer does not mean that SYNC_FLUSH is complete, even if the input was consumed.
+      // newTempBuffer always allocates more than six bytes, so a flush marker can fit.
+      val result = new ByteStringBuilder
+      result ++= first
+      while (written == buffer.length) {
+        written = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)
+        if (written > 0) result ++= ByteString.fromArray(buffer, 0, written)
+      }
+      result.result()
+    }
   }
   protected def finishWithBuffer(buffer: Array[Byte]): ByteString = {
     deflater.finish()
