@@ -454,12 +454,24 @@ import pekko.stream.{ Shape, _ }
       // A delay on the sink alone must not postpone cancellation or introduce demand.
       override def preStart(): Unit = {
         val upstream = portToConn(in.id).outOwner
-        if (upstream ne null) {
-          val strategy = upstream.attributes.mandatoryAttribute[Attributes.CancellationStrategy]
-          if (strategy ne attributes.mandatoryAttribute[Attributes.CancellationStrategy])
-            attributes = attributes and Attributes(strategy)
+        // A source can finish in preStart and release its outlet before this sink starts.
+        // Close our inlet now rather than scheduling a delay for a missing upstream.
+        val strategy =
+          if (upstream eq null) Attributes.CancellationStrategy.Default
+          else upstream.attributes.mandatoryAttribute[Attributes.CancellationStrategy]
+        if (strategy ne attributes.mandatoryAttribute[Attributes.CancellationStrategy])
+          attributes = attributes and strategy
+        strategy.strategy match {
+          case _: Attributes.CancellationStrategy.AfterDelay =>
+            // Let a source that finishes during initialization close this inlet without starting a timer.
+            // This stage has no other ports, so closing its only inlet is enough to stop it.
+            setHandler(in, totallyIgnorantInput)
+            getAsyncCallback[Unit] { _ =>
+              // The outlet can already be closed while its terminal signal is still queued.
+              if ((portToConn(in.id).portState & GraphInterpreter.OutClosed) == 0) cancel(in)
+            }.invoke(())
+          case _ => cancel(in)
         }
-        cancel(in)
       }
     }
   }
