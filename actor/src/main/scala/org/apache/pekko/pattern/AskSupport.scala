@@ -612,9 +612,12 @@ private[pekko] final class PromiseActorRef(
     case unexpected  => throw new IllegalStateException(s"Unexpected state: $unexpected")
   }
 
+  private def deadLetterReply(message: Any, sender: ActorRef): Unit =
+    provider.deadLetters ! DeadLetter(message, if (sender eq Actor.noSender) provider.deadLetters else sender, this)
+
   override def !(message: Any)(implicit sender: ActorRef = Actor.noSender): Unit = state match {
     case Stopped | _: StoppedWithPath =>
-      provider.deadLetters ! DeadLetter(message, if (sender eq Actor.noSender) provider.deadLetters else sender, this)
+      deadLetterReply(message, sender)
       onComplete(message, alreadyCompleted = true)
     case _ =>
       if (message == null) throw InvalidMessageException("Message is null")
@@ -624,8 +627,9 @@ private[pekko] final class PromiseActorRef(
         case other             => Success(other)
       }
       val alreadyCompleted = !result.tryComplete(promiseResult)
+      // A competing reply can complete the promise before its stop callback runs.
       if (alreadyCompleted)
-        provider.deadLetters ! message
+        deadLetterReply(message, sender)
       onComplete(message, alreadyCompleted)
   }
 
