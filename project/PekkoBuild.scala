@@ -181,6 +181,10 @@ object PekkoBuild {
         url("https://github.com/apache/pekko"),
         "scm:git:https://github.com/apache/pekko.git",
         "scm:git:git@github.com:apache/pekko.git")),
+    releaseNotesURL := {
+      if (isSnapshot.value) None
+      else Some(url(s"https://pekko.apache.org/docs/pekko/${version.value}/release-notes/index.html"))
+    },
     apiURL := Some(url(s"https://pekko.apache.org/api/pekko/${version.value}")),
     initialCommands :=
       """|import language.postfixOps
