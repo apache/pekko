@@ -65,14 +65,21 @@ public class AttributesTest extends StreamTestJupiter {
         Optional.of(new Attributes.Name("b")), attributes.getAttribute(Attributes.Name.class));
   }
 
-  @Deprecated
+  @Test
+  public void mustGetFirstAttributeByClassWithDefault() {
+    Attributes.Name fallback = new Attributes.Name("fallback");
+    assertEquals(
+        new Attributes.Name("a"), attributes.getFirstAttribute(Attributes.Name.class, fallback));
+    assertEquals(
+        fallback, Attributes.inputBuffer(1, 2).getFirstAttribute(Attributes.Name.class, fallback));
+  }
+
   @Test
   public void mustGetPossiblyMissingFirstAttributeByClass() {
     assertEquals(
         Optional.of(new Attributes.Name("a")), attributes.getFirstAttribute(Attributes.Name.class));
   }
 
-  @Deprecated
   @Test
   public void mustGetMissingFirstAttributeByClass() {
     assertEquals(Optional.empty(), attributes.getFirstAttribute(Attributes.LogLevels.class));
