@@ -28,7 +28,8 @@ does not have a @scala[matching case] @java[match defined] the stream is failed.
 Recovering can be useful if you want to gracefully complete a stream on failure while letting 
 downstream know that there was a failure.
 
-Throwing an exception inside `recover` _will_ be logged on ERROR level automatically.
+If the recovery function throws a non-fatal exception, the stream fails with that exception.
+Returning `null` fails the stream with a `NullPointerException`, even if downstream has not requested an element.
 
 ## Reactive Streams semantics
 
@@ -38,7 +39,7 @@ Throwing an exception inside `recover` _will_ be logged on ERROR level automatic
 
 **backpressures** when downstream backpressures, not when failure happened
 
-**completes** when upstream completes or upstream failed with exception pf can handle
+**completes** when upstream completes or after the recovery element is emitted
 
 @@@
 
