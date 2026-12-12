@@ -30,8 +30,8 @@ With one operation per key:
 
 With an explicit limit per key:
 
-@apidoc[Source.mapAsyncPartitioned](Source) { scala="#mapAsyncPartitioned[T,P](parallelism:Int,concurrency:Int)(partitioner:Out=%3EP)(f:(Out,P)=%3Escala.concurrent.Future[T]):FlowOps.this.Repr[T]" java="#mapAsyncPartitioned(int,int,org.apache.pekko.japi.function.Function,org.apache.pekko.japi.function.Function2)" }
-@apidoc[Flow.mapAsyncPartitioned](Flow) { scala="#mapAsyncPartitioned[T,P](parallelism:Int,concurrency:Int)(partitioner:Out=%3EP)(f:(Out,P)=%3Escala.concurrent.Future[T]):FlowOps.this.Repr[T]" java="#mapAsyncPartitioned(int,int,org.apache.pekko.japi.function.Function,org.apache.pekko.japi.function.Function2)" }
+@apidoc[Source.mapAsyncPartitioned](Source) { scala="#mapAsyncPartitioned[T,P](parallelism:Int,perPartitionConcurrency:Int)(partitioner:Out=%3EP)(f:(Out,P)=%3Escala.concurrent.Future[T]):FlowOps.this.Repr[T]" java="#mapAsyncPartitioned(int,int,org.apache.pekko.japi.function.Function,org.apache.pekko.japi.function.Function2)" }
+@apidoc[Flow.mapAsyncPartitioned](Flow) { scala="#mapAsyncPartitioned[T,P](parallelism:Int,perPartitionConcurrency:Int)(partitioner:Out=%3EP)(f:(Out,P)=%3Escala.concurrent.Future[T]):FlowOps.this.Repr[T]" java="#mapAsyncPartitioned(int,int,org.apache.pekko.japi.function.Function,org.apache.pekko.japi.function.Function2)" }
 
 ## Description
 
@@ -40,17 +40,17 @@ Up to `parallelism` elements can be processed concurrently, but regardless of th
 order will be kept when results complete. For use cases where order does not matter, `mapAsyncPartitionedUnordered` can be used.
 
 By default only one operation is in flight per key. When independent work for the same key may
-overlap, set `concurrency`. For example, to run at most two lookups per customer with a window of eight:
+overlap, set `perPartitionConcurrency`. For example, to run at most two lookups per customer with a window of eight:
 
-@scala[`mapAsyncPartitioned(parallelism = 8, concurrency = 2)(request => request.customerId)(lookup)`]
+@scala[`mapAsyncPartitioned(parallelism = 8, perPartitionConcurrency = 2)(request => request.customerId)(lookup)`]
 @java[`mapAsyncPartitioned(8, 2, request -> request.customerId(), lookup)`]
 
 Calls for a key start in input order, but their side effects may finish out of order. Use keys
-with stable equality and hash codes. With an explicit `concurrency` limit, completing an operation
+with stable equality and hash codes. With an explicit `perPartitionConcurrency` limit, completing an operation
 lets the next waiting request for that key start even if an earlier result still blocks emission.
 Waiting inputs, running operations and completed results all count towards `parallelism`.
 A busy key can fill this window.
-Both limits must be positive and `concurrency` must be less than `parallelism`, except for (1, 1).
+Both limits must be positive and `perPartitionConcurrency` must be less than `parallelism`, except for (1, 1).
 
 A successful null result is dropped.
 A synchronous exception from either function is supervised in the same way as a failed

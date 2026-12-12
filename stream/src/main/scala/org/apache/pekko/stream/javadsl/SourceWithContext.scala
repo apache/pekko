@@ -320,19 +320,20 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
   }
 
   /**
-   * Allows up to `concurrency` operations in flight per key and emits results in input order.
+   * Allows up to `perPartitionConcurrency` operations in flight per key and emits results in input order.
    * A null result drops its context too.
    * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
-   * and `concurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
+   * and `perPartitionConcurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
    *
    * @since 2.1.0
    */
   def mapAsyncPartitioned[Out2, P](
       parallelism: Int,
-      concurrency: Int,
+      perPartitionConcurrency: Int,
       partitioner: function.Function[? >: Out, ? <: P],
       f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: Out2]]): SourceWithContext[Out2, Ctx, Mat] = {
-    viaScala(_.mapAsyncPartitioned(parallelism, concurrency)(partitioner(_))((a, b) => stageToScala(f(a, b))))
+    viaScala(_.mapAsyncPartitioned(parallelism, perPartitionConcurrency)(partitioner(_))((a, b) =>
+      stageToScala(f(a, b))))
   }
 
   /**

@@ -1406,21 +1406,21 @@ trait FlowOps[+Out, +Mat] {
   }
 
   /**
-   * Allows up to `concurrency` operations in flight per key. Calls for a key start in input order;
+   * Allows up to `perPartitionConcurrency` operations in flight per key. Calls for a key start in input order;
    * results retain global input order. A completed operation frees its key permit even if its result
    * is waiting for downstream.
    * Successful null results are dropped. Supervision is the same as for the single-limit overload.
    * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
-   * and `concurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
+   * and `perPartitionConcurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
    *
    * @since 2.1.0
    */
-  def mapAsyncPartitioned[T, P](parallelism: Int, concurrency: Int)(
+  def mapAsyncPartitioned[T, P](parallelism: Int, perPartitionConcurrency: Int)(
       partitioner: Out => P)(
       f: (Out, P) => Future[T]): Repr[T] = {
-    if (parallelism == 1 && concurrency == 1) mapAsyncPartitioned(1)(partitioner)(f)
+    if (parallelism == 1 && perPartitionConcurrency == 1) mapAsyncPartitioned(1)(partitioner)(f)
     else
-      via(new ConcurrentMapAsyncPartitioned(parallelism, concurrency, partitioner, f)
+      via(new ConcurrentMapAsyncPartitioned(parallelism, perPartitionConcurrency, partitioner, f)
         .withAttributes(DefaultAttributes.mapAsyncPartition and SourceLocation.forLambda(f)))
   }
 

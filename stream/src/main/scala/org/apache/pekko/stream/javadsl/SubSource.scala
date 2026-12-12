@@ -477,21 +477,21 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.mapAsyncPartitioned(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
 
   /**
-   * Allows up to `concurrency` operations in flight per key. Calls for a key start in input order;
+   * Allows up to `perPartitionConcurrency` operations in flight per key. Calls for a key start in input order;
    * results retain global input order. A completed operation frees its key permit even if its result
    * is waiting for downstream.
    * Successful null results are dropped. Supervision is the same as for the single-limit overload.
    * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
-   * and `concurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
+   * and `perPartitionConcurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
    *
    * @since 2.1.0
    */
   def mapAsyncPartitioned[T, P](
       parallelism: Int,
-      concurrency: Int,
+      perPartitionConcurrency: Int,
       partitioner: function.Function[? >: Out, ? <: P],
       f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: T]]): SubSource[T, Mat] =
-    new SubSource(delegate.mapAsyncPartitioned(parallelism, concurrency)(partitioner(_))((a, b) =>
+    new SubSource(delegate.mapAsyncPartitioned(parallelism, perPartitionConcurrency)(partitioner(_))((a, b) =>
       stageToScala(f(a, b))))
 
   /**

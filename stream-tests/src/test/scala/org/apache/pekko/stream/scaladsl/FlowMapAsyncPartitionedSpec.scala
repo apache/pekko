@@ -91,7 +91,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       val started = TestProbe()
       val promises = Array.fill(5)(Promise[Int]())
       val downstream = Source(0 until 5)
-        .mapAsyncPartitioned(parallelism = 4, concurrency = 2)(_ == 3) { (n, _) =>
+        .mapAsyncPartitioned(parallelism = 4, perPartitionConcurrency = 2)(_ == 3) { (n, _) =>
           started.ref ! n
           promises(n).future
         }
