@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.io
 
+import java.io.IOException
 import java.net._
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
@@ -37,6 +38,7 @@ import pekko.actor.Identify
 import pekko.actor.Kill
 import pekko.io.Dns
 import pekko.io.DnsProvider
+import pekko.io.Inet
 import pekko.io.SimpleDnsCache
 import pekko.io.Tcp._
 import pekko.io.dns.DnsProtocol
@@ -160,16 +162,22 @@ class TcpSpec extends StreamSpec("""
     }
 
     "fail the materialized future when the connection fails" in {
+      val cause = new IOException("failed to configure the socket")
+      val failBeforeConnect = new Inet.SocketOption {
+        override def beforeConnect(s: Socket): Unit = throw cause
+      }
+      // Fail before connecting rather than assuming that a particular port is unreachable.
+      val address = new InetSocketAddress(InetAddress.getLoopbackAddress, 1)
       val tcpWriteProbe = new TcpWriteProbe()
       val future = Source
         .fromPublisher(tcpWriteProbe.publisherProbe)
-        .viaMat(
-          Tcp().outgoingConnection(InetSocketAddress.createUnresolved("example.com", 666), connectTimeout = 1.second))(
-          Keep.right)
+        .viaMat(Tcp().outgoingConnection(address, options = List(failBeforeConnect)))(Keep.right)
         .toMat(Sink.ignore)(Keep.left)
         .run()
 
-      future.failed.futureValue shouldBe a[StreamTcpException]
+      val failure = future.failed.futureValue
+      failure shouldBe a[StreamTcpException]
+      assert(failure.getCause eq cause)
     }
 
     "work when client closes write, then remote closes write" in {
