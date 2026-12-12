@@ -52,6 +52,7 @@ object LatencyMeasurements {
 
   // The other node waits at this scenario's barrier even when measurement fails.
   // Rendezvous once before ScalaTest can advance and keep the original cause if both fail.
+  @noinline // Scala 2.13 crashes when inlining this try/catch with by-name arguments.
   private[artery] def runScenario(measure: => Unit)(barrier: => Unit): Unit = {
     try measure
     catch {
