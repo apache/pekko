@@ -17,38 +17,28 @@
 
 package jdocs.stream.operators.sink;
 
-import java.nio.file.Paths;
+import java.util.Collections;
 import java.util.concurrent.CompletionStage;
 import org.apache.pekko.Done;
+import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
-import org.apache.pekko.japi.Pair;
-import org.apache.pekko.stream.IOResult;
-import org.apache.pekko.stream.javadsl.FileIO;
+import org.apache.pekko.stream.javadsl.Broadcast;
 import org.apache.pekko.stream.javadsl.Keep;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
-import org.apache.pekko.util.ByteString;
 
 public class WatchTermination {
-
-  private ActorSystem system = null;
-
-  void example() {
+  public CompletionStage<Done> example(ActorSystem system) {
     // #watchTermination
-    final Sink<ByteString, CompletionStage<IOResult>> fileSink =
-        FileIO.toPath(Paths.get("target/watch-termination.txt"));
+    final Sink<String, CompletionStage<Done>> print = Sink.foreach(System.out::println);
+    final Sink<String, CompletionStage<Done>> log =
+        Sink.foreach(message -> system.log().info(message));
+    final Sink<String, NotUsed> combined =
+        Sink.combine(print, log, Collections.emptyList(), Broadcast::create);
 
-    // In addition to the IOResult of the file sink, materialize a CompletionStage<Done>
-    // that observes when the sink itself has stopped.
-    final Pair<CompletionStage<IOResult>, CompletionStage<Done>> result =
-        Source.single(ByteString.fromString("Hello, world!"))
-            .runWith(fileSink.watchTermination(Keep.both()), system);
-
-    final CompletionStage<IOResult> ioResult = result.first();
-    final CompletionStage<Done> terminated = result.second();
-
-    // Use the IOResult to check write and close success. Use terminated to wait for
-    // the sink lifecycle, including postStop and internal cleanup.
+    final CompletionStage<Done> terminated =
+        Source.single("Hello!").runWith(combined.watchTermination(Keep.right()), system);
     // #watchTermination
+    return terminated;
   }
 }

@@ -35,15 +35,16 @@ lifecycle hook and internal cleanup run, or fails if a stage in the wrapped sink
 This differs from @ref[watchTermination](../Source-or-Flow/watchTermination.md), which is placed *before* the sink and
 therefore only signals when the upstream of the sink has terminated. Because `Sink.watchTermination` wraps the sink
 itself, the materialized @scala[`Future`] @java[`CompletionStage`] waits for synchronous cleanup such as
-a final commit in `postStop`. It does not replace the sink's own materialized result. In the file example,
-check the original `IOResult` as well as termination: an I/O error reported only in that result is not
-a stage lifecycle failure.
+a final commit in `postStop`. It does not replace the sink's own materialized result. Use `Keep.both`
+to retain that result, for example to check errors reported only in an `IOResult`.
 
 Supports sinks built from GraphStages, including composite sinks such as `Sink.foreach`, `Sink.fold`,
-`Sink.combine` and GraphDSL graphs. The future completes only after every stage in the wrapped graph
+non-empty `Sink.combine` and GraphDSL graphs. The future completes only after every stage in the wrapped graph
 has run its `postStop` and internal cleanup, including stages in separate async islands.
-Sinks containing other module types, such as `Sink.fromSubscriber`, throw an
-@scala[`IllegalArgumentException`] @java[`IllegalArgumentException`].
+Wrapping a sink containing other module types throws an `IllegalArgumentException`. Examples include
+`Sink.fromSubscriber`, the sink returned by `preMaterialize`, and
+@scala[`Sink.asPublisher(fanout = false)`] @java[`Sink.asPublisher(AsPublisher.WITHOUT_FANOUT)`].
+`Sink.cancelled` is also unsupported, including the empty-collection case of `Sink.combine`.
 
 The future fails if a stage fails, including an exception from `postStop`, or if the stream is abruptly
 terminated. Cancellation with a non-failure cause completes it successfully; cancellation with
@@ -62,6 +63,9 @@ The interpreter still attempts internal cleanup if `postStop` throws a non-fatal
 reports the failure after the cleanup attempt.
 
 ## Examples
+
+This overload of `Sink.combine` discards the materialized values of both branches. Use
+`watchTermination` to get a single signal after both have stopped.
 
 Scala
 :   @@snip [WatchTermination.scala](/docs/src/test/scala/docs/stream/operators/sink/WatchTermination.scala) { #watchTermination }

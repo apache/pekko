@@ -181,8 +181,10 @@ import org.apache.pekko.util.OptionVal
     var i = 0
     while (i < portToConn.length) {
       val connection = portToConn(i)
-      if (connection.inOwner eq this) connection.inOwner = inner
-      if (connection.outOwner eq this) connection.outOwner = inner
+      if (connection ne null) {
+        if (connection.inOwner eq this) connection.inOwner = inner
+        if (connection.outOwner eq this) connection.outOwner = inner
+      }
       i += 1
     }
     inner.beforePreStart()
@@ -206,11 +208,14 @@ import org.apache.pekko.util.OptionVal
   }
 
   def reportTermination(): Unit = {
+    // Consume this interpreter-confined reporter's one slot before any nested callback can run.
+    val pending = tracker
+    tracker = null
     inner match {
       case watched: TerminationReporterLogic => watched.reportTermination()
       case _                                 =>
     }
-    if (tracker ne null) tracker.stageStopped(failure)
+    if (pending ne null) pending.stageStopped(failure)
   }
 
   override def toString: String = s"WatchedSink($inner)"

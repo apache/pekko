@@ -110,6 +110,65 @@ class SinkWatchTerminationSpec extends StreamSpec {
       }
     }
 
+    for (failPostStop <- List(false, true)) {
+      s"report a cleanup failure unless postStop failed first (postStop fails: $failPostStop)" in {
+        val postStopFailure = new RuntimeException("postStop") with NoStackTrace
+        val cleanupFailure = new RuntimeException("cleanup") with NoStackTrace
+        val cleaned = Promise[Done]()
+        val stage = new GraphStage[SinkShape[Int]] {
+          val in = Inlet[Int]("cleanup.in")
+          override val shape = SinkShape(in)
+          override def createLogic(attributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler {
+              override def onPush(): Unit = ()
+              override def postStop(): Unit = if (failPostStop) throw postStopFailure
+              override protected[stream] def afterPostStop(): Unit = {
+                super.afterPostStop()
+                cleaned.success(Done)
+                throw cleanupFailure
+              }
+              setHandler(in, this)
+            }
+        }
+        val done = Source.empty[Int].runWith(Sink.fromGraph(stage).watchTermination(Keep.right))
+        done.failed.futureValue shouldBe (if (failPostStop) postStopFailure else cleanupFailure)
+        cleaned.isCompleted shouldBe true
+      }
+    }
+
+    "observe the inner sink when watchTermination is applied inside lazySink" in {
+      val finish = Promise[pekko.stream.stage.AsyncCallback[Unit]]()
+      val stopped = Promise[Done]()
+      val stage = new GraphStage[SinkShape[Int]] {
+        val in = Inlet[Int]("lazy.in")
+        override val shape = SinkShape(in)
+        override def createLogic(attributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler {
+            override def preStart(): Unit = pull(in)
+            override def onPush(): Unit = {
+              val _ = grab(in)
+              pull(in)
+            }
+            override def onUpstreamFinish(): Unit = {
+              setKeepGoing(true)
+              finish.success(getAsyncCallback[Unit](_ => completeStage()))
+            }
+            override def postStop(): Unit = stopped.success(Done)
+            setHandler(in, this)
+          }
+      }
+      val lazySink = Sink.lazySink(() => Sink.fromGraph(stage).watchTermination(Keep.right))
+      val (materialized, outer) = Source.single(42).runWith(lazySink.watchTermination(Keep.both))
+      val inner = materialized.futureValue
+      val callback = finish.future.futureValue
+      try {
+        outer.futureValue shouldBe Done
+        inner.isCompleted shouldBe false
+      } finally callback.invoke(())
+      inner.futureValue shouldBe Done
+      stopped.isCompleted shouldBe true
+    }
+
     "report an upstream onError even if its cause is also a non-failure cancellation marker" in {
       val marker = SubscriptionWithCancelException.StageWasCompleted
       val (original, stopped) = Source.failed[Int](marker).runWith(Sink.ignore.watchTermination(Keep.both))
@@ -222,15 +281,21 @@ class SinkWatchTerminationSpec extends StreamSpec {
               setKeepGoing(true)
               upstreamFinished.success(Done)
             }
+            override def toString: String = "waitingSink"
             setHandler(in, this)
           }
       }
       val mat = Materializer(system)
-      val done = Source.empty[Int].runWith(Sink.fromGraph(stage).watchTermination(Keep.right))(mat)
+      val nested = Sink.fromGraph(stage).watchTermination(Keep.right).watchTermination(Keep.both)
+      val (inner, outer) = Source.empty[Int].runWith(nested)(mat)
       try {
         upstreamFinished.future.futureValue shouldBe Done
         mat.shutdown()
-        done.failed.futureValue shouldBe an[AbruptStageTerminationException]
+        for (done <- List(inner, outer)) {
+          val failure = done.failed.futureValue
+          failure shouldBe an[AbruptStageTerminationException]
+          failure.getMessage should include("GraphStage [waitingSink]")
+        }
       } finally mat.shutdown()
     }
 
@@ -331,6 +396,68 @@ class SinkWatchTerminationSpec extends StreamSpec {
       done.failed.futureValue shouldBe ex
     }
 
+    for ((failHandler, async) <- List((false, false), (false, true), (true, false))) {
+      s"record the outlet handler's decision, not the received cancellation (fail: $failHandler, async: $async)" in {
+        val cancelled = new RuntimeException("downstream cancelled") with NoStackTrace
+        val failed = new RuntimeException("outlet handler failed") with NoStackTrace
+        val received = Promise[Throwable]()
+        val handlerCleaned = Promise[Done]()
+        val sinkCleaned = Promise[Done]()
+        val finish = Promise[pekko.stream.stage.AsyncCallback[Unit]]()
+        val flow = new GraphStage[FlowShape[Int, Int]] {
+          val in = Inlet[Int]("handler.in")
+          val out = Outlet[Int]("handler.out")
+          override val shape = FlowShape(in, out)
+          override def createLogic(attributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler with OutHandler {
+              override def onPush(): Unit = push(out, grab(in))
+              override def onPull(): Unit = pull(in)
+              override def onDownstreamFinish(cause: Throwable): Unit = {
+                received.success(cause)
+                if (failHandler) failStage(failed)
+                else completeStage()
+              }
+              override protected[stream] def afterPostStop(): Unit = {
+                super.afterPostStop()
+                handlerCleaned.success(Done)
+              }
+              setHandlers(in, out, this)
+            }
+        }
+        val sink = new GraphStage[SinkShape[Int]] {
+          val in = Inlet[Int]("canceller.in")
+          override val shape = SinkShape(in)
+          override def createLogic(attributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler {
+              override def preStart(): Unit = {
+                setKeepGoing(true)
+                finish.success(getAsyncCallback[Unit](_ => completeStage()))
+                cancel(in, cancelled)
+              }
+              override def onPush(): Unit = ()
+              override protected[stream] def afterPostStop(): Unit = {
+                super.afterPostStop()
+                sinkCleaned.success(Done)
+              }
+              setHandler(in, this)
+            }
+        }
+        // Only assert a winner between two failures when fused: the callback queued after
+        // the flow's cleanup cannot run in that interpreter before the flow reports.
+        val upstream = Flow.fromGraph(flow)
+        val watched = (if (async) upstream.async else upstream).to(Sink.fromGraph(sink)).watchTermination(Keep.right)
+        val done = Source.maybe[Int].runWith(watched)
+        val callback = finish.future.futureValue
+        try {
+          received.future.futureValue shouldBe cancelled
+          handlerCleaned.future.futureValue shouldBe Done
+          done.isCompleted shouldBe false
+        } finally callback.invoke(())
+        done.failed.futureValue shouldBe (if (failHandler) failed else cancelled)
+        sinkCleaned.isCompleted shouldBe true
+      }
+    }
+
     "materialize independently after createLogic throws" in {
       val ex = new RuntimeException("createLogic failed") with NoStackTrace
       var fail = true
@@ -401,6 +528,21 @@ class SinkWatchTerminationSpec extends StreamSpec {
     "reject sinks containing non-GraphStage modules" in {
       val subscriber = TestSubscriber.manualProbe[Int]()
       intercept[IllegalArgumentException](Sink.fromSubscriber(subscriber).watchTermination(Keep.right))
+      intercept[IllegalArgumentException](Sink.cancelled[Int].watchTermination(Keep.right))
+      intercept[IllegalArgumentException](Sink.asPublisher[Int](fanout = false).watchTermination(Keep.right))
+      val empty = Sink.combine[Int, Int, Future[Done]](Seq.empty)(Broadcast[Int](_))
+      intercept[IllegalArgumentException](empty.watchTermination(Keep.right))
+      val (result, preMaterialized) = Sink.ignore.preMaterialize()
+      intercept[IllegalArgumentException](preMaterialized.watchTermination(Keep.right))
+      Source.empty[Int].runWith(preMaterialized)
+      result.futureValue shouldBe Done
+    }
+
+    "observe an asPublisher sink with fanout enabled" in {
+      val (publisher, done) =
+        Source.single(42).runWith(Sink.asPublisher[Int](fanout = true).watchTermination(Keep.both))
+      Source.fromPublisher(publisher).runWith(Sink.seq).futureValue shouldBe Seq(42)
+      done.futureValue shouldBe Done
     }
 
     "preserve the result of a composite fold sink" in {

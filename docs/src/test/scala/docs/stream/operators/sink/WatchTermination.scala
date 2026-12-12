@@ -17,36 +17,22 @@
 
 package docs.stream.operators.sink
 
-import java.nio.file.Paths
-
 import scala.concurrent.Future
 
 import org.apache.pekko
-import pekko.Done
+import pekko.{ Done, NotUsed }
 import pekko.actor.ActorSystem
-import pekko.stream.IOResult
-import pekko.stream.scaladsl.{ FileIO, Keep, Sink, Source }
-import pekko.util.ByteString
+import pekko.stream.scaladsl.{ Broadcast, Keep, Sink, Source }
 
 object WatchTermination {
-  implicit val system: ActorSystem = ???
-
-  def watchTerminationExample(): Unit = {
+  def watchTerminationExample()(implicit system: ActorSystem): Future[Done] = {
     // #watchTermination
-    val fileSink: Sink[ByteString, Future[IOResult]] =
-      FileIO.toPath(Paths.get("target/watch-termination.txt"))
+    val print = Sink.foreach[String](println)
+    val log = Sink.foreach[String](message => system.log.info(message))
+    val combined: Sink[String, NotUsed] = Sink.combine(print, log)(Broadcast[String](_))
 
-    // In addition to the IOResult of the file sink, materialize a Future[Done]
-    // that observes when the sink itself has stopped.
-    val result: (Future[IOResult], Future[Done]) =
-      Source
-        .single(ByteString("Hello, world!"))
-        .runWith(fileSink.watchTermination(Keep.both))
-
-    val (ioResult, terminated) = result
-
-    // Use the IOResult to check write and close success. Use terminated to wait for
-    // the sink lifecycle, including postStop and internal cleanup.
+    val terminated: Future[Done] = Source.single("Hello!").runWith(combined.watchTermination(Keep.right))
     // #watchTermination
+    terminated
   }
 }

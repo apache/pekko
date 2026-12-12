@@ -674,8 +674,10 @@ final class Sink[In, Mat](delegate: scaladsl.Sink[In, Mat]) extends Graph[SinkSh
    * cleanup or final commits performed by the sink itself.
    *
    * Supports sinks built from GraphStages, including composite sinks such as `Sink.foreach`, `Sink.fold`,
-   * `Sink.combine` and GraphDSL graphs, and waits for all their stages to stop. Sinks containing other
-   * module types, such as `Sink.fromSubscriber`, throw an [[IllegalArgumentException]].
+   * non-empty `Sink.combine` and GraphDSL graphs, and waits for all their stages to stop.
+   * Sinks containing other module types throw an [[IllegalArgumentException]]. These include
+   * `Sink.fromSubscriber`, the sink returned by `preMaterialize`, `Sink.asPublisher(AsPublisher.WITHOUT_FANOUT)`,
+   * and `Sink.cancelled` (also used by `Sink.combine` with an empty collection).
    *
    * The termination future fails if a stage fails, including failures in `postStop`, or if the stream
    * is abruptly terminated. An upstream failure handled by the wrapped sink does not fail this future.
@@ -687,8 +689,7 @@ final class Sink[In, Mat](delegate: scaladsl.Sink[In, Mat]) extends Graph[SinkSh
    * Apply `watchTermination` inside the factory to observe a dynamically created sink. Independently
    * materialized streams and asynchronous work that outlives a stage's lifecycle hooks are not awaited.
    *
-   * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
-   * where appropriate instead of manually writing functions that pass through one of the values.
+   * Use `Keep.right` for termination alone or `Keep.both` to retain the sink's result as well.
    *
    * @since 2.1.0
    */

@@ -431,6 +431,34 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       }
     }
 
+    "allow partial wiring before a watched stage starts" in {
+      val (logics, _, _) = GraphInterpreterSpecKit.createLogics(Array(identity), Array.empty, Array.empty)
+      val reporter = new TerminationReporterLogic(logics(0), identity)
+      // Ports exist, but connections have not been installed by this interpreter fixture.
+      reporter.beforePreStart()
+    }
+
+    "report each nested stage only once" in {
+      val (logics, _, _) = GraphInterpreterSpecKit.createLogics(Array(identity), Array.empty, Array.empty)
+      val inner = new TerminationReporterLogic(logics(0), identity)
+      val outer = new TerminationReporterLogic(inner, identity)
+      val first = new TerminationTracker(2)
+      val second = new TerminationTracker(2)
+      inner.tracker = first
+      outer.tracker = second
+
+      outer.reportTermination()
+      outer.reportTermination()
+      first.future.isCompleted shouldBe false
+      second.future.isCompleted shouldBe false
+
+      val remaining = new RuntimeException("other stage")
+      first.stageStopped(remaining)
+      second.stageStopped(null)
+      first.future.failed.futureValue shouldBe remaining
+      second.future.futureValue shouldBe Done
+    }
+
     for (failed <- List(false, true)) {
       s"complete watched-stage callbacks outside the tracker monitor (failed: $failed)" in {
         val tracker = new TerminationTracker(2)
