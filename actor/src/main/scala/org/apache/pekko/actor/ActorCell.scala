@@ -659,11 +659,16 @@ private[pekko] class ActorCell(
   }
 
   protected def create(failure: Option[ActorInitializationException]): Unit = {
-    def failActor(): Unit =
+    def failActor(): Unit = {
+      // DO NOT CHANGE this to setFailedFatally(): failed creation leaves no actor instance.
+      // faultCreate requires a self-owned failure that finishCreate can clear.
+      // Lean: proofs/lean/actor/FaultHandling.lean, interruptedCreateReportEnablesFreshRetry.
+      setFailed(self)
       if (_actor ne null) {
         clearActorFields(actor, recreate = false)
         _actor = null // ensure that we know that we failed during creation
       }
+    }
 
     failure.foreach { throw _ }
 
@@ -675,12 +680,10 @@ private[pekko] class ActorCell(
         publish(Debug(self.path.toString, clazz(created), "started (" + created + ")"))
     } catch {
       case e: InterruptedException =>
-        setFailedFatally()
         failActor()
         Thread.currentThread().interrupt()
         throw ActorInitializationException(self, "interruption during creation", e)
       case NonFatal(e) =>
-        if (actor ne null) setFailed(actor.self)
         failActor()
         e match {
           case i: InstantiationException =>

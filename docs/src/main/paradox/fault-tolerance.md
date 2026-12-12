@@ -106,6 +106,16 @@ exceptions are handled by default:
 If the exception escalates all the way up to the root guardian it will handle it
 in the same way as the default strategy defined above.
 
+@@@ note
+
+If an `InterruptedException` reaches the actor cell directly during initial creation, for example from
+a `Props` creator or `preStart`, Pekko reports an `ActorInitializationException` with the original
+interruption as its cause. If a custom strategy
+chooses `Resume`, or chooses `Restart` and allows another attempt, Pekko tries a fresh creation:
+if construction succeeds it calls `preStart`, not `preRestart` or `postRestart`.
+
+@@@
+
 @@@ div { .group-scala }
 
 You can combine your own strategy with the default strategy:
