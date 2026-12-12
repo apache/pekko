@@ -990,7 +990,11 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
         val subSource = outlet.source.asInstanceOf[SubSource[?]]
         optionalFailureCause match {
           case OptionVal.Some(cause) => subSource.failSubstream(cause)
-          case _                     => subSource.completeSubstream()
+          case _                     =>
+            outlet match {
+              case buffered: SubSource.WithBufferedCompletion => buffered.completeFromParent()
+              case _                                          => subSource.completeSubstream()
+            }
         }
       case wat =>
         throw new IllegalStateException(
