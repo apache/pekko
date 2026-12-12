@@ -22,11 +22,14 @@ import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
 import pekko.stream.Attributes
+import pekko.stream.ClosedShape
 import pekko.stream.FlowShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
 import pekko.stream.SinkShape
 import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
+import pekko.stream.scaladsl.Keep
+import pekko.stream.scaladsl.RunnableGraph
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.GraphStage
@@ -110,16 +113,13 @@ class SubInletOutletSpec extends StreamSpec {
 
     }
 
-    "keep the first cancellation cause when a pending pull is cancelled before materialization" in {
+    "keep the first cause when a pull and two cancellations precede child materialization" in {
       val first = TE("first")
       val stopped = Promise[Done]()
-      val owner = new GraphStage[SinkShape[String]] {
-        val in = Inlet[String]("owner.in")
-        override val shape = SinkShape(in)
+      val owner = new GraphStage[ClosedShape] {
+        override val shape = ClosedShape
 
         override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
-          setHandler(in, eagerTerminateInput)
-
           override def preStart(): Unit = {
             val child = new SubSinkInlet[String]("child")
             child.setHandler(eagerTerminateInput)
@@ -127,14 +127,14 @@ class SubInletOutletSpec extends StreamSpec {
             child.cancel(first)
             child.cancel(TE("later"))
 
-            val watched = Source.maybe[String].watchTermination((_, done) => done)
+            val watched = Source.never[String].watchTermination(Keep.right)
             stopped.completeWith(watched.to(child.sink).run()(subFusingMaterializer))
             completeStage()
           }
         }
       }
 
-      Source.maybe[String].runWith(owner)
+      RunnableGraph.fromGraph(owner).run()
       stopped.future.failed.futureValue shouldBe theSameInstanceAs(first)
     }
 
