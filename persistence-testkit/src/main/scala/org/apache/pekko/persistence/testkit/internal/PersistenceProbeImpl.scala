@@ -151,20 +151,16 @@ private[pekko] object PersistenceProbeImpl {
             sideEffect(sideEffects)
 
           case PersistAll(events) =>
-            val eventsWithSeqNrs =
-              events.map { event =>
-                sequenceNr += 1
-                state = eventHandler(state, event)
-                event -> sequenceNr
-              }
-
-            eventsWithSeqNrs.foreach {
-              case (event, seqNr) =>
-                // technically doesn't persist them atomically, but in tests that shouldn't matter
-                onEvent(event, seqNr, tagger(state, event))
-                shouldSnapshot = shouldSnapshot || snapshotRequested(event)
+            // Match Running.handleEventPersistAll: test the snapshot before each event, then tag the updated state.
+            // Stage the whole batch first, even for lazy inputs, so a failed handler publishes no partial effects.
+            val pending = List.newBuilder[(Event, Long, Set[String])]
+            events.foreach { event =>
+              sequenceNr += 1
+              shouldSnapshot = shouldSnapshot || snapshotRequested(event)
+              state = eventHandler(state, event)
+              pending += ((event, sequenceNr, tagger(state, event)))
             }
-
+            pending.result().foreach(onEvent.tupled)
             sideEffect(sideEffects)
 
           // From outside of the behavior, these are equivalent: no state update
