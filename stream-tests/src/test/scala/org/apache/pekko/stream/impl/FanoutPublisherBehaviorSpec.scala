@@ -17,10 +17,12 @@
 
 package org.apache.pekko.stream.impl
 
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Future }
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.Done
+import pekko.stream.stage.AsyncCallback
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
@@ -38,7 +40,41 @@ import pekko.stream.{
 }
 import pekko.testkit.EventFilter
 
+import org.reactivestreams.{ Subscriber, Subscription }
+
 class FanoutPublisherBehaviorSpec extends StreamSpec {
+
+  private class RecordingSubscriber(failAt: String = "") extends Subscriber[Int] {
+    val events = TestSubscriber.manualProbe[Int]()
+
+    private def after(signal: String): Unit =
+      if (failAt == signal) throw TE(signal)
+
+    def onSubscribe(s: Subscription): Unit = {
+      events.onSubscribe(s)
+      after("onSubscribe")
+    }
+    def onNext(n: Int): Unit = {
+      events.onNext(n)
+      after("onNext")
+    }
+    def onError(ex: Throwable): Unit = {
+      events.onError(ex)
+      after("onError")
+    }
+    def onComplete(): Unit = {
+      events.onComplete()
+      after("onComplete")
+    }
+  }
+
+  private def retainsCallback(publisher: AnyRef): Boolean =
+    publisher.getClass.getDeclaredFields.exists { field =>
+      classOf[AsyncCallback[?]].isAssignableFrom(field.getType) && {
+        field.setAccessible(true)
+        field.get(publisher) ne null
+      }
+    }
 
   "Sink.asPublisher(fanout = true)" must {
 
@@ -266,6 +302,200 @@ class FanoutPublisherBehaviorSpec extends StreamSpec {
 
   "FanoutPublisherBridgeStage" must {
 
+    "keep distributing a live element if a subscriber fails while receiving it" in {
+      val (start, publisher) = Source.maybe[Int].concat(Source(1 to 2))
+        .toMat(Sink.asPublisher[Int](true))(Keep.both).run()
+      val healthy = TestSubscriber.manualProbe[Int]()
+      val failing = new RecordingSubscriber("onNext")
+      publisher.subscribe(healthy)
+      val sub = healthy.expectSubscription()
+      publisher.subscribe(failing)
+      failing.events.expectSubscription().request(2)
+      sub.request(2)
+      // Acknowledge the preceding demand callbacks in the stage before releasing the first element.
+      val barrier = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(barrier)
+      barrier.expectSubscription().cancel()
+      start.success(None)
+      failing.events.expectNext(1)
+      healthy.expectNext(1, 2).expectComplete()
+      failing.events.expectNoMessage(50.millis)
+    }
+
+    for (completed <- List(false, true)) {
+      s"stop just the failing reader when draining buffered elements (completed = $completed)" in {
+        val upstream = TestPublisher.probe[Int]()
+        val publisher = Source.fromPublisher(upstream).runWith(Sink.asPublisher(true))
+        val healthy = TestSubscriber.manualProbe[Int]()
+        val failing = new RecordingSubscriber("onNext")
+        publisher.subscribe(failing)
+        val slow = failing.events.expectSubscription()
+        publisher.subscribe(healthy)
+        healthy.expectSubscription().request(2)
+        upstream.sendNext(1)
+        healthy.expectNext(1)
+        if (completed) {
+          upstream.sendComplete()
+          healthy.expectComplete()
+        }
+        slow.request(1)
+        failing.events.expectNext(1)
+        if (completed) {
+          val late = TestSubscriber.manualProbe[Int]()
+          publisher.subscribe(late)
+          late.expectSubscriptionAndError(false) shouldBe ActorPublisher.NormalShutdownReason
+        } else {
+          upstream.sendNext(2)
+          healthy.expectNext(2)
+          upstream.sendComplete()
+          healthy.expectComplete()
+        }
+        failing.events.expectNoMessage(50.millis)
+      }
+    }
+
+    "deliver completion to the remaining subscribers even if one callback fails" in {
+      val (finish, publisher) = Source.maybe[Int].toMat(Sink.asPublisher(true))(Keep.both).run()
+      val healthy = TestSubscriber.manualProbe[Int]()
+      val failing = new RecordingSubscriber("onComplete")
+      publisher.subscribe(healthy)
+      healthy.expectSubscription()
+      publisher.subscribe(failing)
+      failing.events.expectSubscription()
+      finish.success(None)
+      failing.events.expectComplete()
+      healthy.expectComplete()
+      val late = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(late)
+      late.expectSubscriptionAndComplete(false)
+      awaitAssert(retainsCallback(publisher) shouldBe false)
+      failing.events.expectNoMessage(50.millis)
+    }
+
+    "deliver the original failure to active and late subscribers despite a failed error callback" in {
+      val (finish, publisher) = Source.maybe[Int].toMat(Sink.asPublisher(true))(Keep.both).run()
+      val healthy = TestSubscriber.manualProbe[Int]()
+      val failing = new RecordingSubscriber("onError")
+      publisher.subscribe(healthy)
+      healthy.expectSubscription()
+      publisher.subscribe(failing)
+      failing.events.expectSubscription()
+      val boom = TE("upstream")
+      finish.failure(boom)
+      failing.events.expectError() shouldBe theSameInstanceAs(boom)
+      healthy.expectError() shouldBe theSameInstanceAs(boom)
+      val late = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(late)
+      late.expectSubscriptionAndError(false) shouldBe theSameInstanceAs(boom)
+      awaitAssert(retainsCallback(publisher) shouldBe false)
+    }
+
+    "keep the other subscription after rejecting invalid demand or a duplicate" in {
+      val (finish, publisher) = Source.maybe[Int].toMat(Sink.asPublisher(true))(Keep.both).run()
+      val healthy = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(healthy)
+      healthy.expectSubscription().request(1)
+      val invalid = new RecordingSubscriber("onError")
+      publisher.subscribe(invalid)
+      invalid.events.expectSubscription().request(0)
+      invalid.events.expectError() shouldBe an[IllegalArgumentException]
+      val duplicate = new RecordingSubscriber("onError")
+      publisher.subscribe(duplicate)
+      duplicate.events.expectSubscription().request(1)
+      publisher.subscribe(duplicate)
+      duplicate.events.expectError() shouldBe an[IllegalStateException]
+      finish.success(Some(42))
+      healthy.expectNext(42).expectComplete()
+      duplicate.events.expectNoMessage(50.millis)
+    }
+
+    "reject an equal duplicate during drain without stranding the other reader" in {
+      final case class Reader(id: Int) extends RecordingSubscriber
+      val first = Reader(1)
+      val duplicate = Reader(1)
+      val slow = TestSubscriber.manualProbe[Int]()
+      val fast = TestSubscriber.manualProbe[Int]()
+      val (finish, publisher) = Source.maybe[Int].toMat(Sink.asPublisher(true))(Keep.both).run()
+      publisher.subscribe(first)
+      val original = first.events.expectSubscription()
+      publisher.subscribe(slow)
+      val remaining = slow.expectSubscription()
+      publisher.subscribe(fast)
+      fast.expectSubscription().request(1)
+      finish.success(Some(42))
+      fast.expectNext(42).expectComplete()
+      publisher.subscribe(duplicate)
+      first.events.expectError() shouldBe an[IllegalStateException]
+      original.request(1)
+      remaining.request(1)
+      slow.expectNext(42).expectComplete()
+      duplicate.events.expectNoMessage(50.millis)
+      first.events.expectNoMessage(50.millis)
+    }
+
+    "subscribe the rest of a pending batch before signalling shutdown" in {
+      val first = new RecordingSubscriber("onSubscribe")
+      val second = TestSubscriber.manualProbe[Int]()
+      // Queue both before preStart, while the materialized value is being computed in this island.
+      val publisher =
+        Source.maybe[Int].runWith(Sink.fromGraph(new FanoutPublisherBridgeStage[Int]).mapMaterializedValue { p =>
+          p.subscribe(first)
+          p.subscribe(second)
+          p
+        })
+      first.events.expectSubscription()
+      second.expectSubscription() shouldBe CancelledSubscription
+      second.expectError() shouldBe ActorPublisher.NormalShutdownReason
+      val late = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(late)
+      late.expectSubscriptionAndError(false) shouldBe ActorPublisher.NormalShutdownReason
+    }
+
+    "preserve the cause without sending a raw protocol violation to readers" in {
+      val (finish, publisher) =
+        Source.maybe[Int].toMat(Sink.fromGraph(new FanoutPublisherBridgeStage[Int]))(Keep.both).run()
+      val healthy = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(healthy)
+      healthy.expectSubscription()
+      val failure = new ReactiveStreamsCompliance.SignalThrewException("signal", TE("callback"))
+      finish.failure(failure)
+      val reported = healthy.expectError()
+      reported should not be a[ReactiveStreamsCompliance.SpecViolation]
+      reported.getCause shouldBe theSameInstanceAs(failure)
+      val late = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(late)
+      late.expectSubscriptionAndError(false) shouldBe theSameInstanceAs(reported)
+    }
+
+    "shut down pending registrations in FIFO order, once, and release the callback" in {
+      val publisher = new FanoutPublisherBridgePublisher[Int](new AsyncCallback[Unit] {
+        def invoke(msg: Unit): Unit = ()
+        def invokeWithFeedback(msg: Unit): Future[Done] = Future.successful(Done)
+      })
+      val seen = Vector.newBuilder[Int]
+      val readers = List(1, 2, 3).map { id =>
+        new RecordingSubscriber {
+          override def onError(ex: Throwable): Unit = {
+            seen += id
+            super.onError(ex)
+          }
+        }
+      }
+      retainsCallback(publisher) shouldBe true
+      publisher.subscribe(readers.head)
+      publisher.subscribe(readers(1))
+      val boom = TE("shutdown")
+      publisher.shutdown(Some(boom))
+      publisher.shutdown(None)
+      publisher.subscribe(readers.last)
+      seen.result() shouldBe Vector(1, 2, 3)
+      readers.foreach { reader =>
+        reader.events.expectSubscription() shouldBe CancelledSubscription
+        reader.events.expectError() shouldBe theSameInstanceAs(boom)
+      }
+      awaitAssert(retainsCallback(publisher) shouldBe false)
+    }
+
     "fail active and late subscribers on abrupt materializer shutdown" in {
       val mat = Materializer(system)
       val publisher = Source.maybe[Int].runWith(Sink.fromGraph(new FanoutPublisherBridgeStage[Int]))(mat)
@@ -273,12 +503,14 @@ class FanoutPublisherBehaviorSpec extends StreamSpec {
 
       publisher.subscribe(subscriber)
       subscriber.expectSubscription()
+      retainsCallback(publisher) shouldBe true
       mat.shutdown()
 
       subscriber.expectError() shouldBe an[AbruptStageTerminationException]
       val lateSubscriber = TestSubscriber.manualProbe[Int]()
       publisher.subscribe(lateSubscriber)
       lateSubscriber.expectSubscriptionAndError() shouldBe an[AbruptStageTerminationException]
+      awaitAssert(retainsCallback(publisher) shouldBe false)
     }
 
   }

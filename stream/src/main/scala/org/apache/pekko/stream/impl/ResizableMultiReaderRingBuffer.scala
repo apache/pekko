@@ -157,11 +157,22 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
             result
         }
       val newReadIx = writeIx + minCursor(cursors.cursors, 0, 0)
-      while (readIx != newReadIx) {
-        array(readIx & mask) = null
-        readIx += 1
-      }
+      clearUntil(newReadIx)
     }
+
+  private def clearUntil(limit: Int): Unit =
+    while (readIx != limit) {
+      array(readIx & mask) = null
+      readIx += 1
+    }
+
+  /** Discard buffered elements after detaching all readers. */
+  private[impl] def clear(): Unit = {
+    clearUntil(writeIx)
+    writeIx = 0
+    readIx = 0
+    readersAtReadIx = -1
+  }
 
   protected def underlyingArray: Array[Any] = array
 

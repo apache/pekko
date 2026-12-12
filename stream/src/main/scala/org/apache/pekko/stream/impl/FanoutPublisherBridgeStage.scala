@@ -20,7 +20,7 @@ package org.apache.pekko.stream.impl
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
 
 import scala.annotation.tailrec
-import scala.util.control.NoStackTrace
+import scala.util.control.{ NoStackTrace, NonFatal }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
@@ -39,6 +39,32 @@ import pekko.stream.stage.{
 
 import org.reactivestreams.{ Publisher, Subscriber }
 
+/** INTERNAL API */
+@InternalApi private[pekko] object FanoutPublisherBridgeStage {
+  import ReactiveStreamsCompliance._
+
+  // The publisher outlives the stage. Reporting a subscriber failure must not keep its materializer alive.
+  def reportViolation(ex: SpecViolation): Unit =
+    try {
+      System.getLogger("org.apache.pekko.stream.impl.FanoutPublisherBridgeStage")
+        .log(System.Logger.Level.WARNING, "Subscriber callback failed (Reactive Streams rule 2.13)", ex)
+    } catch {
+      case NonFatal(_) => // A failed logging provider must not interrupt delivery to other readers.
+    }
+
+  def signalTerminal[T](subscriber: Subscriber[T], reason: Option[Throwable], subscribe: Boolean): Unit =
+    try {
+      if (subscribe) tryOnSubscribe(subscriber, CancelledSubscription)
+      reason match {
+        case None                   => tryOnComplete(subscriber)
+        case Some(_: SpecViolation) => // never propagate a raw protocol violation
+        case Some(ex)               => tryOnError(subscriber, ex)
+      }
+    } catch {
+      case ex: SpecViolation => reportViolation(ex)
+    }
+}
+
 /**
  * INTERNAL API
  */
@@ -56,38 +82,60 @@ import org.reactivestreams.{ Publisher, Subscriber }
 
   override def createLogicAndMaterializedValue(
       inheritedAttributes: Attributes): (GraphStageLogic, Publisher[T]) = {
-    object logic extends TimerGraphStageLogic(shape) with InHandler with SubscriberManagement[T] {
-      override type S = FanoutPublisherBridgeSubscription[T]
+    object logic extends TimerGraphStageLogic(shape) with InHandler with ResizableMultiReaderRingBuffer.Cursors {
+      import FanoutPublisherBridgeStage._
+      import ReactiveStreamsCompliance._
+
+      type S = FanoutPublisherBridgeSubscription[T]
 
       private val StreamSubscriptionTimeout(timeout, timeoutMode) =
         inheritedAttributes.mandatoryAttribute[StreamSubscriptionTimeout]
+      private val buffer = {
+        val limits = inheritedAttributes.mandatoryAttribute[InputBuffer]
+        new ResizableMultiReaderRingBuffer[T](limits.initial, limits.max, this)
+      }
 
-      override def initialBufferSize: Int = inheritedAttributes.mandatoryAttribute[InputBuffer].initial
-      override def maxBufferSize: Int = inheritedAttributes.mandatoryAttribute[InputBuffer].max
+      private var readers = List.empty[S]
+      override def cursors: List[S] = readers
 
       private var everSubscribed = false
-      private var requestedFromUpstream = 0L
-      private var terminationSignalled = false
+      private var outstanding = 0L
+      // A finished upstream may still have lagging readers. Stop only once they have left or drained.
+      private var upstreamFinished = false
+      private var terminated = false
 
-      private val requestCallback = getAsyncCallback[(FanoutPublisherBridgeSubscription[T], Long)] {
-        case (subscription, elements) =>
-          moreRequested(subscription, elements)
+      private val requestCallback = getAsyncCallback[(S, Long)] {
+        case (reader, n) if reader.active =>
+          if (n <= 0) {
+            try rejectDueToNonPositiveDemand(reader.subscriber)
+            catch { case ex: SpecViolation => reportViolation(ex) }
+            finally remove(reader)
+          } else {
+            val total = reader.totalDemand + n
+            reader.totalDemand = if (total < 0) Long.MaxValue else total
+            while (reader.active && reader.totalDemand > 0 && buffer.count(reader) > 0)
+              dispatchNext(reader)
+            if (reader.active && upstreamFinished && buffer.count(reader) == 0) {
+              try signalTerminal(reader.subscriber, None, subscribe = false)
+              finally remove(reader)
+            }
+          }
           tryPullIfNeeded()
+        case _ => // stale demand after cancellation or a terminal signal
       }
 
-      private val cancelCallback = getAsyncCallback[FanoutPublisherBridgeSubscription[T]] { subscription =>
-        unregisterSubscription(subscription)
+      private val cancelCallback = getAsyncCallback[S] { reader =>
+        remove(reader)
         tryPullIfNeeded()
       }
-
-      var materializedPublisher: FanoutPublisherBridgePublisher[T] = null
 
       private val registerPendingSubscribers = getAsyncCallback[Unit] { _ =>
         materializedPublisher.takePendingSubscribers().foreach(registerSubscriber)
         tryPullIfNeeded()
       }
 
-      materializedPublisher = new FanoutPublisherBridgePublisher[T](registerPendingSubscribers)
+      val materializedPublisher: FanoutPublisherBridgePublisher[T] =
+        new FanoutPublisherBridgePublisher[T](registerPendingSubscribers)
 
       override def preStart(): Unit = {
         setKeepGoing(true)
@@ -103,8 +151,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
               materializer.logger.warning(
                 "Subscription timeout expired for [{}], no subscriber attached in time",
                 materializedPublisher)
-              terminationSignalled = true
-              materializedPublisher.shutdown(Some(ex))
+              shutdown(Some(ex))
               failStage(ex)
             case WarnTermination =>
               materializer.logger.warning("Subscription timeout for {}", this)
@@ -112,53 +159,125 @@ import org.reactivestreams.{ Publisher, Subscriber }
           }
         }
 
-      override protected def requestFromUpstream(elements: Long): Unit = {
-        requestedFromUpstream += elements
-        tryPullIfNeeded()
+      private def registerSubscriber(subscriber: Subscriber[? >: T]): Unit =
+        if (terminated) {
+          // The last reader may have left during an earlier onSubscribe in this same batch.
+          materializedPublisher.reportSubscribeFailure(subscriber)
+        } else readers.find(_.subscriber == subscriber) match {
+          case Some(existing) =>
+            // Rule 2.12 uses object equality. Terminate the reader that actually received onSubscribe.
+            try rejectDuplicateSubscriber(existing.subscriber)
+            catch { case ex: SpecViolation => reportViolation(ex) }
+            finally remove(existing)
+          case None =>
+            everSubscribed = true
+            cancelTimer(SubscriptionTimerKey)
+            val reader = new FanoutPublisherBridgeSubscription[T](subscriber, requestCallback, cancelCallback)
+            readers ::= reader
+            buffer.initCursor(reader)
+            try tryOnSubscribe(subscriber, reader)
+            catch {
+              case ex: SpecViolation =>
+                try reportViolation(ex)
+                finally remove(reader)
+            }
+        }
+
+      private def remove(reader: S): Unit =
+        if (reader.active) {
+          reader.active = false
+          readers = readers.filterNot(_ eq reader)
+          buffer.onCursorRemoved(reader)
+          if (readers.isEmpty) {
+            if (!isClosed(in)) cancel(in)
+            // Preserve the late-subscriber result after the last buffered reader drains.
+            shutdown(ActorPublisher.SomeNormalShutdownReason)
+            completeStage()
+          }
+        }
+
+      private def dispatchNext(reader: S): Unit = {
+        val element = buffer.read(reader)
+        reader.totalDemand -= 1
+        try reader.dispatch(element)
+        catch {
+          case ex: SpecViolation =>
+            try reportViolation(ex)
+            finally remove(reader)
+        }
       }
 
-      override protected def cancelUpstream(): Unit =
-        if (!isClosed(in)) cancel(in)
-
-      override protected def shutdown(completed: Boolean): Unit = {
-        terminationSignalled = true
-        materializedPublisher.shutdown(if (completed) None else ActorPublisher.SomeNormalShutdownReason)
-        completeStage()
-      }
-
-      override protected def createSubscription(subscriber: Subscriber[? >: T]): S = {
-        everSubscribed = true
-        cancelTimer(SubscriptionTimerKey)
-        new FanoutPublisherBridgeSubscription[T](subscriber, requestCallback, cancelCallback)
-      }
+      private def tryPullIfNeeded(): Unit =
+        if (!terminated && !upstreamFinished) {
+          // A batch already requested from upstream remains in flight even if the fastest reader leaves.
+          @tailrec def maxDemand(rest: List[S], maximum: Long): Long = rest match {
+            case head :: tail => maxDemand(tail, math.max(maximum, head.totalDemand))
+            case Nil          => maximum
+          }
+          outstanding = math.max(outstanding, math.min(buffer.maxAvailable.toLong, maxDemand(readers, 0L)))
+          if (outstanding > 0 && !hasBeenPulled(in) && !isClosed(in)) pull(in)
+        }
 
       override def onPush(): Unit = {
-        if (requestedFromUpstream <= 0)
-          throw new IllegalStateException(s"onPush without outstanding upstream demand: $requestedFromUpstream")
-        requestedFromUpstream -= 1
-        pushToDownstream(grab(in))
+        if (outstanding <= 0) throw new IllegalStateException("onPush without outstanding upstream demand")
+        outstanding -= 1
+        if (!buffer.write(grab(in))) throw new IllegalStateException("Output buffer overflow")
+        // Iterate the original list: a failed callback can remove its own reader.
+        var remaining = readers
+        while (remaining.nonEmpty) {
+          val reader = remaining.head
+          if (reader.totalDemand > 0) dispatchNext(reader)
+          remaining = remaining.tail
+        }
         tryPullIfNeeded()
       }
 
-      override def onUpstreamFinish(): Unit =
-        completeDownstream()
+      override def onUpstreamFinish(): Unit = {
+        upstreamFinished = true
+        readers = readers.filter { reader =>
+          if (buffer.count(reader) == 0) {
+            reader.active = false
+            signalTerminal(reader.subscriber, None, subscribe = false)
+            false
+          } else true
+        }
+        if (readers.isEmpty) {
+          shutdown(None)
+          completeStage()
+        }
+      }
 
       override def onUpstreamFailure(ex: Throwable): Unit = {
-        terminationSignalled = true
-        abortDownstream(ex)
-        materializedPublisher.shutdown(Some(ex))
-        failStage(ex)
+        // Like GraphInterpreterShell.tryAbort, preserve the cause without forwarding a raw protocol violation.
+        val cause = ex match {
+          case v: SpecViolation =>
+            new IllegalStateException("Shutting down because of violation of the Reactive Streams specification.", v)
+          case _ => ex
+        }
+        abort(cause)
+        failStage(cause)
+      }
+
+      private def abort(cause: Throwable): Unit = {
+        val reason = Some(cause)
+        try {
+          val remaining = readers
+          readers = Nil
+          buffer.clear()
+          remaining.foreach { reader =>
+            reader.active = false
+            signalTerminal(reader.subscriber, reason, subscribe = false)
+          }
+        } finally shutdown(reason)
+      }
+
+      private def shutdown(reason: Option[Throwable]): Unit = {
+        terminated = true
+        materializedPublisher.shutdown(reason)
       }
 
       override def postStop(): Unit =
-        if (!terminationSignalled) {
-          val ex = new AbruptStageTerminationException(this)
-          try abortDownstream(ex)
-          finally materializedPublisher.shutdown(Some(ex))
-        }
-
-      private def tryPullIfNeeded(): Unit =
-        if (requestedFromUpstream > 0 && !hasBeenPulled(in) && !isClosed(in)) pull(in)
+        if (!terminated) abort(new AbruptStageTerminationException(this))
 
       setHandler(in, this)
     }
@@ -194,6 +313,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
   private val pendingSubscribers = new AtomicReference[Seq[Subscriber[? >: T]]](Nil)
   private val shutdownStarted = new AtomicBoolean(false)
 
+  @volatile private var callback = registerPendingSubscribers
   @volatile private var shutdownReason: Option[Throwable] = None
 
   override def subscribe(subscriber: Subscriber[? >: T]): Unit = {
@@ -202,8 +322,11 @@ import org.reactivestreams.{ Publisher, Subscriber }
     @tailrec def doSubscribe(): Unit = {
       val current = pendingSubscribers.get()
       if (current eq null) reportSubscribeFailure(subscriber)
-      else if (pendingSubscribers.compareAndSet(current, subscriber +: current)) registerPendingSubscribers.invoke(())
-      else doSubscribe()
+      else if (pendingSubscribers.compareAndSet(current, subscriber +: current)) {
+        // A concurrent shutdown may already have taken this registration.
+        val cb = callback
+        if (cb ne null) cb.invoke(())
+      } else doSubscribe()
     }
 
     doSubscribe()
@@ -223,24 +346,12 @@ import org.reactivestreams.{ Publisher, Subscriber }
   def shutdown(reason: Option[Throwable]): Unit =
     if (shutdownStarted.compareAndSet(false, true)) {
       shutdownReason = reason
-      pendingSubscribers.getAndSet(null) match {
-        case null    => // already shut down
-        case pending =>
-          pending.foreach(reportSubscribeFailure)
-      }
+      val pending = pendingSubscribers.getAndSet(null)
+      // Close admission before releasing the only link back to the stage.
+      callback = null
+      pending.reverse.foreach(reportSubscribeFailure)
     }
 
-  private def reportSubscribeFailure(subscriber: Subscriber[? >: T]): Unit =
-    try shutdownReason match {
-        case Some(_: ReactiveStreamsCompliance.SpecViolation) => // ok, not allowed to call onError
-        case Some(e)                                          =>
-          tryOnSubscribe(subscriber, CancelledSubscription)
-          tryOnError(subscriber, e)
-        case None =>
-          tryOnSubscribe(subscriber, CancelledSubscription)
-          tryOnComplete(subscriber)
-      }
-    catch {
-      case _: ReactiveStreamsCompliance.SpecViolation => // nothing to do
-    }
+  private[impl] def reportSubscribeFailure(subscriber: Subscriber[? >: T]): Unit =
+    FanoutPublisherBridgeStage.signalTerminal(subscriber, shutdownReason, subscribe = true)
 }
