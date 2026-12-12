@@ -25,11 +25,12 @@ import pekko.actor.ExtendedActorSystem
 import pekko.actor.Extension
 import pekko.actor.ExtensionId
 import pekko.actor.ExtensionIdProvider
-import pekko.actor.{ Actor, ActorSystem, PoisonPill, Props }
+import pekko.actor.{ Actor, ActorRef, ActorSystem, PoisonPill, Props }
 import pekko.stream.ActorMaterializerSpec.ActorWithMaterializer
+import pekko.stream.impl.fusing.ActorGraphInterpreter
 import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
-import pekko.stream.scaladsl.{ Sink, Source }
-import pekko.stream.testkit.{ StreamSpec, TestPublisher }
+import pekko.stream.scaladsl.{ Keep, Sink, Source }
+import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
 import pekko.testkit.TestKit
 import pekko.testkit.{ ImplicitSender, TestProbe }
 
@@ -56,7 +57,74 @@ class IndirectMaterializerCreation(ex: ExtendedActorSystem) extends Extension {
 @nowarn
 class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
 
+  private final class RecordingMaterializer(
+      delegate: PhasedFusingActorMaterializer = SystemMaterializer(system).materializer
+        .asInstanceOf[PhasedFusingActorMaterializer])
+      extends PhasedFusingActorMaterializer(
+        delegate.system,
+        delegate.settings,
+        delegate.defaultAttributes,
+        delegate.dispatchers,
+        delegate.supervisor,
+        delegate.haveShutDown,
+        delegate.flowNames) {
+    // An empty interpreter can stop before GetChildren is processed. Record real child creation instead.
+    val interpreters = new java.util.concurrent.ConcurrentLinkedQueue[ActorRef]()
+
+    override private[pekko] def actorOf(props: Props, name: String): ActorRef = {
+      val child = super.actorOf(props, name)
+      if (props.actorClass() == classOf[ActorGraphInterpreter]) interpreters.add(child)
+      child
+    }
+  }
+
   "ActorMaterializer" must {
+
+    "not create an interpreter for a direct publisher to subscriber connection" in {
+      val m = new RecordingMaterializer()
+      val upstream = TestPublisher.probe[Int]()
+      val downstream = TestSubscriber.probe[Int]()
+
+      Source.fromPublisher(upstream).to(Sink.fromSubscriber(downstream)).run()(m)
+      downstream.request(1)
+      upstream.sendNext(42)
+      downstream.expectNext(42)
+      upstream.sendComplete()
+      downstream.expectComplete()
+      m.interpreters shouldBe empty
+    }
+
+    "retain dispatcher validation after connecting a direct publisher and subscriber" in {
+      val m = new RecordingMaterializer()
+      def failureWith(defaults: Attributes): RuntimeException = {
+        val upstream = TestPublisher.probe[Int]()
+        val downstream = TestSubscriber.probe[Int]()
+        val graph = Source.fromPublisher(upstream).to(Sink.fromSubscriber(downstream))
+
+        val failure = intercept[RuntimeException](m.materialize(graph, defaults))
+        downstream.cancel()
+        upstream.expectCancellation()
+        failure
+      }
+
+      val missing =
+        new Attributes(m.defaultAttributes.attributeList.filterNot(_.isInstanceOf[ActorAttributes.Dispatcher]))
+      val unknown = m.defaultAttributes and ActorAttributes.dispatcher("missing-dispatcher")
+      failureWith(missing).getClass shouldBe classOf[IllegalStateException]
+      failureWith(unknown).getClass shouldBe classOf[pekko.ConfigurationException]
+    }
+
+    "create only the non-empty interpreter when the entire graph is async" in {
+      val m = new RecordingMaterializer()
+      Source.single(42).toMat(Sink.head)(Keep.right).async.run()(m).futureValue shouldBe 42
+      m.interpreters should have size 1
+    }
+
+    "keep the non-empty root and the interpreter on the other side of an async boundary" in {
+      val m = new RecordingMaterializer()
+      Source.single(42).async.runWith(Sink.head)(m).futureValue shouldBe 42
+      m.interpreters should have size 2
+    }
 
     "not suffer from deadlock" in {
       val n = 4
