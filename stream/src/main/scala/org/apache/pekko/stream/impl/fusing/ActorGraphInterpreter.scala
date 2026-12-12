@@ -1005,7 +1005,7 @@ import org.reactivestreams.Subscription
     // Release reference to initial shell to avoid keeping it alive after it is shut down
     // when the actor is still alive hosting other subfused interpreters
     _initial = null
-    if (activeInterpreters.isEmpty) context.stop(self)
+    if (activeInterpreters.isEmpty && newShells.isEmpty) context.stop(self)
     else if (shortCircuitBuffer ne null) shortCircuitBatch()
   }
 

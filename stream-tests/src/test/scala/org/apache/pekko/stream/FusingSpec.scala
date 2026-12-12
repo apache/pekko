@@ -40,6 +40,22 @@ class FusingSpec extends StreamSpec {
 
   "SubFusingActorMaterializer" must {
 
+    "run a substream registered while the initial graph is completing in preStart" in {
+      val result = Promise[Int]()
+      RunnableGraph.fromGraph(new GraphStage[ClosedShape] {
+        override val shape = ClosedShape
+        override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          override def preStart(): Unit = {
+            // The async boundary keeps the child from finishing synchronously during initialization.
+            result.completeWith(Source.single(42).async.runWith(Sink.head)(subFusingMaterializer))
+            completeStage()
+          }
+        }
+      }).run()
+
+      result.future.futureValue should ===(42)
+    }
+
     "work with asynchronous boundaries in the subflows" in {
       val async = Flow[Int].map(_ * 2).async
       Source(0 to 9)
