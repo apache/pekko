@@ -29,6 +29,9 @@ concatenation. This means each source is fully consumed before consumption of th
 Since 1.2.0, an overload accepting a `parallelism` parameter can be used to configure the maximum number of in-flight
 sources that are materialized at the same time. The elements are still emitted in order, one source after the other.
 
+With parallelism greater than one, `Source.fromJavaStream` can open a Java stream before its turn to emit.
+If the current substream signals a failure, `flatMapConcat` closes the Java streams it has already opened for later sources.
+
 See also: @ref:[flatMapMerge](flatMapMerge.md), @ref:[mapConcat](mapConcat.md)
 
 ## Example
