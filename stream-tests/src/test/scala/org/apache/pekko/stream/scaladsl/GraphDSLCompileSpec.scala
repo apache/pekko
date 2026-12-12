@@ -245,6 +245,54 @@ class GraphDSLCompileSpec extends StreamSpec {
         .run()
     }
 
+    def expectUnavailable(port: String)(build: => Any): Unit = {
+      val message = intercept[IllegalArgumentException](build).getMessage
+      message should include(s"[$port] is already connected or does not belong to this builder")
+      message should include("builder.add")
+    }
+
+    "explain how to wire a junction that was not added" in {
+      expectUnavailable("UnzipWith2.in") {
+        GraphDSL.create() { implicit b =>
+          val unzip = UnzipWith[Int, Int, String](n => (n, n.toString))
+          Source.single(1) ~> unzip.in
+          ClosedShape
+        }
+      }
+    }
+
+    "reject a blueprint port even after the junction has been added" in {
+      expectUnavailable("UnzipWith2.in") {
+        GraphDSL.create() { implicit b =>
+          val unzip = UnzipWith[Int, Int, String](n => (n, n.toString))
+          b.add(unzip)
+          Source.single(1) ~> unzip.in
+          ClosedShape
+        }
+      }
+    }
+
+    "reject an outlet imported by another builder" in {
+      val other = GraphDSL.create() { b => b.add(UnzipWith[Int, Int, String](n => (n, n.toString))) }
+      expectUnavailable("UnzipWith2.out0") {
+        GraphDSL.create() { implicit b =>
+          other.shape.out0 ~> Sink.ignore
+          ClosedShape
+        }
+      }
+    }
+
+    "still report an inlet connected twice" in {
+      expectUnavailable("UnzipWith2.in") {
+        GraphDSL.create() { implicit b =>
+          val unzip = b.add(UnzipWith[Int, Int, String](n => (n, n.toString)))
+          Source.single(1) ~> unzip.in
+          Source.single(2) ~> unzip.in
+          ClosedShape
+        }
+      }
+    }
+
     "throw an error if some ports are not connected" in {
       intercept[IllegalStateException] {
         GraphDSL.create() { implicit b =>

@@ -82,8 +82,8 @@ Java
 
 @@@ note
 
-Junction *reference equality* defines *graph node equality* (i.e. the same merge *instance* used in a GraphDSL
-refers to the same location in the resulting graph).
+Use the same imported shape for all connections to one junction. Calling `builder.add` twice with the
+same blueprint creates two separate nodes, each with its own ports.
 
 @@@
 
@@ -104,6 +104,14 @@ Another alternative is to pass existing graphs—of any shape—into the factory
 new graph. The difference between these approaches is that importing using `builder.add(...)` ignores the
 materialized value of the imported graph while importing via the factory method allows its inclusion;
 for more details see @ref[Stream Materialization](stream-flows-and-basics.md#stream-materialization).
+
+@scala[When you pass a whole `Source`, `Flow` or `Sink` to `~>`, the builder can import it for you.
+Passing an inlet or outlet does not import the graph it belongs to. For example, add `UnzipWith` once
+and wire the ports of the **returned shape**, not the original junction. The two sink shapes here
+are supplied by `createGraph`.]
+
+Scala
+:   @@snip [GraphDSLDocSpec.scala](/docs/src/test/scala/docs/stream/GraphDSLDocSpec.scala) { #import-junction }
 
 In the example below, we prepare a graph that consists of two parallel streams,
 in which we reuse the same instance of `Flow`, yet it will properly be

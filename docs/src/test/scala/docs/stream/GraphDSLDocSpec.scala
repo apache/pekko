@@ -52,6 +52,25 @@ class GraphDSLDocSpec extends PekkoSpec {
     // #simple-graph-run
   }
 
+  "wire both outputs of the imported junction" in {
+    // #import-junction
+    val graph = RunnableGraph.fromGraph(
+      GraphDSL.createGraph(Sink.seq[Int], Sink.seq[String])(Keep.both) { implicit builder => (numbers, labels) =>
+        import GraphDSL.Implicits._
+
+        val unzip = builder.add(UnzipWith[Int, Int, String](n => (n * 2, s"item-$n")))
+        Source(List(2, 3)) ~> Flow[Int].map(_ + 1) ~> unzip.in
+        unzip.out0         ~> numbers
+        unzip.out1         ~> labels
+        ClosedShape
+      })
+    val (numbers, labels) = graph.run()
+    // #import-junction
+
+    numbers.futureValue shouldBe Seq(6, 8)
+    labels.futureValue shouldBe Seq("item-3", "item-4")
+  }
+
   "flow connection errors" in {
     intercept[IllegalStateException] {
       // #simple-graph
