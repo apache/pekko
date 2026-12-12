@@ -26,6 +26,9 @@ Bytes emitted through the stream will be available for reading through the `Inpu
 The `InputStream` will be ended when the stream flowing into this `Sink` completes, and closing the
 `InputStream` will cancel the inflow of this `Sink`.
 
+If the upstream stream fails, the read that observes the failure throws an `IOException` with the upstream failure as its
+cause. Further non-empty reads return `-1` while the `InputStream` remains open.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
