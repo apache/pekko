@@ -841,6 +841,31 @@ class RetryFlowLifecycleSpec extends StreamSpec(
       bench.upstream.expectCancellation()
     }
 
+    "preserve a queued failure after a finite source completes" in assertAllStagesStopped {
+      val inner = TestProbe()
+      val retry =
+        RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 1, Flow.fromGraph(new ControlledInner(inner.ref))) {
+          (_, _) => None
+        }
+      val (control, downstream) = Source.single(10)
+        .viaMat(retry)(Keep.right)
+        .toMat(TestSink[Int]())(Keep.both)
+        .withAttributes(ActorAttributes.fuzzingMode(false))
+        .run()
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      control.invokeWithFeedback(Read).futureValue shouldBe Done
+      inner.expectMsg(10)
+      control.invokeWithFeedback(RespondAndFailInput(10)).futureValue shouldBe Done
+      // The failure may overtake the response, but must not become normal completion.
+      downstream.expectNextOrError() match {
+        case Left(cause)  => cause shouldBe failure
+        case Right(value) =>
+          value shouldBe 10
+          downstream.expectError(failure)
+      }
+    }
+
     "propagate a queued input failure when the final response is emitted" in assertAllStagesStopped {
       val bench = new Bench(attributes = ActorAttributes.fuzzingMode(false))
       bench.startAttempt()

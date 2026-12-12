@@ -143,8 +143,11 @@ import pekko.util.OptionVal
     private def pushExternal(result: Out): Unit = {
       elementInProgress = OptionVal.none
       push(externalOut, result)
-      if (isClosed(externalIn) || isClosed(internalOut)) {
+      if (isClosed(internalOut)) {
         completeStage()
+      } else if (isClosed(externalIn)) {
+        // Even with no more input, a queued wrapped-input cancellation may still carry a failure.
+        if (!wrappedInputClosed) completeStage()
       } else if (isAvailable(internalOut) && !wrappedInputClosed) {
         pull(externalIn)
       }
