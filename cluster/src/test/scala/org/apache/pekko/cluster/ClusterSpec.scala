@@ -16,14 +16,18 @@ package org.apache.pekko.cluster
 import java.lang.management.ManagementFactory
 import javax.management.ObjectName
 
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.Done
+import pekko.actor.ActorIdentity
 import pekko.actor.ActorSystem
 import pekko.actor.Address
 import pekko.actor.CoordinatedShutdown
 import pekko.actor.ExtendedActorSystem
+import pekko.actor.Identify
+import pekko.actor.LocalActorRef
 import pekko.actor.Props
 import pekko.cluster.ClusterEvent.MemberEvent
 import pekko.cluster.ClusterEvent._
@@ -206,13 +210,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
 
         CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        probe.expectMsgType[MemberExited]
+        val removed = probe.expectMsgType[MemberRemoved]
         removed.previousStatus should ===(MemberStatus.Exiting)
       } finally {
         shutdown(sys2)
@@ -226,32 +225,61 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         pekko.actor.provider = "cluster"
         pekko.remote.classic.netty.tcp.port = 0
         pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
         pekko.coordinated-shutdown.terminate-actor-system = on
         """))
       try {
+        val cluster2 = Cluster(sys2)
         val probe = TestProbe()(sys2)
-        Cluster(sys2).subscribe(probe.ref, classOf[MemberEvent])
+        cluster2.subscribe(probe.ref, classOf[MemberEvent])
         probe.expectMsgType[CurrentClusterState]
-        Cluster(sys2).join(Cluster(sys2).selfAddress)
+        cluster2.join(cluster2.selfAddress)
         probe.expectMsgType[MemberUp]
+        val publisher = sys2
+          .actorSelection(cluster2.clusterCore.path.parent / "publisher")
+          .resolveOne(5.seconds)
+          .futureValue
+          .asInstanceOf[LocalActorRef]
         val mat = Materializer(sys2)
-        val sink = StreamRefs.sinkRef[String]().to(Sink.ignore).run()(mat)
+        val received = Promise[String]()
+        val sink = StreamRefs.sinkRef[String]().to(Sink.foreach[String] { element =>
+          val _ = received.trySuccess(element)
+        }).run()(mat)
         Source.tick(1.milli, 10.millis, "tick").to(sink).run()(mat)
+        received.future.futureValue should ===("tick")
 
-        CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
+        val coordinatedShutdown = CoordinatedShutdown(sys2)
+        val exitingStarted = Promise[Done]()
+        coordinatedShutdown.addTask(CoordinatedShutdown.PhaseClusterExiting, "observe-cluster-exiting") { () =>
+          val _ = exitingStarted.trySuccess(Done)
+          Future.successful(Done)
+        }
+        val completion = coordinatedShutdown.run(CoordinatedShutdown.UnknownReason)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        exitingStarted.future.futureValue should ===(Done)
+
+        // Hold ordinary event publication while the real cluster leader advances to Exiting.
+        // A system stop can still reach a suspended publisher, before its queued events.
+        publisher.suspend()
+        try {
+          awaitCond(publisher.underlying.mailbox.isSuspended)
+          // A pending unsubscribe could also make the publisher's mailbox non-empty.
+          // Use a same-sender barrier to wait for the core to process this tick.
+          probe.send(cluster2.clusterCore, LeaderActionsTick)
+          probe.send(cluster2.clusterCore, Identify("after-leader-tick"))
+          probe.expectMsg(ActorIdentity("after-leader-tick", Some(cluster2.clusterCore)))
+          probe.expectNoMessage(250.millis)
+        } finally publisher.resume(null)
+
+        probe.expectMsgType[MemberExited].member.uniqueAddress should ===(cluster2.selfUniqueAddress)
+        val removed = probe.expectMsgType[MemberRemoved]
+        removed.member.uniqueAddress should ===(cluster2.selfUniqueAddress)
         removed.previousStatus should ===(MemberStatus.Exiting)
 
+        Await.result(completion, 10.seconds) should ===(Done)
         Await.result(sys2.whenTerminated, 10.seconds)
-        Cluster(sys2).isTerminated should ===(true)
-        CoordinatedShutdown(sys2).shutdownReason() should ===(Some(CoordinatedShutdown.UnknownReason))
+        cluster2.isTerminated should ===(true)
+        coordinatedShutdown.shutdownReason() should ===(Some(CoordinatedShutdown.UnknownReason))
       } finally {
         shutdown(sys2)
       }
@@ -275,13 +303,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
 
         CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        probe.expectMsgType[MemberExited]
+        val removed = probe.expectMsgType[MemberRemoved]
         removed.previousStatus should ===(MemberStatus.Exiting)
       } finally {
         shutdown(sys2)
@@ -306,13 +329,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
 
         Cluster(sys2).leave(Cluster(sys2).selfAddress)
         probe.expectMsgType[MemberLeft]
-        // MemberExited might not be published before MemberRemoved
-        val removed = probe
-          .fishForMessage() {
-            case _: MemberExited  => false
-            case _: MemberRemoved => true
-          }
-          .asInstanceOf[MemberRemoved]
+        probe.expectMsgType[MemberExited]
+        val removed = probe.expectMsgType[MemberRemoved]
         removed.previousStatus should ===(MemberStatus.Exiting)
         Await.result(sys2.whenTerminated, 10.seconds)
         Cluster(sys2).isTerminated should ===(true)

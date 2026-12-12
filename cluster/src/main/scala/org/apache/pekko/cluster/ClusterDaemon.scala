@@ -205,6 +205,12 @@ private[cluster] object InternalClusterAction {
 
   sealed trait PublishMessage
   final case class PublishChanges(state: MembershipState) extends PublishMessage
+
+  // Replaces PublishChanges for the first local Exiting snapshot. The publisher completes
+  // the wait-exiting task after applying the snapshot and publishing its events.
+  final case class PublishChangesAndCompleteExiting(state: MembershipState, selfExiting: Promise[Done])
+      extends PublishMessage
+      with NoSerializationVerificationNeeded
   final case class PublishEvent(event: ClusterDomainEvent) extends PublishMessage
 
   case object ExitingCompleted
@@ -401,6 +407,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     if (latestGossip.members.isEmpty)
       Future.successful(Done) // not joined yet
     else
+      // Normally released by the publisher. The phase's configured timeout and recovery still apply.
       selfExiting.future
   }
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "exiting-completed") {
@@ -493,6 +500,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     failureDetectorReaperTask.cancel()
     leaderActionsTask.cancel()
     publishStatsTask.foreach { _.cancel() }
+    // A forced stop (e.g. Down) may never publish Exiting. Don't strand the shutdown task.
     selfExiting.trySuccess(Done)
   }
 
@@ -1286,16 +1294,16 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         }
       }
 
-      publishMembershipState()
-
       val selfStatus = latestGossip.member(selfUniqueAddress).status
-      if (selfStatus == Exiting && !exitingTasksInProgress) {
-        // ExitingCompleted will be received via CoordinatedShutdown to continue
-        // the leaving process. Meanwhile the gossip state is not marked as seen.
+      val startingExiting = selfStatus == Exiting && !exitingTasksInProgress
+      publishMembershipState(completeSelfExiting = startingExiting)
+
+      if (startingExiting) {
+        // This gossip has already been installed. Don't mark subsequent gossip as seen
+        // while CoordinatedShutdown runs the exiting tasks.
         exitingTasksInProgress = true
         if (coordShutdown.shutdownReason().isEmpty)
           logInfo("Exiting, starting coordinated shutdown")
-        selfExiting.trySuccess(Done)
         coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
       }
 
@@ -1524,17 +1532,6 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         val newGossip =
           latestGossip.update(changedMembers).removeAll(removed, System.currentTimeMillis())
 
-        if (!exitingTasksInProgress && newGossip.member(selfUniqueAddress).status == Exiting) {
-          // Leader is moving itself from Leaving to Exiting.
-          // ExitingCompleted will be received via CoordinatedShutdown to continue
-          // the leaving process. Meanwhile the gossip state is not marked as seen.
-          exitingTasksInProgress = true
-          if (coordShutdown.shutdownReason().isEmpty)
-            logInfo("Exiting (leader), starting coordinated shutdown")
-          selfExiting.trySuccess(Done)
-          coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
-        }
-
         exitingConfirmed = exitingConfirmed.filterNot(removedExitingConfirmed)
 
         changedMembers.foreach { m =>
@@ -1573,8 +1570,17 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
     val pruned = updatedGossip.pruneTombstones(System.currentTimeMillis() - PruneGossipTombstonesAfter.toMillis)
     if (pruned ne latestGossip) {
+      val startingExiting = !exitingTasksInProgress && pruned.member(selfUniqueAddress).status == Exiting
+      if (startingExiting) {
+        // Leader is moving itself from Leaving to Exiting.
+        // Don't mark the gossip as seen until ExitingCompleted arrives.
+        exitingTasksInProgress = true
+        if (coordShutdown.shutdownReason().isEmpty)
+          logInfo("Exiting (leader), starting coordinated shutdown")
+        coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
+      }
       updateLatestGossip(pruned)
-      publishMembershipState()
+      publishMembershipState(completeSelfExiting = startingExiting)
       gossipExitingMembersToOldest(changedMembers.filter(_.status == Exiting))
     }
   }
@@ -1742,11 +1748,19 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     if (Cluster.isAssertInvariantsEnabled && latestGossip.version.versions.size > latestGossip.members.size)
       throw new IllegalStateException(s"Too many vector clock entries in gossip state $latestGossip")
 
-  def publishMembershipState(): Unit = {
+  def publishMembershipState(): Unit = publishMembershipState(completeSelfExiting = false)
+
+  private def publishMembershipState(completeSelfExiting: Boolean): Unit = {
     if (cluster.settings.Debug.VerboseGossipLogging)
       gossipLogger.logDebug("New gossip published [{}]", membershipState.latestGossip)
 
-    publisher ! PublishChanges(membershipState)
+    if (completeSelfExiting) {
+      // A system stop can overtake queued snapshots. Gate normal shutdown on the first local
+      // Exiting update so the publisher's postStop doesn't report MemberRemoved(Leaving).
+      publisher ! PublishChangesAndCompleteExiting(membershipState, selfExiting)
+    } else {
+      publisher ! PublishChanges(membershipState)
+    }
     if (PublishStatsInterval == Duration.Zero) publishInternalStats()
   }
 
