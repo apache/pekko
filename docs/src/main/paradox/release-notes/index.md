@@ -21,6 +21,7 @@
 
 @@@ index
 
+* [2.1 Releases](releases-2.1.md)
 * [2.0 Milestone Releases](releases-2.0.md)
 * [1.7 Releases](releases-1.7.md)
 * [1.6 Releases](releases-1.6.md)
