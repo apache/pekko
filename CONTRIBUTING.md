@@ -260,23 +260,19 @@ e.g. `allCluster`, `allTyped`.
 
 ### Binary compatibility
 
-Binary compatibility rules and guarantees are described in depth in the [Binary Compatibility Rules
-](https://pekko.apache.org/) section of the documentation.
+See [Binary Compatibility Rules](docs/src/main/paradox/common/binary-compatibility-rules.md) for Pekko's guarantees.
 
-Pekko uses [MiMa](https://github.com/lightbend/mima) to validate the binary compatibility of incoming pull requests. If your
-PR fails due to binary compatibility issues, you may see an error like this:
+Pekko uses [MiMa](https://github.com/scala-garden/mima) to check binary compatibility. Its reports identify the
+baseline artifact and the affected member. If MiMa suggests `BinaryApi.keep`, add the entry to
+`<module>/src/main/mima-filters/binary-api` to keep checking that definition after the baseline changes.
 
-```
-[info] stream: found 1 potential binary incompatibilities while checking against org.apache.pekko:pekko-stream_2.13:2.4.2  (filtered 222)
-[error]  * method foldAsync(java.lang.Object,scala.Function2)org.apache.pekko.stream.scaladsl.FlowOps in trait org.apache.pekko.stream.scaladsl.FlowOps is present only in current version
-[error]    filter with: ProblemFilters.exclude[ReversedMissingMethodProblem]("org.apache.pekko.stream.scaladsl.FlowOps.foldAsync")
-```
+Consult a core team member before adding an exception; a filter does not make a breaking change compatible.
 
-In such situations it's good to consult with a core team member whether the violation can be safely ignored or if it would indeed
-break binary compatibility. If the violation can be ignored add exclude statements from the mima output to
-a new file named `<module>/src/main/mima-filters/<last-version>.backwards.excludes/<pr-or-issue>-<issue-number>-<description>.excludes`,
-e.g. `actor/src/main/mima-filters/2.6.0.backwards.excludes/pr-12345-rename-internal-classes.excludes`. Make sure to add a comment
-in the file that describes briefly why the incompatibility can be ignored.
+For an approved exception, add an `.excludes` file in
+`<module>/src/main/mima-filters/<major>.<minor>.x.backwards.excludes/`. Use the release series that introduces the
+exception, not the version MiMa compares against. For example, for a change in the 2.1 series, use
+`actor/src/main/mima-filters/2.1.x.backwards.excludes/pr-12345-rename-internal-class.excludes`. Add a comment to explain
+why the exception is safe.
 
 Situations when it may be acceptable to ignore a MiMa issued warning include:
 
@@ -285,7 +281,7 @@ Situations when it may be acceptable to ignore a MiMa issued warning include:
 - if it is adding API to classes / traits which are only meant for extension by Pekko itself, i.e. should not be extended by end-users
 - other tricky situations
 
-The binary compatibility of the current changes can be checked by running `sbt +mimaReportBinaryIssues`.
+Run `sbt +mimaReportBinaryIssues` to check local changes on the published Scala versions.
 
 ### Wire compatibility
 
