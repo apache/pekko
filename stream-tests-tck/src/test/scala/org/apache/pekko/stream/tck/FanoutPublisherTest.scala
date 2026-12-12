@@ -23,6 +23,9 @@ import org.reactivestreams.Publisher
 
 class FanoutPublisherTest extends PekkoPublisherVerification[Int] {
 
+  override def createFailedPublisher(): Publisher[Int] =
+    Source.failed[Int](new IllegalStateException("upstream failed")).runWith(Sink.asPublisher(true))
+
   def createPublisher(elements: Long): Publisher[Int] = {
     val iterable: immutable.Iterable[Int] =
       if (elements == 0) new immutable.Iterable[Int] { override def iterator = Iterator.from(0) }

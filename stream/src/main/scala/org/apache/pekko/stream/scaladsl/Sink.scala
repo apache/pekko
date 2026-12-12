@@ -305,7 +305,8 @@ object Sink {
    * reject any additional `Subscriber`s.
    */
   def asPublisher[T](fanout: Boolean): Sink[T, Publisher[T]] =
-    if (fanout) Flow[T].async.toMat(Sink.fromGraph(new FanoutPublisherBridgeStage[T]))(Keep.right)
+    // Put the boundary on the bridge before wrapping it so its attributes stay local to the stage.
+    if (fanout) fromGraph((new FanoutPublisherBridgeStage[T]).async)
     else fromGraph(new PublisherSink[T](DefaultAttributes.publisherSink, shape("PublisherSink")))
 
   /**
