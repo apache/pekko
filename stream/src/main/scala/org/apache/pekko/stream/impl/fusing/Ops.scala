@@ -307,7 +307,7 @@ private[stream] object Collect {
                 recovered = OptionVal.Some(result)
               }
             }
-            case _ => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
+            case null => failStage(ReactiveStreamsCompliance.elementMustNotBeNullException)
           }
         catch {
           case NonFatal(ex) => failStage(ex)
