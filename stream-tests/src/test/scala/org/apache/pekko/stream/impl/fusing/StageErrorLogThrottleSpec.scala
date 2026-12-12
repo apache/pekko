@@ -30,22 +30,25 @@ import pekko.stream.stage.InHandler
 import pekko.stream.stage.OutHandler
 import pekko.stream.testkit.StreamSpec
 import pekko.testkit.EventFilter
+import pekko.util.Clock
 
 class StageErrorLogThrottleSpec extends StreamSpec("""
     pekko.stream.materializer.stage-errors-log-throttle-period = 2s
     pekko.loglevel = DEBUG
-  """) {
+  """) with GraphInterpreterSpecKit {
 
-  private def mkFailingStage: SimpleLinearGraphStage[Int] = new SimpleLinearGraphStage[Int] {
+  private def mkFailingStage: SimpleLinearGraphStage[Int] = failWith("test failure")
+
+  private def failWith(reason: String): SimpleLinearGraphStage[Int] = new SimpleLinearGraphStage[Int] {
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new GraphStageLogic(shape) with InHandler with OutHandler {
         setHandlers(in, out, this)
-        override def onPush(): Unit = throw new IllegalArgumentException("test failure")
+        override def onPush(): Unit = throw new IllegalArgumentException(reason)
         override def onPull(): Unit = pull(in)
       }
   }
 
-  private final class RecordingLog(warningsEnabled: Boolean) extends LoggingAdapter {
+  private class RecordingLog(warningsEnabled: Boolean) extends LoggingAdapter {
     var messages = Vector.empty[(Logging.LogLevel, String)]
 
     override def isErrorEnabled: Boolean = true
@@ -60,6 +63,12 @@ class StageErrorLogThrottleSpec extends StreamSpec("""
     override protected def notifyInfo(message: String): Unit = ()
     override protected def notifyDebug(message: String): Unit = ()
   }
+
+  private val interpreterLog = new RecordingLog(warningsEnabled = true) {
+    override protected def notifyError(cause: Throwable, message: String): Unit =
+      messages :+= Logging.ErrorLevel -> cause.getMessage
+  }
+  override val logger: LoggingAdapter = interpreterLog
 
   "Stage error log throttling" must {
 
@@ -88,6 +97,62 @@ class StageErrorLogThrottleSpec extends StreamSpec("""
       throttle.flush()
       log.messages shouldBe Vector(
         Logging.ErrorLevel -> "1 additional stage error(s) were suppressed during throttle period")
+    }
+
+    "flush before logging at the boundary while the interpreter is still running" in new TestSetup {
+      val source = new UpstreamProbe[Int]("source")
+      val live = new DownstreamProbe[Int]("live")
+      val split = Partition[Int](6, i => i)
+      val failures = Vector.tabulate(5)(i => failWith(s"failure-$i"))
+      val sinks = failures.indices.map(i => new DownstreamProbe[Int](s"sink-$i"))
+      val operators = split +: failures
+      val graph = builder(operators *).connect(source, split.in).connect(split.out(5), live)
+      failures.indices.foreach { i =>
+        graph.connect(split.out(i), failures(i).in).connect(failures(i).out, sinks(i))
+      }
+      graph.init()
+      var now = 0L
+      interpreter.initErrorLogThrottle(new Clock {
+        override def currentTime(): Long = now
+        override def earlierTime(duration: FiniteDuration): Long = now - duration.toNanos
+      })
+      interpreterLog.messages = Vector.empty
+      val period = 2.seconds.toNanos
+      def failAt(index: Int, nanos: Long): Unit = {
+        now = nanos
+        source.onNext(index)
+        val errors = lastEvents().collect { case OnError(sink, cause) => sink -> cause.getMessage }
+        errors shouldBe Set(sinks(index) -> s"failure-$index")
+        interpreter.isCompleted shouldBe false
+      }
+
+      val first = Vector(Logging.ErrorLevel -> "failure-0")
+      val rolledOver = first ++ Vector(
+        Logging.WarningLevel -> "1 additional stage error(s) were suppressed during throttle period",
+        Logging.ErrorLevel -> "failure-2")
+
+      // Distinct outlets fail in one connected interpreter. The last outlet survives both windows.
+      try {
+        live.requestOne()
+        sinks.foreach(_.requestOne())
+        failAt(0, 0L)
+        failAt(1, period - 1L)
+        interpreterLog.messages shouldBe first
+
+        failAt(2, period)
+        interpreterLog.messages shouldBe rolledOver
+        failAt(3, period + 1L)
+        failAt(4, period * 2 - 1L)
+        source.onNext(5)
+        lastEvents() shouldBe Set(OnNext(live, 5))
+        interpreterLog.messages shouldBe rolledOver
+        source.onComplete()
+        lastEvents() shouldBe Set(OnComplete(live))
+        interpreter.isCompleted shouldBe true
+      } finally interpreter.finish()
+
+      val last = Logging.WarningLevel -> "2 additional stage error(s) were suppressed during throttle period"
+      interpreterLog.messages shouldBe (rolledOver :+ last)
     }
 
     "suppress repeated errors and flush count on stream finish" in {
@@ -153,6 +218,79 @@ class StageErrorLogThrottleSpec extends StreamSpec("""
       EventFilter[IllegalArgumentException](pattern = "Error in stage.*", occurrences = 1).intercept {
         val result = Source.single(1).via(mkFailingStage).runWith(Sink.ignore)
         Await.ready(result, 3.seconds)
+      }
+    }
+  }
+}
+
+class StageErrorLogThrottleSubstreamSpec extends StreamSpec("""
+    pekko.stream.materializer.stage-errors-log-throttle-period = 1d
+    pekko.loglevel = DEBUG
+  """) {
+
+  "Stage error log throttling" must {
+    "log the first error of each interpreter sharing an actor" in {
+      val parentReady, childReady = Promise[GraphInterpreter]()
+      val parentInput, releaseChild = Promise[Int]()
+      val childFailure = Promise[Throwable]()
+      val childDone = Promise[pekko.Done]()
+      val parentCause = new IllegalArgumentException("parent failure")
+      val childCause = new IllegalArgumentException("child failure")
+
+      def failing(cause: Throwable, ready: Promise[GraphInterpreter], start: Materializer => Unit) =
+        new SimpleLinearGraphStage[Int] {
+          override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler with OutHandler {
+              setHandlers(in, out, this)
+              override def preStart(): Unit = {
+                ready.success(interpreter)
+                start(subFusingMaterializer)
+              }
+              override def onPush(): Unit = throw cause
+              override def onPull(): Unit = pull(in)
+            }
+        }
+
+      val child = failing(childCause, childReady, _ => ())
+      val parent = failing(parentCause, parentReady,
+        subMat => {
+          // Keep both shells alive until both failures have been logged; stopping a shell could reset its window.
+          val (failed, done) = Source.single(1).via(child)
+            .watchTermination(Keep.right)
+            .recover { case ex if ex eq childCause => 0 }
+            .mapAsync(1)(_ => releaseChild.future)
+            .toMat(Sink.ignore)(Keep.both).run()(subMat)
+          val _ = childFailure.completeWith(failed.failed)
+          val _ = childDone.completeWith(done)
+        })
+
+      def error(cause: Throwable) = EventFilter.custom(
+        { case e: Logging.Error => (e.cause eq cause) && e.message.toString.startsWith("Error in stage") },
+        occurrences = 1)
+      error(childCause).intercept {
+        error(parentCause).intercept {
+          val startedAt = System.nanoTime()
+          val parentDone = Source.future(parentInput.future).via(parent).runWith(Sink.ignore)
+          try {
+            val first = Await.result(parentReady.future, 3.seconds)
+            val second = Await.result(childReady.future, 3.seconds)
+            (first ne second) shouldBe true
+            (first.context ne null) shouldBe true
+            (first.context eq second.context) shouldBe true
+            Await.result(childFailure.future, 3.seconds) shouldBe childCause
+            parentDone.isCompleted shouldBe false
+            parentInput.success(1)
+            Await.result(parentDone.failed, 3.seconds) shouldBe parentCause
+            (System.nanoTime() - startedAt) should be < 1.day.toNanos
+            childDone.isCompleted shouldBe false
+            releaseChild.success(1)
+            Await.result(childDone.future, 3.seconds) shouldBe pekko.Done
+          } finally {
+            parentInput.trySuccess(1)
+            releaseChild.trySuccess(1)
+            ()
+          }
+        }
       }
     }
   }

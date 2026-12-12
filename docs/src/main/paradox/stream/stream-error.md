@@ -65,8 +65,10 @@ The first eligible failure is logged in full. Later eligible failures in that wi
 and summarized on the first eligible failure of the next window or when the interpreter stops.
 The summary is logged at WARNING, or at ERROR if WARNING is disabled for the logging adapter.
 This does not change how failures propagate. Startup and cleanup logging are unchanged.
-Separate interpreters, including sub-fused substreams, keep independent windows. Explicit
-`log()` operators and supervised retry or restart messages are not governed by this setting.
+Each interpreter has its own window, even when several interpreters share one actor.
+Substreams with separate interpreters can each log a first error in the same period, so
+this setting does not cap their combined output. Explicit `log()` operators and supervised
+retry or restart messages are not governed by this setting.
 
 ## Recover
 

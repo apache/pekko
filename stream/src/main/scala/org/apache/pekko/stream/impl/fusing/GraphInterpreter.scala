@@ -30,6 +30,7 @@ import pekko.stream.Attributes.LogLevels
 import pekko.stream._
 import pekko.stream.snapshot._
 import pekko.stream.stage._
+import pekko.util.{ Clock, NanoClock }
 
 /**
  * INTERNAL API
@@ -66,11 +67,21 @@ import pekko.stream.stage._
     }
   }
 
-  private[fusing] final class StageErrorLogThrottle(periodNanos: Long, log: LoggingAdapter) {
+  // Keep the opt-in window on the monotonic nanosecond clock, not the coarser scheduled clock.
+  private lazy val ErrorLogClock: Clock = new NanoClock
+
+  private[fusing] final class StageErrorLogThrottle(
+      periodNanos: Long,
+      log: LoggingAdapter,
+      clock: Clock) {
+    def this(periodNanos: Long, log: LoggingAdapter) = this(periodNanos, log, ErrorLogClock)
+
     require(periodNanos > 0L, "Expected a positive stage error log throttle period")
     private[this] var lastErrorLogTime: Long = 0L
     private[this] var initialized: Boolean = false
     private[this] var suppressed: Long = 0L
+
+    def shouldLog(): Boolean = shouldLog(clock.currentTime())
 
     def shouldLog(nowNanos: Long): Boolean =
       if (!initialized || nowNanos - lastErrorLogTime >= periodNanos) {
@@ -482,12 +493,17 @@ import pekko.stream.stage._
   private[fusing] def flushSuppressedErrors(): Unit =
     if (errorLogThrottle ne null) errorLogThrottle.flush()
 
+  // Select one clock for this interpreter; changing it midway would mix time origins.
+  private[fusing] def initErrorLogThrottle(clock: Clock): Unit = {
+    if (errorLogThrottle ne null) throw new IllegalStateException("Stage error log throttle already initialized")
+    errorLogThrottle = new StageErrorLogThrottle(throttlePeriodNanos, log, clock)
+  }
+
   private def shouldLogError(): Boolean = {
-    val period = throttlePeriodNanos
-    if (period == 0L) true
+    if (throttlePeriodNanos == 0L) true
     else {
-      if (errorLogThrottle eq null) errorLogThrottle = new StageErrorLogThrottle(period, log)
-      errorLogThrottle.shouldLog(System.nanoTime())
+      if (errorLogThrottle eq null) initErrorLogThrottle(ErrorLogClock)
+      errorLogThrottle.shouldLog()
     }
   }
 
