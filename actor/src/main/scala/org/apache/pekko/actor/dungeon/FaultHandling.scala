@@ -147,7 +147,11 @@ private[pekko] trait FaultHandling { this: ActorCell =>
       // done always to keep that suspend counter balanced
       // must happen “atomically”
       try resumeNonRecursive()
-      finally if (causedByFailure ne null) clearFailed()
+      finally if (causedByFailure ne null) {
+          clearFailed()
+          // Retire only the child failure retained by handleFailure, not an ordinary user envelope.
+          if ((currentMessage ne null) && currentMessage.message.isInstanceOf[Failed]) currentMessage = null
+        }
       resumeChildren(causedByFailure, perp)
     }
   }
@@ -287,6 +291,9 @@ private[pekko] trait FaultHandling { this: ActorCell =>
 
       freshActor.aroundPostRestart(cause)
       checkReceiveTimeout(reschedule = true) // user may have set a receive timeout in preStart which is called from postRestart
+      // A failed replacement must skip preRestart, but that marker belongs to the old instance.
+      // Retire it only after the new instance's postRestart and receive-timeout setup both completed.
+      if (isFailedFatally) _failed = NoFailedInfo
       if (system.settings.DebugLifecycle) publish(Debug(self.path.toString, clazz(freshActor), "restarted"))
 
       // only after parent is up and running again do restart the children which were not stopped
@@ -322,6 +329,8 @@ private[pekko] trait FaultHandling { this: ActorCell =>
         publish(
           Debug(self.path.toString, clazz(actor), "dropping Failed(" + f.cause + ") from unknown child " + f.child))
     }
+    // Clear only on normal return. On escalation handleInvokeFailure still needs the failing child's identity.
+    currentMessage = null
   }
 
   final protected def handleChildTerminated(child: ActorRef): Unit = {
