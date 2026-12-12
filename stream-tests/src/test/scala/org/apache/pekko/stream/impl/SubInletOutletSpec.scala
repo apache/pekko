@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl
 
 import scala.concurrent.ExecutionContext
+import scala.concurrent.Promise
 import scala.util.Failure
 import scala.util.Success
 
@@ -107,6 +108,34 @@ class SubInletOutletSpec extends StreamSpec {
       val passAlong = new PassAlongSubInStage(Source.fromPublisher(sidechannel))
       Source.fromPublisher(upstream).via(passAlong).runWith(Sink.fromSubscriber(downstream))
 
+    }
+
+    "keep the first cancellation cause when a pending pull is cancelled before materialization" in {
+      val first = TE("first")
+      val stopped = Promise[Done]()
+      val owner = new GraphStage[SinkShape[String]] {
+        val in = Inlet[String]("owner.in")
+        override val shape = SinkShape(in)
+
+        override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          setHandler(in, eagerTerminateInput)
+
+          override def preStart(): Unit = {
+            val child = new SubSinkInlet[String]("child")
+            child.setHandler(eagerTerminateInput)
+            child.pull()
+            child.cancel(first)
+            child.cancel(TE("later"))
+
+            val watched = Source.maybe[String].watchTermination((_, done) => done)
+            stopped.completeWith(watched.to(child.sink).run()(subFusingMaterializer))
+            completeStage()
+          }
+        }
+      }
+
+      Source.maybe[String].runWith(owner)
+      stopped.future.failed.futureValue shouldBe theSameInstanceAs(first)
     }
 
     "complete automatically when parent stage completes" in new TestSetup {
