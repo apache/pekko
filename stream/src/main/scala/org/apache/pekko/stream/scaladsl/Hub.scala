@@ -356,10 +356,13 @@ private[pekko] class MergeHub[T](
         event = queue.poll()
       }
 
-      // Kill everyone else
-      val states = demands.valuesIterator
-      while (states.hasNext) {
-        states.next().close()
+      if (demands.nonEmpty) {
+        val states = demands.valuesIterator
+        while (states.hasNext) {
+          states.next().close()
+        }
+        // The reusable producer sink can outlive this stage. Do not retain the notified producers' callbacks.
+        demands.clear()
       }
     }
   }
