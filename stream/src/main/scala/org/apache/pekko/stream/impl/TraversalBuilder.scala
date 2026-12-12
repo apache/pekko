@@ -23,7 +23,7 @@ import pekko.stream._
 import pekko.stream.impl.StreamLayout.AtomicModule
 import pekko.stream.impl.TraversalBuilder.{ AnyFunction1, AnyFunction2 }
 import pekko.stream.impl.fusing.GraphStageModule
-import pekko.stream.impl.fusing.GraphStages.{ SingleSource, ValuePresentedSource }
+import pekko.stream.impl.fusing.GraphStages.{ CancelledSink, SingleSource, ValuePresentedSource }
 import pekko.stream.scaladsl.Keep
 import pekko.stream.stage.GraphStageWithMaterializedValue
 import pekko.util.OptionVal
@@ -854,8 +854,30 @@ import pekko.util.OptionVal
     copy(attributes = attributes)
 
   override def setAttributes(attributes: Attributes): LinearTraversalBuilder = {
-    if (attributes.isAsync) this.makeIsland(GraphStageTag).internalSetAttributes(attributes)
-    else internalSetAttributes(attributes)
+    if (!attributes.isAsync) internalSetAttributes(attributes)
+    else {
+      // An explicitly isolated cancelled sink used a subscriber, not a new interpreter
+      // or dispatcher. Keep any materialized-value transformations after its atomic step.
+      if (inPort.isDefined && outPort.isEmpty && inSlots == 1 && islandTag.isEmpty) {
+        val first = traversalSoFar match {
+          case Concat(head, _) => head
+          case t               => t
+        }
+        first match {
+          case m @ MaterializeAtomic(g: GraphStageModule[?, ?], _)
+              if (g.stage eq CancelledSink) && (inPort.get eq CancelledSink.shape.in) =>
+            val direct = m.copy(module = new CancelSink(attributes, CancelledSink.shape))
+            val steps = traversalSoFar match {
+              case Concat(_, tail) => direct.concat(tail)
+              case _               => direct
+            }
+            return copy(attributes = attributes, traversalSoFar = steps,
+              islandTag = OptionVal.Some(SinkModuleIslandTag))
+          case _ =>
+        }
+      }
+      this.makeIsland(GraphStageTag).internalSetAttributes(attributes)
+    }
   }
 
   private def applyIslandAndAttributes(t: Traversal): Traversal = {

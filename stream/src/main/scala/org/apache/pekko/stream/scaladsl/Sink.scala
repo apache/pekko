@@ -182,8 +182,8 @@ object Sink {
   /**
    * A `Sink` that immediately cancels its upstream after materialization.
    */
-  def cancelled[T]: Sink[T, NotUsed] =
-    fromGraph[Any, NotUsed](new CancelSink(DefaultAttributes.cancelledSink, shape("CancelledSink")))
+  def cancelled[T]: Sink[T, NotUsed] = _cancelled
+  private val _cancelled: Sink[Any, NotUsed] = fromGraph(GraphStages.CancelledSink)
 
   /**
    * A `Sink` that materializes into a `Future` of the first value received.

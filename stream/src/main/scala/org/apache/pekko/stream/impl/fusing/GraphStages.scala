@@ -437,6 +437,35 @@ import pekko.stream.{ Shape, _ }
 
   /**
    * INTERNAL API
+   */
+  @InternalApi private[pekko] object CancelledSink extends GraphStage[SinkShape[Any]] {
+    private val in = Inlet[Any]("CancelledSink.in")
+    override val shape: SinkShape[Any] = SinkShape(in)
+
+    override def initialAttributes: Attributes = DefaultAttributes.cancelledSink
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new Logic
+
+    private[stream] final class Logic extends GraphStageLogic(shape) {
+      setHandler(in, eagerTerminateInput)
+
+      // The output boundary this sink replaces used the upstream cancellation strategy.
+      // A delay on the sink alone must not postpone cancellation or introduce demand.
+      override def preStart(): Unit = {
+        val upstream = portToConn(in.id).outOwner
+        if (upstream ne null) {
+          val strategy = upstream.attributes.mandatoryAttribute[Attributes.CancellationStrategy]
+          if (strategy ne attributes.mandatoryAttribute[Attributes.CancellationStrategy])
+            attributes = attributes and Attributes(strategy)
+        }
+        cancel(in)
+      }
+    }
+  }
+
+  /**
+   * INTERNAL API
    * Discards all received elements.
    */
   @InternalApi private[pekko] object IgnoreSink extends GraphStageWithMaterializedValue[SinkShape[Any], Future[Done]] {

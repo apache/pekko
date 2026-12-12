@@ -114,6 +114,43 @@ class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
       failureWith(unknown).getClass shouldBe classOf[pekko.ConfigurationException]
     }
 
+    "cancel a direct publisher without requesting or creating an interpreter" in {
+      import Attributes.CancellationStrategy
+      val delayed = Attributes(CancellationStrategy(CancellationStrategy.AfterDelay(1.second,
+        CancellationStrategy.PropagateFailure)))
+      val sink = Sink.cancelled[Int]
+      for (target <- List(sink, sink.addAttributes(delayed)); immediate <- List(true, false)) {
+        val m = new RecordingMaterializer()
+        val upstream = TestPublisher.manualProbe[Int](autoOnSubscribe = immediate)
+        Source.fromPublisher(upstream).runWith(target)(m) shouldBe pekko.NotUsed
+        val subscription = upstream.expectSubscription()
+        if (!immediate) subscription.sendOnSubscribe()
+
+        // expectCancellation would fish past any intervening request.
+        upstream.expectEventPF { case TestPublisher.CancelSubscription(sub, cause) =>
+          sub shouldBe subscription
+          cause shouldBe SubscriptionWithCancelException.NoMoreElementsNeeded
+        }
+        m.interpreters shouldBe empty
+      }
+    }
+
+    "retain the subscriber boundary for an explicitly isolated cancelled sink" in {
+      val m = new RecordingMaterializer()
+      val upstream = TestPublisher.manualProbe[Int]()
+      val sink = Sink.cancelled[Int].mapMaterializedValue(_ => 42).async("pekko.actor.default-blocking-io-dispatcher")
+      Source.fromPublisher(upstream).runWith(sink)(m) shouldBe 42
+      upstream.expectSubscription().expectCancellation() shouldBe SubscriptionWithCancelException.NoMoreElementsNeeded
+      m.interpreters shouldBe empty
+    }
+
+    "keep the enclosing graph's async boundary when a cancelled sink has no attributes" in {
+      val m = new RecordingMaterializer()
+      val upstream = Source.maybe[Int].to(Sink.cancelled.withAttributes(Attributes.none)).async.run()(m)
+      upstream.future.futureValue shouldBe None
+      m.interpreters should have size 1
+    }
+
     "create only the non-empty interpreter when the entire graph is async" in {
       val m = new RecordingMaterializer()
       Source.single(42).toMat(Sink.head)(Keep.right).async.run()(m).futureValue shouldBe 42
