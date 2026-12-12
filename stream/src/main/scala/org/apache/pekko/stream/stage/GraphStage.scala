@@ -32,7 +32,6 @@ import pekko.japi.function.{ Effect, Procedure }
 import pekko.pattern.ask
 import pekko.stream.Attributes.SourceLocation
 import pekko.stream._
-import pekko.stream.impl.ActorSubscriberMessage
 import pekko.stream.impl.fusing.{ GraphInterpreter, GraphStageModule, SubSink, SubSource }
 import pekko.stream.impl.{ ReactiveStreamsCompliance, TraversalBuilder }
 import pekko.stream.scaladsl.GenericGraphWithChangedAttributes
@@ -1701,30 +1700,30 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * materialization or one of the methods invoked by the graph operator machinery, such as `onPush` and `onPull`.
    */
   class SubSinkInlet[T](name: String) {
-    import ActorSubscriberMessage._
+    import SubSink._
 
     private var handler: InHandler = _
     private var elem: T = null.asInstanceOf[T]
     private var closed = false
     private var pulled = false
 
-    private val _sink = new SubSink[T](name,
-      getAsyncCallback[ActorSubscriberMessage] { msg =>
+    private val _sink = SubSink[T](name,
+      getAsyncCallback[Any] { msg =>
         if (!closed) msg match {
-          case OnNext(e) =>
-            elem = e.asInstanceOf[T]
-            pulled = false
-            handler.onPush()
-          case OnComplete =>
+          case signal if signal.asInstanceOf[AnyRef] eq SubstreamComplete =>
             closed = true
             handler.onUpstreamFinish()
             GraphStageLogic.this.completedOrFailed(this)
-          case OnError(ex) =>
+          case failure: SubstreamFailure =>
             closed = true
-            handler.onUpstreamFailure(ex)
+            handler.onUpstreamFailure(failure.cause)
             GraphStageLogic.this.completedOrFailed(this)
+          case e =>
+            elem = decodeElement[T](e)
+            pulled = false
+            handler.onPush()
         }
-      }.invoke _)
+      })
 
     GraphStageLogic.this.created(this)
 

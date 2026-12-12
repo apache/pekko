@@ -32,7 +32,6 @@ import pekko.stream.ActorAttributes.SupervisionStrategy
 import pekko.stream.Attributes.SourceLocation
 import pekko.stream._
 import pekko.stream.impl.ActorSubscriberMessage
-import pekko.stream.impl.ActorSubscriberMessage.OnError
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.SubscriptionTimeoutException
 import pekko.stream.impl.TraversalBuilder
@@ -775,6 +774,26 @@ import pekko.util.OptionVal
  * INTERNAL API
  */
 @InternalApi private[stream] object SubSink {
+  def apply[T](name: String, signalCallback: AsyncCallback[Any]): SubSink[T] =
+    new SubSink[T](name, null, signalCallback)
+
+  // Keep data and termination on one callback: each callback has its own queue before the interpreter starts.
+  // Only escape our own signals if they are themselves elements of an untyped stream.
+  sealed abstract class SubstreamSignal
+  object SubstreamComplete extends SubstreamSignal
+  final class SubstreamFailure(val cause: Throwable) extends SubstreamSignal
+  private final class Escaped(val value: SubstreamSignal) extends SubstreamSignal
+
+  def encodeElement(elem: Any): Any = elem match {
+    case signal: SubstreamSignal => new Escaped(signal)
+    case _                       => elem
+  }
+
+  def decodeElement[T](elem: Any): T = elem match {
+    case escaped: Escaped => escaped.value.asInstanceOf[T]
+    case _                => elem.asInstanceOf[T]
+  }
+
   sealed trait State
 
   /** Not yet materialized and no command has been scheduled */
@@ -803,9 +822,15 @@ import pekko.util.OptionVal
 /**
  * INTERNAL API
  */
-@InternalApi private[stream] final class SubSink[T](name: String, externalCallback: ActorSubscriberMessage => Unit)
+@InternalApi private[stream] final class SubSink[T] private (
+    name: String,
+    externalCallback: ActorSubscriberMessage => Unit,
+    signalCallback: AsyncCallback[Any])
     extends GraphStage[SinkShape[T]] {
   import SubSink._
+
+  // Retain the 2.0 constructor and its message protocol for previously compiled callers.
+  def this(name: String, externalCallback: ActorSubscriberMessage => Unit) = this(name, externalCallback, null)
 
   private val in = Inlet[T](s"SubSink($name).in")
 
@@ -851,9 +876,17 @@ import pekko.util.OptionVal
 
     setHandler(in, this)
 
-    override def onPush(): Unit = externalCallback(ActorSubscriberMessage.OnNext(grab(in)))
-    override def onUpstreamFinish(): Unit = externalCallback(ActorSubscriberMessage.OnComplete)
-    override def onUpstreamFailure(ex: Throwable): Unit = externalCallback(ActorSubscriberMessage.OnError(ex))
+    override def onPush(): Unit =
+      if (signalCallback ne null) signalCallback.invoke(encodeElement(grab(in)))
+      else externalCallback(ActorSubscriberMessage.OnNext(grab(in)))
+
+    override def onUpstreamFinish(): Unit =
+      if (signalCallback ne null) signalCallback.invoke(SubstreamComplete)
+      else externalCallback(ActorSubscriberMessage.OnComplete)
+
+    override def onUpstreamFailure(ex: Throwable): Unit =
+      if (signalCallback ne null) signalCallback.invoke(new SubstreamFailure(ex))
+      else externalCallback(ActorSubscriberMessage.OnError(ex))
 
     @tailrec
     private def setCallback(callback: Command => Unit): Unit =
@@ -905,35 +938,25 @@ import pekko.util.OptionVal
   private val status = new AtomicReference[AnyRef]
 
   def pushSubstream(elem: T): Unit = status.get match {
-    case f: AsyncCallback[Any] @unchecked => f.invoke(ActorSubscriberMessage.OnNext(elem))
+    case f: AsyncCallback[Any] @unchecked => f.invoke(encodeElement(elem))
     case _                                => throw new IllegalStateException("cannot push to uninitialized substream")
   }
 
-  def completeSubstream(): Unit = status.get match {
-    case f: AsyncCallback[Any] @unchecked => f.invoke(ActorSubscriberMessage.OnComplete)
-    case null                             =>
-      if (!status.compareAndSet(null, ActorSubscriberMessage.OnComplete))
-        status.get.asInstanceOf[AsyncCallback[Any]].invoke(ActorSubscriberMessage.OnComplete)
-    case OnError(_)                        => // already failed out, keep the exception as that happened first
-    case ActorSubscriberMessage.OnComplete => // it was already completed
-    case _                                 => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
-  }
+  def completeSubstream(): Unit = terminate(SubstreamComplete)
 
-  def failSubstream(ex: Throwable): Unit = status.get match {
-    case f: AsyncCallback[Any] @unchecked => f.invoke(ActorSubscriberMessage.OnError(ex))
-    case null                             =>
-      val failure = ActorSubscriberMessage.OnError(ex)
-      if (!status.compareAndSet(null, failure))
-        status.get.asInstanceOf[AsyncCallback[Any]].invoke(failure)
-    case ActorSubscriberMessage.OnComplete => // it was already completed, ignore failure as completion happened first
-    case OnError(_)                        => // already failed out, keep the exception as that happened first
-    case _                                 => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
+  def failSubstream(ex: Throwable): Unit = terminate(new SubstreamFailure(ex))
+
+  @tailrec private def terminate(signal: SubstreamSignal): Unit = status.get match {
+    case f: AsyncCallback[Any] @unchecked => f.invoke(signal)
+    case null                             => if (!status.compareAndSet(null, signal)) terminate(signal)
+    case _: SubstreamSignal               => // keep the first terminal signal until materialization
+    case _                                => throw new RuntimeException() // unreachable
   }
 
   def timeout(d: FiniteDuration): Boolean =
     status.compareAndSet(
       null,
-      ActorSubscriberMessage.OnError(
+      new SubstreamFailure(
         new SubscriptionTimeoutException(s"Substream Source($name) has not been materialized in $d")))
 
   override def createLogic(inheritedAttributes: Attributes) = new GraphStageLogic(shape) with OutHandler {
@@ -946,22 +969,22 @@ import pekko.util.OptionVal
 
     setHandler(out, this)
 
-    @tailrec private def setCB(cb: AsyncCallback[ActorSubscriberMessage]): Unit = {
+    @tailrec private def setCB(cb: AsyncCallback[Any]): Unit = {
       status.get match {
-        case null                               => if (!status.compareAndSet(null, cb)) setCB(cb)
-        case ActorSubscriberMessage.OnComplete  => completeStage()
-        case ActorSubscriberMessage.OnError(ex) => failStage(ex)
-        case _: AsyncCallback[?]                =>
+        case null                      => if (!status.compareAndSet(null, cb)) setCB(cb)
+        case SubstreamComplete         => completeStage()
+        case failure: SubstreamFailure => failStage(failure.cause)
+        case _: AsyncCallback[?]       =>
           failStage(materializationException.getOrElse(createMaterializedTwiceException()))
         case _ => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
       }
     }
 
     override def preStart(): Unit = {
-      val ourOwnCallback = getAsyncCallback[ActorSubscriberMessage] {
-        case ActorSubscriberMessage.OnNext(elem) => push(out, elem.asInstanceOf[T])
-        case ActorSubscriberMessage.OnComplete   => completeStage()
-        case ActorSubscriberMessage.OnError(ex)  => failStage(ex)
+      val ourOwnCallback = getAsyncCallback[Any] {
+        case msg if msg.asInstanceOf[AnyRef] eq SubstreamComplete => completeStage()
+        case failure: SubstreamFailure                            => failStage(failure.cause)
+        case elem                                                 => push(out, decodeElement[T](elem))
       }
       setCB(ourOwnCallback)
     }
