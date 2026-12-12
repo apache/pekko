@@ -58,6 +58,12 @@ To assist in implementing the event handler the Replicated Event Sourcing detect
 
 ## API
 
+If replicas cannot read each other's databases, the
+[Pekko Projection gRPC development snapshot]($pekko.doc.dns$/docs/pekko-projection/snapshot/grpc-replicated-event-sourcing-transport.html)
+describes how separate clusters exchange events over gRPC. This transport is optional and its API is marked
+**May Change**. Check that your version of Pekko Projection includes it.
+The examples below use direct journal access.
+
 @scala[The same API as regular `EventSourcedBehavior`s]@java[A very similar API to the regular `EventSourcedBehavior`] is used to define the logic. 
 
 To enable an entity for Replicated Event Sourcing
