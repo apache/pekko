@@ -401,6 +401,12 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   var preparingForShutdown = false
 
   var exitingTasksInProgress = false
+
+  // ExitingCompleted marks gossip as seen again, but we can still be Exiting until the
+  // asynchronous stop arrives. Neither later gossip nor pruning may restart the tasks.
+  private var exitingTasksCompleted = false
+  private def canStartExiting: Boolean = !exitingTasksInProgress && !exitingTasksCompleted
+
   val selfExiting = Promise[Done]()
   val coordShutdown = CoordinatedShutdown(context.system)
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExiting, "wait-exiting") { () =>
@@ -1036,6 +1042,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     logInfo("Exiting completed")
     // ExitingCompleted sent via CoordinatedShutdown to continue the leaving process.
     exitingTasksInProgress = false
+    exitingTasksCompleted = true
     // status Removed also before joining
     if (membershipState.selfMember.status != MemberStatus.Removed) {
       // mark as seen
@@ -1295,7 +1302,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       }
 
       val selfStatus = latestGossip.member(selfUniqueAddress).status
-      val startingExiting = selfStatus == Exiting && !exitingTasksInProgress
+      val startingExiting = selfStatus == Exiting && canStartExiting
       publishMembershipState(completeSelfExiting = startingExiting)
 
       if (startingExiting) {
@@ -1570,7 +1577,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
     val pruned = updatedGossip.pruneTombstones(System.currentTimeMillis() - PruneGossipTombstonesAfter.toMillis)
     if (pruned ne latestGossip) {
-      val startingExiting = !exitingTasksInProgress && pruned.member(selfUniqueAddress).status == Exiting
+      val startingExiting = canStartExiting && pruned.member(selfUniqueAddress).status == Exiting
       if (startingExiting) {
         // Leader is moving itself from Leaving to Exiting.
         // Don't mark the gossip as seen until ExitingCompleted arrives.

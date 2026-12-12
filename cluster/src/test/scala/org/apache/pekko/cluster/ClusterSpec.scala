@@ -38,6 +38,7 @@ import pekko.stream.scaladsl.Source
 import pekko.stream.scaladsl.StreamRefs
 import pekko.testkit.ImplicitSender
 import pekko.testkit.PekkoSpec
+import pekko.testkit.TestActorRef
 import pekko.testkit.TestProbe
 import pekko.util.Version
 
@@ -235,6 +236,9 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         probe.expectMsgType[CurrentClusterState]
         cluster2.join(cluster2.selfAddress)
         probe.expectMsgType[MemberUp]
+        // Capture just the thread-safe future used by wait-exiting, not the actor's mutable state.
+        val exitingPublished = cluster2.clusterCore.asInstanceOf[LocalActorRef].underlying.actor
+          .asInstanceOf[ClusterCoreDaemon].selfExiting.future
         val publisher = sys2
           .actorSelection(cluster2.clusterCore.path.parent / "publisher")
           .resolveOne(5.seconds)
@@ -258,8 +262,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         probe.expectMsgType[MemberLeft]
         exitingStarted.future.futureValue should ===(Done)
 
-        // Hold ordinary event publication while the real cluster leader advances to Exiting.
-        // A system stop can still reach a suspended publisher, before its queued events.
+        // Suspend the real publisher: this holds back ordinary snapshots, but system messages
+        // (including stop) can still overtake them. A substitute publisher would miss that race.
         publisher.suspend()
         try {
           awaitCond(publisher.underlying.mailbox.isSuspended)
@@ -268,7 +272,8 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
           probe.send(cluster2.clusterCore, LeaderActionsTick)
           probe.send(cluster2.clusterCore, Identify("after-leader-tick"))
           probe.expectMsg(ActorIdentity("after-leader-tick", Some(cluster2.clusterCore)))
-          probe.expectNoMessage(250.millis)
+          // The old core completed this synchronously in the tick. The publisher hasn't run yet.
+          exitingPublished.isCompleted should ===(false)
         } finally publisher.resume(null)
 
         probe.expectMsgType[MemberExited].member.uniqueAddress should ===(cluster2.selfUniqueAddress)
@@ -283,6 +288,52 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       } finally {
         shutdown(sys2)
       }
+    }
+
+    "keep marking gossip as seen after ExitingCompleted until the core stops" in {
+      val sys2 = ActorSystem("ExitingCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          // Hold the last stop so we can deliver queued work after ExitingCompleted.
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val exiting =
+          Member(me, c.selfRoles, Version.Zero).copyUp(1).copy(MemberStatus.Leaving).copy(MemberStatus.Exiting)
+        val obsolete = UniqueAddress(c.selfAddress, me.longUid - 1)
+        // Start with the local member already Exiting and a tombstone due for pruning.
+        core.exitingTasksInProgress = true
+        core.updateLatestGossip(Gossip(Gossip.emptyMembers + exiting).copy(tombstones = Map(obsolete -> 0L)))
+        core.latestGossip.seenByNode(me) should ===(false)
+        ref.receive(ExitingCompleted, events.ref)
+        events.expectMsgType[PublishChanges].state.latestGossip.seenByNode(me) should ===(true)
+        events.expectMsg(Done)
+
+        core.leaderActionsOnConvergence()
+        val pruned = events.expectMsgType[PublishChanges].state.latestGossip
+        pruned.tombstones shouldBe empty
+        pruned.seenByNode(me) should ===(true)
+
+        // A later peer update must not restart exiting either.
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val other = Member(peer, c.selfRoles, Version.Zero).copyUp(2)
+        core.updateLatestGossip(pruned.copy(members = pruned.members + other))
+        core.receiveGossip(GossipEnvelope(peer, me, core.latestGossip))
+        events.expectMsgType[PublishChanges]
+        core.exitingTasksInProgress should ===(false)
+      } finally shutdown(sys2)
     }
 
     "leave via CoordinatedShutdown.run when member status is Joining" in {
