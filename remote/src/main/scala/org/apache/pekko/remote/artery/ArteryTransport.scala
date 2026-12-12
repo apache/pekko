@@ -742,6 +742,7 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
         testState.passThrough(localAddress.address, address, direction)
       case TestManagementCommands.FailInboundStreamOnce(ex) =>
         testState.failInboundStreamOnce(ex)
+      case _ => return super.managementCommand(cmd)
     }
     Future.successful(true)
   }
