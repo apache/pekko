@@ -216,7 +216,10 @@ import pekko.stream.{ Shape, _ }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
           super.onDownstreamFinish(cause)
-          monitor.set(Finished)
+          cause match {
+            case _: SubscriptionWithCancelException.NonFailureCancellation => monitor.set(Finished)
+            case ex                                                        => monitor.set(Failed(ex))
+          }
         }
 
         override def postStop(): Unit = {
