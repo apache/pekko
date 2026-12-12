@@ -14,7 +14,7 @@ project.description: How to deploy an Apache Pekko Cluster to Kubernetes and Doc
 
 ## Deploying to Kubernetes
 
-Deploy to Kubernetes according to the guide and example project for [Deploying a Pekko Cluster to Kubernetes]($pekko.doc.dns$/docs/pekko-management/current/kubernetes-deployment/index.html), which requires more Kubernetes expertise.
+For a step-by-step guide and example project, see [Deploying a Pekko Cluster to Kubernetes]($pekko.doc.dns$/docs/pekko-management/current/kubernetes-deployment/index.html).
 
 ### Cluster bootstrap
 
@@ -27,6 +27,13 @@ You can look at the
 @scala[[Cluster with Kubernetes example project](https://github.com/apache/pekko-samples/tree/main/pekko-sample-cluster-kubernetes-scala)]
 to see what this looks like in practice.
  
+### Rolling updates
+
+For Cluster Sharding, Pekko Management can derive the
+@extref:[app-version from the Deployment revision](pekko-management:rolling-updates.html#app-version-from-deployment).
+Its @extref:[Pod Deletion Cost extension](pekko-management:rolling-updates.html#kubernetes-rolling-updates)
+helps retain older cluster members when a ReplicaSet scales down. Deletion order is not guaranteed.
+
 ### Resource limits
 
 To avoid CFS scheduler limits, it is best not to use `resources.limits.cpu` limits, but use `resources.requests.cpu` configuration instead.
