@@ -237,7 +237,7 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
   private def test(testSettings: TestSettings): Unit = {
     import testSettings._
 
-    runOn(first) {
+    def measure(): Unit = runOn(first) {
       val payload = ("0" * payloadSize).getBytes(StandardCharsets.UTF_8)
       // by default run for 2 seconds, but can be adjusted with the totalMessagesFactor
       val totalMessages = (2 * messageRate * totalMessagesFactor).toInt
@@ -282,7 +282,7 @@ abstract class LatencySpec extends RemotingMultiNodeSpec(LatencySpec) {
       finally rep.halt()
     }
 
-    enterBarrier("after-" + testName)
+    LatencyMeasurements.runScenario(measure())(enterBarrier("after-" + testName))
   }
 
   "Latency of Artery" must {

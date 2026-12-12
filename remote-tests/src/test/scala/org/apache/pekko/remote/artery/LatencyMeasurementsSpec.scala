@@ -272,19 +272,38 @@ class LatencyMeasurementsSpec extends PekkoSpec {
 
       try {
         var reportCalls = 0
+        var barriers = 0
         val thrown = intercept[TimeoutException] {
-          runRound { (measurements, _) =>
-            measurements.receivedCount should ===(2)
-            reportCalls += 1
-            throw error
-          }
+          LatencyMeasurements.runScenario {
+            runRound { (measurements, _) =>
+              measurements.receivedCount should ===(2)
+              reportCalls += 1
+              throw error
+            }
+          } { barriers += 1 }
         }
+        barriers should ===(1)
         (thrown should be).theSameInstanceAs(error)
         reportCalls should ===(1)
         runRound((measurements, _) => measurements.roundTrip.getTotalCount) should ===(2L)
       } finally {
         system.stop(echo)
       }
+    }
+
+    "surface a failed barrier without masking an earlier measurement error" in {
+      val measurement = new IllegalStateException("measurement failed")
+      val barrier = new TimeoutException("barrier timed out")
+      val primary = intercept[IllegalStateException] {
+        LatencyMeasurements.runScenario(throw measurement)(throw barrier)
+      }
+      (primary should be).theSameInstanceAs(measurement)
+      primary.getSuppressed.toSeq should ===(Seq(barrier))
+
+      val sync = intercept[TimeoutException] {
+        LatencyMeasurements.runScenario(())(throw barrier)
+      }
+      (sync should be).theSameInstanceAs(barrier)
     }
 
     "surface a generator failure without waiting for the round timeout" in {

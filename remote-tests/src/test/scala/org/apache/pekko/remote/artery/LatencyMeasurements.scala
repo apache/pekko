@@ -50,6 +50,19 @@ object LatencyMeasurements {
       override def receive: Receive = { case message => sender() ! message }
     }).withDispatcher(Dispatchers.InternalDispatcherId)
 
+  // The other node waits at this scenario's barrier even when measurement fails.
+  // Rendezvous once before ScalaTest can advance and keep the original cause if both fail.
+  private[artery] def runScenario(measure: => Unit)(barrier: => Unit): Unit = {
+    try measure
+    catch {
+      case NonFatal(error) =>
+        try barrier
+        catch { case NonFatal(syncError) if syncError ne error => error.addSuppressed(syncError) }
+        throw error
+    }
+    barrier
+  }
+
   /**
    * Run a single benchmark round. Reporting runs only after the receiver validates all echoes
    * and the round's generator and warm-up have finished.
