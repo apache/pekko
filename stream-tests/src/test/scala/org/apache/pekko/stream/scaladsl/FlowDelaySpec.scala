@@ -348,6 +348,58 @@ class FlowDelaySpec extends StreamSpec {
 
     }
 
+    "allow the initial linear delay to equal its maximum" in {
+      for (cap <- List(Duration.Zero, 1.second, Long.MaxValue.nanos)) {
+        val seen = List.newBuilder[Boolean]
+        val strategy = DelayStrategy.linearIncreasingDelay[Boolean](
+          1.nano,
+          increase => { seen += increase; increase },
+          initialDelay = cap,
+          maxDelay = cap)
+
+        List(true, false, true).map(strategy.nextDelay) shouldBe List(cap, cap, cap)
+        seen.result() shouldBe List(true, false, true)
+      }
+    }
+
+    "cap a linear increase before adding a step that would overflow" in {
+      for (cap <- List(1.nano, 2.nanos)) {
+        val strategy = DelayStrategy.linearIncreasingDelay[Boolean](Long.MaxValue.nanos, identity, 1.nano, cap)
+        List(true, false, true).map(strategy.nextDelay) shouldBe List(cap, 1.nano, cap)
+      }
+    }
+
+    "keep the sum's time unit when a linear delay first reaches its maximum" in {
+      val strategy = DelayStrategy.linearIncreasingDelay[Boolean](500.millis, identity, 500.millis, 1.second)
+      val first = strategy.nextDelay(true)
+      first.length shouldBe 1000L
+      first.unit shouldBe MILLISECONDS
+      val capped = strategy.nextDelay(true)
+      capped.length shouldBe 1L
+      capped.unit shouldBe SECONDS
+    }
+
+    "cap a Java linear increase before adding a step that would overflow" in {
+      val initial = java.time.Duration.ofNanos(1)
+      val step = java.time.Duration.ofSeconds(Long.MaxValue, 999999999)
+      for (cap <- List(initial, java.time.Duration.ofNanos(2))) {
+        val strategy = javadsl.DelayStrategy.linearIncreasingDelay[Boolean](step, b => b, initial, cap)
+        List(true, false, true).map(strategy.nextDelay) shouldBe List(cap, initial, cap)
+      }
+    }
+
+    "propagate predicate failures at the linear delay maximum" in {
+      val failure = new IllegalStateException("predicate")
+      val strategy = DelayStrategy.linearIncreasingDelay[Int](1.nano, _ => throw failure, 1.nano, 1.nano)
+      (intercept[IllegalStateException](strategy.nextDelay(1)) should be).theSameInstanceAs(failure)
+    }
+
+    "reject a linear delay maximum below its initial delay" in {
+      intercept[IllegalArgumentException] {
+        DelayStrategy.linearIncreasingDelay[Boolean](1.nano, identity, initialDelay = 2.nanos, maxDelay = 1.nano)
+      }
+    }
+
     "fail with stop supervision when delay strategy throws" in {
       val ex = new RuntimeException("boom-stop") with NoStackTrace
       val failed = Source(1 to 3)

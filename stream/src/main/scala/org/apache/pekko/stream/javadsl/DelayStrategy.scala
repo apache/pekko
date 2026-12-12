@@ -81,7 +81,7 @@ object DelayStrategy {
    * @param increaseStep step by which delay is increased
    * @param needsIncrease if `true` delay increases, if `false` delay resets to `initialDelay`
    * @param initialDelay initial delay for each of elements
-   * @param maxDelay limits maximum delay
+   * @param maxDelay inclusive upper bound; may equal `initialDelay`
    */
   def linearIncreasingDelay[T](
       increaseStep: java.time.Duration,
@@ -93,19 +93,20 @@ object DelayStrategy {
 
     new DelayStrategy[T] {
 
+      // Compare before adding: even a capped increment can overflow Duration.plus.
+      // With a negative ceiling, subtraction could underflow. If one step already
+      // covers the whole interval, every increase can go straight to the ceiling.
+      private val capFrom =
+        if (maxDelay.isNegative && increaseStep.compareTo(maxDelay.minus(initialDelay)) >= 0) initialDelay
+        else maxDelay.minus(increaseStep)
+
       private var delay = initialDelay
 
       override def nextDelay(elem: T): java.time.Duration = {
-        if (needsIncrease(elem)) {
-          val next = delay.plus(increaseStep)
-          if (next.compareTo(maxDelay) < 0) {
-            delay = next
-          } else {
-            delay = maxDelay
-          }
-        } else {
-          delay = initialDelay
-        }
+        delay =
+          if (!needsIncrease(elem)) initialDelay
+          else if (delay.compareTo(capFrom) >= 0) maxDelay
+          else delay.plus(increaseStep)
         delay
       }
 
