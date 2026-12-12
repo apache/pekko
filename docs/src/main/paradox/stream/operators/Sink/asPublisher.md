@@ -30,6 +30,10 @@ many elements the fastest subscriber can be ahead of the slowest subscriber. Onc
 backpressures upstream until the slowest subscribers request more elements or cancel. A new subscriber starts with the
 oldest element still retained in this buffer; elements already consumed by all subscribers are not replayed.
 
+When the stage processes a cancellation and other subscribers remain, it stops issuing new pulls if none of them
+needs another element. A pull already issued may still deliver an element, and other stream boundaries may
+prefetch independently.
+
 In Java 9, the Reactive Stream API was included in the JDK, and `Publisher` is available through [Flow.Publisher](https://docs.oracle.com/javase/9/docs/api/java/util/concurrent/Flow.Publisher.html).
 Since those APIs are identical but exist at different package namespaces and does not depend on the Reactive Streams package a separate API for those is available 
 through @scala[`org.apache.pekko.stream.scaladsl.JavaFlowSupport.Sink#asPublisher`]@java[`org.apache.pekko.stream.javadsl.JavaFlowSupport.Sink#asPublisher`].

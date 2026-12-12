@@ -56,7 +56,7 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
   private def lenBit: Int = Integer.numberOfTrailingZeros(array.length)
 
   // bit mask for converting a cursor into an array index
-  private def mask: Int = Int.MaxValue >> (31 - lenBit)
+  private def mask: Int = array.length - 1
 
   /**
    * The number of elements currently in the buffer.

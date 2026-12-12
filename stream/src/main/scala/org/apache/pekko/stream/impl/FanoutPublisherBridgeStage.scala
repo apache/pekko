@@ -17,7 +17,7 @@
 
 package org.apache.pekko.stream.impl
 
-import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicLong, AtomicReference }
 
 import scala.annotation.tailrec
 import scala.util.control.{ NoStackTrace, NonFatal }
@@ -99,14 +99,15 @@ import org.reactivestreams.{ Publisher, Subscriber }
       override def cursors: List[S] = readers
 
       private var everSubscribed = false
-      private var outstanding = 0L
       // A finished upstream may still have lagging readers. Stop only once they have left or drained.
       private var upstreamFinished = false
       private var terminated = false
 
-      private val requestCallback = getAsyncCallback[(S, Long)] {
-        case (reader, n) if reader.active =>
-          if (n <= 0) {
+      private val signalCallback = getAsyncCallback[S] { reader =>
+        if (reader.active) {
+          val n = reader.takeSignal()
+          if (n == 0) remove(reader)
+          else if (n < 0) {
             try rejectDueToNonPositiveDemand(reader.subscriber)
             catch { case ex: SpecViolation => reportViolation(ex) }
             finally remove(reader)
@@ -116,22 +117,17 @@ import org.reactivestreams.{ Publisher, Subscriber }
             while (reader.active && reader.totalDemand > 0 && buffer.count(reader) > 0)
               dispatchNext(reader)
             if (reader.active && upstreamFinished && buffer.count(reader) == 0) {
+              reader.stopSignals()
               try signalTerminal(reader.subscriber, None, subscribe = false)
               finally remove(reader)
             }
           }
           tryPullIfNeeded()
-        case _ => // stale demand after cancellation or a terminal signal
-      }
-
-      private val cancelCallback = getAsyncCallback[S] { reader =>
-        remove(reader)
-        tryPullIfNeeded()
+        }
       }
 
       private val registerPendingSubscribers = getAsyncCallback[Unit] { _ =>
         materializedPublisher.takePendingSubscribers().foreach(registerSubscriber)
-        tryPullIfNeeded()
       }
 
       val materializedPublisher: FanoutPublisherBridgePublisher[T] =
@@ -166,13 +162,19 @@ import org.reactivestreams.{ Publisher, Subscriber }
         } else readers.find(_.subscriber == subscriber) match {
           case Some(existing) =>
             // Rule 2.12 uses object equality. Terminate the reader that actually received onSubscribe.
+            existing.stopSignals()
             try rejectDuplicateSubscriber(existing.subscriber)
             catch { case ex: SpecViolation => reportViolation(ex) }
-            finally remove(existing)
+            finally {
+              remove(existing)
+              tryPullIfNeeded()
+            }
           case None =>
-            everSubscribed = true
-            cancelTimer(SubscriptionTimerKey)
-            val reader = new FanoutPublisherBridgeSubscription[T](subscriber, requestCallback, cancelCallback)
+            if (!everSubscribed) {
+              everSubscribed = true
+              if (timeoutMode != NoopTermination) cancelTimer(SubscriptionTimerKey)
+            }
+            val reader = new FanoutPublisherBridgeSubscription[T](subscriber, signalCallback)
             readers ::= reader
             buffer.initCursor(reader)
             try tryOnSubscribe(subscriber, reader)
@@ -185,7 +187,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
 
       private def remove(reader: S): Unit =
         if (reader.active) {
-          reader.active = false
+          reader.deactivate()
           readers = readers.filterNot(_ eq reader)
           buffer.onCursorRemoved(reader)
           if (readers.isEmpty) {
@@ -207,36 +209,34 @@ import org.reactivestreams.{ Publisher, Subscriber }
         }
       }
 
+      private def canPull: Boolean =
+        !terminated && !upstreamFinished && !hasBeenPulled(in) && !isClosed(in) && buffer.maxAvailable > 0
+
       private def tryPullIfNeeded(): Unit =
-        if (!terminated && !upstreamFinished) {
-          // A batch already requested from upstream remains in flight even if the fastest reader leaves.
-          @tailrec def maxDemand(rest: List[S], maximum: Long): Long = rest match {
-            case head :: tail => maxDemand(tail, math.max(maximum, head.totalDemand))
-            case Nil          => maximum
-          }
-          outstanding = math.max(outstanding, math.min(buffer.maxAvailable.toLong, maxDemand(readers, 0L)))
-          if (outstanding > 0 && !hasBeenPulled(in) && !isClosed(in)) pull(in)
-        }
+        if (canPull && readers.exists(_.totalDemand > 0)) pull(in)
 
       override def onPush(): Unit = {
-        if (outstanding <= 0) throw new IllegalStateException("onPush without outstanding upstream demand")
-        outstanding -= 1
+        // A pull issued before a cancellation can still arrive. Keep it for lagging readers.
         if (!buffer.write(grab(in))) throw new IllegalStateException("Output buffer overflow")
         // Iterate the original list: a failed callback can remove its own reader.
         var remaining = readers
+        var more = false
         while (remaining.nonEmpty) {
           val reader = remaining.head
-          if (reader.totalDemand > 0) dispatchNext(reader)
+          if (reader.totalDemand > 0) {
+            dispatchNext(reader)
+            if (reader.active && reader.totalDemand > 0) more = true
+          }
           remaining = remaining.tail
         }
-        tryPullIfNeeded()
+        if (more && canPull) pull(in)
       }
 
       override def onUpstreamFinish(): Unit = {
         upstreamFinished = true
         readers = readers.filter { reader =>
           if (buffer.count(reader) == 0) {
-            reader.active = false
+            reader.deactivate()
             signalTerminal(reader.subscriber, None, subscribe = false)
             false
           } else true
@@ -265,7 +265,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
           readers = Nil
           buffer.clear()
           remaining.foreach { reader =>
-            reader.active = false
+            reader.deactivate()
             signalTerminal(reader.subscriber, reason, subscribe = false)
           }
         } finally shutdown(reason)
@@ -295,11 +295,67 @@ import org.reactivestreams.{ Publisher, Subscriber }
     cancelCallback: AsyncCallback[FanoutPublisherBridgeSubscription[T]])
     extends SubscriptionWithCursor[T] {
 
+  // Keep the 2.0 constructor and its per-call callback contract. The stage supplies
+  // one callback for every kind of signal, without allocating a tuple or boxing demand.
+  private[impl] def this(
+      subscriber: Subscriber[? >: T],
+      signalCallback: AsyncCallback[FanoutPublisherBridgeSubscription[T]]) =
+    this(subscriber, null, signalCallback)
+
+  // The sign bit seals the subscription to new calls. Low bits are undelivered demand.
+  private val pending = new AtomicLong
+  @volatile private var invalidDemand = false
+
+  private def wakeUp(): Unit = cancelCallback.invoke(this)
+
   override def request(elements: Long): Unit =
-    requestCallback.invoke((this, elements))
+    if (requestCallback ne null) requestCallback.invoke((this, elements))
+    else if (elements > 0) addDemand(elements)
+    else close(invalid = true)
+
+  @tailrec private def addDemand(elements: Long): Unit = {
+    val current = pending.get()
+    if (current >= 0 && current != Long.MaxValue) {
+      val sum = current + elements
+      if (!pending.compareAndSet(current, if (sum < 0) Long.MaxValue else sum)) addDemand(elements)
+      else if (current == 0) wakeUp()
+    }
+  }
 
   override def cancel(): Unit =
-    cancelCallback.invoke(this)
+    if (requestCallback ne null) cancelCallback.invoke(this)
+    else close(invalid = false)
+
+  @tailrec private def close(invalid: Boolean): Unit = {
+    val current = pending.get()
+    if (current >= 0) {
+      if (!pending.compareAndSet(current, current | Long.MinValue)) close(invalid)
+      else {
+        // First close wins. Always send a separate wakeup, even with demand pending.
+        if (invalid) invalidDemand = true
+        wakeUp()
+      }
+    }
+  }
+
+  // While active, there is one wakeup per nonempty batch plus one for closure.
+  // Drain positive demand first. A new request joins the batch or sees zero and
+  // schedules the next one. Never clear the sign bit or revive a closed subscription.
+  @tailrec private[impl] final def takeSignal(): Long = {
+    val current = pending.get()
+    val demand = current & Long.MaxValue
+    if (demand == 0) {
+      if (invalidDemand) -1L else 0L
+    } else if (pending.compareAndSet(current, current & Long.MinValue)) demand
+    else takeSignal()
+  }
+
+  private[impl] def stopSignals(): Unit = pending.set(Long.MinValue)
+
+  private[impl] def deactivate(): Unit = {
+    stopSignals()
+    active = false
+  }
 }
 
 /**
@@ -310,7 +366,7 @@ import org.reactivestreams.{ Publisher, Subscriber }
     extends Publisher[T] {
   import ReactiveStreamsCompliance._
 
-  private val pendingSubscribers = new AtomicReference[Seq[Subscriber[? >: T]]](Nil)
+  private val pendingSubscribers = new AtomicReference[List[Subscriber[? >: T]]](Nil)
   private val shutdownStarted = new AtomicBoolean(false)
 
   @volatile private var callback = registerPendingSubscribers
@@ -322,10 +378,12 @@ import org.reactivestreams.{ Publisher, Subscriber }
     @tailrec def doSubscribe(): Unit = {
       val current = pendingSubscribers.get()
       if (current eq null) reportSubscribeFailure(subscriber)
-      else if (pendingSubscribers.compareAndSet(current, subscriber +: current)) {
-        // A concurrent shutdown may already have taken this registration.
-        val cb = callback
-        if (cb ne null) cb.invoke(())
+      else if (pendingSubscribers.compareAndSet(current, subscriber :: current)) {
+        // The first subscriber owns the wakeup until the stage takes this whole batch.
+        if (current.isEmpty) {
+          val cb = callback // A concurrent shutdown may already have taken the batch.
+          if (cb ne null) cb.invoke(())
+        }
       } else doSubscribe()
     }
 
