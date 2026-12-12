@@ -17,10 +17,7 @@ import scala.annotation.nowarn
 
 import org.apache.pekko
 import pekko.actor._
-import pekko.annotation.{ DoNotInherit, InternalApi }
-import pekko.stream.AbruptTerminationException
-import pekko.stream.ActorAttributes
-import pekko.stream.Attributes
+import pekko.annotation.InternalApi
 
 import org.reactivestreams.{ Subscriber, Subscription }
 
@@ -266,54 +263,5 @@ import org.reactivestreams.{ Subscriber, Subscription }
       })
 
   }
-
-}
-
-/**
- * INTERNAL API
- */
-@DoNotInherit private[pekko] class FanIn(attributes: Attributes, val inputCount: Int)
-    extends Actor
-    with ActorLogging
-    with Pump {
-  import FanIn._
-
-  protected val primaryOutputs: Outputs = new SimpleOutputs(self, this)
-  protected val inputBunch = {
-    val maxInputBufferSize = attributes.mandatoryAttribute[Attributes.InputBuffer].max
-    new InputBunch(inputCount, maxInputBufferSize, this) {
-      override def onError(input: Int, e: Throwable): Unit = fail(e)
-      override def onCompleteWhenNoInput(): Unit = pumpFinished()
-    }
-  }
-  private val debugLoggingEnabled = attributes.mandatoryAttribute[ActorAttributes.DebugLogging].enabled
-
-  override def pumpFinished(): Unit = {
-    inputBunch.cancel()
-    primaryOutputs.complete()
-    context.stop(self)
-  }
-
-  override def pumpFailed(e: Throwable): Unit = fail(e)
-
-  protected def fail(e: Throwable): Unit = {
-    if (debugLoggingEnabled)
-      log.debug("fail due to: {}", e.getMessage)
-    nextPhase(completedPhase)
-    primaryOutputs.error(e)
-    pump()
-  }
-
-  override def postStop(): Unit = {
-    inputBunch.cancel()
-    primaryOutputs.error(AbruptTerminationException(self))
-  }
-
-  override def postRestart(reason: Throwable): Unit = {
-    super.postRestart(reason)
-    throw new IllegalStateException("This actor cannot be restarted")
-  }
-
-  def receive = inputBunch.subreceive.orElse[Any, Unit](primaryOutputs.subreceive)
 
 }

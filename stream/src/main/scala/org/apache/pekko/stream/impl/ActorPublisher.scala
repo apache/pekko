@@ -19,7 +19,7 @@ import scala.annotation.tailrec
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
-import pekko.actor.{ Actor, ActorRef, Terminated }
+import pekko.actor.ActorRef
 import pekko.annotation.InternalApi
 
 import org.reactivestreams.Subscription
@@ -118,29 +118,4 @@ import org.reactivestreams.{ Publisher, Subscriber }
     extends Subscription {
   override def request(elements: Long): Unit = impl ! RequestMore(this, elements)
   override def cancel(): Unit = impl ! Cancel(this)
-}
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] class ActorSubscriptionWithCursor[T](_impl: ActorRef, _subscriber: Subscriber[? >: T])
-    extends ActorSubscription[T](_impl, _subscriber)
-    with SubscriptionWithCursor[T]
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] trait SoftShutdown { this: Actor =>
-  def softShutdown(): Unit = {
-    val children = context.children
-    if (children.isEmpty) {
-      context.stop(self)
-    } else {
-      context.children.foreach(context.watch)
-      context.become {
-        case Terminated(_) => if (context.children.isEmpty) context.stop(self)
-        case _             => // ignore all the rest, we’re practically dead
-      }
-    }
-  }
 }

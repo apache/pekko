@@ -814,6 +814,26 @@ private[pekko] object GraphStageIsland {
 
   override def takePublisher(slot: Int, publisher: Publisher[Any], attributes: Attributes): Unit = {
     val connection = conn(slot)
+    // A publisher can subscribe to a cancelling subscriber directly. Going through an input
+    // boundary would move cancellation out of onSubscribe and risk prefetching elements.
+    if (connection.inOwner.isInstanceOf[GraphStages.CancelledSink.Logic]) {
+      val id = connection.inOwner.stageId
+      connections(slot) = null
+      logics.remove(id)
+      if (id == 0) fullIslandName = OptionVal.None
+      // Sibling stages may already be wired. Keep connection slots and startup order stable;
+      // only the suffix of the dense logic array needs new stage ids.
+      var i = id
+      while (i < logics.size()) {
+        val other = logics.get(i)
+        other.stageId = i
+        if (fullIslandName.isEmpty && other.originalStage.isDefined)
+          fullIslandName = OptionVal.Some(islandName + "-" + other.attributes.nameForActorRef())
+        i += 1
+      }
+      publisher.subscribe(new CancellingSubscriber[Any])
+      return
+    }
     val bufferSize = connection.inOwner.attributes.mandatoryAttribute[InputBuffer].max
     val boundary =
       new BatchingActorInputBoundary(bufferSize, shell, publisher, "publisher.in")
@@ -827,6 +847,18 @@ private[pekko] object GraphStageIsland {
   }
 
   override def onIslandReady(): Unit = {
+    // All modules can belong to nested islands. Boundaries are logics too, so there is no work
+    // to register or start when this list is empty.
+    if (logics.isEmpty) {
+      if (subflowFuser.isDefined) return
+
+      // Keep the mandatory attribute check, even for an empty island. The supervisor already
+      // uses the materializer's dispatcher. A different override still needs actor deployment
+      // to resolve and validate it (including aliases and mailbox settings).
+      val dispatcher = effectiveAttributes.mandatoryAttribute[ActorAttributes.Dispatcher].dispatcher
+      if (dispatcher == materializer.defaultAttributes.mandatoryAttribute[ActorAttributes.Dispatcher].dispatcher)
+        return
+    }
 
     val outConnSize = if (outConnections ne null) outConnections.size() else 0
     val totalConnections = maxConnections + outConnSize + 1
