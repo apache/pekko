@@ -14,7 +14,8 @@ If you have questions about the contribution process or discuss specific issues,
 
 Depending on which version (or sometimes module) you want to work on, you should target a specific branch as explained below:
 
-* `main` – active development branch of Pekko (2.0.x)
+* `main` – active development branch of Pekko
+* `2.0.x` – maintenance branch of Pekko 2.0
 * `1.0.x` – maintenance branch of Pekko 1.0
 * `1.1.x` – maintenance branch of Pekko 1.1
 * `1.2.x` – maintenance branch of Pekko 1.2
