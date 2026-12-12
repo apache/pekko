@@ -62,15 +62,24 @@ object DelayStrategy {
       initialDelay
     } else new DelayStrategy[T] {
 
+      // Compare before adding: even a capped increase may overflow FiniteDuration.
+      // With a negative cap, subtracting the step itself could underflow. When
+      // even the first sum exceeds that cap, no finite delay can be incremented.
+      private val lastUncapped =
+        if (maxDelay < Duration.Zero && increaseStep > maxDelay - initialDelay) Duration.MinusInf
+        else maxDelay - increaseStep
+
       private var delay: FiniteDuration = initialDelay
 
       override def nextDelay(elem: T): FiniteDuration = {
-        if (needsIncrease(elem)) {
-          // minimum of a finite and an infinite duration is finite
-          delay = Seq(delay + increaseStep, maxDelay).min.asInstanceOf[FiniteDuration]
-        } else {
-          delay = initialDelay
-        }
+        delay =
+          if (!needsIncrease(elem)) initialDelay
+          else
+            maxDelay match {
+              // On an exact hit keep the sum's time unit, as the old minimum did.
+              case cap: FiniteDuration if delay > lastUncapped => cap
+              case _                                           => delay + increaseStep
+            }
         delay
       }
 
