@@ -100,15 +100,17 @@ import org.reactivestreams.{ Subscriber, Subscription }
     private final def marked(index: Int): Boolean = hasState(index, Marked)
     private final def marked(index: Int, on: Boolean): Unit = setState(index, Marked, on)
 
-    override def toString: String =
+    override def toString: String = {
+      val ports = states.indices
       s"""|InputBunch
-          |  marked:    ${states.iterator.map(marked(_)).mkString(", ")}
-          |  pending:   ${states.iterator.map(pending(_)).mkString(", ")}
-          |  depleted:  ${states.iterator.map(depleted(_)).mkString(", ")}
-          |  completed: ${states.iterator.map(completed(_)).mkString(", ")}
-          |  cancelled: ${states.iterator.map(cancelled(_)).mkString(", ")}
+          |  marked:    ${ports.iterator.map(marked(_)).mkString(", ")}
+          |  pending:   ${ports.iterator.map(pending(_)).mkString(", ")}
+          |  depleted:  ${ports.iterator.map(depleted(_)).mkString(", ")}
+          |  completed: ${ports.iterator.map(completed(_)).mkString(", ")}
+          |  cancelled: ${ports.iterator.map(cancelled(_)).mkString(", ")}
           |
           |    mark=$markCount pend=$markedPending depl=$markedDepleted pref=$preferredId""".stripMargin
+    }
 
     private var preferredId = 0
     private var _lastDequeuedId = 0
