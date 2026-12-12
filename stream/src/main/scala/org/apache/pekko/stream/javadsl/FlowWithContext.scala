@@ -328,6 +328,24 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   }
 
   /**
+   * Allows up to `perPartitionConcurrency` operations in flight per key and emits results in input order.
+   * A null result drops its context too.
+   * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
+   * and `perPartitionConcurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
+   *
+   * @since 2.1.0
+   */
+  def mapAsyncPartitioned[Out2, P](
+      parallelism: Int,
+      perPartitionConcurrency: Int,
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: Out2]])
+      : FlowWithContext[In, CtxIn, Out2, CtxOut, Mat] = {
+    viaScala(_.mapAsyncPartitioned(parallelism, perPartitionConcurrency)(partitioner(_))((a, b) =>
+      stageToScala(f(a, b))))
+  }
+
+  /**
    * Context-preserving variant of [[pekko.stream.javadsl.Flow.mapAsyncPartitionedUnordered]].
    *
    * @since 1.1.0

@@ -43,8 +43,7 @@ import org.scalatest.time.Millis
 import org.scalatest.time.Span
 
 // Tests ported from akka/akka-core#31582 and akka/akka-core#31882,
-// adapted for Pekko's mapAsyncPartitioned API (no perPartition parameter).
-// Pekko's implementation always processes at most one element per partition at a time.
+// adapted for the original operator (one operation at a time per key).
 class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
   import Utils.TE
 
@@ -85,6 +84,220 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
     if (orderedOutput) remaining should ===(Seq(1, 2, 3))
     else remaining should contain theSameElementsAs Seq(1, 2, 3)
     downstream.expectComplete()
+  }
+
+  "mapAsyncPartitioned with an explicit per-key limit" must {
+    "free a key permit independently of the bounded, ordered output window" in {
+      val started = TestProbe()
+      val promises = Array.fill(5)(Promise[Int]())
+      val downstream = Source(0 until 5)
+        .mapAsyncPartitioned(parallelism = 4, perPartitionConcurrency = 2)(_ == 3) { (n, _) =>
+          started.ref ! n
+          promises(n).future
+        }
+        .runWith(TestSink[Int]())
+
+      downstream.request(1)
+      started.expectMsg(0)
+      started.expectMsg(1)
+      started.expectMsg(3) // 2 is queued behind 0 and 1, but another key can start.
+      promises(1).success(1)
+      started.expectMsg(2) // 0 still prevents any emission.
+      promises(2).success(2)
+      promises(3).success(3)
+      started.expectNoMessage(100.millis) // No fifth element fits in this window.
+      promises(0).success(0)
+      downstream.expectNext(0)
+      started.expectMsg(4)
+      promises(4).success(4)
+      downstream.request(4).expectNext(1, 2, 3, 4).expectComplete()
+    }
+
+    "keep the actual key returned for each queued input, not just an equal key" in {
+      val keys = Array.fill(3)(new String("a"))
+      val first = Promise[Boolean]()
+      val started = TestProbe()
+      val downstream = Source(0 until 3)
+        .mapAsyncPartitioned(3, 1) { n =>
+          if (n == 2) started.ref ! "queued"
+          keys(n)
+        } { (n, key) =>
+          started.ref ! n
+          if (n == 0) first.future else Future.successful(key eq keys(n))
+        }
+        .runWith(TestSink[Boolean]())
+
+      downstream.request(3)
+      started.expectMsg(0)
+      started.expectMsg("queued")
+      first.success(true)
+      started.expectMsg(1)
+      started.expectMsg(2)
+      downstream.expectNext(true, true, true).expectComplete()
+    }
+
+    "fail immediately on a later failure and cancel upstream despite a blocked head" in {
+      val first = Promise[Int]()
+      val second = Promise[Int]()
+      val cause = new IllegalStateException("second failed")
+      val (upstream, downstream) = TestSource[Int]()
+        .mapAsyncPartitioned(3, 2)(_ => 0)((n, _) => if (n == 0) first.future else second.future)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      upstream.sendNext(0).sendNext(1)
+      second.failure(cause)
+      downstream.expectError() shouldBe theSameInstanceAs(cause)
+      upstream.expectCancellation()
+      first.success(0)
+    }
+
+    "drop supervised failures and nulls without demanding an extra pull to complete" in {
+      for (decision <- List(Supervision.Resume, Supervision.Restart)) {
+        val first = Promise[String]()
+        val enqueued = TestProbe()
+        val decisions = new AtomicInteger()
+        val downstream = Source(0 until 5)
+          .mapAsyncPartitioned(5, 1) { n =>
+            if (n == 3) throw new IllegalStateException("partitioner")
+            if (n == 4) enqueued.ref ! n
+            0
+          } { (n, _) =>
+            n match {
+              case 0 => first.future
+              case 1 => throw new IllegalStateException("mapper")
+              case 2 => Future.failed(new IllegalStateException("failed future"))
+              case _ => Future.successful(null: String)
+            }
+          }
+          .withAttributes(
+            ActorAttributes.supervisionStrategy { _ =>
+              decisions.incrementAndGet()
+              decision
+            } and Attributes.logLevels(onFailure = Attributes.LogLevels.Off))
+          .runWith(TestSink[String]())
+
+        downstream.request(1)
+        enqueued.expectMsg(4)
+        first.success("ok")
+        downstream.expectNext("ok").expectComplete()
+        decisions.get() should ===(3)
+      }
+    }
+
+    "cancel upstream without starting queued work" in {
+      val started = TestProbe()
+      val first = Promise[Int]()
+      val (upstream, downstream) = TestSource[Int]()
+        .mapAsyncPartitioned(3, 1) { n =>
+          if (n == 1) started.ref ! "queued"
+          0
+        } { (n, _) =>
+          started.ref ! n
+          first.future
+        }
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      upstream.sendNext(0).sendNext(1)
+      started.expectMsg(0)
+      started.expectMsg("queued")
+      downstream.cancel()
+      upstream.expectCancellation()
+      first.success(0)
+      started.expectNoMessage(100.millis)
+    }
+
+    "drain a full key queue of completed futures iteratively" in {
+      val size = 4096
+      val first = Promise[Int]()
+      val filled = TestProbe()
+      val results = Source(0 until size)
+        .mapAsyncPartitioned(size, 1) { n =>
+          if (n == size - 1) filled.ref ! "full"
+          0
+        }((n, _) => if (n == 0) first.future else Future.successful(n))
+        .runWith(Sink.seq)
+      filled.expectMsg("full")
+      first.success(0)
+      results.futureValue should ===(0 until size)
+    }
+
+    "emit a burst of reverse-order completions across multiple callback turns" in {
+      val size = 32
+      val pending = Array.fill(size - 1)(Promise[Int]())
+      val results = Source(0 until size)
+        .mapAsyncPartitioned(size, 2)(identity) { (n, _) =>
+          if (n < pending.length) pending(n).future
+          else {
+            // All earlier callbacks are registered. Complete them inside the last invocation,
+            // before the stage can handle any notification. The output head comes last.
+            pending.indices.reverse.foreach(i => pending(i).success(i))
+            Future.successful(n)
+          }
+        }
+        .runWith(Sink.seq)
+
+      results.futureValue should ===(0 until size)
+    }
+
+    "pick up a new completion posted while refilling a key" in {
+      val pending = Array.fill(4)(Promise[Int]())
+      val results = Source(0 until 5)
+        .mapAsyncPartitioned(5, 2) { n =>
+          if (n == 4) pending(0).success(0) // The first two operations have started and 2 and 3 are waiting.
+          0
+        } { (n, _) =>
+          // Each queued invocation completes the other active operation after its predecessor
+          // emptied the inbox. No later upstream element is available to wake the stage.
+          if (n >= 2) pending(n - 1).success(n - 1)
+          if (n < pending.length) pending(n).future else Future.successful(n)
+        }
+        .runWith(Sink.seq)
+
+      results.futureValue should ===(0 until 5)
+    }
+
+    "cancel upstream after one result with more completions pending" in {
+      val pending = Array.fill(3)(Promise[Int]())
+      val (upstream, downstream) = TestSource[Int]()
+        .mapAsyncPartitioned(4, 2)(identity) { (n, _) =>
+          if (n < pending.length) pending(n).future
+          else {
+            pending.indices.foreach(i => pending(i).success(i))
+            Future.successful(n)
+          }
+        }
+        .take(1)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      upstream.sendNext(0).sendNext(1).sendNext(2).sendNext(3)
+      downstream.expectNext(0).expectComplete()
+      upstream.expectCancellation()
+    }
+
+    "preserve context and skip null results" in {
+      val results = Source(List((1, "one"), (2, "two"), (3, "three")))
+        .asSourceWithContext(_._2)
+        .map(_._1)
+        .mapAsyncPartitioned(3, 2)(_ => 0)((n, _) => Future.successful(if (n == 2) null else n.toString))
+        .asSource
+        .runWith(Sink.seq)
+      results.futureValue should ===(Seq(("1", "one"), ("3", "three")))
+    }
+
+    "validate limits and accept a serial window" in {
+      def flow(total: Int, limit: Int) =
+        Flow[Int].mapAsyncPartitioned(total, limit)(identity)((n, _) => Future.successful(n))
+      for ((total, limit) <- Seq((0, 1), (2, 0), (2, -1), (1, 2), (2, 2), (2, 3))) {
+        intercept[IllegalArgumentException](flow(total, limit))
+      }
+      Source.single(1).via(flow(1, 1)).runWith(Sink.head).futureValue should ===(1)
+    }
   }
 
   "A Flow with mapAsyncPartitioned" must {
@@ -186,8 +399,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       probe.expectNoMessage(200.millis)
     }
 
-    // Pekko's mapAsyncPartitioned always uses perPartition=1 (at most one in-flight future per partition),
-    // meaning elements within the same partition are processed sequentially.
+    // By default, elements within the same partition are processed sequentially.
     // This test verifies that elements from different partitions CAN run concurrently
     // and that the stream buffers elements without backpressuring upstream.
     "not backpressure when partition slots are busy" in {
@@ -207,7 +419,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       // we get to send all right away (goes into buffers)
       (0 to 10).foreach(n => sourceProbe.sendNext(n))
 
-      // only these two in flight, one per partition (Pekko always uses perPartition=1)
+      // only these two in flight, one per partition by default
       // partition true (n < 9)
       val elem0 = processingProbe.expectMsgType[Elem]
       elem0.n should ===(0)
@@ -629,7 +841,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
     }
 
     val maxParallelism = Runtime.getRuntime.availableProcessors.max(8)
-    // Pekko always uses perPartition=1; numPartitions > maxParallelism ensures all partitions can be active
+    // With one operation per key, use enough partitions to fill the parallelism window.
     val numPartitions = maxParallelism + 1
 
     s"not run more futures than allowed (maxParallelism: $maxParallelism)" in {
@@ -680,7 +892,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
         if (globalCounter.incrementAndGet() > maxParallelism) {
           Future.failed(new AssertionError("global parallelism exceeded"))
         } else if (partitionCounters(partition).incrementAndGet() > 1) {
-          // Pekko always has perPartition=1: at most one future per partition at a time
+          // The single-limit overload starts at most one future per partition at a time.
           Future.failed(new AssertionError(s"partition parallelism for partition $partition exceeded"))
         } else {
           val p = Promise[Int]()

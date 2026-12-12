@@ -65,6 +65,38 @@ private[stream] object MapAsyncPartitioned {
 
     override def toString = s"Holder($in, $out)"
   }
+
+  abstract class PartitionLogic(stageShape: Shape, inheritedAttributes: Attributes)
+      extends GraphStageLogic(stageShape) with InHandler with OutHandler with StageLogging {
+    protected val contextPropagation = pekko.stream.impl.ContextPropagation()
+    protected lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+
+    override protected def logSource: Class[?] = classOf[MapAsyncPartitioned[?, ?, ?]]
+
+    protected final def logSupervisionFailure(ex: Throwable): Unit = {
+      val logAt: LogLevel = inheritedAttributes.get[LogLevels] match {
+        case Some(levels) => levels.onFailure
+        case None         => LogLevels.defaultErrorLevel(materializer.system)
+      }
+      logAt match {
+        case Logging.ErrorLevel =>
+          log.error(ex, "Supervision strategy resumed after exception in MapAsyncPartitioned: {}", ex.getMessage)
+        case Logging.WarningLevel =>
+          log.warning(ex, "Supervision strategy resumed after exception in MapAsyncPartitioned: {}", ex.getMessage)
+        case Logging.InfoLevel =>
+          log.info(
+            "Supervision strategy resumed after exception in MapAsyncPartitioned: {}: {}",
+            Logging.simpleName(ex.getClass),
+            ex.getMessage)
+        case Logging.DebugLevel =>
+          log.debug(
+            "Supervision strategy resumed after exception in MapAsyncPartitioned: {}: {}",
+            Logging.simpleName(ex.getClass),
+            ex.getMessage)
+        case _ => // Off, nop
+      }
+    }
+  }
 }
 
 /**
@@ -87,11 +119,7 @@ private[stream] final class MapAsyncPartitioned[In, Out, Partition](
   override val shape: FlowShape[In, Out] = FlowShape(in, out)
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-    new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
-      private val contextPropagation = pekko.stream.impl.ContextPropagation()
-
-      override protected def logSource: Class[?] = classOf[MapAsyncPartitioned[?, ?, ?]]
-
+    new PartitionLogic(shape, inheritedAttributes) {
       private final class Contextual[T](context: AnyRef, val element: T) {
         private var suspended = false
 
@@ -109,35 +137,9 @@ private[stream] final class MapAsyncPartitioned[In, Out, Partition](
 
       }
 
-      private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
-
       private var partitionsInProgress: mutable.Set[Partition] = _
       private var buffer: mutable.Queue[(Partition, Contextual[Holder[In, Out]])] = _
       private var drainingQueue = false
-
-      private def logSupervisionFailure(ex: Throwable): Unit = {
-        val logAt: LogLevel = inheritedAttributes.get[LogLevels] match {
-          case Some(levels) => levels.onFailure
-          case None         => LogLevels.defaultErrorLevel(materializer.system)
-        }
-        logAt match {
-          case Logging.ErrorLevel =>
-            log.error(ex, "Supervision strategy resumed after exception in MapAsyncPartitioned: {}", ex.getMessage)
-          case Logging.WarningLevel =>
-            log.warning(ex, "Supervision strategy resumed after exception in MapAsyncPartitioned: {}", ex.getMessage)
-          case Logging.InfoLevel =>
-            log.info(
-              "Supervision strategy resumed after exception in MapAsyncPartitioned: {}: {}",
-              Logging.simpleName(ex.getClass),
-              ex.getMessage)
-          case Logging.DebugLevel =>
-            log.debug(
-              "Supervision strategy resumed after exception in MapAsyncPartitioned: {}: {}",
-              Logging.simpleName(ex.getClass),
-              ex.getMessage)
-          case _ => // Off, nop
-        }
-      }
 
       private def handleCompleted(holder: Holder[In, Out]): Unit =
         holder.out match {
@@ -312,6 +314,178 @@ private[stream] final class MapAsyncPartitioned[In, Out, Partition](
 
       private def canStartNextElement(partition: Partition): Boolean =
         !partitionsInProgress.contains(partition) && partitionsInProgress.size < parallelism
+
+      setHandlers(in, out, this)
+    }
+}
+
+/**
+ * Internal API. The input window and the per-key permits have different lifetimes:
+ * a completion releases a permit immediately, even when an earlier result prevents emission.
+ */
+@InternalApi
+private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
+    parallelism: Int,
+    perPartitionConcurrency: Int,
+    partitioner: In => Partition,
+    f: (In, Partition) => Future[Out]) extends GraphStage[FlowShape[In, Out]] {
+  require(parallelism >= 1, "parallelism must be at least 1")
+  require(perPartitionConcurrency >= 1 && perPartitionConcurrency < parallelism,
+    "perPartitionConcurrency must be positive and less than parallelism")
+  require(partitioner != null, "partitioner function should not be null")
+  require(f != null, "f function should not be null")
+
+  private val in = Inlet[In]("ConcurrentMapAsyncPartitioned.in")
+  private val out = Outlet[Out]("ConcurrentMapAsyncPartitioned.out")
+  override val shape: FlowShape[In, Out] = FlowShape(in, out)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new MapAsyncPartitioned.PartitionLogic(shape, inheritedAttributes) {
+      private final class Slot {
+        var result: Try[Out] = _ // Only the stage thread writes this, never a Future callback.
+      }
+      private final class Waiting(val input: In, val key: Partition, val slot: Slot, val context: AnyRef)
+      private final class Lane {
+        var active = 0
+        var waiting = scala.collection.immutable.Queue.empty[Waiting]
+      }
+
+      private val ordered = mutable.Queue.empty[Slot]
+      private val lanes = mutable.Map.empty[Partition, Lane]
+      // Only the inbox crosses threads. Neither user code nor invoke runs under its monitor.
+      // Each pending slot can post once, so the inbox is bounded by the existing global window.
+      private type Completion = (Partition, Slot, Try[Out])
+      private val inbox = new java.util.ArrayDeque[Completion](1)
+      private var stopped = false // guarded by inbox
+      private val completed = getAsyncCallback[Unit](_ => drain())
+
+      private def post(event: Completion): Unit = {
+        val wake = inbox.synchronized {
+          if (stopped) false
+          else {
+            val first = inbox.isEmpty
+            inbox.addLast(event)
+            first
+          }
+        }
+        if (wake) completed.invoke(())
+      }
+
+      private def drain(): Unit = {
+        var remaining = 8
+        var more = true
+        while (more && remaining > 0 && !isClosed(out)) {
+          // When we empty the queue, a concurrent poster owns the next wake. Do not poll
+          // again in that case, even if it posts before the current completion settles.
+          val event = inbox.synchronized {
+            val next = inbox.removeFirst()
+            more = !inbox.isEmpty
+            next
+          }
+          val (key, slot, result) = event
+          val lane = lanes(key)
+          lane.active -= 1
+          settle(slot, result)
+          // A queued invocation can finish synchronously. Reuse that permit without recursion.
+          while (!isClosed(out) && lane.active < perPartitionConcurrency && lane.waiting.nonEmpty) {
+            val (next, rest) = lane.waiting.dequeue
+            lane.waiting = rest
+            contextPropagation.resumeContext(next.context)
+            start(lane, next.input, next.key, next.slot)
+          }
+          if (lane.active == 0) lanes.remove(key)
+          advance()
+          // Yield for downstream cancellation after a push and for any outstanding pull.
+          if (!isAvailable(out) || hasBeenPulled(in)) remaining = 0
+          else remaining -= 1
+        }
+        if (more && !isClosed(out)) completed.invoke(())
+      }
+
+      override def onPush(): Unit = {
+        val input = grab(in)
+        val key =
+          try partitioner(input)
+          catch {
+            case NonFatal(ex) =>
+              supervise(ex)
+              advance()
+              return
+          }
+        val slot = new Slot
+        ordered.enqueue(slot)
+        val lane = lanes.getOrElseUpdate(key, new Lane)
+        if (lane.active < perPartitionConcurrency) {
+          start(lane, input, key, slot)
+          if (lane.active == 0) lanes.remove(key)
+        } else {
+          lane.waiting = lane.waiting.enqueue(new Waiting(input, key, slot, contextPropagation.currentContext()))
+          contextPropagation.suspendContext()
+        }
+        advance()
+      }
+
+      private def start(lane: Lane, input: In, key: Partition, slot: Slot): Unit = {
+        val result =
+          try {
+            val future = f(input, key)
+            future.value match {
+              case Some(value) => value
+              case None        =>
+                future.onComplete(value => post((key, slot, value)))(ExecutionContext.parasitic)
+                lane.active += 1
+                return
+            }
+          } catch {
+            case NonFatal(ex) => Failure(ex)
+          }
+        settle(slot, result)
+      }
+
+      private def supervise(ex: Throwable): Unit =
+        if (decider(ex) == Supervision.Stop) failStage(ex)
+        else logSupervisionFailure(ex)
+
+      private def settle(slot: Slot, result: Try[Out]): Unit = {
+        slot.result = result
+        result match {
+          case Failure(ex) => supervise(ex)
+          case _           =>
+        }
+      }
+
+      private def advance(): Unit = {
+        // Null results and supervised failures consume no demand, including at the end of the stream.
+        var draining = true
+        while (draining && !isClosed(out) && ordered.nonEmpty) {
+          ordered.front.result match {
+            case null                            => draining = false
+            case Success(value) if value != null =>
+              if (isAvailable(out)) {
+                ordered.dequeue()
+                push(out, value)
+              } else draining = false
+            case _ => ordered.dequeue()
+          }
+        }
+        if (!isClosed(out)) {
+          if (isClosed(in)) {
+            if (ordered.isEmpty) completeStage()
+          } else if (ordered.size < parallelism && !hasBeenPulled(in)) pull(in)
+        }
+      }
+
+      override def onPull(): Unit = advance()
+      override def onUpstreamFinish(): Unit = advance()
+
+      override def postStop(): Unit = {
+        inbox.synchronized {
+          stopped = true
+          inbox.clear()
+        }
+        lanes.clear()
+        ordered.clear()
+      }
 
       setHandlers(in, out, this)
     }
