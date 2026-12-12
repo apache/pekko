@@ -275,7 +275,7 @@ object Tcp extends ExtensionId[TcpExt] with ExtensionIdProvider {
   @DoNotInherit sealed abstract class WriteCommand extends Command {
 
     /**
-     * Prepends this command with another `Write` or `WriteFile` to form
+     * Prepends this command with another `Write` or `WritePath` to form
      * a `CompoundWrite`.
      */
     def +:(other: SimpleWriteCommand): CompoundWrite = CompoundWrite(other, this)
@@ -292,7 +292,7 @@ object Tcp extends ExtensionId[TcpExt] with ExtensionIdProvider {
       }
 
     /**
-     * Java API: prepends this command with another `Write` or `WriteFile` to form
+     * Java API: prepends this command with another `Write` or `WritePath` to form
      * a `CompoundWrite`.
      */
     def prepend(that: SimpleWriteCommand): CompoundWrite = that +: this
@@ -372,7 +372,7 @@ object Tcp extends ExtensionId[TcpExt] with ExtensionIdProvider {
   }
 
   /**
-   * Write `count` bytes starting at `position` from file at `filePath` to the connection.
+   * Write `count` bytes starting at `position` from file at `path` to the connection.
    * The count must be &gt; 0. The connection actor will reply with a [[CommandFailed]]
    * message if the write could not be enqueued. If [[SimpleWriteCommand#wantsAck]]
    * returns true, the connection actor will reply with the supplied [[SimpleWriteCommand#ack]]
@@ -382,8 +382,8 @@ object Tcp extends ExtensionId[TcpExt] with ExtensionIdProvider {
    * a particular write has been sent by the O/S.
    */
   final case class WritePath(path: Path, position: Long, count: Long, ack: Event) extends SimpleWriteCommand {
-    require(position >= 0, "WriteFile.position must be >= 0")
-    require(count > 0, "WriteFile.count must be > 0")
+    require(position >= 0, "WritePath.position must be >= 0")
+    require(count > 0, "WritePath.count must be > 0")
   }
 
   /**
