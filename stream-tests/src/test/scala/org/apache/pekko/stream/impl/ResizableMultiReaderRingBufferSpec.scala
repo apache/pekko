@@ -207,6 +207,25 @@ class ResizableMultiReaderRingBufferSpec extends AnyWordSpec with Matchers {
       buffer.isEmpty shouldBe true
     }
 
+    "release all wrapped entries when the readers are discarded" in {
+      val reader = new Cursor { var cursor = 0 }
+      var readers = List[Cursor](reader)
+      val buffer = new TestBuffer(2, 4, new Cursors { def cursors = readers })
+      buffer.write(1) shouldBe true
+      buffer.read(reader) shouldBe 1
+      buffer.write(2) shouldBe true
+      buffer.write(3) shouldBe true
+      buffer.inspect should startWith("3 2 ")
+      readers = Nil
+      buffer.clear()
+      buffer.inspect shouldEqual "0 0 (size=0, writeIx=0, readIx=0, cursors=0)"
+      readers = List(reader)
+      buffer.initCursor(reader)
+      buffer.write(4) shouldBe true
+      buffer.read(reader) shouldBe 4
+      buffer.isEmpty shouldBe true
+    }
+
     "pass the stress test" in {
       // create 100 buffers with an initialSize of 1 and a maxSize of 1 to 64,
       // for each one attach 1 to 8 cursors and randomly try reading and writing to the buffer;
