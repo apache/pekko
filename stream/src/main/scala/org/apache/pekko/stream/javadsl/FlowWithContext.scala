@@ -85,9 +85,13 @@ object FlowWithContext {
  *
  * An "empty" flow can be created by calling `FlowWithContext[Ctx, T]`.
  */
-final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
-    delegate: javadsl.Flow[Pair[In, CtxIn], Pair[Out, CtxOut], Mat])
+final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat] private (
+    delegate: javadsl.Flow[Pair[In, CtxIn], Pair[Out, CtxOut], Mat],
+    contextAttributesSet: Boolean)
     extends GraphDelegate(delegate) {
+
+  def this(delegate: javadsl.Flow[Pair[In, CtxIn], Pair[Out, CtxOut], Mat]) =
+    this(delegate, false)
 
   /**
    * Transform this flow by the regular flow. The given flow must support manual context propagation by
@@ -108,7 +112,8 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
         Mat2])
       : FlowWithContext[In, CtxIn, Out2, CtxOut2, Mat] = {
     val under = asFlow().via(flowGraph(viaFlow))
-    FlowWithContext.fromPairs(under)
+    // A no-op composition reuses the original graph and does not create a new attribute scope.
+    new FlowWithContext(under, contextAttributesSet && (under.asScala eq delegate.asScala))
   }
 
   /**
@@ -129,13 +134,51 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
       : FlowWithContext[In, CtxIn, Out2, CtxOut, Mat] =
     viaScala(_.unsafeDataVia(flowGraph(viaFlow)))
 
+  // Preserve the scope of attributes on the original pair flow without adding Pair/Tuple
+  // conversions. Subsequent operations update the same enclosing context scope.
+  private[this] def attributeTarget: javadsl.Flow[Pair[In, CtxIn], Pair[Out, CtxOut], Mat] =
+    if (!contextAttributesSet && delegate.getAttributes.attributeList.nonEmpty)
+      Flow.fromGraph(scaladsl.GraphDSL.createGraph(delegate) { _ => shape => shape })
+    else delegate
+
   /**
    * Context-preserving variant of [[pekko.stream.javadsl.Flow.withAttributes]].
    *
    * @see [[pekko.stream.javadsl.Flow.withAttributes]]
    */
   override def withAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
-    viaScala(_.withAttributes(attr))
+    new FlowWithContext(attributeTarget.withAttributes(attr), true)
+
+  /**
+   * Adds attributes to this graph while retaining the context DSL.
+   */
+  override def addAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    if (attr.attributeList.isEmpty) this
+    else new FlowWithContext(attributeTarget.addAttributes(attr), true)
+
+  /**
+   * Adds a name while retaining the context DSL.
+   */
+  override def named(name: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    addAttributes(Attributes.name(name))
+
+  /**
+   * Adds an asynchronous boundary while retaining the context DSL.
+   */
+  override def async: FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(attributeTarget.async, true)
+
+  /**
+   * Adds an asynchronous boundary on the given dispatcher while retaining the context DSL.
+   */
+  override def async(dispatcher: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(attributeTarget.async(dispatcher), true)
+
+  /**
+   * Adds an asynchronous boundary with the given dispatcher and input buffer size while retaining the context DSL.
+   */
+  override def async(dispatcher: String, inputBufferSize: Int): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(attributeTarget.async(dispatcher, inputBufferSize), true)
 
   /**
    * Context-preserving variant of [[pekko.stream.javadsl.Flow.mapError]].
@@ -152,7 +195,7 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
    */
   def mapMaterializedValue[Mat2](
       f: function.Function[? >: Mat, ? <: Mat2]): FlowWithContext[In, CtxIn, Out, CtxOut, Mat2] =
-    new FlowWithContext(delegate.mapMaterializedValue[Mat2](f))
+    new FlowWithContext(delegate.mapMaterializedValue[Mat2](f), contextAttributesSet)
 
   /**
    * Creates a regular flow of pairs (data, context).

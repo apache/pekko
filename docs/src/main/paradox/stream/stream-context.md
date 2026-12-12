@@ -26,6 +26,12 @@ will work on the element rather than on the @scala[tuple]@java[pair],
 allowing you to focus on your application logic without worrying
 about the context.
 
+You can use `addAttributes`, `named`, and all overloads of `async` on a context source or flow
+and continue with a context operator such as `mapContext`. There is no need to convert to a regular
+source or flow to name a stage or add an asynchronous boundary. When attributes are added
+repeatedly to the same context graph, the most recently added value takes precedence. Attributes on
+individual stages inside a composite graph remain more specific than attributes on the composite.
+
 ## Restrictions
 
 Not all operations that are available on @apidoc[Flow] are also available

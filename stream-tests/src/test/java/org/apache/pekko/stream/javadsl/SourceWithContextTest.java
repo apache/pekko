@@ -18,14 +18,20 @@
 package org.apache.pekko.stream.javadsl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.pf.PFBuilder;
+import org.apache.pekko.stream.ActorAttributes;
+import org.apache.pekko.stream.Attributes;
 import org.apache.pekko.stream.ClosedShape;
 import org.apache.pekko.stream.StreamTestJupiter;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
@@ -42,6 +48,223 @@ public class SourceWithContextTest extends StreamTestJupiter {
   @RegisterExtension
   static PekkoJUnitJupiterActorSystemResource actorSystemResource =
       new PekkoJUnitJupiterActorSystemResource("SourceWithContextTest", PekkoSpec.testConf());
+
+  @Test
+  public void mustKeepTheContextDslAndExistingPairStageAttributes() throws Exception {
+    final String dispatcher = "pekko.actor.default-dispatcher";
+    final var source =
+        SourceWithContext.fromPairs(
+                Source.<Pair<Integer, String>, NotUsed>fromMaterializer(
+                        (mat, attrs) -> {
+                          assertEquals(
+                              new Attributes.InputBuffer(8, 8),
+                              attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                          return Source.single(Pair.create(1, "ctx"));
+                        })
+                    .withAttributes(Attributes.inputBuffer(8, 8)))
+            .withAttributes(Attributes.inputBuffer(4, 4))
+            .addAttributes(Attributes.name("source"))
+            .named("pair-source")
+            .async()
+            .async(dispatcher)
+            .async(dispatcher, 4);
+    final var flow =
+        FlowWithContext.fromPairs(
+                Flow.<Pair<Integer, String>, Pair<Integer, String>, NotUsed>fromMaterializer(
+                        (mat, attrs) -> {
+                          assertEquals(
+                              new Attributes.InputBuffer(2, 2),
+                              attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                          return Flow.create();
+                        })
+                    .withAttributes(Attributes.inputBuffer(2, 2)))
+            .withAttributes(Attributes.inputBuffer(4, 4))
+            .addAttributes(Attributes.name("flow"))
+            .named("pair-flow")
+            .async()
+            .async(dispatcher)
+            .async(dispatcher, 4);
+
+    Pair<Integer, String> result =
+        source
+            .mapContext(ctx -> ctx + "-source")
+            .via(flow.map(n -> n + 1).mapContext(ctx -> ctx + "-flow"))
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(Pair.create(2, "ctx-source-flow"), result);
+  }
+
+  @Test
+  public void mustAccumulateAttributesAtTheContextGraphLevel() throws Exception {
+    final String dispatcher = "pekko.actor.default-dispatcher";
+    final String blockingDispatcher = "pekko.actor.default-blocking-io-dispatcher";
+    final var source =
+        SourceWithContext.fromPairs(
+                Source.<Pair<Integer, String>, NotUsed>fromMaterializer(
+                    (mat, attrs) -> {
+                      assertEffectiveAttributes(attrs, "pair-source", dispatcher);
+                      return Source.single(Pair.create(1, "ctx"));
+                    }))
+            .withAttributes(Attributes.name("discarded"))
+            .withAttributes(Attributes.inputBuffer(16, 16))
+            .mapMaterializedValue(ignored -> "source-mat")
+            .via(Flow.<Pair<Integer, String>>create())
+            .addAttributes(Attributes.name("first"))
+            .async(blockingDispatcher, 8)
+            .named("pair-source")
+            .async()
+            .async(dispatcher, 4);
+    final var flow =
+        FlowWithContext.fromPairs(
+                Flow.<Pair<Integer, String>, Pair<Integer, String>, NotUsed>fromMaterializer(
+                    (mat, attrs) -> {
+                      assertEffectiveAttributes(attrs, "pair-flow", dispatcher);
+                      return Flow.create();
+                    }))
+            .withAttributes(Attributes.name("discarded"))
+            .withAttributes(Attributes.inputBuffer(16, 16))
+            .mapMaterializedValue(ignored -> "flow-mat")
+            .via(Flow.<Pair<Integer, String>>create())
+            .addAttributes(Attributes.name("first"))
+            .async(blockingDispatcher, 8)
+            .named("pair-flow")
+            .async()
+            .async(dispatcher, 4);
+
+    assertEffectiveAttributes(source.getAttributes(), "pair-source", dispatcher);
+    assertEffectiveAttributes(flow.getAttributes(), "pair-flow", dispatcher);
+    for (Attributes attrs : List.of(source.getAttributes(), flow.getAttributes())) {
+      assertEquals(
+          List.of(
+              new ActorAttributes.Dispatcher(dispatcher),
+              new ActorAttributes.Dispatcher(blockingDispatcher)),
+          attrs.getAttributeList(ActorAttributes.Dispatcher.class));
+      assertEquals(
+          3,
+          Collections.frequency(
+              attrs.getAttributeList(), Attributes.asyncBoundary().getAttributeList().get(0)));
+    }
+    final var materialized =
+        source
+            .asSource()
+            .viaMat(flow.asFlow(), Keep.both())
+            .toMat(Sink.head(), Keep.both())
+            .run(system);
+    assertEquals(Pair.create("source-mat", "flow-mat"), materialized.first());
+    assertEquals(
+        Pair.create(1, "ctx"),
+        materialized.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  private static void assertEffectiveAttributes(Attributes attrs, String name, String dispatcher) {
+    assertEquals(
+        new Attributes.InputBuffer(4, 4),
+        attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+    assertEquals(
+        new ActorAttributes.Dispatcher(dispatcher),
+        attrs.getMandatoryAttribute(ActorAttributes.Dispatcher.class));
+    assertFalse(
+        attrs.getAttributeList(Attributes.Name.class).contains(new Attributes.Name("discarded")));
+    assertEquals(
+        List.of(new Attributes.Name(name), new Attributes.Name("first")),
+        attrs.getAttributeList(Attributes.Name.class).stream()
+            .filter(n -> n.n().equals(name) || n.n().equals("first"))
+            .collect(java.util.stream.Collectors.toList()));
+  }
+
+  @Test
+  public void mustPreserveTheScopeOfAnAlreadyConfiguredPairFlow() throws Exception {
+    final var pairFlow =
+        Flow.<Pair<Integer, String>, Pair<Integer, String>, NotUsed>fromMaterializer(
+                (mat, attrs) -> {
+                  assertEquals(
+                      new Attributes.InputBuffer(2, 2),
+                      attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                  return Flow.create();
+                })
+            .withAttributes(Attributes.inputBuffer(2, 2));
+    final var flow =
+        FlowWithContext.fromPairs(pairFlow).addAttributes(Attributes.inputBuffer(4, 4));
+    assertEquals(
+        new Attributes.InputBuffer(4, 4),
+        flow.getAttributes().getMandatoryAttribute(Attributes.InputBuffer.class));
+    final var pair = Pair.create(1, "context");
+    assertEquals(
+        pair,
+        Source.single(pair)
+            .via(flow.asFlow())
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustComposeRealPairStagesAndKeepTheirOwnAttributes() throws Exception {
+    final var source =
+        SourceWithContext.fromPairs(
+                Source.<Pair<Integer, String>, NotUsed>fromMaterializer(
+                    (mat, attrs) -> {
+                      assertEquals(
+                          new Attributes.InputBuffer(4, 4),
+                          attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                      return Source.single(Pair.create(1, "ctx"));
+                    }))
+            .withAttributes(Attributes.inputBuffer(4, 4));
+    final var matCount = new AtomicInteger();
+    final var pairFlow =
+        Flow.<Pair<Integer, String>>create()
+            .withAttributes(Attributes.name("not-the-canonical-identity"))
+            .mapMaterializedValue(ignored -> matCount.incrementAndGet())
+            .via(
+                Flow.<Pair<Integer, String>, Pair<Integer, String>, NotUsed>fromMaterializer(
+                        (mat, attrs) -> {
+                          assertEquals(
+                              new Attributes.InputBuffer(2, 2),
+                              attrs.getMandatoryAttribute(Attributes.InputBuffer.class));
+                          return Flow.<Pair<Integer, String>>create()
+                              .map(pair -> Pair.create(pair.first() + 1, pair.second() + "-inner"));
+                        })
+                    .withAttributes(Attributes.inputBuffer(2, 2)));
+    final var composed = source.via(pairFlow).addAttributes(Attributes.inputBuffer(8, 8));
+    assertEquals(
+        new Attributes.InputBuffer(8, 8),
+        composed.getAttributes().getMandatoryAttribute(Attributes.InputBuffer.class));
+    assertEquals(
+        Pair.create(2, "ctx-inner"),
+        composed.runWith(Sink.head(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(1, matCount.get());
+  }
+
+  @Test
+  public void mustIgnoreEmptyNamesAndAddedAttributesWithoutChangingAnExistingScope() {
+    final var flow =
+        FlowWithContext.fromPairs(
+            Flow.<Pair<Integer, String>>create()
+                .map(pair -> pair)
+                .withAttributes(Attributes.inputBuffer(2, 2)));
+    final var expected = new Attributes.InputBuffer(2, 2);
+    assertEquals(
+        expected, flow.getAttributes().getMandatoryAttribute(Attributes.InputBuffer.class));
+    assertEquals(
+        expected,
+        flow.addAttributes(Attributes.none())
+            .getAttributes()
+            .getMandatoryAttribute(Attributes.InputBuffer.class));
+    assertEquals(
+        expected,
+        flow.named("").getAttributes().getMandatoryAttribute(Attributes.InputBuffer.class));
+    assertEquals(
+        expected,
+        flow.named(null).getAttributes().getMandatoryAttribute(Attributes.InputBuffer.class));
+
+    assertEquals(
+        List.of(),
+        flow.addAttributes(Attributes.inputBuffer(4, 4))
+            .withAttributes(Attributes.none())
+            .getAttributes()
+            .getAttributeList());
+  }
 
   @Test
   public void mustPassContextThroughAdditionalFilteringOperators() throws Exception {

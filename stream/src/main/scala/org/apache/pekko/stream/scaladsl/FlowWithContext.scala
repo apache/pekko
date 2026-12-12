@@ -171,6 +171,36 @@ final class FlowWithContext[-In, -CtxIn, +Out, +CtxOut, +Mat](delegate: Flow[(In
     new FlowWithContext(delegate.withAttributes(attr))
 
   /**
+   * Adds attributes to this graph while retaining the context DSL.
+   */
+  override def addAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.addAttributes(attr).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  /**
+   * Adds a name while retaining the context DSL.
+   */
+  override def named(name: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.named(name).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  /**
+   * Adds an asynchronous boundary while retaining the context DSL.
+   */
+  override def async: FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.async.asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  /**
+   * Adds an asynchronous boundary on the given dispatcher while retaining the context DSL.
+   */
+  override def async(dispatcher: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.async(dispatcher).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  /**
+   * Adds an asynchronous boundary with the given dispatcher and input buffer size while retaining the context DSL.
+   */
+  override def async(dispatcher: String, inputBufferSize: Int): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    super.async(dispatcher, inputBufferSize).asInstanceOf[FlowWithContext[In, CtxIn, Out, CtxOut, Mat]]
+
+  /**
    * Context-preserving variant of [[pekko.stream.scaladsl.Flow.mapMaterializedValue]].
    *
    * @see [[pekko.stream.scaladsl.Flow.mapMaterializedValue]]
