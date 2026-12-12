@@ -180,18 +180,36 @@ configuration rather than an individual `ActorSystem` configuration. A non-blank
 whitespace-only system property is ignored, allowing application configuration (including enabled
 `CONFIG_FORCE` environment overrides) to select the engine.
 
+The graph-stage TLS factories keep their asynchronous input buffer at 16 elements initially and
+64 at most by default. The effective `Attributes.InputBuffer` maximum also bounds the pending
+plaintext queue. This is an element count, not a limit on message or TLS record size. Use
+`addAttributes(Attributes.inputBuffer(initial, max))` to override the buffer while keeping the TLS
+boundary and name; the maximum must be a positive power of two at this boundary. `withAttributes`
+replaces the TLS flow's outer attributes.
+
 When using `pekko.stream.materializer.tls.engine = graph-stage`, TLS packet buffers are sized to
 the requirements of the `SSLEngine`. The `pekko.io.tcp.direct-buffer-size` setting controls the
 size of reusable TCP buffers; it does not limit the TLS record size. If a TLS buffer needs more
-space than the TCP pool provides, the TLS stage uses heap buffers for that connection, initially
-sharing one allocation between its three transport buffers. Packet buffers grow if session requirements
-increase, preserving pending ciphertext. After a handshake reduces the required output capacity, the
-stage shrinks its output buffer once pending ciphertext has been sent, returning to a pooled buffer
-when it fits. A capacity required by an empty-buffer overflow is retained until the next handshake
-to avoid repeated allocation. Heap fallback buffers are never returned to the shared TCP pool.
+space than the TCP pool provides, the TLS stage uses heap buffers for that connection, sharing one
+allocation between its initial transport input and output buffers. It allocates a buffer for unread
+ciphertext only when it first needs to save bytes for a later unwrap. Packet buffers grow if session
+requirements increase, preserving pending ciphertext. After a handshake reduces the required output
+capacity, the stage shrinks its output buffer once pending ciphertext has been sent, returning to a
+pooled buffer when it fits. A capacity required by an empty-buffer overflow is retained until the next
+handshake to avoid repeated allocation. Heap fallback buffers are never returned to the shared TCP pool.
 Small transport buffers can restrict plaintext
 batches to one TLS record per engine call; batch limits are recalculated from the actual output
 capacity as it grows. Measure allocation and throughput for your workload before tuning this setting.
+
+For many mostly idle connections, the graph-stage engine can return its empty pair of pooled direct
+transport buffers to the shared TCP pool after an idle interval. This is off by default. To opt in,
+set `pekko.stream.materializer.tls.idle-transport-buffer-return = 1 second` (or another positive
+finite duration) in the materializing `ActorSystem`'s configuration. Both primary transport buffers
+must be empty pooled direct buffers. Returning the pair also drops any empty outbound plaintext
+scratch and a subsequent nonempty write reacquires it. The legacy engine is unaffected.
+
+The TCP pool may keep returned buffers for reuse. If the pool is depleted when traffic resumes,
+the stage has to allocate new buffers, so check first-message latency for your workload.
 
 Using TLS requires a keystore and a truststore and then a somewhat involved dance of configuring the SSLEngine and the details for how the session should be negotiated:
 
@@ -216,9 +234,10 @@ and plaintext-output cancellation close the connection; see @apidoc[TLSClosing](
 When cancellation closes the connection, bytes not yet accepted by the operator may be discarded.
 With `pekko.stream.materializer.tls.engine = graph-stage`, the operator stops further plaintext input
 and attempts to send data already accepted for the established session, subject to transport
-availability. This includes up to 64 queued messages plus plaintext already buffered for wrapping.
-Message sizes are unbounded, so termination can be delayed until that data is sent. Data queued after
-a renegotiation request is discarded, and draining stops if a new handshake is required. A TLS 1.3
+availability. The effective `Attributes.InputBuffer` maximum limits how many messages can be queued;
+the drain also includes any plaintext already buffered for wrapping. Message sizes are unbounded, so
+termination can be delayed until that data is sent. Data queued after a renegotiation request is
+discarded, and draining stops if a new handshake is required. A TLS 1.3
 post-handshake message such as a KeyUpdate is not a new handshake, so the response is sent and draining
 continues; in TLS 1.2 any further handshake stops the drain. Cancellation
 during a handshake or a transport failure can still prevent delivery. The default `legacy-actor`
@@ -232,6 +251,18 @@ contract applies and accepted plaintext is discarded, matching the legacy actor 
 The drain also continues after a TLS 1.3 peer sends `close_notify`, because that only closes the
 peer's sending direction. A TLS 1.2 `close_notify` closes both directions of the `SSLEngine`, so it
 ends the drain and accepted plaintext that has not been sent is discarded.
+
+If the closing policy ends the connection and the graph stage has handed its own `close_notify`
+to the transport, a later transport EOF without a reply completes the plaintext output normally.
+This is a local decision to stop reading, not confirmation that the peer sent all its data. When
+the policy keeps reading, the operator still reports `SessionTruncated` if the engine rejects
+transport EOF without a peer `close_notify`. See [RFC 9846, Section 6.1](https://www.rfc-editor.org/rfc/rfc9846.html#section-6.1).
+
+On an engine failure, the graph stage fails the plaintext output immediately. If it has a final
+TLS alert to send but the ciphertext downstream has not accepted it, the stage waits for demand
+for up to three seconds. It stops waiting as soon as it hands the alert to the transport or the
+downstream cancels. A timeout discards the undelivered alert; a successful handoff does not
+guarantee that the peer received it. This internal bound is not a timeout for normal TLS closure.
 
 Unless a clean shutdown is already waiting for the peer's reply, cancelling the transport output
 ends the session, because nothing more can be sent to the peer. That
