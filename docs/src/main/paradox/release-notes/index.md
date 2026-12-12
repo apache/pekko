@@ -19,6 +19,13 @@
 
 @@toc { depth=1 }
 
+## 2.1.0 (Unreleased)
+
+* Streams: Once a `GraphStage` has cancelled an inlet, a later `failStage(ex)` no longer replaces the cancellation cause
+  sent upstream. For example, with the default `PropagateFailure` strategy, `cancel(in)` followed by `failStage(ex)`
+  now causes normal cancellation upstream rather than propagating `ex` upstream. Open downstream outlets still
+  receive the failure. ([PR3890](https://github.com/apache/pekko/pull/3890))
+
 @@@ index
 
 * [2.0 Milestone Releases](releases-2.0.md)

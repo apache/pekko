@@ -769,6 +769,8 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
 
   /**
    * Requests to stop receiving events from a given input port. Cancelling clears any ungrabbed elements from the port.
+   * Once cancellation has closed the inlet, a later cancellation does not replace the cause sent upstream.
+   * With a delayed cancellation strategy, calling this method does not close the inlet immediately.
    */
   final protected def cancel[T](in: Inlet[T], cause: Throwable): Unit = cancel(conn(in), cause)
 
