@@ -28,7 +28,7 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
  */
 @InternalApi private[pekko] class ResizableMultiReaderRingBuffer[T](
     initialSize: Int, // constructor param, not field
-    maxSize: Int, // constructor param, not field
+    maxSize: Int,
     val cursors: Cursors) {
   require(
     Integer.lowestOneBit(maxSize) == maxSize && 0 < maxSize && maxSize <= Int.MaxValue / 2,
@@ -37,7 +37,6 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
     Integer.lowestOneBit(initialSize) == initialSize && 0 < initialSize && initialSize <= maxSize,
     "initialSize must be a power of 2 that is > 0 and <= maxSize")
 
-  private val maxSizeBit = Integer.numberOfTrailingZeros(maxSize)
   private var array = new Array[Any](initialSize)
 
   /*
@@ -50,10 +49,6 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
   // Number of cursors at readIx. Discover it on the first scan, since the owner may still be
   // initializing its cursors when constructing the buffer (as in SubscriberManagement).
   private var readersAtReadIx = -1
-
-  // current array.length log2, we don't keep it as an extra field because `Integer.numberOfTrailingZeros`
-  // is a JVM intrinsic compiling down to a `BSF` instruction on x86, which is very fast on modern CPUs
-  private def lenBit: Int = Integer.numberOfTrailingZeros(array.length)
 
   // bit mask for converting a cursor into an array index
   private def mask: Int = array.length - 1
@@ -75,7 +70,7 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
   /**
    * The maximum number of elements the buffer can still take.
    */
-  def maxAvailable: Int = (1 << maxSizeBit) - size
+  def maxAvailable: Int = maxSize - size
 
   /**
    * Returns the number of elements that the buffer currently contains for the given cursor.
@@ -99,7 +94,7 @@ import ResizableMultiReaderRingBuffer.{ Cursor, Cursors, NothingToReadException 
       array(writeIx & mask) = value
       writeIx += 1
       true
-    } else if (lenBit < maxSizeBit) { // if we are full but can grow we do so
+    } else if (array.length < maxSize) { // if we are full but can grow we do so
       // the growing logic is quite simple: we assemble all current buffer entries in the new array
       // in their natural order (removing potential wrap around) and rebase all indices to zero
       val r = readIx & mask
