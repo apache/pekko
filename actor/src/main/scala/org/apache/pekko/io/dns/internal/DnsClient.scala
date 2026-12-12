@@ -218,7 +218,7 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
               msg.id,
               msg.questions.mkString(","),
               request.message.questions.mkString(","))
-          case Some(_) =>
+          case Some(request) =>
             if (log.isDebugEnabled) {
               log.debug("DNS response id {} has response code {}: question [{}]",
                 msg.id,
@@ -227,7 +227,9 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
             }
             val (recs, additionalRecs) =
               if (msg.flags.responseCode == ResponseCode.SUCCESS) (msg.answerRecs, msg.additionalRecs) else (Nil, Nil)
-            self ! Answer(msg.id, recs, additionalRecs)
+            // Answered right away and not with a message to self: a TcpRequestFailed for this lookup that
+            // is already in the mailbox would be handled first, and fail the lookup that has been answered.
+            answerInflightRequest(request, Answer(msg.id, recs, additionalRecs))
           case None =>
             log.warning("Unexpected DNS response invalid id {}", msg.id)
         }
@@ -235,8 +237,7 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
     case response: Answer =>
       inflightRequests.get(response.id) match {
         case Some(request) =>
-          request.replyTo ! response
-          removeInflightRequest(response.id, request)
+          answerInflightRequest(request, response)
         case None =>
           log.debug("Client for id {} not found. Discarding response.", response.id)
       }
@@ -249,6 +250,11 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
     // returned by the supervisor of the TCP client as well, the stopped client has no requests to drop
     case Udp.Unbind  => socket ! Udp.Unbind
     case Udp.Unbound => context.stop(self)
+  }
+
+  private def answerInflightRequest(request: InflightRequest, response: Answer): Unit = {
+    request.replyTo ! response
+    removeInflightRequest(response.id, request)
   }
 
   private def removeInflightRequest(id: Short, request: InflightRequest): Unit = {

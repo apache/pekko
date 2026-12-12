@@ -14,6 +14,7 @@
 package org.apache.pekko.io.dns.internal
 
 import java.net.{ InetAddress, InetSocketAddress }
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.{ immutable => im }
@@ -235,6 +236,50 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       client ! Udp.Received(exampleResponseMessage.write(), dnsServerAddress)
       expectMsg(exampleResponse)
       tcpClientProbe.expectMsg(DropTcpRequest(tcpRequest))
+    }
+
+    "answer a lookup over UDP when the failure of its TCP request is already in the mailbox" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+      val holdMailbox = "hold mailbox"
+      val release = new CountDownLatch(1)
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+
+        override def createTcpClient() = tcpClientProbe.ref
+
+        override protected[pekko] def aroundReceive(receive: Receive, msg: Any): Unit =
+          if (msg == holdMailbox) release.await(10, TimeUnit.SECONDS)
+          else super.aroundReceive(receive, msg)
+      }))
+      val truncatedResponse = Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(),
+        dnsServerAddress)
+
+      client ! exampleRequest
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+
+      expectMsgType[Udp.Send]
+      client ! truncatedResponse
+      val tcpRequest = tcpClientProbe.expectMsgType[TcpRequest]
+
+      // the client is held, so that the failure of the TCP request is in its mailbox when it handles the
+      // UDP response
+      client ! holdMailbox
+      client ! Udp.Received(exampleResponseMessage.write(), dnsServerAddress)
+      client.tell(TcpRequestFailed(tcpRequest, new RuntimeException("connection closed")), tcpClientProbe.ref)
+      release.countDown()
+
+      expectMsg(exampleResponse)
+      tcpClientProbe.expectMsg(DropTcpRequest(tcpRequest))
+      // the failure finds no lookup to fail
+      expectNoMessage(100.millis)
+
+      // and the id can be used again
+      client ! exampleRequest
+      expectMsgType[Udp.Send]
     }
 
     "hand over a lookup to the TCP client only once" in {
