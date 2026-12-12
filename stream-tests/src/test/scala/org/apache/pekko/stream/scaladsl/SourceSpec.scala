@@ -39,6 +39,63 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
 
   implicit val config: PatienceConfig = PatienceConfig(timeout = Span(timeout.duration.toMillis, Millis))
 
+  "Java Source.viaMat" must {
+    import pekko.stream.javadsl.{ Flow => JFlow, Keep => JKeep, Source => JSource }
+
+    "keep the flow's outlet when the materialized values are discarded" in {
+      val identity = JFlow.create[Int]()
+      val composed = JSource.single(17).viaMat(identity, JKeep.none[NotUsed, NotUsed])
+      assert(composed.shape.out eq identity.shape.out)
+    }
+
+    "preserve upstream attributes under new attributes on the composed source" in {
+      val source = JSource.fromMaterializer[Attributes, NotUsed]((_, inherited) =>
+        JSource.single(inherited)).named("inner")
+      val identity = JFlow.create[Attributes]()
+      val composed = source.viaMat(identity, JKeep.none[java.util.concurrent.CompletionStage[NotUsed], NotUsed])
+      val inherited = composed.withAttributes(Attributes.name("outer")).asScala.runWith(Sink.head).futureValue
+      inherited.contains(Attributes.Name("inner")) shouldBe true
+      inherited.contains(Attributes.Name("outer")) shouldBe true
+    }
+
+    "skip only the materialized-value combiner for a bare identity flow and Keep.none" in {
+      import pekko.stream.impl.{ Compose, Concat, MaterializeAtomic, Traversal }
+
+      def steps(t: Traversal): List[Traversal] = t match {
+        case Concat(first, next) => steps(first) ::: steps(next)
+        case other               => List(other)
+      }
+
+      val sourceMats = new java.util.concurrent.atomic.AtomicInteger
+      val flowMats = new java.util.concurrent.atomic.AtomicInteger
+      val source = JSource.single(17).mapMaterializedValue { _ =>
+        val _ = sourceMats.incrementAndGet()
+        "source materialized value"
+      }
+      val identity = JFlow.create[Int]()
+      val discard = JKeep.none[String, NotUsed]
+      val bare = source.viaMat(identity, discard)
+      val named = source.viaMat(identity.named("keep-this-flow"), discard)
+      val withMat = identity.mapMaterializedValue { _ =>
+        val _ = flowMats.incrementAndGet()
+        "flow materialized value"
+      }
+      val effectful = source.viaMat(withMat, JKeep.none[String, String])
+
+      // Keep the physical identity stage, but no general Compose step for its NotUsed result.
+      val traversal = steps(bare.asScala.to(Sink.head).traversalBuilder.traversal)
+      traversal.count(_.isInstanceOf[MaterializeAtomic]) shouldBe 3
+      traversal.exists(_.isInstanceOf[Compose]) shouldBe false
+      List(bare, named, effectful).foreach { graph =>
+        val (mat, result) = graph.asScala.toMat(Sink.head)(Keep.both).run()
+        mat shouldBe NotUsed
+        result.futureValue shouldBe 17
+      }
+      sourceMats.get shouldBe 3
+      flowMats.get shouldBe 1
+    }
+  }
+
   "Single Source" must {
 
     "produce exactly one element" in {
