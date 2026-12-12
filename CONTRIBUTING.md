@@ -262,9 +262,11 @@ e.g. `allCluster`, `allTyped`.
 
 See [Binary Compatibility Rules](docs/src/main/paradox/common/binary-compatibility-rules.md) for Pekko's guarantees.
 
-Pekko uses [MiMa](https://github.com/scala-garden/mima) to check binary compatibility. If MiMa reports a problem, its
-output identifies the baseline artifact, the affected member, and a suggested filter. Consult a core team member before
-adding an exception; a filter does not make a breaking change compatible.
+Pekko uses [MiMa](https://github.com/scala-garden/mima) to check binary compatibility. Its reports identify the
+baseline artifact and the affected member. If MiMa suggests `BinaryApi.keep`, add the entry to
+`<module>/src/main/mima-filters/binary-api` to keep checking that definition after the baseline changes.
+
+Consult a core team member before adding an exception; a filter does not make a breaking change compatible.
 
 For an approved exception, add an `.excludes` file in
 `<module>/src/main/mima-filters/<major>.<minor>.x.backwards.excludes/`. Use the release series that introduces the
