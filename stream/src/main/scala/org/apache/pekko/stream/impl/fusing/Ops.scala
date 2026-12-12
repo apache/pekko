@@ -890,7 +890,8 @@ private[stream] object Collect {
   override protected val initialAttributes: Attributes = DefaultAttributes.sliding
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-    new GraphStageLogic(shape) with InHandler with OutHandler {
+    if (step > n) new GappedLogic
+    else new GraphStageLogic(shape) with InHandler with OutHandler {
       private var buf = Vector.empty[T]
 
       override def onPush(): Unit = {
@@ -899,16 +900,11 @@ private[stream] object Collect {
           pull(in)
         } else if (buf.size == n) {
           push(out, buf)
-        } else if (step <= n) {
+        } else {
           buf = buf.drop(step)
           if (buf.size == n) {
             push(out, buf)
           } else pull(in)
-        } else {
-          if (buf.size == step) {
-            buf = buf.drop(step)
-          }
-          pull(in)
         }
       }
 
@@ -917,22 +913,45 @@ private[stream] object Collect {
       }
 
       override def onUpstreamFinish(): Unit = {
-
-        // We can finish current stage directly if:
-        //  1. the buf is empty or
-        //  2. when the step size is greater than the sliding size (step > n) and current stage is in between
-        //     two sliding (ie. buf.size >= n && buf.size < step).
-        //
-        // Otherwise it means there is still a not finished sliding so we have to push them before finish current stage.
-        if (buf.size < n && buf.size > 0) {
-          push(out, buf)
-        }
+        if (buf.size < n && buf.size > 0) push(out, buf)
         completeStage()
       }
 
       this.setHandlers(in, out, this)
     }
 
+  private final class GappedLogic extends GraphStageLogic(shape) with InHandler with OutHandler {
+    private var buf = Vector.empty[T]
+    private var gapRemaining = 0
+
+    override def onPush(): Unit = {
+      val elem = grab(in)
+      if (gapRemaining > 0) {
+        gapRemaining -= 1
+        pull(in)
+      } else {
+        val window = buf :+ elem
+        if (window.size == n) {
+          // Once a full window has been emitted, skip the gap without retaining its elements.
+          buf = Vector.empty
+          gapRemaining = step - n
+          push(out, window)
+        } else {
+          buf = window
+          pull(in)
+        }
+      }
+    }
+
+    override def onPull(): Unit = pull(in)
+
+    override def onUpstreamFinish(): Unit = {
+      if (buf.nonEmpty) push(out, buf)
+      completeStage()
+    }
+
+    this.setHandlers(in, out, this)
+  }
 }
 
 /**

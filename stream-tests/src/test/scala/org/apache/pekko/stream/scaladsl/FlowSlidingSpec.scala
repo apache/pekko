@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.scaladsl
 
 import scala.annotation.nowarn
+import scala.concurrent.duration.DurationInt
 
 import org.scalacheck.Gen
 import org.scalatestplus.scalacheck.ScalaCheckPropertyChecks
@@ -21,7 +22,9 @@ import org.scalatestplus.scalacheck.ScalaCheckPropertyChecks
 import org.apache.pekko
 import pekko.pattern.pipe
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.{ ActorMaterializer, ActorMaterializerSettings, Materializer }
+import pekko.testkit.TestProbe
 
 import com.typesafe.config.ConfigFactory
 
@@ -74,6 +77,38 @@ class FlowSlidingSpec
         win <- Gen.choose(1, 61)
         step <- Gen.choose(win + 1, 127)
       } yield (len, win, step))
+    }
+
+    "pull only enough elements for the requested gapped window" in {
+      val reads = TestProbe()
+      val downstream = Source
+        .fromIterator(() =>
+          (1 to 7).iterator.map { element =>
+            reads.ref ! element
+            element
+          })
+        .sliding(n = 2, step = 4)
+        .runWith(TestSink[Seq[Int]]())
+
+      downstream.request(1).expectNext(Vector(1, 2))
+      reads.expectMsg(1)
+      reads.expectMsg(2)
+      reads.expectNoMessage(50.millis)
+
+      downstream.request(1).expectNext(Vector(5, 6))
+      reads.expectMsg(3)
+      reads.expectMsg(4)
+      reads.expectMsg(5)
+      reads.expectMsg(6)
+      reads.expectNoMessage(50.millis)
+
+      downstream.request(1).expectComplete()
+      reads.expectMsg(7)
+    }
+
+    "emit a partial gapped window only after collecting its first element" in {
+      Source(1 to 4).sliding(n = 2, step = 4).runWith(Sink.seq).futureValue shouldBe Seq(Vector(1, 2))
+      Source(1 to 5).sliding(n = 2, step = 4).runWith(Sink.seq).futureValue shouldBe Seq(Vector(1, 2), Vector(5))
     }
 
     "work with empty sources" in {
