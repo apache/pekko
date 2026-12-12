@@ -133,6 +133,30 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
       }
     }
 
+    for ((failHead, termination) <- List(false -> "downstream cancels", true -> "the head fails")) {
+      s"close a Java stream queued behind a single element when $termination" in {
+        val head = scala.concurrent.Promise[Int]()
+        val lifecycle = testActor
+        val tail = Source.fromJavaStream(() => {
+          val stream = Collections.singleton(3).stream().onClose(() => lifecycle ! "closed")
+          lifecycle ! "opened"
+          stream
+        })
+        val probe = Source(List(Source.future(head.future), Source.single(2), tail))
+          .flatMapConcat(3, identity)
+          .runWith(TestSink())
+
+        probe.request(1)
+        expectMsg("opened") // The pending head keeps both following sources queued.
+        if (failHead) {
+          val ex = new BoomException
+          head.failure(ex)
+          (probe.expectError() should be).theSameInstanceAs(ex)
+        } else probe.cancel()
+        expectMsg("closed")
+      }
+    }
+
     "work with value presented failed sources" in {
       val ex = new BoomException
       Source(
