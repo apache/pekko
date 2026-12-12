@@ -326,11 +326,11 @@ private[stream] final class MapAsyncPartitioned[In, Out, Partition](
 @InternalApi
 private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
     parallelism: Int,
-    perPartition: Int,
+    concurrency: Int,
     partitioner: In => Partition,
     f: (In, Partition) => Future[Out]) extends GraphStage[FlowShape[In, Out]] {
   require(parallelism >= 1, "parallelism must be at least 1")
-  require(perPartition >= 1 && perPartition < parallelism, "perPartition must be positive and less than parallelism")
+  require(concurrency >= 1 && concurrency < parallelism, "concurrency must be positive and less than parallelism")
   require(partitioner != null, "partitioner function should not be null")
   require(f != null, "f function should not be null")
 
@@ -357,7 +357,7 @@ private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
           lane.active -= 1
           settle(slot, result)
           // A queued invocation can finish synchronously. Reuse that permit without recursion.
-          while (!isClosed(out) && lane.active < perPartition && lane.waiting.nonEmpty) {
+          while (!isClosed(out) && lane.active < concurrency && lane.waiting.nonEmpty) {
             val (next, rest) = lane.waiting.dequeue
             lane.waiting = rest
             contextPropagation.resumeContext(next.context)
@@ -380,7 +380,7 @@ private[stream] final class ConcurrentMapAsyncPartitioned[In, Out, Partition](
         val slot = new Slot
         ordered.enqueue(slot)
         val lane = lanes.getOrElseUpdate(key, new Lane)
-        if (lane.active < perPartition) {
+        if (lane.active < concurrency) {
           start(lane, input, key, slot)
           if (lane.active == 0) lanes.remove(key)
         } else {

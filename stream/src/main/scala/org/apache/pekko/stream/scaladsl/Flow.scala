@@ -1406,21 +1406,21 @@ trait FlowOps[+Out, +Mat] {
   }
 
   /**
-   * Like `mapAsyncPartitioned`, but permits up to `perPartition` concurrent
-   * operations for the same key. Calls start in input order within a key; results retain global input
-   * order. A completed operation frees its key permit even if its result is waiting for downstream.
-   * Successful null results are dropped. Supervision follows `mapAsyncPartitioned`.
+   * Allows up to `concurrency` operations in flight per key. Calls for a key start in input order;
+   * results retain global input order. A completed operation frees its key permit even if its result
+   * is waiting for downstream.
+   * Successful null results are dropped. Supervision is the same as for the single-limit overload.
    * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
-   * and `perPartition` must be less than `parallelism`, except that (1, 1) is also allowed.
+   * and `concurrency` must be less than `parallelism`, except that (1, 1) is also allowed.
    *
    * @since 2.1.0
    */
-  def mapAsyncPartitionedWithLimit[T, P](parallelism: Int, perPartition: Int)(
+  def mapAsyncPartitioned[T, P](parallelism: Int, concurrency: Int)(
       partitioner: Out => P)(
       f: (Out, P) => Future[T]): Repr[T] = {
-    if (parallelism == 1 && perPartition == 1) mapAsyncPartitioned(1)(partitioner)(f)
+    if (parallelism == 1 && concurrency == 1) mapAsyncPartitioned(1)(partitioner)(f)
     else
-      via(new ConcurrentMapAsyncPartitioned(parallelism, perPartition, partitioner, f)
+      via(new ConcurrentMapAsyncPartitioned(parallelism, concurrency, partitioner, f)
         .withAttributes(DefaultAttributes.mapAsyncPartition and SourceLocation.forLambda(f)))
   }
 

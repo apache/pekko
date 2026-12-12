@@ -1152,7 +1152,7 @@ public class FlowTest extends StreamTestJupiter {
     final CompletableFuture<Integer> secondStarted = new CompletableFuture<>();
     final Flow<Integer, Integer, NotUsed> flow =
         Flow.of(Integer.class)
-            .mapAsyncPartitionedWithLimit(
+            .mapAsyncPartitioned(
                 3,
                 2,
                 n -> 0,

@@ -86,12 +86,12 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
     downstream.expectComplete()
   }
 
-  "mapAsyncPartitionedWithLimit" must {
+  "mapAsyncPartitioned with an explicit per-key limit" must {
     "free a key permit independently of the bounded, ordered output window" in {
       val started = TestProbe()
       val promises = Array.fill(5)(Promise[Int]())
       val downstream = Source(0 until 5)
-        .mapAsyncPartitionedWithLimit(4, 2)(_ == 3) { (n, _) =>
+        .mapAsyncPartitioned(parallelism = 4, concurrency = 2)(_ == 3) { (n, _) =>
           started.ref ! n
           promises(n).future
         }
@@ -118,7 +118,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       val first = Promise[Boolean]()
       val started = TestProbe()
       val downstream = Source(0 until 3)
-        .mapAsyncPartitionedWithLimit(3, 1) { n =>
+        .mapAsyncPartitioned(3, 1) { n =>
           if (n == 2) started.ref ! "queued"
           keys(n)
         } { (n, key) =>
@@ -141,7 +141,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       val second = Promise[Int]()
       val cause = new IllegalStateException("second failed")
       val (upstream, downstream) = TestSource[Int]()
-        .mapAsyncPartitionedWithLimit(3, 2)(_ => 0)((n, _) => if (n == 0) first.future else second.future)
+        .mapAsyncPartitioned(3, 2)(_ => 0)((n, _) => if (n == 0) first.future else second.future)
         .toMat(TestSink[Int]())(Keep.both)
         .run()
 
@@ -159,7 +159,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
         val enqueued = TestProbe()
         val decisions = new AtomicInteger()
         val downstream = Source(0 until 5)
-          .mapAsyncPartitionedWithLimit(5, 1) { n =>
+          .mapAsyncPartitioned(5, 1) { n =>
             if (n == 3) throw new IllegalStateException("partitioner")
             if (n == 4) enqueued.ref ! n
             0
@@ -190,7 +190,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       val started = TestProbe()
       val first = Promise[Int]()
       val (upstream, downstream) = TestSource[Int]()
-        .mapAsyncPartitionedWithLimit(3, 1) { n =>
+        .mapAsyncPartitioned(3, 1) { n =>
           if (n == 1) started.ref ! "queued"
           0
         } { (n, _) =>
@@ -215,7 +215,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       val first = Promise[Int]()
       val filled = TestProbe()
       val results = Source(0 until size)
-        .mapAsyncPartitionedWithLimit(size, 1) { n =>
+        .mapAsyncPartitioned(size, 1) { n =>
           if (n == size - 1) filled.ref ! "full"
           0
         }((n, _) => if (n == 0) first.future else Future.successful(n))
@@ -229,7 +229,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       val results = Source(List((1, "one"), (2, "two"), (3, "three")))
         .asSourceWithContext(_._2)
         .map(_._1)
-        .mapAsyncPartitionedWithLimit(3, 2)(_ => 0)((n, _) => Future.successful(if (n == 2) null else n.toString))
+        .mapAsyncPartitioned(3, 2)(_ => 0)((n, _) => Future.successful(if (n == 2) null else n.toString))
         .asSource
         .runWith(Sink.seq)
       results.futureValue should ===(Seq(("1", "one"), ("3", "three")))
@@ -237,7 +237,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
 
     "validate limits and accept a serial window" in {
       def flow(total: Int, limit: Int) =
-        Flow[Int].mapAsyncPartitionedWithLimit(total, limit)(identity)((n, _) => Future.successful(n))
+        Flow[Int].mapAsyncPartitioned(total, limit)(identity)((n, _) => Future.successful(n))
       for ((total, limit) <- Seq((0, 1), (2, 0), (2, -1), (1, 2), (2, 2), (2, 3))) {
         intercept[IllegalArgumentException](flow(total, limit))
       }
@@ -344,8 +344,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       probe.expectNoMessage(200.millis)
     }
 
-    // Pekko's mapAsyncPartitioned always uses perPartition=1 (at most one in-flight future per partition),
-    // meaning elements within the same partition are processed sequentially.
+    // By default, elements within the same partition are processed sequentially.
     // This test verifies that elements from different partitions CAN run concurrently
     // and that the stream buffers elements without backpressuring upstream.
     "not backpressure when partition slots are busy" in {
@@ -365,7 +364,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
       // we get to send all right away (goes into buffers)
       (0 to 10).foreach(n => sourceProbe.sendNext(n))
 
-      // only these two in flight, one per partition (Pekko always uses perPartition=1)
+      // only these two in flight, one per partition by default
       // partition true (n < 9)
       val elem0 = processingProbe.expectMsgType[Elem]
       elem0.n should ===(0)
@@ -787,7 +786,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
     }
 
     val maxParallelism = Runtime.getRuntime.availableProcessors.max(8)
-    // Pekko always uses perPartition=1; numPartitions > maxParallelism ensures all partitions can be active
+    // With one operation per key, use enough partitions to fill the parallelism window.
     val numPartitions = maxParallelism + 1
 
     s"not run more futures than allowed (maxParallelism: $maxParallelism)" in {
@@ -838,7 +837,7 @@ class FlowMapAsyncPartitionedSpec extends StreamSpec with WithLogCapturing {
         if (globalCounter.incrementAndGet() > maxParallelism) {
           Future.failed(new AssertionError("global parallelism exceeded"))
         } else if (partitionCounters(partition).incrementAndGet() > 1) {
-          // Pekko always has perPartition=1: at most one future per partition at a time
+          // The single-limit overload starts at most one future per partition at a time.
           Future.failed(new AssertionError(s"partition parallelism for partition $partition exceeded"))
         } else {
           val p = Promise[Int]()
