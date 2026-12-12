@@ -522,7 +522,10 @@ private[pekko] object Running {
         OptionVal.Some(
           ReplicatedEventMetadata(event.originReplica, event.originSequenceNr, updatedVersion, isConcurrent)))
       val shouldSnapshotAfterPersist = setup.shouldSnapshot(newState2.state, event.event, newState2.seqNr)
-      // FIXME validate this is the correct sequence nr from that replica https://github.com/akka/akka/issues/29259
+      // The origin sequence number is a position in the origin replica's journal.
+      // The replication stream filters out events that the queried replica received from its peers.
+      // Both input paths filter duplicates, but only the lossy published event path requires the next
+      // consecutive sequence number. Skipped numbers can be normal for accepted events.
       val updatedSeen = newState2.seenPerReplica.updated(event.originReplica, event.originSequenceNr)
       persistingEvents(
         newState2.copy(seenPerReplica = updatedSeen, version = updatedVersion),
