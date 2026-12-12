@@ -20,7 +20,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.Status.Failure
-import pekko.actor.{ ActorRef, ExtendedActorSystem, Props }
+import pekko.actor.{ ActorIdentity, ActorRef, ExtendedActorSystem, Identify, Props }
 import pekko.io.SimpleDnsCache
 import pekko.io.dns.CachePolicy.Ttl
 import pekko.io.dns.DnsProtocol._
@@ -425,7 +425,7 @@ class AsyncDnsResolverSpec extends PekkoSpec("""
       senderProbe.expectMsg(Resolved("cats.com", im.Seq.empty))
     }
 
-    "reuse in-progress resolutions" in new Setup {
+    "reuse in-progress resolutions and reply once per request even for the same sender" in new Setup {
       val asker1 = TestProbe()
       val asker2 = TestProbe()
 
@@ -437,14 +437,21 @@ class AsyncDnsResolverSpec extends PekkoSpec("""
       val firstId = dnsClient1.expectMsgPF() {
         case q4: Question4 if q4.name == "cats.com" => q4.id
       }
-      // Send a second identical resolve while the first is still pending
-      r.tell(resolve, asker2.ref)
-      // No second DNS question should be sent; the second resolve reuses the in-progress one
-      dnsClient1.expectNoMessage(50.millis)
+      asker2.send(r, resolve)
+      asker2.send(r, resolve)
+      // Wait for both requests to reach the resolver before releasing the only answer.
+      asker2.send(r, Identify("joined"))
+      asker2.expectMsg(ActorIdentity("joined", Some(r)))
       dnsClient1.reply(Answer(firstId, Nil))
 
-      asker1.expectMsg(Resolved("cats.com", im.Seq.empty))
-      asker2.expectMsg(Resolved("cats.com", im.Seq.empty))
+      val expected = Resolved("cats.com", im.Seq.empty)
+      asker1.expectMsg(expected)
+      // The next reply from the resolver must follow exactly two results for this waiter.
+      asker2.send(r, Identify("answered"))
+      asker2.expectMsg(expected)
+      asker2.expectMsg(expected)
+      asker2.expectMsg(ActorIdentity("answered", Some(r)))
+      dnsClient1.expectNoMessage(50.millis)
     }
 
     "clear failed in-flight requests so they can be retried" in new Setup {
