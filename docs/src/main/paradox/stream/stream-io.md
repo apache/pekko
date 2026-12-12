@@ -31,6 +31,11 @@ as the library does it transparently for you.
 
 ## Streaming TCP
 
+On an established connection with `halfClose = false`, normal cancellation of the read side stops accepting new
+writes. It drains bytes already in the TCP flow's write buffer or in an outstanding TCP write before closing
+the connection. Elements that have not reached the TCP flow's write handler are not part of that drain.
+With `halfClose = true`, cancelling the read side does not close the write side.
+
 ### Accepting connections: Echo Server
 
 In order to implement a simple EchoServer we `bind` to a given address, which returns a @scala[@apidoc[stream.*.Source]\[@apidoc[IncomingConnection](stream.*.Tcp.IncomingConnection), @scaladoc[Future](scala.concurrent.Future)\[@apidoc[ServerBinding](stream.*.Tcp.ServerBinding)\]]@java[@apidoc[stream.*.Source]<@apidoc[IncomingConnection](stream.*.Tcp.IncomingConnection), @javadoc[CompletionStage](java.util.concurrent.CompletionStage)<@apidoc[ServerBinding](stream.*.Tcp.ServerBinding)>>],

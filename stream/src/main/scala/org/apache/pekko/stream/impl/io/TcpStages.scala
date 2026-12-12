@@ -276,8 +276,8 @@ private[stream] object ConnectionSourceStage {
 
     // there is data in-flight that we accepted from upstream but haven't successfully written to the connection yet
     private var writeInProgress = false
-    // upstream already finished but are still writing the last data to the connection
-    private var connectionClosePending = false
+    // No further upstream data is accepted after a graceful close has been requested.
+    private var closeRequested = false
 
     @nowarn("msg=deprecated")
     private val coalesceWrites = eagerMaterializer.settings.coalesceWrites
@@ -364,7 +364,7 @@ private[stream] object ConnectionSourceStage {
           // round trip to the connection actor, or if reaching the configured maximum number of round trips, or
           // if writeBuffer capacity has been exceeded.
           writeDelayCountDown -= 1
-          if (writeDelayCountDown == 0 || previousWriteBufferSize == writeBuffer.length ||
+          if (closeRequested || writeDelayCountDown == 0 || previousWriteBufferSize == writeBuffer.length ||
             writeBuffer.length >= writeBufferSize)
             sendWriteBuffer()
           else
@@ -373,19 +373,16 @@ private[stream] object ConnectionSourceStage {
         case WriteAck =>
           if (writeBuffer.isEmpty)
             writeInProgress = false
-          else if (coalesceWritesDisabled || writeBuffer.length >= writeBufferSize)
+          else if (closeRequested || coalesceWritesDisabled || writeBuffer.length >= writeBufferSize)
             sendWriteBuffer()
           else {
             writeDelayCountDown = coalesceWrites
             sendWriteDelay()
           }
 
-          if (!writeInProgress && connectionClosePending) {
-            closeConnectionUpstreamFinished()
-          }
-
-          if (!isClosed(bytesIn) && !hasBeenPulled(bytesIn))
-            pull(bytesIn)
+          if (closeRequested) {
+            if (!writeInProgress) sendClose()
+          } else if (!isClosed(bytesIn) && !hasBeenPulled(bytesIn)) pull(bytesIn)
 
         case Terminated(_)          => fail(new StreamTcpException("The connection actor has terminated. Stopping now."))
         case f @ CommandFailed(cmd) =>
@@ -400,30 +397,19 @@ private[stream] object ConnectionSourceStage {
       }
     }
 
-    private def closeConnectionUpstreamFinished(): Unit = {
-      if (connection eq null) {
-        // This is an outbound connection for which upstream finished before the connection
-        // was even established. The close is deferred until the connection is established;
-        // the `connecting` handler inspects `isClosed(bytesIn)` and closes the connection
-        // honoring the half-close setting. Dereferencing `connection` here would otherwise
-        // throw a NullPointerException when half-close is disabled (issue #3255).
-      } else if (isClosed(bytesOut) || !role.halfClose) {
-        // Reading has stopped before, either because of cancel, or PeerClosed, so just Close now
-        // (or half-close is turned off)
-        if (writeInProgress)
-          connectionClosePending = true // will continue when WriteAck is received and writeBuffer drained
-        else
-          connection ! Close
-      } else {
-        // We still read, so we only close the write side
-        if (writeInProgress)
-          connectionClosePending = true // will continue when WriteAck is received and writeBuffer drained
-        else
-          connection ! ConfirmedClose
+    private def sendClose(): Unit =
+      connection ! (if (isClosed(bytesOut) || !role.halfClose) Close else ConfirmedClose)
+
+    private def requestClose(): Unit = {
+      // Before an outbound connection is established, connecting handles an already closed inlet.
+      if ((connection ne null) && !closeRequested) {
+        closeRequested = true
+        // If a write is in flight, WriteAck sends the close after draining the data already accepted.
+        if (!writeInProgress) sendClose()
       }
     }
 
-    private def closeConnectionDownstreamFinished(): Unit = {
+    private def closeConnectionDownstreamFinished(cause: Throwable): Unit = {
       if (connection eq null) {
         // This is an outbound connection for which downstream finished
         // before the connection was even established.
@@ -434,8 +420,16 @@ private[stream] object ConnectionSourceStage {
             connection ! Close
           else
             connection ! ResumeReading
-        } else if (!writeInProgress) {
-          connection ! Close
+        } else {
+          if (!isClosed(bytesIn)) {
+            // onPush has already moved every accepted element to writeBuffer or an in-flight Write.
+            val writeHandler = getHandler(bytesIn)
+            cancel(bytesIn, cause)
+            // AfterDelay keeps the inlet open. While draining, a failure must still abort the
+            // connection and a normal finish must not terminate the stage before the final ACK.
+            if (!isClosed(bytesIn)) setHandler(bytesIn, writeHandler)
+          }
+          requestClose()
         }
       }
     }
@@ -452,7 +446,7 @@ private[stream] object ConnectionSourceStage {
               "Closing connection from {}:{} because downstream cancelled stream without failure",
               remoteAddress.getHostString,
               remoteAddress.getPort)
-            closeConnectionDownstreamFinished()
+            closeConnectionDownstreamFinished(cause)
           case ex =>
             log.debug(
               "Aborting connection from {}:{} because of downstream failure: {}",
@@ -470,6 +464,8 @@ private[stream] object ConnectionSourceStage {
       new InHandler {
         override def onPush(): Unit = {
           val elem = grab(bytesIn)
+          // With AfterDelay a previously issued pull can arrive before cancellation takes effect.
+          if (closeRequested) return
           ReactiveStreamsCompliance.requireNonNullElement(elem)
           if (writeInProgress) {
             writeBuffer = writeBuffer ++ elem
@@ -486,7 +482,7 @@ private[stream] object ConnectionSourceStage {
         }
 
         override def onUpstreamFinish(): Unit =
-          closeConnectionUpstreamFinished()
+          requestClose()
 
         override def onUpstreamFailure(ex: Throwable): Unit = {
           if (connection ne null) {

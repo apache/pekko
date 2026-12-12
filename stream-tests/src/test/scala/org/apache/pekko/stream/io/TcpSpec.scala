@@ -35,12 +35,14 @@ import pekko.actor.ActorSystem
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Identify
 import pekko.actor.Kill
+import pekko.actor.Status
 import pekko.io.Dns
 import pekko.io.DnsProvider
 import pekko.io.SimpleDnsCache
 import pekko.io.Tcp._
 import pekko.io.dns.DnsProtocol
 import pekko.stream._
+import pekko.stream.impl.io.IncomingConnectionStage
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Tcp.IncomingConnection
 import pekko.stream.scaladsl.Tcp.ServerBinding
@@ -676,6 +678,189 @@ class TcpSpec extends StreamSpec("""
 
       } finally {
         TestKit.shutdownActorSystem(systemWithBrokenDns)
+      }
+    }
+  }
+
+  "A connected TCP stage" must {
+    case object Accepted
+
+    final class WriteInput(ref: ActorRef, producer: TestProbe, val completion: Future[Done]) {
+      def send(bytes: ByteString): Unit = {
+        producer.send(ref, bytes)
+        producer.expectMsg(Accepted)
+      }
+      def complete(): Unit = producer.send(ref, Done)
+      def fail(cause: Throwable): Unit = producer.send(ref, Status.Failure(cause))
+    }
+
+    def writeSource = Source
+      .actorRefWithBackpressure[ByteString](
+        Accepted,
+        { case Done => CompletionStrategy.draining },
+        { case Status.Failure(cause) => cause })
+      .watchTermination(Keep.both)
+
+    def withConnection(halfClose: Boolean, attributes: Attributes = Attributes.none)(
+        test: (TestProbe, ActorRef, WriteInput, Future[ByteString]) => Unit): Unit = {
+      val connection = TestProbe()
+      val producer = TestProbe()
+      try {
+        val stage = new IncomingConnectionStage(connection.ref, new InetSocketAddress(0), halfClose, () => ())
+        val ((ref, completion), read) = writeSource
+          .via(stage.addAttributes(attributes))
+          .toMat(Sink.head)(Keep.both)
+          .run()
+        val handler = connection.expectMsgType[Register].handler
+        connection.expectMsg(ResumeReading)
+        test(connection, handler, new WriteInput(ref, producer, completion), read)
+      } finally {
+        system.stop(producer.ref)
+        system.stop(connection.ref)
+      }
+    }
+
+    def nextWrite(connection: TestProbe, handler: ActorRef): Write = {
+      val write = connection.expectMsgType[Write]
+      if (write.data.nonEmpty) write
+      else {
+        // Acknowledge the empty message used by the TCP stage to coalesce writes.
+        connection.send(handler, write.ack)
+        connection.expectMsgType[Write]
+      }
+    }
+
+    for ((halfClose, behavior) <- List(
+        false -> "drain accepted writes before a full close on read cancellation",
+        true -> "keep accepting writes after read cancellation in half-close mode")) {
+      behavior in withConnection(halfClose) { (connection, handler, input, read) =>
+        val first = ByteString("first")
+        val second = ByteString("second")
+        val late = ByteString("late")
+        input.send(first)
+        val pending = nextWrite(connection, handler)
+        pending.data shouldBe first
+        input.send(second)
+        // With this non-prefetching source, demand for one more element proves that the TCP
+        // write handler consumed the second. A source ACK for the second alone would not.
+        input.send(ByteString.empty)
+
+        connection.send(handler, Received(ByteString("reply")))
+        read.futureValue shouldBe ByteString("reply") // Sink.head cancels the read side.
+        if (halfClose) connection.expectMsg(ResumeReading)
+        // The stage drains an already outstanding read only after the outlet has closed.
+        connection.send(handler, Received(ByteString("remainder")))
+        connection.expectMsg(ResumeReading)
+        if (halfClose) input.send(late)
+        else input.completion.futureValue shouldBe Done // The writer is cancelled before any write ACK.
+
+        connection.send(handler, pending.ack)
+        val buffered = if (halfClose) nextWrite(connection, handler) else connection.expectMsgType[Write]
+        buffered.data shouldBe (if (halfClose) second ++ late else second)
+        if (halfClose) input.complete()
+        connection.send(handler, buffered.ack)
+        connection.expectMsg(Close)
+        connection.send(handler, Closed)
+        input.completion.futureValue shouldBe Done
+      }
+    }
+
+    "pass the original non-failure cancellation cause to the writer before the write ACK" in {
+      val connection = TestProbe()
+      val input = TestPublisher.probe[ByteString]()
+      val output = TestSubscriber.probe[ByteString]()
+      try {
+        val stage = new IncomingConnectionStage(connection.ref, new InetSocketAddress(0), false, () => ())
+        Source.fromPublisher(input).via(stage).runWith(Sink.fromSubscriber(output))
+        val handler = connection.expectMsgType[Register].handler
+        input.sendNext(ByteString("pending"))
+        val pending = nextWrite(connection, handler)
+        pending.data shouldBe ByteString("pending")
+
+        val cause = SubscriptionWithCancelException.StageWasCompleted
+        output.cancel(cause)
+        input.expectCancellationWithCause(cause)
+        connection.send(handler, pending.ack)
+        connection.expectMsg(Close)
+        connection.send(handler, Closed)
+      } finally system.stop(connection.ref)
+    }
+
+    "flush a growing buffer on the outstanding coalescing ACK when the writer is finished" in
+    withConnection(halfClose = false) { (connection, handler, input, _) =>
+      val first = ByteString("first")
+      val second = ByteString("second")
+      input.send(first)
+      val delay = connection.expectMsgType[Write]
+      delay.data shouldBe empty
+      input.send(second)
+      input.complete()
+      input.completion.futureValue shouldBe Done
+
+      connection.send(handler, delay.ack)
+      val buffered = connection.expectMsgType[Write]
+      buffered.data shouldBe first ++ second
+      connection.send(handler, buffered.ack)
+      connection.expectMsg(Close)
+      connection.send(handler, Closed)
+    }
+
+    for ((fail, behavior) <- List(
+        false -> "drain the write when upstream finishes during delayed cancellation",
+        true -> "abort on upstream failure during delayed write cancellation")) {
+      behavior in {
+        val delayed = Attributes(Attributes.CancellationStrategy(
+          Attributes.CancellationStrategy.AfterDelay(30.seconds, Attributes.CancellationStrategy.PropagateFailure)))
+        withConnection(halfClose = false, attributes = delayed) { (connection, handler, input, read) =>
+          input.send(ByteString("pending"))
+          val pending = nextWrite(connection, handler)
+          pending.data shouldBe ByteString("pending")
+          connection.send(handler, Received(ByteString("reply")))
+          read.futureValue shouldBe ByteString("reply")
+          connection.send(handler, Received(ByteString("remainder")))
+          connection.expectMsg(ResumeReading)
+          if (fail) {
+            input.fail(new IllegalStateException("write side failed"))
+            connection.expectMsg(Abort)
+            connection.send(handler, Aborted)
+          } else {
+            input.complete()
+            input.completion.futureValue shouldBe Done
+            connection.send(handler, pending.ack)
+            connection.expectMsg(Close)
+            connection.send(handler, Closed)
+          }
+        }
+      }
+    }
+
+    "deliver the accepted bytes before EOF on a full-close loopback connection" in {
+      val listener = new ServerSocket()
+      val producer = TestProbe()
+      try {
+        listener.bind(new InetSocketAddress("127.0.0.1", 0))
+        val timeout = remainingOrDefault.toMillis.toInt
+        listener.setSoTimeout(timeout)
+        val ((ref, completion), read) = writeSource
+          .via(Tcp().outgoingConnection(new InetSocketAddress(listener.getInetAddress, listener.getLocalPort),
+            halfClose = false))
+          .toMat(Sink.head)(Keep.both)
+          .run()
+        val peer = listener.accept()
+        try {
+          peer.setSoTimeout(timeout)
+          val input = new WriteInput(ref, producer, completion)
+          input.send(ByteString("first"))
+          input.send(ByteString("second"))
+          input.send(ByteString.empty) // Demand for this marker follows consumption of the second element.
+          peer.getOutputStream.write(1) // Sink.head on the client cancels its read side.
+          read.futureValue shouldBe ByteString(1)
+          ByteString(peer.getInputStream.readAllBytes()) shouldBe ByteString("firstsecond")
+          completion.futureValue shouldBe Done
+        } finally peer.close()
+      } finally {
+        listener.close()
+        system.stop(producer.ref)
       }
     }
   }
