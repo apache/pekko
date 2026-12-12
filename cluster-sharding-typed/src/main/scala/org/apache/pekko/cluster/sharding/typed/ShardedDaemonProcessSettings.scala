@@ -62,7 +62,7 @@ final class ShardedDaemonProcessSettings @InternalApi private[pekko] (
     val keepAliveThrottleInterval: FiniteDuration) {
 
   /**
-   * Scala API: The interval each parent of the sharded set is pinged from each node in the cluster.
+   * Scala API: How long the coordinator waits between rounds of keep-alive messages.
    *
    * Note: How the sharded set is kept alive may change in the future meaning this setting may go away.
    */
@@ -70,7 +70,7 @@ final class ShardedDaemonProcessSettings @InternalApi private[pekko] (
     copy(keepAliveInterval = keepAliveInterval)
 
   /**
-   * Java API: The interval each parent of the sharded set is pinged from each node in the cluster.
+   * Java API: How long the coordinator waits between rounds of keep-alive messages.
    *
    * Note: How the sharded set is kept alive may change in the future meaning this setting may go away.
    */
@@ -94,19 +94,19 @@ final class ShardedDaemonProcessSettings @InternalApi private[pekko] (
     copy(role = Option(role))
 
   /**
-   * Keep alive messages from this number of nodes.
+   * Retained for compatibility. The cluster singleton sends keep-alive messages regardless of this value.
    */
   def withKeepAliveFromNumberOfNodes(keepAliveFromNumberOfNodes: Int): ShardedDaemonProcessSettings =
     copy(keepAliveFromNumberOfNodes = keepAliveFromNumberOfNodes)
 
   /**
-   * Scala API: Keep alive messages are sent with this delay between each message.
+   * Scala API: Set the target rate within a round to one message per interval. Zero disables throttling.
    */
   def withKeepAliveThrottleInterval(keepAliveThrottleInterval: FiniteDuration): ShardedDaemonProcessSettings =
     copy(keepAliveThrottleInterval = keepAliveThrottleInterval)
 
   /**
-   * Java API: Keep alive messages are sent with this delay between each message.
+   * Java API: Set the target rate within a round to one message per interval. Zero disables throttling.
    */
   def withKeepAliveThrottleInterval(keepAliveThrottleInterval: Duration): ShardedDaemonProcessSettings =
     copy(keepAliveThrottleInterval = keepAliveThrottleInterval.toScala)
