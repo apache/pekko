@@ -437,7 +437,9 @@ even while `RunForever` and the actor system were still running.
 @@@ warning
 
 @scala[`Materializer(system)`]@java[`Materializer.createMaterializer(system)`] creates an additional
-system-level materializer, not a reference to the shared default.
+system-level materializer, not a reference to the shared default. Avoid creating one per actor.
+Stopping the actor does not stop this materializer. Unless you shut it down explicitly,
+it stays alive until the actor system terminates.
 
 Do not call @apidoc[shutdown()](stream.Materializer) {scala="#shutdown():Unit" java="#shutdown()"}
 on a shared materializer to stop one stream: it stops all streams still using it. Use normal completion,
