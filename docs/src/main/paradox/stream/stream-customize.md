@@ -414,10 +414,10 @@ or `unwatch(ref)` methods. The reference can be also watched by external actors.
 
 ### Custom materialized values
 
-Custom operators can return materialized values instead of @apidoc[NotUsed] by inheriting from @scala[@scaladoc[GraphStageWithMaterializedValue](pekko.stream.stage.GraphStageWithMaterializedValue)]@java[@javadoc[AbstractGraphStageWithMaterializedValue](pekko.stream.stage.AbstractGraphStageWithMaterializedValue)]
-instead of the simpler `GraphStage`. The difference is that in this case the method
-@scala[@scaladoc[createLogicAndMaterializedValue(inheritedAttributes)](pekko.stream.stage.GraphStageWithMaterializedValue#createLogicAndMaterializedValue(inheritedAttributes:org.apache.pekko.stream.Attributes):(org.apache.pekko.stream.stage.GraphStageLogic,M))]@java[@javadoc[createLogicAndMaterializedValue(inheritedAttributes](pekko.stream.stage.AbstractGraphStageWithMaterializedValue#createLogicAndMaterializedValue(org.apache.pekko.stream.Attributes))] needs to be overridden, and in addition to the
-operator logic the materialized value must be provided
+To return a custom materialized value instead of @apidoc[NotUsed], extend @scala[@scaladoc[GraphStageWithMaterializedValue](pekko.stream.stage.GraphStageWithMaterializedValue)]@java[@javadoc[AbstractGraphStageWithMaterializedValue](pekko.stream.stage.AbstractGraphStageWithMaterializedValue)]
+rather than `GraphStage`. Override
+@scala[@scaladoc[createLogicAndMaterializedValue(inheritedAttributes)](pekko.stream.stage.GraphStageWithMaterializedValue#createLogicAndMaterializedValue(inheritedAttributes:org.apache.pekko.stream.Attributes):(org.apache.pekko.stream.stage.GraphStageLogic,M))]@java[@javadoc[createLogicAndMaterializedValuePair(inheritedAttributes)](pekko.stream.stage.AbstractGraphStageWithMaterializedValue#createLogicAndMaterializedValuePair(org.apache.pekko.stream.Attributes))].
+Return @scala[a tuple]@java[a `Pair` from `org.apache.pekko.japi`] with the `GraphStageLogic` first and the materialized value second.
 
 @@@ warning
 
