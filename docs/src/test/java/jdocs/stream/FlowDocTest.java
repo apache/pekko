@@ -348,6 +348,7 @@ public class FlowDocTest extends AbstractJavaTest {
 
     private final Materializer materializer;
 
+    // The caller supplies the actor system's shared default materializer in this example.
     public RunForever(Materializer materializer) {
       this.materializer = materializer;
     }
@@ -369,12 +370,11 @@ public class FlowDocTest extends AbstractJavaTest {
           .match(
               String.class,
               p -> {
-                // will NOT terminate the stream (it's bound to the system!)
+                // This does not shut down the shared materializer.
                 context().stop(self());
               })
           .build();
     }
-    // #materializer-from-system-in-actor
-
   }
+  // #materializer-from-system-in-actor
 }
