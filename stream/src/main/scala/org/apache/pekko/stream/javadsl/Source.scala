@@ -4309,12 +4309,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * elements are subject to race-conditions. If elements arrive for a stream that is in the process
    * of closing these elements might get lost.
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubFlow]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubFlow]] for more information.
+   * This method returns a [[SubSource]]. Subsequent operators apply to each substream.
+   * Call [[SubSource#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Source]].
+   * To attach a [[Sink]] to each substream instead, use [[SubSource#to to(sink)]], which returns a [[RunnableGraph]].
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `groupBy`
@@ -4359,12 +4356,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * a new substream is opened and subsequently fed with all elements belonging to
    * that key.
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubSource]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubSource]] for more information.
+   * This method returns a [[SubSource]]. Subsequent operators apply to each substream.
+   * Call [[SubSource#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Source]].
+   * To attach a [[Sink]] to each substream instead, use [[SubSource#to to(sink)]], which returns a [[RunnableGraph]].
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `groupBy`
@@ -4417,12 +4411,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * true, false        // subsequent substreams operate the same way
    * }}}
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubSource]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubSource]] for more information.
+   * This method returns a [[SubSource]]. Subsequent operators apply to each substream.
+   * Call [[SubSource#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Source]].
+   * To attach a [[Sink]] to each substream instead, use [[SubSource#to to(sink)]], which returns a [[RunnableGraph]].
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `splitWhen`
@@ -4463,12 +4454,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * false, false, true  // elements go into third substream
    * }}}
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubSource]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubSource]] for more information.
+   * This method returns a [[SubSource]]. Subsequent operators apply to each substream.
+   * Call [[SubSource#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Source]].
+   * To attach a [[Sink]] to each substream instead, use [[SubSource#to to(sink)]], which returns a [[RunnableGraph]].
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `splitAfter`
