@@ -94,7 +94,7 @@ final class ShardedDaemonProcessSettings @InternalApi private[pekko] (
     copy(role = Option(role))
 
   /**
-   * Retained for compatibility. The cluster singleton sends keep-alive messages regardless of this value.
+   * Returns a copy with the given value. Changing it has no effect on keep-alive dispatch.
    */
   def withKeepAliveFromNumberOfNodes(keepAliveFromNumberOfNodes: Int): ShardedDaemonProcessSettings =
     copy(keepAliveFromNumberOfNodes = keepAliveFromNumberOfNodes)

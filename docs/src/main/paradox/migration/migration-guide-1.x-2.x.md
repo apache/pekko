@@ -277,8 +277,8 @@ serializers decompress it. First appeared in Pekko 1.7.1.
 
 * A cluster singleton now sends keep-alive messages for each sharded daemon process.
 `pekko.cluster.sharded-daemon-process.keep-alive-throttle-interval` controls the rate within a round.
-`pekko.cluster.sharded-daemon-process.keep-alive-from-number-of-nodes` is still read for compatibility
-but no longer controls how many nodes send messages.
+`pekko.cluster.sharded-daemon-process.keep-alive-from-number-of-nodes` is accepted but has no effect
+on keep-alive dispatch.
 ([PR2734](https://github.com/apache/pekko/pull/2734), [PR2755](https://github.com/apache/pekko/pull/2755))
 * `pekko.cluster.sharding.healthcheck.disabled-after` disables the sharding health check after the
 configured duration post member-up. ([PR2785](https://github.com/apache/pekko/pull/2785))
