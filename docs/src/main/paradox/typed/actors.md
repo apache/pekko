@@ -425,10 +425,10 @@ To support this "direct" style, an alternative API for defining behavior in an o
 extending @java[@javadoc[AbstractMatchingBehavior](pekko.actor.typed.javadsl.AbstractMatchingBehavior)] and
 implementing the @java[@javadoc[onMessage](pekko.actor.typed.javadsl.AbstractMatchingBehavior#onMessage(T))] method.
 
-Here's the `AbstractMatchingBehavior`-based implementation of the chat room protocol:
+This Java 17 example uses `instanceof` patterns in `AbstractMatchingBehavior` to handle chat room and session messages:
 
 Java
-: @@snip [OnMessageIntroTest.java](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/OnMessageIntroTest.java) {  #chatroom-behavior }
+: @@snip [OnMessageIntroTest.java](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/OnMessageIntroTest.java) { #imports #chatroom-behavior }
 
 @@@
 

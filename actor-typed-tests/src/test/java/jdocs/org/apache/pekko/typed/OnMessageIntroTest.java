@@ -37,7 +37,6 @@ public interface OnMessageIntroTest {
 
   // #chatroom-behavior
   public class ChatRoom {
-    // #chatroom-behavior
     // #chatroom-protocol
     static sealed interface RoomCommand permits GetSession, PublishSessionMessage {}
 
@@ -67,7 +66,6 @@ public interface OnMessageIntroTest {
     private static final record NotifyClient(MessagePosted message) implements SessionCommand {}
 
     // #chatroom-protocol
-    // #chatroom-behavior
 
     public static Behavior<RoomCommand> create() {
       return Behaviors.setup(ChatRoomBehavior::new);
@@ -82,32 +80,12 @@ public interface OnMessageIntroTest {
 
       @Override
       public Behavior<RoomCommand> onMessage(RoomCommand msg) throws UnsupportedEncodingException {
-        // #chatroom-behavior
-        /* From Java 16 onward, various features broadly described as "pattern matching"
-         * prove useful here in lieu of the explicit instanceof checks and casts:
-         *
-         * Java 21 onward: JEP 441 (https://openjdk.org/jeps/441) =>
-         // #chatroom-behavior
-        // uses Java 21-onward features
-        switch(msg) {
-          case GetSession gs:
-            return onGetSession(gs);
-
-          case PublishSessionMessage psm:
-            return onPublishSessionMessage(psm);
-
-        }
-        // #chatroom-behavior
-         *
-         */
         if (msg instanceof GetSession gs) {
           return onGetSession(gs);
         } else if (msg instanceof PublishSessionMessage psm) {
           return onPublishSessionMessage(psm);
         }
 
-        // for completeness
-        // #chatroom-behavior
         return Behaviors.unhandled();
       }
 
@@ -159,8 +137,6 @@ public interface OnMessageIntroTest {
 
       @Override
       public Behavior<SessionCommand> onMessage(SessionCommand msg) {
-        // #chatroom-behavior
-        // In Java 21, you could use a switch expression here (see commented example below)
         if (msg instanceof PostMessage pm) {
           // from client, publish to others via the room
           room.tell(new PublishSessionMessage(screenName, pm.message));
@@ -170,26 +146,6 @@ public interface OnMessageIntroTest {
           client.tell(nc.message);
           return Behaviors.same();
         }
-
-        // for completeness
-        /*
-        // #chatroom-behavior
-        // Java 21 onward: JEP 441 (https://openjdk.org/jeps/441) =>
-        switch (msg) {
-          case PostMessage pm:
-            // from client, publish to others via the room
-            room.tell(new PublishSessionMessage(screenName, pm.message);
-            return Behaviors.same();
-
-          case NotifyClient nc:
-            // published from the room
-            client.tell(nc.message);
-            return Behaviors.same();
-
-        }
-        // #chatroom-behavior
-        */
-        // #chatroom-behavior
 
         return Behaviors.unhandled();
       }
