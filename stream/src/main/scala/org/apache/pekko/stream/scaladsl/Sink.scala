@@ -769,25 +769,29 @@ object Sink {
     Sink.fromGraph(new EagerFutureSink(future))
 
   /**
-   * Defers invoking the `create` function to create a sink until there is a first element passed from upstream.
+   * Calls `create` when the first element arrives. If the nested sink is materialized, the outer
+   * `Future[M]` supplies its materialized value `M`, without waiting for the nested sink to complete.
    *
-   * The materialized future value is completed with the materialized value of the created sink when that has successfully
-   * been materialized.
+   * If upstream ends before the first element, `create` is not called. The outer future fails with
+   * [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
    *
-   * If the `create` function throws or returns or the stream fails to materialize, in this
-   * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
+   * If `create` throws a non-fatal exception, the outer future fails with that exception.
+   * Even after `create` returns a sink, an upstream failure can prevent it from being materialized.
+   * In that case, the outer future fails with the upstream error.
    */
   def lazySink[T, M](create: () => Sink[T, M]): Sink[T, Future[M]] =
     lazyFutureSink(() => Future.successful(create()))
 
   /**
-   * Defers invoking the `create` function to create a future sink until there is a first element passed from upstream.
+   * Calls `create` when the first element arrives. If the nested sink is materialized, the outer
+   * `Future[M]` supplies its materialized value `M`, without waiting for the nested sink to complete.
    *
-   * The materialized future value is completed with the materialized value of the created sink when that has successfully
-   * been materialized.
+   * If upstream ends before the first element, `create` is not called. The outer future fails with
+   * [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
    *
-   * If the `create` function throws or returns a future that is failed, or the stream fails to materialize, in this
-   * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
+   * If `create` throws a non-fatal exception or returns a failed future,
+   * the outer future reports the factory error unless it has already failed. An upstream failure
+   * can still fail the outer future before the factory result is processed.
    */
   def lazyFutureSink[T, M](create: () => Future[Sink[T, M]]): Sink[T, Future[M]] =
     Sink.fromGraph(new LazySink(_ => create()))
