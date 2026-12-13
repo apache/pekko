@@ -22,6 +22,10 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import java.io.BufferedReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.*;
@@ -56,6 +60,7 @@ import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import scala.util.Try;
 
 @SuppressWarnings("serial")
@@ -919,6 +924,28 @@ public class SourceTest extends StreamTestJupiter {
             .map(Optional::get)
             .runFold("", (acc, elem) -> acc + elem, system);
     Assertions.assertEquals("12345", result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void unfoldResourceReadsBlankLinesAndClosesAtEndOfFile(@TempDir Path directory)
+      throws Exception {
+    final Path path = directory.resolve("lines.txt");
+    Files.writeString(path, "caf\u00e9\n\nend", StandardCharsets.UTF_8);
+    final AtomicInteger closes = new AtomicInteger();
+
+    final Source<String, NotUsed> lines =
+        Source.<String, BufferedReader>unfoldResource(
+            () -> Files.newBufferedReader(path, StandardCharsets.UTF_8),
+            reader -> Optional.ofNullable(reader.readLine()),
+            reader -> {
+              reader.close();
+              closes.incrementAndGet();
+            });
+
+    assertEquals(
+        List.of("caf\u00e9", "", "end"),
+        lines.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(1, closes.get());
   }
 
   @Test
