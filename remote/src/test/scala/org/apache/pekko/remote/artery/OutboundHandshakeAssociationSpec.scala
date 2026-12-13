@@ -17,6 +17,7 @@
 
 package org.apache.pekko.remote.artery
 
+import scala.annotation.tailrec
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
@@ -146,6 +147,8 @@ class OutboundHandshakeAssociationSpec
       message.streamId should ===(output.streamId)
       message.message
     }
+
+    def release(buffer: EnvelopeBuffer): Unit = envelopeBufferPool.release(buffer)
 
     def expectInjectedHandshake(output: Output): Unit = {
       val buffer = output.downstream.expectNext()
@@ -292,6 +295,148 @@ class OutboundHandshakeAssociationSpec
         }
         f.association.associationState.isQuarantined() should ===(false)
         f.quarantines.expectNoMessage()
+      } finally f.close()
+    }
+
+    "quarantine for a system message offered to the stopped control queue after its pending messages were accounted for" in {
+      val f = new Fixture
+      try {
+        f.association.completeHandshake(peer).futureValue
+        f.transport.receive(f.control) should ===(HandshakeReq(f.transport.localAddress, peer.address))
+        // a sender reads the producer of the control queue before the stream stops, and only offers afterwards
+        val stoppedProducer = f.association.controlQueue
+        f.control.downstream.cancel()
+        awaitAssert {
+          f.association.isStreamActive(Association.ControlQueueIndex) should ===(false)
+        }
+        // the stream stopped without pending system messages, and that has been accounted for
+        f.quarantines.expectNoMessage()
+        f.association.controlQueue should not be theSameInstanceAs(stoppedProducer)
+
+        // only system messages are accounted for
+        val notSystemMessage = "not a system message"
+        stoppedProducer.offer(OutboundEnvelope(OptionVal.None, notSystemMessage, OptionVal.None)) should ===(true)
+        f.expectDeadLetter(notSystemMessage)
+        f.quarantines.expectNoMessage()
+
+        val message = DeathWatchNotification(testActor, existenceConfirmed = true, addressTerminated = false)
+        stoppedProducer.offer(OutboundEnvelope(OptionVal.None, message, OptionVal.None)) should ===(true)
+        f.expectDeadLetter(message)
+        f.quarantines.expectMsg(QuarantinedEvent(peer))
+        f.association.associationState.isQuarantined(peer.uid) should ===(true)
+
+        // the notification is sent on the stream that replaced the stopped one
+        val restarted = f.transport.outputs.expectMsgType[Output]
+        restarted.streamId should ===(ArteryTransport.ControlStreamId)
+        val first = f.transport.receive(restarted)
+        if (first.isInstanceOf[HandshakeReq])
+          f.transport.receive(restarted) should ===(Quarantined(f.transport.localAddress, peer))
+        else first should ===(Quarantined(f.transport.localAddress, peer))
+
+        // a further system message doesn't quarantine again
+        val another = DeathWatchNotification(testActor, existenceConfirmed = false, addressTerminated = false)
+        stoppedProducer.offer(OutboundEnvelope(OptionVal.None, another, OptionVal.None)) should ===(true)
+        f.expectDeadLetter(another)
+        f.quarantines.expectNoMessage()
+      } finally f.close()
+    }
+
+    "account for a system message offered to the stopped control queue before its pending messages are accounted for" in {
+      val f = new Fixture(deferFirstCompletion = true)
+      try {
+        f.association.completeHandshake(peer).futureValue
+        f.transport.receive(f.control) should ===(HandshakeReq(f.transport.localAddress, peer.address))
+        val stoppedProducer = f.association.controlQueue
+        f.control.downstream.cancel()
+        // The stages stop, but the completion of the stream is delayed, so the control queue is not
+        // replaced. A system message that is sent then is offered to the producer of the stopped stream.
+        val message = DeathWatchNotification(testActor, existenceConfirmed = true, addressTerminated = false)
+        awaitAssert {
+          f.association.send(message, OptionVal.None, OptionVal.None)
+          f.expectDeadLetter(message)
+        }
+        (f.association.controlQueue should be).theSameInstanceAs(stoppedProducer)
+        // not before the control queue has been replaced, the notification would be offered to the stopped queue
+        f.quarantines.expectNoMessage()
+
+        f.transport.completionGate.success(Done)
+        f.quarantines.expectMsg(QuarantinedEvent(peer))
+        f.association.associationState.isQuarantined(peer.uid) should ===(true)
+        val restarted = f.transport.outputs.expectMsgType[Output]
+        val first = f.transport.receive(restarted)
+        if (first.isInstanceOf[HandshakeReq])
+          f.transport.receive(restarted) should ===(Quarantined(f.transport.localAddress, peer))
+        else first should ===(Quarantined(f.transport.localAddress, peer))
+      } finally f.close()
+    }
+
+    "quarantine a new incarnation for a system message sent before the control queue that was stopped by a quarantine is replaced" in {
+      val f = new Fixture(deferFirstCompletion = true)
+      try {
+        f.association.completeHandshake(peer).futureValue
+        f.transport.receive(f.control) should ===(HandshakeReq(f.transport.localAddress, peer.address))
+        f.association.quarantine("test", Some(peer.uid), harmless = false)
+        f.quarantines.expectMsg(QuarantinedEvent(peer))
+        // the control stream is stopped because of the quarantine, its completion is delayed
+        f.control.downstream.request(10)
+        (1 to 4).foreach(_ => advanceTime())
+        @tailrec def awaitStopped(): Unit =
+          f.control.downstream.expectNextOrError() match {
+            case Right(buffer) =>
+              f.transport.release(buffer)
+              awaitStopped()
+            case Left(_) =>
+          }
+        awaitStopped()
+        // the messages that the stopped stream had sent, before its quarantine
+        f.transport.encoded.receiveWhile(500.millis) { case e: Encoded => e }
+        val stoppedProducer = f.association.controlQueue
+
+        val nextPeer = peer.copy(uid = peer.uid + 1)
+        f.association.completeHandshake(nextPeer).futureValue
+        f.association.associationState.isQuarantined() should ===(false)
+        // the control queue is not replaced yet, the message is offered to the producer of the stopped stream
+        val message = DeathWatchNotification(testActor, existenceConfirmed = true, addressTerminated = false)
+        f.association.send(message, OptionVal.None, OptionVal.None)
+        f.expectDeadLetter(message)
+        (f.association.controlQueue should be).theSameInstanceAs(stoppedProducer)
+        // not before the control queue has been replaced, the notification would be offered to the stopped queue
+        f.quarantines.expectNoMessage()
+
+        f.transport.completionGate.success(Done)
+        // the stopped incarnation is not quarantined or notified again
+        f.quarantines.expectMsg(QuarantinedEvent(nextPeer))
+        f.association.associationState.isQuarantined(nextPeer.uid) should ===(true)
+        val restarted = f.transport.outputs.expectMsgType[Output]
+        restarted.streamId should ===(ArteryTransport.ControlStreamId)
+        val first = f.transport.receive(restarted)
+        if (first.isInstanceOf[HandshakeReq])
+          f.transport.receive(restarted) should ===(Quarantined(f.transport.localAddress, nextPeer))
+        else first should ===(Quarantined(f.transport.localAddress, nextPeer))
+        f.quarantines.expectNoMessage()
+      } finally f.close()
+    }
+
+    "quarantine the new incarnation for a system message offered to the stopped control queue after its handshake" in {
+      val f = new Fixture
+      try {
+        val held = DeathWatchNotification(testActor, existenceConfirmed = true, addressTerminated = false)
+        f.hold(held)
+        val stoppedProducer = f.association.controlQueue
+        f.control.downstream.cancel()
+        f.expectDeadLetter(held)
+        // the handling of the stopped stream quarantines the incarnation that the held message was for
+        f.quarantines.expectMsg(QuarantinedEvent(peer))
+
+        val nextPeer = peer.copy(uid = peer.uid + 1)
+        f.association.completeHandshake(nextPeer).futureValue
+        f.association.associationState.isQuarantined() should ===(false)
+
+        val message = DeathWatchNotification(testActor, existenceConfirmed = false, addressTerminated = false)
+        stoppedProducer.offer(OutboundEnvelope(OptionVal.None, message, OptionVal.None)) should ===(true)
+        f.expectDeadLetter(message)
+        f.quarantines.expectMsg(QuarantinedEvent(nextPeer))
+        f.association.associationState.isQuarantined(nextPeer.uid) should ===(true)
       } finally f.close()
     }
 
