@@ -27,6 +27,8 @@ class ByteString_indexOfSlice_Benchmark {
   val bs = bss.compact // compacted
   val xyz = "xyz".getBytes(StandardCharsets.UTF_8)
   val hv = "hijklmnopqrstuv".getBytes(StandardCharsets.UTF_8)
+  // A ByteString needle selects the Seq overload. Its first match spans two fragments in bss.
+  val hvByteString = ByteString(hv)
 
   @Benchmark
   def bss_indexOfSlice: Int = bss.indexOfSlice(xyz, 1)
@@ -36,4 +38,13 @@ class ByteString_indexOfSlice_Benchmark {
 
   @Benchmark
   def bs_indexOfSlice_hv: Int = bs.indexOfSlice(hv, 1)
+
+  @Benchmark
+  def bss_indexOfSlice_hv: Int = bss.indexOfSlice(hv, 1)
+
+  @Benchmark
+  def bs_indexOfSlice_hvByteString: Int = bs.indexOfSlice(hvByteString, 1)
+
+  @Benchmark
+  def bss_indexOfSlice_hvByteString: Int = bss.indexOfSlice(hvByteString, 1)
 }
