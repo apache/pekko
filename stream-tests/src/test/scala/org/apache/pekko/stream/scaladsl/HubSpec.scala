@@ -813,6 +813,20 @@ class HubSpec extends StreamSpec {
       result2.futureValue should ===(1 to 9 by 2)
     }
 
+    "keep routing to a drain alongside a worker" in {
+      val source = Source(0 until 6)
+        .runWith(PartitionHub.sink((size, job) => job % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+      val discarded = Vector.newBuilder[Int]
+      val drain = source.map { job =>
+        discarded += job
+        job
+      }.runWith(Sink.ignore)
+      val worker = source.runWith(Sink.seq)
+
+      val (_, received) = Await.result(drain.zip(worker), 3.seconds.dilated)
+      Set(discarded.result(), received.toVector) should ===(Set(Vector(0, 2, 4), Vector(1, 3, 5)))
+    }
+
     "be able to use as round-robin router" in {
       val source = Source(0 until 10).runWith(PartitionHub.statefulSink(() => {
           var n = 0L
