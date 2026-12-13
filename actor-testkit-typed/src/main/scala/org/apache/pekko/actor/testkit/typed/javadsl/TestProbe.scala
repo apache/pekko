@@ -143,8 +143,8 @@ abstract class TestProbe[M] extends RecipientRef[M] { this: InternalRecipientRef
 
   /**
    * Receive one message from the test actor and assert that it equals the
-   * given object. Wait time is bounded by the given duration, with an
-   * [[java.lang.AssertionError]] being thrown in case of timeout.
+   * given object, or fail with an [[java.lang.AssertionError]] on timeout. Unlike `expectNoMessage(max)`,
+   * this method scales `max` by `pekko.actor.testkit.typed.timefactor`.
    *
    * @return the received object
    */
@@ -152,8 +152,8 @@ abstract class TestProbe[M] extends RecipientRef[M] { this: InternalRecipientRef
 
   /**
    * Receive one message from the test actor and assert that it equals the
-   * given object. Wait time is bounded by the given duration, with an
-   * [[java.lang.AssertionError]] being thrown in case of timeout.
+   * given object, or fail with an [[java.lang.AssertionError]] on timeout. Unlike `expectNoMessage(max)`,
+   * this method scales `max` by `pekko.actor.testkit.typed.timefactor`.
    *
    * @return the received object
    */

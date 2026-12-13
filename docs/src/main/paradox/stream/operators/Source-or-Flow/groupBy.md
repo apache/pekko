@@ -21,9 +21,17 @@ Demultiplex the incoming stream into separate output streams.
 
 ## Description
 
-This operation demultiplexes the incoming stream into separate output streams, one for each element key. The
-key is computed for each element using the given function. When a new key is encountered for the first time
-a new substream is opened and subsequently fed with all elements belonging to that key.
+The grouping function computes a key for each element. A new key opens a substream if there is room.
+Elements for an active key go to its existing substream, even at the `maxSubstreams` limit.
+
+By default, both active keys and remembered closed keys count towards `maxSubstreams`. Elements for a
+remembered closed key are skipped without trying to open a new group. With `allowClosedSubstreamRecreation`
+enabled, only active keys count. Once `groupBy` has processed a closure, it can open a new substream for
+that key if there is room.
+
+If a new substream would exceed the limit, the supervision decider receives `TooManySubstreamsOpenException`,
+even though the grouping function returned a valid key. The default `Stop` fails the stream and its active
+substreams. `Resume` drops the element without retrying it or evicting an existing group.
 
 Note: If `allowClosedSubstreamRecreation` is set to `true` substream completion and incoming
 elements are subject to race-conditions. If elements arrive for a stream that is in the process
@@ -45,11 +53,23 @@ Scala
 Java
 :   @@snip [GroupBy.java](/docs/src/test/java/jdocs/stream/operators/SourceOrFlow.java) { #groupBy }
 
+### Resume only at the substream limit
+
+With one slot, `A1` opens the group for `A`. The decider skips `B1` because opening a second group
+would exceed the limit. The result is `A1`, `A2`. Returning `Stop` for other errors avoids silently
+dropping elements if the grouping function fails.
+
+Scala
+:   @@snip [FlowErrorDocSpec.scala](/docs/src/test/scala/docs/stream/FlowErrorDocSpec.scala) { #groupBy-limit }
+
+Java
+:   @@snip [FlowErrorDocTest.java](/docs/src/test/java/jdocs/stream/FlowErrorDocTest.java) { #groupBy-limit }
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** an element for which the grouping function returns a group that has not yet been created. Emits the new group
+**emits** a new substream when one is opened for a key
 
 **backpressures** when there is an element pending for a group whose substream backpressures
 

@@ -66,6 +66,8 @@ class FlowDocSpec extends PekkoSpec with CompileOnlySpec {
     // materialize the flow, getting the Sink's materialized value
     val sum: Future[Int] = source.runWith(sink)
     // #materialization-runWith
+
+    sum.futureValue shouldBe 55
   }
 
   "materialization is unique" in {
@@ -272,6 +274,7 @@ object FlowDocSpec {
   // #materializer-from-actor-context
 
   // #materializer-from-system-in-actor
+  // The caller supplies the actor system's shared default materializer in this example.
   final class RunForever(implicit val mat: Materializer) extends Actor {
 
     Source.maybe.runWith(Sink.onComplete {
@@ -281,7 +284,7 @@ object FlowDocSpec {
 
     def receive = {
       case "boom" =>
-        context.stop(self) // will NOT terminate the stream (it's bound to the system!)
+        context.stop(self) // This does not shut down the shared materializer.
     }
   }
   // #materializer-from-system-in-actor

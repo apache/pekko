@@ -196,4 +196,38 @@ public class StreamPartialGraphDSLDocTest extends AbstractJavaTest {
     probe.expectMsgEquals(1);
     probe.expectMsgEquals(2);
   }
+
+  @Test
+  public void keepBothMaterializedValuesWhenCombiningTwoSinks() throws Exception {
+    // #keep-both-sink-results
+    Sink<Integer, CompletionStage<Integer>> sum = Sink.fold(0, Integer::sum);
+    Sink<Integer, CompletionStage<List<Integer>>> items = Sink.seq();
+    Sink<Integer, Pair<CompletionStage<Integer>, CompletionStage<List<Integer>>>> combined =
+        Sink.combineMat(sum, items, Broadcast::create, Keep.both());
+    // #keep-both-sink-results
+    assertEquals(1, combined.shape().getInlets().size());
+    assertEquals(0, combined.shape().getOutlets().size());
+    // #keep-both-sink-results
+    var results = Source.from(List.of(1, 2, 3)).runWith(combined, system);
+    // #keep-both-sink-results
+    assertEquals(
+        Integer.valueOf(6), results.first().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(List.of(1, 2, 3), results.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void collectMaterializedValuesInSinkOrder() throws Exception {
+    // #collect-sink-results
+    Sink<Integer, CompletionStage<Integer>> sum = Sink.fold(0, Integer::sum);
+    Sink<Integer, CompletionStage<Integer>> count = Sink.fold(0, (n, ignored) -> n + 1);
+    Sink<Integer, List<CompletionStage<Integer>>> combined =
+        Sink.combine(List.of(sum, count), Broadcast::create);
+
+    List<CompletionStage<Integer>> results =
+        Source.from(List.of(1, 2, 3)).runWith(combined, system);
+    // #collect-sink-results
+    assertEquals(2, results.size());
+    assertEquals(Integer.valueOf(6), results.get(0).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Integer.valueOf(3), results.get(1).toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
 }

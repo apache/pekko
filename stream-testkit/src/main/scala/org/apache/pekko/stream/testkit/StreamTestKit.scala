@@ -418,7 +418,8 @@ object TestSubscriber {
   /**
    * Implementation of [[org.reactivestreams.Subscriber]] that allows various assertions.
    *
-   * All timeouts are dilated automatically, for more details about time dilation refer to [[pekko.testkit.TestKit]].
+   * Timeout scaling depends on the overload. For example, `expectNext(d, element)` scales its timeout
+   * using [[pekko.testkit.TestKit]], while `expectNext(d)` does not.
    */
   class ManualProbe[I] private[TestSubscriber] ()(implicit system: ActorSystem) extends Subscriber[I] {
     import pekko.testkit._
@@ -466,14 +467,16 @@ object TestSubscriber {
     }
 
     /**
-     * Expect and return a stream element.
+     * Expect and return the next element within the time remaining in this probe's `within` block,
+     * or `pekko.test.single-expect-default` scaled by `pekko.test.timefactor` outside a block.
      */
     def expectNext(): I = {
       expectNext(probe.testKitSettings.SingleExpectDefaultTimeout.dilated)
     }
 
     /**
-     * Expect and return a stream element during specified time or timeout.
+     * Expect and return the next element. Outside this probe's `within` block, `d` is not scaled.
+     * Inside the block the remaining time replaces `d`.
      */
     def expectNext(d: FiniteDuration): I = {
       val t = probe.remainingOr(d)
@@ -487,7 +490,8 @@ object TestSubscriber {
     /**
      * JAVA API
      *
-     * Expect and return a stream element during specified time or timeout.
+     * Expect and return the next element. Outside this probe's `within` block, `d` is not scaled.
+     * Inside the block the remaining time replaces `d`.
      * @since 1.1.0
      */
     def expectNext(d: java.time.Duration): I = expectNext(d.toScala)
@@ -505,7 +509,7 @@ object TestSubscriber {
     /**
      * Fluent DSL
      *
-     * Expect a stream element during specified time or timeout.
+     * Expect the given element. Unlike `expectNext(d)`, this overload scales `d` by `pekko.test.timefactor`.
      */
     def expectNext(d: FiniteDuration, element: I): this.type = {
       probe.expectMsg(d, OnNext(element))
@@ -517,7 +521,7 @@ object TestSubscriber {
      *
      * Fluent DSL
      *
-     * Expect a stream element during specified time or timeout.
+     * Expect the given element. Unlike `expectNext(d)`, this overload scales `d` by `pekko.test.timefactor`.
      * @since 1.1.0
      */
     def expectNext(d: java.time.Duration, element: I): this.type = expectNext(d.toScala, element)
@@ -767,7 +771,7 @@ object TestSubscriber {
     /**
      * Fluent DSL
      *
-     * Assert that no message is received for the specified time.
+     * Assert that no message is received for the specified time. The duration is not scaled.
      */
     def expectNoMessage(remaining: FiniteDuration): this.type = {
       probe.expectNoMessage(remaining)
@@ -787,7 +791,7 @@ object TestSubscriber {
     }
 
     /**
-     * Java API: Assert that no message is received for the specified time.
+     * Java API: Assert that no message is received for the specified time. The duration is not scaled.
      */
     def expectNoMessage(remaining: java.time.Duration): this.type = {
       probe.expectNoMessage(remaining.toScala)
@@ -815,13 +819,14 @@ object TestSubscriber {
     /**
      * JAVA API
      *
-     * Expect a stream element and test it with partial function.
+     * Apply the partial function to the next element, not to the enclosing OnNext event.
+     * To match the event instead, use expectEventWithTimeoutPF.
      *
      * @param max wait no more than max time, otherwise throw AssertionError
      * @since 1.1.0
      */
     def expectNextWithTimeoutPF[T](max: java.time.Duration, f: PartialFunction[Any, T]): T =
-      expectEventWithTimeoutPF(max.toScala, f)
+      expectNextWithTimeoutPF(max.toScala, f)
 
     /**
      * Expect a stream element during specified time or timeout and test it with partial function.

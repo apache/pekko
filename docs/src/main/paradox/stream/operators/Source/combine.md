@@ -15,19 +15,19 @@ Combine several sources, using a given strategy such as merge or concat, into on
 
 ## Signature
 
-@apidoc[Source.combine](Source$) { scala="#combine[T,U](first:org.apache.pekko.stream.scaladsl.Source[T,_],second:org.apache.pekko.stream.scaladsl.Source[T,_],rest:org.apache.pekko.stream.scaladsl.Source[T,_]*)(strategy:Int=&gt;org.apache.pekko.stream.Graph[org.apache.pekko.stream.UniformFanInShape[T,U],org.apache.pekko.NotUsed]):org.apache.pekko.stream.scaladsl.Source[U,org.apache.pekko.NotUsed]" java="#combine(org.apache.pekko.stream.javadsl.Source,org.apache.pekko.stream.javadsl.Source,java.util.List,org.apache.pekko.japi.function.Function)" }
+@apidoc[Source.combine](Source$) { scala="#combine[T,U](first:org.apache.pekko.stream.scaladsl.Source[T,_],second:org.apache.pekko.stream.scaladsl.Source[T,_],rest:org.apache.pekko.stream.scaladsl.Source[T,_]*)(fanInStrategy:Int=&gt;org.apache.pekko.stream.Graph[org.apache.pekko.stream.UniformFanInShape[T,U],org.apache.pekko.NotUsed]):org.apache.pekko.stream.scaladsl.Source[U,org.apache.pekko.NotUsed]" java="#combine(org.apache.pekko.stream.javadsl.Source,org.apache.pekko.stream.javadsl.Source,java.lang.Iterable,org.apache.pekko.japi.function.Function)" }
 
 
 ## Description
 
 Provides a way to create a "fan-in" of multiple sources without having to use the more advanced @ref:[GraphDSL](../../stream-graphs.md#constructing-graphs).
 
-The way the elements from the sources
-are combined is pluggable through the `strategy` parameter which accepts a function 
-@scala[`Int => Graph[FanInShape]`]@java[`Integer -> Graph<FanInShape>`] where the integer parameter specifies the number of sources
-that the graph must accept. This makes it possible to use `combine` with the built-in `Concat` 
-and `Merge` by @scala[expanding their `apply` methods to functions]@java[using a method reference to their `create` methods],
-but also to use an arbitrary strategy. 
+The `fanInStrategy` function takes the number of sources and builds a graph with one inlet per source and one outlet.
+You can use @scala[`Merge(_)` or `Concat(_)`]@java[`Merge::create` or `Concat::create`], or supply your own function.
+
+When you pass the first two sources separately, as in the examples below, the combined source materializes to `NotUsed`.
+To keep the input sources' materialized values, pass all the sources together as @scala[a `Seq`]@java[an `Iterable`].
+If each source materializes to `M`, the combined source then materializes to @scala[`Seq[M]`]@java[`java.util.List<M>`].
 
 Combine is most useful when you have more sources than 2 or want to use a custom operator, as there are more concise 
 operators for 2-source @ref:[concat](../Source-or-Flow/concat.md) and @ref:[merge](../Source-or-Flow/merge.md) 

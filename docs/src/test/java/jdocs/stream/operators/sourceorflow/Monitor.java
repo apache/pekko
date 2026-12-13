@@ -32,14 +32,14 @@ public class Monitor {
 
   // #monitor
   private static <T> void printMonitorState(FlowMonitorState.StreamState<T> state) {
-    if (state == FlowMonitorState.finished()) {
+    if (state == FlowMonitorState.initialized()) {
       System.out.println("Stream is initialized but hasn't processed any element");
     } else if (state instanceof FlowMonitorState.Received received) {
       System.out.println("Last message received: " + received.msg());
     } else if (state instanceof FlowMonitorState.Failed failed) {
       Throwable cause = failed.cause();
       System.out.println("Stream failed with cause: " + cause.getMessage());
-    } else {
+    } else if (state == FlowMonitorState.finished()) {
       System.out.println("Stream completed already");
     }
   }

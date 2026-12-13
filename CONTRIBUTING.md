@@ -593,25 +593,42 @@ Scala has proven the most viable way to do it, as long as you keep the following
 
 ### Contributing new Pekko Streams operators
 
-Documentation of Pekko Streams operators is automatically enforced.
-If a method exists on Source / Sink / Flow, or any other class listed in `project/StreamOperatorsIndexGenerator.scala`,
-it must also have a corresponding documentation page under `docs/src/main/paradox/streams/operators/...`.
+The docs build checks for a page under `docs/src/main/paradox/stream/operators/` for each operator indexed by
+[StreamOperatorsIndexGenerator](project/StreamOperatorsIndexGenerator.scala). For an operator shared by `Source`
+and `Flow`, put the page in `Source-or-Flow/`, as in [map.md](docs/src/main/paradox/stream/operators/Source-or-Flow/map.md).
 
 Pekko Streams operators' consistency is enforced by `ConsistencySpec`, normally an operator should exist on both Source / SubSource, Flow / SubFlow, Sink / SubSink.
 
-The pages structure is well-defined and must be the same on all documentation pages. Please refer to any neighbouring
-docs pages in there to see the pattern in action. In general the page must consist of:
+After the license header and any blank lines, start the page with a title, a blank line, a one-line description,
+another blank line and a category link. For example, the first five content lines of the shared `map` page are:
 
-- the title, including where the operator is defined (e.g. `ActorFlow.ask` or `Source.map`)
-- a short explanation of what this operator does, 1 sentence is optimal
-- an image explaining the operator more visually (whenever possible)
-- a link to the operators' "category" (these are listed in `docs/src/main/paradox/categories`)
-- the method signature snippet (use the built in directives to generate it)
-- a longer explanation about the operator and its exact semantics (when it pulls, cancels, signals elements)
+```markdown
+# map
+
+Transform each element in the stream by calling a mapping function with it and passing the returned value downstream.
+
+@ref[Simple operators](../index.md#simple-operators)
+```
+
+The generator uses line 3 as the description in the index. Line 5 must start with `@ref[` and use a known
+category name and its matching fragment. For an operator specific to one API, include it in the title
+(e.g. `# ActorFlow.ask`).
+
+After this block, include:
+
+- an optional illustration
+- the method signature using the built-in directives
+- a longer explanation of the operator's semantics (when it pulls, cancels or signals elements)
 - at least one usage example
 
-By using this structure, the surrounding infrastructure will **generate the index pages**, so you do not need to maintain
-the index or category pages manually.
+Edit category introductions in `docs/src/main/categories/`, for example
+[simple-operators.md](docs/src/main/categories/simple-operators.md). The generator reads these introductions
+and the operator pages to build the [operator index](docs/src/main/paradox/stream/operators/index.md).
+Do not edit the index by hand. To regenerate it and build the docs, run:
+
+```shell
+sbt "docs/Compile/managedResources" docs/paradox
+```
 
 #### Adding new top-level objects/classes containing operators
 

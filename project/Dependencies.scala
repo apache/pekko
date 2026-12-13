@@ -39,7 +39,7 @@ object Dependencies {
   val logbackVersion = "1.6.8"
 
   val jacksonAnnotationsVersion = "2.23"
-  val jacksonVersion2 = "2.23.0"
+  val jacksonVersion2 = "2.23.1"
   val jacksonVersion3 = "3.3.0"
 
   val scala213Version = "2.13.18"
@@ -49,7 +49,7 @@ object Dependencies {
 
   val reactiveStreamsVersion = "1.0.4"
 
-  val zstdJniVersion = "1.6.0-1"
+  val zstdJniVersion = "1.6.0-2"
 
   // for the ML-KEM key exchange examples in the docs, which run as tests
   val bouncyCastleVersion = "1.87"
@@ -112,7 +112,7 @@ object Dependencies {
       .excludeAll(ExclusionRule(organization = "org.scala-lang"))
     val jacksonCbor3 = "tools.jackson.dataformat" % "jackson-dataformat-cbor" % jacksonVersion3
 
-    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.15.0"
+    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.16.0"
 
     val zstdJni = "com.github.luben" % "zstd-jni" % zstdJniVersion
 
@@ -193,7 +193,7 @@ object Dependencies {
         .exclude("org.testng", "testng")
 
       val protobufRuntime = "com.google.protobuf" % "protobuf-java" % Protobuf.protobufJavaVersion % Test
-      val scalaPbRuntime = "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.21" % Test
+      val scalaPbRuntime = "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.22" % Test
 
       // YCSB (Yahoo Cloud Serving Benchmark https://ycsb.site)
       val ycsb = "site.ycsb" % "core" % "0.17.0" % Test

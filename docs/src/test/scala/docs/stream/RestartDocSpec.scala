@@ -13,6 +13,8 @@
 
 package docs.stream
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.{ KillSwitches, RestartSettings }
@@ -20,6 +22,7 @@ import pekko.stream.scaladsl._
 import pekko.testkit.PekkoSpec
 
 import docs.CompileOnlySpec
+import docs.stream.operators.source.Restart
 
 import scala.concurrent.duration._
 import scala.concurrent._
@@ -42,14 +45,33 @@ class RestartDocSpec extends PekkoSpec with CompileOnlySpec {
 
   "Restart stages" should {
 
+    "restart a failed read and stop when the next source completes" in {
+      val attempts = new AtomicInteger()
+      val failedReads = new AtomicInteger()
+      val settings = RestartSettings(1.millis, 10.millis, 0.0).withMaxRestarts(2, 1.minute)
+
+      val restarting = Restart.restartingSource(settings,
+        () =>
+          if (attempts.incrementAndGet() == 1)
+            Source.single(() => {
+              failedReads.incrementAndGet()
+              throw new IllegalStateException("Read failed")
+            })
+          else Source(List(() => 1, () => 2, () => 3)))
+
+      Await.result(restarting.runWith(Sink.seq), 5.seconds) should ===(Seq(1, 2, 3))
+      failedReads.get() should ===(1)
+      attempts.get() should ===(2)
+    }
+
     "demonstrate a restart with backoff source" in compileOnlySpec {
 
       // #restart-with-backoff-source
       val settings = RestartSettings(
         minBackoff = 3.seconds,
         maxBackoff = 30.seconds,
-        randomFactor = 0.2 // adds 20% "noise" to vary the intervals slightly
-      ).withMaxRestarts(20, 5.minutes) // limits the amount of restarts to 20 within 5 minutes
+        randomFactor = 0.2 // adds up to 20% after capping the base delay
+      ).withMaxRestarts(20, 5.minutes) // reset the count after a run lasting over 5 minutes
 
       val restartSource = RestartSource.withBackoff(settings) { () =>
         // Create a source from a future of a source
