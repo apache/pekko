@@ -45,13 +45,15 @@ class DirectByteBufferPoolBenchmark {
   def tearDown(): Unit = {
     var i = 0
     while (i < MAX_LIVE_BUFFERS) {
-      arteryPool.release(pooledDirectBuffers(i))
+      if (pooledDirectBuffers(i) ne null) arteryPool.release(pooledDirectBuffers(i))
       pooledDirectBuffers(i) = null
 
-      DirectByteBufferPool.tryCleanDirectByteBuffer(unpooledDirectBuffers(i))
+      if (unpooledDirectBuffers(i) ne null) DirectByteBufferPool.tryCleanDirectByteBuffer(unpooledDirectBuffers(i))
       unpooledDirectBuffers(i) = null
 
-      DirectByteBufferPool.tryCleanDirectByteBuffer(unpooledHeapBuffers(i))
+      val heap = unpooledHeapBuffers(i)
+      if ((heap ne null) && heap.isDirect())
+        throw new AssertionError("unpooledHeapAllocAndRelease must allocate on the heap")
       unpooledHeapBuffers(i) = null
 
       i += 1
@@ -68,9 +70,7 @@ class DirectByteBufferPoolBenchmark {
   @Benchmark
   def unpooledHeapAllocAndRelease(): Unit = {
     val idx = random.nextInt(unpooledHeapBuffers.length)
-    val oldBuf = unpooledHeapBuffers(idx)
-    if (oldBuf ne null) DirectByteBufferPool.tryCleanDirectByteBuffer(oldBuf)
-    unpooledHeapBuffers(idx) = ByteBuffer.allocateDirect(size)
+    unpooledHeapBuffers(idx) = ByteBuffer.allocate(size)
   }
 
   @Benchmark
