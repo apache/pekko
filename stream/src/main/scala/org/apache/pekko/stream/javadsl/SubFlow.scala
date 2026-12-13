@@ -1107,6 +1107,9 @@ final class SubFlow[In, Out, Mat](
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * If the group is empty and the next element weighs more than `maxWeight`, it forms a group
+   * of its own. Emitting that group still requires downstream demand.
+   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
    * group is dropped.
@@ -1134,6 +1137,9 @@ final class SubFlow[In, Out, Mat](
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * If the group is empty and the next element weighs more than `maxWeight`, it forms a group
+   * of its own. Emitting that group still requires downstream demand.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current

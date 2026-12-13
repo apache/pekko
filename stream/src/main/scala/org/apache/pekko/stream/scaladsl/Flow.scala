@@ -2216,6 +2216,9 @@ trait FlowOps[+Out, +Mat] {
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * If the group is empty and the next element weighs more than `maxWeight`, it forms a group
+   * of its own. Emitting that group still requires downstream demand.
+   *
    * `maxWeight` must be positive, and `d` must be greater than 0 seconds, otherwise
    * IllegalArgumentException is thrown.
    *
@@ -2240,6 +2243,9 @@ trait FlowOps[+Out, +Mat] {
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * If the group is empty and the next element weighs more than `maxWeight`, it forms a group
+   * of its own. Emitting that group still requires downstream demand.
    *
    * `maxWeight` must be positive, `maxNumber` must be positive, and `d` must be greater than 0 seconds,
    * otherwise IllegalArgumentException is thrown.

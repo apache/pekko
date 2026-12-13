@@ -123,6 +123,25 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void groupedWeightedWithinMustKeepAnOverweightElementInItsOwnGroup() throws Exception {
+    final var source = Source.single(11L);
+    final var window = Duration.ofSeconds(30);
+    final var byWeight = source.groupedWeightedWithin(10L, value -> value, window);
+    final var byWeightAndCount = source.groupedWeightedWithin(10L, 3, value -> value, window);
+
+    final var expected = List.of(List.of(11L));
+    assertEquals(
+        expected,
+        byWeight.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        byWeightAndCount
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToCompleteWhenArrayIsEmpty() {
     Source.fromArray(new String[] {})
         .runWith(TestSink.create(system), system)
