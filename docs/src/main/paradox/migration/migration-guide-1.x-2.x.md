@@ -181,7 +181,8 @@ newCommandHandlerBuilder().forAnyState().onCommand(classOf[Add], add).build()
 ```
 
 In the same behavior's `eventHandler`, Scala 2.13 can accept a two-argument lambda with
-`onEvent(classOf[Added], ...)` but reject it with `onEvent[Added](classOf[Added], ...)`.
+explicit parameter types (`(state: State, event: Added) => ...`) in `onEvent(classOf[Added], ...)`
+but reject the same lambda in `onEvent[Added](classOf[Added], ...)`.
 To keep the explicit type argument, give the handler a `BiFunction` type first. For a counter
 with `case class State(total: Int)`:
 
