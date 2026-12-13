@@ -136,4 +136,32 @@ class StreamPartialGraphDSLDocSpec extends PekkoSpec {
     expectMsg(1)
     expectMsg(2)
   }
+
+  "keep both materialized values when combining two sinks" in {
+    // #keep-both-sink-results
+    val sum = Sink.fold[Int, Int](0)(_ + _)
+    val items = Sink.seq[Int]
+    val combined = Sink.combineMat(sum, items)(Broadcast[Int](_))(Keep.both)
+    // #keep-both-sink-results
+    combined.shape.inlets.size should equal(1)
+    combined.shape.outlets.size should equal(0)
+    // #keep-both-sink-results
+    val (total, collected): (Future[Int], Future[Seq[Int]]) =
+      Source(List(1, 2, 3)).runWith(combined)
+    // #keep-both-sink-results
+    Await.result(total, 3.seconds) should equal(6)
+    Await.result(collected, 3.seconds) should equal(Seq(1, 2, 3))
+  }
+
+  "collect materialized values in sink order" in {
+    // #collect-sink-results
+    val sum = Sink.fold[Int, Int](0)(_ + _)
+    val count = Sink.fold[Int, Int](0)((n, _) => n + 1)
+    val combined = Sink.combine(List(sum, count))(Broadcast[Int](_))
+
+    val results: Seq[Future[Int]] = Source(List(1, 2, 3)).runWith(combined)
+    // #collect-sink-results
+    results.size should equal(2)
+    Await.result(Future.sequence(results), 3.seconds) should equal(Seq(6, 3))
+  }
 }
