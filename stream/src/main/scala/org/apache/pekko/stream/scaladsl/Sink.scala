@@ -353,7 +353,7 @@ object Sink {
     Flow[T].mapAsyncUnordered(parallelism)(f).toMat(Sink.ignore)(Keep.right).named("foreachAsyncSink")
 
   /**
-   * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
+   * Combines two or more sinks using the given fan-out strategy and discards their materialized values.
    */
   def combine[T, U](first: Sink[U, ?], second: Sink[U, ?], rest: Sink[U, ?]*)(
       fanOutStrategy: Int => Graph[UniformFanOutShape[T, U], NotUsed]): Sink[T, NotUsed] =
@@ -373,7 +373,9 @@ object Sink {
     })
 
   /**
-   * Combine two sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink` with 2 outlets.
+   * Connects the two outlets of the fan-out junction to `first` and `second`.
+   * The combined sink has one inlet and no outlets. At materialization, `matF` receives
+   * the two sinks' materialized values in argument order. Use `Keep.both` to keep both.
    * @since 1.1.0
    */
   def combineMat[T, U, M1, M2, M](first: Sink[U, M1], second: Sink[U, M2])(
@@ -388,8 +390,8 @@ object Sink {
   }
 
   /**
-   * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
-   * The fanoutGraph's outlets size must match the provides sinks'.
+   * Combines sinks and keeps their materialized values in input order.
+   * The fan-out junction must have one outlet per sink.
    * @since 1.1.0
    */
   def combine[T, U, M](sinks: Seq[Graph[SinkShape[U], M]])(
