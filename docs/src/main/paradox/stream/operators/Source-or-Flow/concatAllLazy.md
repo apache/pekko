@@ -21,11 +21,18 @@ After completion of the original upstream the elements of the given sources will
 
 ## Description
 
-After completion of the original upstream the elements of the given sources will be emitted sequentially.
+In `sourceA.concatAllLazy(sourceB, sourceC)`, all three sources are materialized together.
+The `lazy` part refers to demand: `concatAllLazy` pulls only from the current input, starting with `sourceA`.
+When that input completes, the operator moves to the next open input in order.
 
-Both streams will be materialized together, however, the given streams will be pulled for the first time only after the original upstream was completed. 
+To defer creating and materializing each appended source, pass a separate @ref:[`Source.lazySource`](../Source/lazySource.md)
+for each one. The wrappers are materialized with `sourceA`, but each wrapper calls its factory only when it receives demand.
+If the stream stops before demand reaches a wrapper, its factory is never called.
 
-To defer the materialization of the given sources (or to completely avoid its materialization if the original upstream fails or cancels), wrap it into @ref:[`Source.lazySource`](../Source/lazySource.md).
+For many sources, you can instead append a single `Source.lazySource` with @ref:[`concatLazy`](concatLazy.md).
+Inside its factory, start with a stream of values such as file names and use @ref:[`flatMapConcat`](flatMapConcat.md)
+without a `parallelism` argument to create and consume one source at a time.
+This avoids adding a separate input to the concatenation for every file.
 
 ## Example
 Scala
