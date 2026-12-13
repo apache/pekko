@@ -99,7 +99,7 @@ Java
 
 ## Types of dispatchers
 
-There are 2 different types of message dispatchers:
+Pekko provides two built-in values for the dispatcher `type`:
 
 * **Dispatcher**
 
@@ -109,9 +109,8 @@ There are 2 different types of message dispatchers:
     * Shareability: Unlimited
     * Mailboxes: Any, creates one per Actor
     * Use cases: Default dispatcher, Bulkheading
-    * Driven by: `java.util.concurrent.ExecutorService`.
-      Specify using "executor" using "fork-join-executor", "thread-pool-executor" or the fully-qualified
-      class name of an `org.apache.pekko.dispatch.ExecutorServiceConfigurator` implementation.
+    * Driven by: `java.util.concurrent.ExecutorService`. Set `executor` to a built-in name such as
+      `fork-join-executor` or `thread-pool-executor`, or supply a custom executor as described below.
 
 * **PinnedDispatcher**
 
@@ -173,6 +172,31 @@ The `thread-pool-executor` dispatcher is implemented using by a `java.util.concu
 You can read more about it in the JDK's [ThreadPoolExecutor documentation](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html).
 
 @@@
+
+## Custom dispatchers and executors
+
+To change only the executor, keep `type = Dispatcher` and set `executor` to the fully qualified name
+of a class extending `org.apache.pekko.dispatch.ExecutorServiceConfigurator`.
+To supply the dispatcher itself, set `type` to the fully qualified name of a class extending
+`org.apache.pekko.dispatch.MessageDispatcherConfigurator`.
+
+For example, with these two classes on the classpath, your `application.conf` could contain:
+
+```
+orders {
+  type = Dispatcher
+  executor = "example.OrdersExecutorConfigurator"
+}
+
+notifications {
+  type = "example.NotificationsDispatcherConfigurator"
+}
+```
+
+Give each class a public constructor taking `com.typesafe.config.Config` and
+`org.apache.pekko.dispatch.DispatcherPrerequisites`, in that order.
+Both constructors receive the full configuration for their dispatcher, including its `id` and inherited defaults.
+For example, `OrdersExecutorConfigurator` receives the `orders` configuration, not just an executor subsection.
 
 ## Dispatcher aliases
 
