@@ -4825,13 +4825,14 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
   def detach: javadsl.Source[Out, Mat] = new Source(delegate.detach)
 
   /**
-   * Materializes to `Future[Done]` that completes on getting termination message.
-   * The Future completes with success when received complete message from upstream or cancel
-   * from downstream. It fails with the same error when received error message from
-   * downstream.
+   * At materialization, `matF` receives the previous materialized value and a `CompletionStage` that reports
+   * termination at this point in the stream. Its return value is the new materialized value.
+   * Use `Keep.right()` to keep the watch.
    *
-   * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
-   * where appropriate instead of manually writing functions that pass through one of the values.
+   * The watch succeeds with `Done` on normal upstream completion or ordinary downstream cancellation.
+   * An upstream failure fails the watch with the same error. A downstream cancellation carrying a failure
+   * fails the watch with that cause if it reaches the watch before it completes.
+   * Success does not imply that all input was consumed or that the sink finished its cleanup.
    */
   def watchTermination[M](
       matF: function.Function2[? >: Mat, ? >: CompletionStage[Done], ? <: M]): javadsl.Source[Out, M] =

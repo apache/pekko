@@ -15,6 +15,8 @@ package docs.stream.operators.sourceorflow
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
+import pekko.stream.scaladsl.Keep
+import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 
 import scala.concurrent.ExecutionContext
@@ -22,43 +24,22 @@ import scala.util.{ Failure, Success }
 
 object WatchTermination {
 
-  def watchTerminationExample(): Unit = {
-    implicit val system: ActorSystem = ???
-    implicit val ec: ExecutionContext = ???
+  def watchTerminationExample()(implicit system: ActorSystem): Unit = {
+    implicit val ec: ExecutionContext = system.dispatcher
 
     // #watchTermination
-    Source(1 to 5)
-      .watchTermination((prevMatValue, future) =>
-        // this function will be run when the stream terminates
-        // the Future provided as a second parameter indicates whether the stream completed successfully or failed
-        future.onComplete {
-          case Failure(exception) => println(exception.getMessage)
-          case Success(_)         => println(s"The stream materialized $prevMatValue")
-        })
-      .runForeach(println)
-    /*
-    Prints:
-    1
-    2
-    3
-    4
-    5
-    The stream materialized NotUsed
-     */
+    val (termination, elements) =
+      Source(1 to 4)
+        .watchTermination(Keep.right)
+        .take(3)
+        .toMat(Sink.seq)(Keep.both)
+        .run()
 
-    Source(1 to 5)
-      .watchTermination((prevMatValue, future) =>
-        future.onComplete {
-          case Failure(exception) => println(exception.getMessage)
-          case Success(_)         => println(s"The stream materialized $prevMatValue")
-        })
-      .runForeach(e => if (e == 3) throw new Exception("Boom") else println(e))
-    /*
-    Prints:
-    1
-    2
-    Boom
-     */
+    termination.onComplete {
+      case Success(_)     => println("The watch completed successfully")
+      case Failure(cause) => println(cause.getMessage)
+    }
+    elements.foreach(println)
     // #watchTermination
   }
 }
