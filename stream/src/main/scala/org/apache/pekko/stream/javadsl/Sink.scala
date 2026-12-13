@@ -562,6 +562,8 @@ object Sink {
    * with [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
    *
    * If `create` throws a non-fatal exception, the outer stage completes exceptionally with that exception.
+   * Even after `create` returns a sink, an upstream failure can prevent it from being materialized.
+   * In that case, the outer stage completes exceptionally with the upstream error.
    */
   def lazySink[T, M](create: Creator[? <: Sink[T, M]]): Sink[T, CompletionStage[M]] =
     lazyCompletionStageSink(() => CompletableFuture.completedFuture(create.create()))

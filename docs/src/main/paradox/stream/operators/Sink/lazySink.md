@@ -31,6 +31,8 @@ If upstream ends before the first element, the factory is not called:
 * If upstream fails, the outer result fails with the upstream error.
 
 If the factory throws a non-fatal exception, the outer result fails with that exception.
+Even after the factory returns a sink, an upstream failure can prevent it from being materialized.
+In that case, the outer result fails with the upstream error.
 
 Can be combined with @ref[prefixAndTail](../Source-or-Flow/prefixAndTail.md) to base the sink on the first element.
 
