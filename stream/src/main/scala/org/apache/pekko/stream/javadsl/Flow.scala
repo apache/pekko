@@ -2675,7 +2675,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2710,7 +2711,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *

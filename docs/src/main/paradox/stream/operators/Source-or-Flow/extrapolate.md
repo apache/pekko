@@ -26,6 +26,10 @@ Allow for a faster downstream by expanding the last emitted element to an `Itera
 All original elements are always emitted unchanged - the `Iterator` is only used whenever there is downstream
  demand before upstream emits a new element.
 
+While upstream is quiet, `extrapolate` can keep emitting extrapolated elements on demand. Once it
+observes normal upstream completion, it does not drain the iterator. If the last original element
+is still pending, the operator waits for demand to emit that element and then completes.
+
 Includes an optional `initial` argument to prevent blocking the entire stream when there are multiple producers.
 
 See @ref:[Understanding extrapolate and expand](../../stream-rate.md#understanding-extrapolate-and-expand) for more information
@@ -58,6 +62,6 @@ Java
 
 **backpressures** when downstream backpressures
 
-**completes** when upstream completes
+**completes** when upstream completes normally and any pending original element has been emitted
 
 @@@

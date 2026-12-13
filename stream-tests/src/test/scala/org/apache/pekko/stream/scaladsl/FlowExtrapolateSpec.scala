@@ -117,6 +117,12 @@ class FlowExtrapolateSpec extends StreamSpec("""
       subscriber.expectComplete()
     }
 
+    "complete without draining the extrapolated elements after the last input" in {
+      val sink = Source.single(7).extrapolate(_ => Iterator(8, 9)).runWith(TestSink[Int]())
+
+      sink.request(1).expectNext(7).expectComplete()
+    }
+
     "work on a variable rate chain" in {
       val future = Source(1 to 100)
         .map { i =>
