@@ -30,7 +30,10 @@ the outer stage reports the factory error unless it has already failed. An upstr
 can still fail the outer stage before the factory result is processed. In that case, the nested
 sink is not materialized.
 
-Can be combined with @ref:[prefixAndTail](../Source-or-Flow/prefixAndTail.md) to base the sink on the first element.
+The first element triggers the factory call. The factory takes no arguments.
+On a normal run, the nested sink receives that element on its first pull.
+If the first element determines which sink to use, inspect the prefix returned by
+@ref:[`prefixAndTail(1)`](../Source-or-Flow/prefixAndTail.md) outside the factory.
 
 If you need empty streams to complete normally, use
 @ref:[eagerCompletionStageSink](eagerCompletionStageSink.md).

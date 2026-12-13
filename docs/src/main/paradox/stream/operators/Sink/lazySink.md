@@ -34,7 +34,13 @@ If the factory throws a non-fatal exception, the outer result fails with that ex
 Even after the factory returns a sink, an upstream failure can prevent it from being materialized.
 In that case, the outer result fails with the upstream error.
 
-Can be combined with @ref[prefixAndTail](../Source-or-Flow/prefixAndTail.md) to base the sink on the first element.
+The first element triggers the factory call. The factory takes no arguments.
+On a normal run, the nested sink receives that element on its first pull.
+
+If the first element determines which sink to use, inspect the prefix returned by
+@ref:[`prefixAndTail(1)`](../Source-or-Flow/prefixAndTail.md). Handle an empty prefix separately.
+If the first element is just a header, run the tail directly into the chosen sink.
+If it is also data, put the prefix back in front of the tail, even when the tail is empty.
 
 See also: 
 
