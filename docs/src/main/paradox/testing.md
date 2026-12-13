@@ -94,10 +94,9 @@ Scala
 Java
 :   @@snip [TestKitDocTest.java](/docs/src/test/java/jdocs/testkit/TestKitDocTest.java) { #test-expect }
 
-In these examples, the maximum durations you will find mentioned below are left
-out, in which case they use the default value from the configuration item
-`pekko.test.single-expect-default` which itself defaults to 3 seconds (or they
-obey the innermost enclosing `Within` as detailed @ref:[below](#testkit-within)). The full signatures are:
+When a message expectation such as @scala[`expectMsg`]@java[`expectMsgEquals`] omits its timeout, it uses the time
+remaining in the innermost @ref:[within](#testkit-within) block, or the scaled `pekko.test.single-expect-default`
+(3 seconds before scaling) outside such a block. `expectNoMessage()` has its own default. The full signatures are:
 
 * @scala[`expectMsg[T](d: Duration, msg: T): T`]@java[`public <T> T expectMsgEquals(Duration max, T msg)`]
    The given message object must be received within the specified time; the
@@ -325,14 +324,23 @@ His full example is also available @ref:[here](testing.md#example).
 
 #### Accounting for Slow Test Systems
 
-The tight timeouts you use during testing on your lightning-fast notebook will
-invariably lead to spurious test failures on the heavily loaded Jenkins server
-(or similar). To account for this situation, all maximum durations are
-internally scaled by a factor taken from the @ref:[Configuration](general/configuration-reference.md#config-pekko-testkit),
-`pekko.test.timefactor`, which defaults to 1.
+To allow more time on a slow system, configure a time factor for the test kit you use.
+Both factors below default to 1. The overload determines whether the factor applies.
 
-You can scale other durations with the same factor by using the @scala[implicit conversion
-in `pekko.testkit` package object to add dilated function to `Duration`]@java[`dilated` method in `TestKit`].
+* **Classic TestKit** uses @ref:[`pekko.test.timefactor`](general/configuration-reference.md#config-pekko-testkit).
+  @scala[`expectMsg(max, obj)`]@java[`expectMsgEquals(max, obj)`] scales `max`. `within` scales its maximum, not its minimum.
+* **Typed TestProbe** uses @ref:[`pekko.actor.testkit.typed.timefactor`](general/configuration-reference.md#config-pekko-actor-testkit-typed).
+  `expectMessage(max, obj)` scales `max`. In both test kits, `expectNoMessage(max)` uses the supplied duration as is,
+  whereas `expectNoMessage()` uses the scaled `expect-no-message-default` from its own configuration.
+* **Streams TestSubscriber** uses the Classic factor. Outside the probe's own `within` block, `expectNext()` uses
+  the scaled default, but `expectNext(d)` waits for the next element without scaling the supplied timeout `d`.
+  Inside that block both use the remaining time instead. The overload that checks an expected element,
+  `expectNext(d, element)`, scales `d`.
+
+For example, with a Classic factor of 2, a 3-second timeout passed to @scala[`expectMsg`]@java[`expectMsgEquals`]
+becomes 6 seconds. Calling `dilated` first would scale it twice, to 12 seconds. Use
+@scala[the `dilated` extension in `pekko.testkit`]@java[`TestKit.dilated`] only when you want to scale a duration
+that the receiving method does not scale itself.
 
 Scala
 :   @@snip [TestkitDocSpec.scala](/docs/src/test/scala/docs/testkit/TestkitDocSpec.scala) { #duration-dilation }
