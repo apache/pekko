@@ -371,7 +371,8 @@ There are situations in which you require a @apidoc[stream.*.Source] materialize
 This is particularly useful in the case of "materialized value powered" `Source`s, like `Source.queue`, `Source.actorRef` or `Source.maybe`.
 
 By using the @apidoc[preMaterialize](stream.*.Source) {scala="#preMaterialize()(implicitmaterializer:org.apache.pekko.stream.Materializer):(Mat,Source.this.ReprMat[Out,org.apache.pekko.NotUsed])" java="#preMaterialize(org.apache.pekko.stream.Materializer)"} operator on a `Source`, you can obtain its materialized value and another `Source`. The latter can be used
-to consume messages from the original `Source`. Note that this can be materialized multiple times.
+to consume messages from the original `Source`. It can be materialized multiple times, but connect the first
+consumer promptly. See the @ref:[first-subscriber timeout](operators/Source-or-Flow/preMaterialize.md#description).
 
 Scala
 :   @@snip [FlowDocSpec.scala](/docs/src/test/scala/docs/stream/FlowDocSpec.scala) { #source-prematerialization }
