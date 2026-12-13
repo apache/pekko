@@ -3709,6 +3709,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
+   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
    * group is dropped.
@@ -3736,6 +3739,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
