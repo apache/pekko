@@ -1025,6 +1025,22 @@ class HubSpec extends StreamSpec {
       source.runWith(Sink.seq).futureValue should ===(Nil)
     }
 
+    "complete a late consumer while an earlier consumer drains its queue" in {
+      pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+        val hub = Source(0 to 3)
+          .runWith(PartitionHub.sink[Int]((size, elem) => elem % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+        val slow = hub.runWith(TestSink[Int]())
+        val fast = hub.runWith(TestSink[Int]())
+
+        slow.request(1).expectNext(0)
+        // Seeing completion proves the hub has processed upstream finish. The slow queue still holds 2.
+        fast.request(3).expectNext(1, 3).expectComplete()
+
+        hub.runWith(TestSink[Int]()).ensureSubscription().expectComplete()
+        slow.request(2).expectNext(2).expectComplete()
+      }
+    }
+
     "remember completion for materialisations after completion" in {
 
       val (sourceProbe, source) =

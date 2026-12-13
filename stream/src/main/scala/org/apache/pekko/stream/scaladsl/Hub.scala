@@ -1370,6 +1370,8 @@ object PartitionHub {
       if (consumerInfo.consumers.isEmpty)
         completeStage()
       else {
+        // Only registered consumers have assigned elements to drain before their completion marker.
+        closeRegistration()
         consumerInfo.consumers.foreach(c => complete(c.id))
       }
     }
@@ -1388,8 +1390,9 @@ object PartitionHub {
       callbackCount += 1
       ev match {
         case NeedWakeup(consumer) =>
-          // Also check if the consumer is now unblocked since we published an element since it went asleep.
-          if (queue.nonEmpty(consumer.id))
+          // An element may have arrived while the consumer was going to sleep. After completion,
+          // registered queues have a marker and pending consumers were notified without a queue.
+          if (isClosed(in) || queue.nonEmpty(consumer.id))
             consumer.callback.invoke(Wakeup)
           else {
             needWakeup.update(consumer.id, consumer)
@@ -1398,6 +1401,8 @@ object PartitionHub {
 
         case TryPull =>
           tryPull()
+
+        case RegistrationPending if isClosed(in) => // Already handled by closeRegistration.
 
         case RegistrationPending =>
           state.getAndSet(noRegistrationsState).asInstanceOf[Open].registrations.foreach { consumer =>
@@ -1442,37 +1447,30 @@ object PartitionHub {
       failStage(ex)
     }
 
+    @tailrec private def closeRegistration(): Unit = state.get() match {
+      case Closed(_)  => // Already closed on upstream finish or failure.
+      case open: Open =>
+        if (state.compareAndSet(open, Closed(None))) {
+          val completedMessage = HubCompleted(None)
+          open.registrations.foreach { consumer =>
+            try consumer.callback.invoke(completedMessage)
+            catch { case NonFatal(_) => }
+          }
+        } else closeRegistration()
+    }
+
     override def postStop(): Unit = {
-      // Notify all consumers (pending and registered) when the stage stops.
-      // Registered consumers are notified here (not in onUpstreamFailure)
-      // so that materializer shutdown produces the correct signal.
+      closeRegistration()
 
-      @tailrec def tryClose(): Unit = state.get() match {
-        case Closed(_) => // Already closed by onUpstreamFailure — notify registered consumers here
-          notifyRegisteredConsumers()
-        case open: Open =>
-          if (state.compareAndSet(open, Closed(None))) {
-            val completedMessage = HubCompleted(None)
-            open.registrations.foreach { consumer =>
-              try consumer.callback.invoke(completedMessage)
-              catch { case NonFatal(_) => }
-            }
-            notifyRegisteredConsumers()
-          } else tryClose()
+      // Notify remaining registered consumers here so materializer shutdown produces the correct signal.
+      val message = state.get() match {
+        case Closed(Some(ex)) => HubCompleted(Some(ex))
+        case _                => HubCompleted(None)
       }
-
-      def notifyRegisteredConsumers(): Unit = {
-        val message = state.get() match {
-          case Closed(Some(ex)) => HubCompleted(Some(ex))
-          case _                => HubCompleted(None)
-        }
-        consumerInfo.consumers.foreach { consumer =>
-          try consumer.callback.invoke(message)
-          catch { case NonFatal(_) => }
-        }
+      consumerInfo.consumers.foreach { consumer =>
+        try consumer.callback.invoke(message)
+        catch { case NonFatal(_) => }
       }
-
-      tryClose()
     }
 
     // Consumer API
