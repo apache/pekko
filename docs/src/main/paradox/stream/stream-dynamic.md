@@ -222,6 +222,12 @@ from `0` to `size - 1` to select one consumer, or `-1` to drop the element witho
 
 The example sets `startAfterNrOfConsumers` to two. The hub waits for two consumers before it starts
 routing elements. This threshold applies only at startup, not when a consumer later disconnects.
+With no consumers attached, a running hub keeps any incoming jobs pending instead of dropping them.
+It never calls the partitioner with `size == 0`.
+
+Pending jobs and jobs queued for all consumers count towards the same `bufferSize` limit. When this
+shared buffer fills, the hub backpressures the producer. A backlog of jobs routed to one slow consumer
+can fill it even if other consumers are ready.
 
 Unlike `BroadcastHub`, which gives each active subscriber a copy, `PartitionHub` routes an element
 to at most one consumer. A drain such as `Sink.ignore` counts towards the startup threshold and remains
@@ -229,8 +235,8 @@ eligible for routing when a worker joins. For example, with just a drain and a w
 routing consecutive non-negative job numbers by `job % size` sends the even jobs to one and the odd
 jobs to the other. The drain discards its share.
 
-If every job should go to a worker, do not leave a drain among the eligible consumers. A full hub buffer
-backpressures the producer, but this does not change the partitioner's choice. Adding
+If every job should go to a worker, do not leave a drain among the eligible consumers. Backpressure
+does not change the partitioner's choice. Adding
 @apidoc[.buffer](stream.*.Source) {scala="#buffer(size:Int,overflowStrategy:org.apache.pekko.stream.OverflowStrategy):FlowOps.this.Repr[Out]" java="#buffer(int,org.apache.pekko.stream.OverflowStrategy)"}
 with a dropping overflow strategy can also discard jobs.
 
