@@ -20,12 +20,17 @@ Defers creation and materialization of a `Sink` until there is a first element.
 
 ## Description
 
-Defers `Sink` creation and materialization until when the first element arrives from upstream to the `lazySink`.  After
-that the stream behaves as if the nested sink replaced the `lazySink`.
-The nested `Sink` will not be created if upstream completes or fails without any elements arriving at the sink.
+When the first element arrives, `lazySink` calls the factory. If the nested sink is materialized,
+the outer @scala[`Future[M]`]@java[`CompletionStage<M>`] provides its materialized value `M`.
+For example, with @ref[Sink.head](head.md), `M` is itself a @scala[`Future`]@java[`CompletionStage`]
+for the first element. The outer result does not wait for that inner result to complete.
 
-The materialized value of the `Sink` is a @scala[`Future`]@java[`CompletionStage`] that is completed with the 
-materialized value of the nested sink once that is constructed.
+If upstream ends before the first element, the factory is not called:
+
+* If upstream completes normally, the outer result fails with `NeverMaterializedException`.
+* If upstream fails, the outer result fails with the upstream error.
+
+If the factory throws a non-fatal exception, the outer result fails with that exception.
 
 Can be combined with @ref[prefixAndTail](../Source-or-Flow/prefixAndTail.md) to base the sink on the first element.
 
@@ -52,7 +57,7 @@ Java
 
 @@@div { .callout }
 
-**cancels** if the future fails or if the created sink cancels 
+**cancels** if the factory fails or the nested sink cancels
 
 **backpressures** when initialized and when created sink backpressures
 
