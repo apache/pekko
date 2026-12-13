@@ -13,9 +13,16 @@
 
 package jdocs.stream;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import jdocs.AbstractJavaTest;
+import jdocs.stream.operators.source.Restart;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.stream.KillSwitch;
@@ -26,11 +33,47 @@ import org.apache.pekko.stream.javadsl.Keep;
 import org.apache.pekko.stream.javadsl.RestartSource;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
+import org.apache.pekko.testkit.javadsl.TestKit;
+import org.junit.jupiter.api.Test;
 
-public class RestartDocTest {
+public class RestartDocTest extends AbstractJavaTest {
 
   static ActorSystem system;
   static Materializer materializer;
+
+  @Test
+  public void restartFailedReadAndStopWhenNextSourceCompletes() throws Exception {
+    ActorSystem testSystem = ActorSystem.create("RestartDocTest");
+    try {
+      var attempts = new AtomicInteger();
+      var failedReads = new AtomicInteger();
+      RestartSettings settings =
+          RestartSettings.create(Duration.ofMillis(1), Duration.ofMillis(10), 0.0)
+              .withMaxRestarts(2, Duration.ofMinutes(1));
+
+      Source<Integer, NotUsed> restarting =
+          Restart.restartingSource(
+              settings,
+              () -> {
+                if (attempts.incrementAndGet() == 1) {
+                  return Source.single(
+                      () -> {
+                        failedReads.incrementAndGet();
+                        throw new IllegalStateException("Read failed");
+                      });
+                }
+                return Source.from(List.of(() -> 1, () -> 2, () -> 3));
+              });
+
+      List<Integer> result =
+          restarting.runWith(Sink.seq(), testSystem).toCompletableFuture().get(5, TimeUnit.SECONDS);
+      assertEquals(List.of(1, 2, 3), result);
+      assertEquals(1, failedReads.get());
+      assertEquals(2, attempts.get());
+    } finally {
+      TestKit.shutdownActorSystem(testSystem);
+    }
+  }
 
   // Mocking pekko-http
   public static class Http {
