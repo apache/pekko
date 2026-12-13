@@ -276,11 +276,20 @@ object Flow {
     new Flow(scaladsl.Flow.fromSinkAndSourceCoupledMat(sinkGraph(sink), sourceGraph(source))(combinerToScala(combine)))
 
   /**
-   * Turn a `CompletionStage<Flow>` into a flow that will consume the values of the source when the future completes successfully.
-   * If the `Future` is completed with a failure the stream is failed.
+   * Pass elements through the nested flow once the supplied `CompletionStage` completes successfully.
+   * The materialized `CompletionStage` completes with the nested flow's materialized value.
    *
-   * The materialized completion stage value is completed with the materialized value of the future flow or failed with a
-   * [[NeverMaterializedException]] if upstream fails or downstream cancels before the completion stage has completed.
+   * An upstream failure while the supplied stage is pending does not prevent materialization.
+   * Once the nested flow materializes, it receives the upstream failure and can recover from it.
+   *
+   * If the supplied stage itself completes exceptionally, the stream fails with that error and the
+   * materialized stage completes exceptionally with a
+   * [[org.apache.pekko.stream.NeverMaterializedException]] whose cause is that error.
+   *
+   * By default, if downstream cancels while the operator is waiting, the operator cancels upstream without
+   * materializing the nested flow. The materialized stage fails with a `NeverMaterializedException`. With
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, the operator instead waits
+   * for the nested flow to materialize and then cancels it with the original cause.
    */
   def completionStageFlow[I, O, M](
       flow: CompletionStage[? <: Graph[? <: FlowShape[? >: I, ? <: O], M]]): Flow[I, O, CompletionStage[M]] = {
