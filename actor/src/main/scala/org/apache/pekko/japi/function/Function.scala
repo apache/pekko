@@ -91,7 +91,7 @@ trait Procedure[-T] extends java.io.Serializable {
 /**
  * An executable piece of code that takes no parameters and doesn't return any value.
  * `Serializable` is needed to be able to grab line number for Java 8 lambdas.
- * Supports throwing `Exception` in the apply, which the `java.util.function.Effect` counterpart does not.
+ * Unlike `java.lang.Runnable.run()`, `apply()` declares `throws Exception` for Java callers.
  */
 @nowarn("msg=@SerialVersionUID (has no effect|does nothing)")
 @SerialVersionUID(1L)
@@ -103,9 +103,9 @@ trait Effect extends java.io.Serializable {
 }
 
 /**
- * Java API: Defines a criteria and determines whether the parameter meets this criteria.
+ * Java API: Tests a condition on one argument.
  * `Serializable` is needed to be able to grab line number for Java 8 lambdas.
- * Supports throwing `Exception` in the apply, which the `java.util.function.Predicate` counterpart does not.
+ * Like `java.util.function.Predicate.test`, `test` declares no checked exceptions.
  */
 @nowarn("msg=@SerialVersionUID (has no effect|does nothing)")
 @SerialVersionUID(1L)
@@ -121,9 +121,9 @@ trait Predicate[-T] extends java.io.Serializable {
 }
 
 /**
- * Java API: Defines a criteria and determines whether the parameter meets this criteria.
+ * Java API: Tests a condition on two arguments.
  * `Serializable` is needed to be able to grab line number for Java 8 lambdas.
- * Supports throwing `Exception` in the apply, which the `java.util.function.BiPredicate` counterpart does not.
+ * Like `java.util.function.BiPredicate.test`, `test` declares no checked exceptions.
  */
 @nowarn("msg=@SerialVersionUID (has no effect|does nothing)")
 @SerialVersionUID(1L)
