@@ -977,6 +977,33 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void unfoldResourceReadsAFreshQueueOnEachRun() throws Exception {
+    // #unfold-resource-queue
+    final List<Optional<String>> entries =
+        List.of(
+            Optional.of("A"),
+            Optional.of("B"),
+            Optional.of("A"),
+            Optional.of("C"),
+            Optional.empty());
+
+    final Source<String, NotUsed> source =
+        Source.unfoldResource(
+            () -> new ArrayBlockingQueue<>(entries.size(), false, entries),
+            BlockingQueue::take,
+            queue -> {});
+
+    final CompletionStage<List<String>> result = source.runWith(Sink.seq(), system);
+    // #unfold-resource-queue
+
+    final List<String> expected = List.of("A", "B", "A", "C");
+    assertEquals(expected, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        source.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseMapWithResource() {
     final AtomicBoolean gate = new AtomicBoolean(true);
     Source.from(List.of("1", "2", "3"))
