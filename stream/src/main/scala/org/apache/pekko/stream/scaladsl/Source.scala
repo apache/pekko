@@ -1035,8 +1035,8 @@ object Source {
    * `QueueOfferResult.Dropped` if element was dropped. Can also complete  with `QueueOfferResult.Failure` -
    * when stream failed or `QueueOfferResult.QueueClosed` when downstream is completed.
    *
-   * The strategy [[pekko.stream.OverflowStrategy.backpressure]] will not complete `maxConcurrentOffers` number of
-   * `offer():Future` call when buffer is full.
+   * With a positive `bufferSize`, [[pekko.stream.OverflowStrategy.backpressure]] lets up to
+   * `maxConcurrentOffers` offers wait for space in a full buffer.
    *
    * To drop the newest elements, it's recommended combining with `Source.queue(bufferSize)`
    * which returns a [[QueueOfferResult]] synchronously.
@@ -1044,15 +1044,15 @@ object Source {
    * You can watch accessibility of stream with [[pekko.stream.scaladsl.SourceQueueWithComplete.watchCompletion]].
    * It returns future that completes with success when the operator is completed or fails when the stream is failed.
    *
-   * The buffer can be disabled by using `bufferSize` of 0 and then received message will wait
-   * for downstream demand unless there is another message waiting for downstream demand, in that case
-   * offer result will be completed according to the overflow strategy.
+   * With `bufferSize = 0`, up to `maxConcurrentOffers` offers can wait for downstream demand
+   * under any overflow strategy. The strategy applies if an offer arrives with no downstream
+   * demand and no free pending slot.
    *
    * The materialized SourceQueue may be used by up to maxConcurrentOffers concurrent producers.
    *
    * @param bufferSize size of buffer in element count
    * @param overflowStrategy Strategy that is used when incoming elements cannot fit inside the buffer
-   * @param maxConcurrentOffers maximum number of pending offers when buffer is full, should be greater than 0.
+   * @param maxConcurrentOffers maximum number of offers waiting for space or demand. Must be positive.
    */
   @deprecated(
     "Prefer Source.queue[T](bufferSize) which materializes a BoundedSourceQueue with synchronous feedback " +

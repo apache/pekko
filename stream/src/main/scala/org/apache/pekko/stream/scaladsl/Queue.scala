@@ -41,11 +41,14 @@ trait SourceQueue[T] {
    *  - `QueueClosed`: downstream cancelled while this offer was waiting in the queue.
    *  - `QueueOfferResult.Failure`: the queue failed explicitly or because of its overflow strategy.
    *
-   * With `OverflowStrategy.backpressure`, an offer can wait for buffer space or, with no buffer, for
-   * downstream demand. `Source.queue(bufferSize, overflowStrategy)` allows one such offer at a time.
-   * The three-argument overload sets this limit with `maxConcurrentOffers`, independently of `bufferSize`.
-   * If all pending slots are taken and a new offer has to wait, the `Future` fails
-   * instead of completing with a `QueueOfferResult.Failure` value.
+   * With `bufferSize = 0`, offers can wait for downstream demand under any overflow strategy.
+   * With a positive `bufferSize`, only `OverflowStrategy.backpressure` lets offers wait for space.
+   * `Source.queue(bufferSize, overflowStrategy)` allows one pending offer. The three-argument
+   * overload allows up to `maxConcurrentOffers`, independently of `bufferSize`.
+   *
+   * If another offer would have to wait when all pending slots are taken, the overflow strategy applies.
+   * With `OverflowStrategy.backpressure`, the new offer's `Future` fails instead of completing
+   * with a `QueueOfferResult.Failure` value.
    *
    * An offer made after the queue has stopped also returns a failed `Future`.
    *
