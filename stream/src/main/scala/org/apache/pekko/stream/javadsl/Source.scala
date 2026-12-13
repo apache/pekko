@@ -3423,10 +3423,10 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
   def limit(n: Int): javadsl.Source[Out, Mat] = new Source(delegate.limit(n))
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitReachedException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `n`.
+   * A zero-cost element can still pass after the total reaches `n`.
+   * If the next element would put the total over `n`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -3434,13 +3434,13 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' upstream emits and the accumulated cost has not reached max
+   * '''Emits when''' upstream emits and the total cost including that element is at most `n`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the accumulated cost has not reached max
+   * '''Completes when''' upstream completes normally, even if the total cost equals `n`
    *
-   * '''Errors when''' the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds `n`
    *
    * '''Cancels when''' downstream cancels
    *

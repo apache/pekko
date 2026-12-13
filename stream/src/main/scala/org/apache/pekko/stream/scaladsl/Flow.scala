@@ -1929,10 +1929,10 @@ trait FlowOps[+Out, +Mat] {
   def limit(max: Long): Repr[Out] = limitWeighted(max)(_ => 1)
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitReachedException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `max`.
+   * A zero-cost element can still pass after the total reaches `max`.
+   * If the next element would put the total over `max`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -1940,13 +1940,13 @@ trait FlowOps[+Out, +Mat] {
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' upstream emits and the accumulated cost has not reached max
+   * '''Emits when''' upstream emits and the total cost including that element is at most `max`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the accumulated cost has not reached max
+   * '''Completes when''' upstream completes normally, even if the total cost equals `max`
    *
-   * '''Errors when''' the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds `max`
    *
    * '''Cancels when''' downstream cancels
    *
