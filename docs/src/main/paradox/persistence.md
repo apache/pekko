@@ -855,15 +855,20 @@ The LevelDB journal is deprecated and will be removed from a future Pekko versio
 with it. For testing the built in "inmem" journal or the actual journal that will be used in production of the application 
 is recommended. See @ref[Persistence Plugins](persistence-plugins.md) for some journal implementation choices.
 
-When running tests with LevelDB default settings in `sbt`, make sure to set `fork := true` in your sbt project. Otherwise, you'll see an @javadoc[UnsatisfiedLinkError](java.lang.UnsatisfiedLinkError). Alternatively, you can switch to a LevelDB Java port by setting
+When testing with the default native LevelDB journal in sbt, set `Test / fork := true` to run tests in a separate JVM.
+Forking does not prevent an @javadoc[UnsatisfiedLinkError](java.lang.UnsatisfiedLinkError) if the library does not
+support the JVM's architecture. The macOS library bundled with `org.fusesource.leveldbjni:leveldbjni-all:1.8`
+contains code for `x86_64` and `i386` only. An ARM64 JVM on macOS cannot load it.
+
+For tests that do not require JNI, you can use the Java port instead. For the local journal, set:
 
 @@snip [PersistencePluginDocSpec.scala](/docs/src/test/scala/docs/persistence/PersistencePluginDocSpec.scala) { #native-config }
 
-or
+For the shared store, set:
 
 @@snip [PersistencePluginDocSpec.scala](/docs/src/test/scala/docs/persistence/PersistencePluginDocSpec.scala) { #shared-store-native-config }
 
-in your Pekko configuration. Also note that for the LevelDB Java port, you will need the following dependencies:
+In either case, add the Java port dependency:
 
 @@dependency[sbt,Maven,Gradle] {
   group="org.iq80.leveldb"
