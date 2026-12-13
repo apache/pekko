@@ -15,12 +15,15 @@ package org.apache.pekko.stream.tck
 
 import java.nio.file.Files
 
-import org.testng.annotations.{ AfterClass, BeforeClass }
+import scala.concurrent.duration.DurationInt
+
+import org.testng.annotations.{ AfterClass, BeforeClass, Test }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.event.Logging
 import pekko.stream.scaladsl.{ FileIO, Sink }
+import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils._
 import pekko.testkit.PekkoSpec
 import pekko.testkit.{ EventFilter, TestEvent }
@@ -50,7 +53,24 @@ class FilePublisherTest extends PekkoPublisherVerification[ByteString] {
   }
 
   def createPublisher(elements: Long): Publisher[ByteString] =
-    FileIO.fromPath(file, chunkSize = 512).take(elements).runWith(Sink.asPublisher(false))
+    FileIO.fromPath(file, chunkSize = ChunkSize).take(elements).runWith(Sink.asPublisher(false))
+
+  @Test
+  def publishRequestedNumberOfChunks(): Unit = {
+    List(3L, 500L, 501L, 1000L).foreach { requested =>
+      val probe = TestSubscriber.manualProbe[ByteString]()
+      createPublisher(requested).subscribe(probe)
+      val subscription = probe.expectSubscription()
+      try {
+        probe.within(3.seconds) {
+          // Allow an extra chunk so that the smaller requests also check the take limit.
+          subscription.request(requested + 1)
+          probe.expectNextN(requested)
+          probe.expectComplete()
+        }
+      } finally subscription.cancel()
+    }
+  }
 
   @AfterClass
   def after() = Files.delete(file)
