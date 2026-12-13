@@ -14,6 +14,8 @@
 package org.apache.pekko.stream.scaladsl
 
 import scala.concurrent.duration._
+import scala.concurrent.{ Future, TimeoutException }
+import scala.jdk.CollectionConverters._
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
@@ -113,6 +115,68 @@ class RetryFlowSpec extends StreamSpec("""
 
       source.sendComplete()
       sink.expectComplete()
+    }
+
+    final class ScriptedLookup(replies: Future[String]*) {
+      private val remaining = replies.iterator
+      val calls = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      val decisions = new java.util.concurrent.atomic.AtomicInteger()
+
+      private def lookup(key: String): Future[String] = {
+        calls.add(key)
+        remaining.next()
+      }
+
+      def run(keys: String*) = {
+        // #async-lookup
+        import system.dispatcher
+
+        val attempt = Flow[String].mapAsync(1) { key =>
+          lookup(key)
+            .map[Either[TimeoutException, String]](Right(_))
+            .recover { case timeout: TimeoutException => Left(timeout) }
+        }
+
+        val retrying = RetryFlow.withBackoff(10.millis, 1.second, 0d, maxRetries = 1, attempt) { (key, result) =>
+          // #async-lookup
+          decisions.incrementAndGet()
+          // #async-lookup
+          if (result.isLeft) Some(key) else None
+        }
+        // #async-lookup
+
+        Source(keys.toList).via(retrying).runWith(TestSink())
+      }
+    }
+
+    "retry a timed-out lookup before processing the next key" in {
+      val script = new ScriptedLookup(
+        Future.failed(new TimeoutException("first")),
+        Future.successful("alpha"),
+        Future.successful("beta"))
+
+      script.run("A", "B").request(2).expectNext(Right("alpha"), Right("beta")).expectComplete()
+      script.calls.asScala.toList shouldBe List("A", "A", "B")
+      script.decisions.get() shouldBe 2
+    }
+
+    "emit the last lookup timeout when the retry budget is exhausted" in {
+      val last = new TimeoutException("second")
+      val script = new ScriptedLookup(Future.failed(new TimeoutException("first")), Future.failed(last))
+
+      script.run("A").request(1).expectNext(Left(last)).expectComplete()
+      script.calls.asScala.toList shouldBe List("A", "A")
+      script.decisions.get() shouldBe 1
+    }
+
+    "fail on an unexpected lookup error without asking for a retry" in {
+      val cause = new IllegalArgumentException("invalid key")
+      val script = new ScriptedLookup(Future.failed(cause))
+
+      val error = script.run("A").request(1).expectError()
+      Iterator.iterate(error)(_.getCause).takeWhile(_ != null).exists(_ eq cause) shouldBe true
+      script.calls.asScala.toList shouldBe List("A")
+      script.decisions.get() shouldBe 0
     }
 
     "retry up to maxRetries times and then return failed element" in {
