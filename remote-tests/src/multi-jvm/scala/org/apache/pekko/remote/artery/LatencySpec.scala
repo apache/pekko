@@ -33,20 +33,26 @@ import com.typesafe.config.ConfigFactory
  * Run with `remote-tests / MultiJvm / testOnly org.apache.pekko.remote.artery.LatencySpec`.
  * The LatencySpec settings below control round length, repetitions and message representation.
  *
- * An open-loop sender catches up to fixed deadlines without shifting the planned schedule.
- * A pause may produce a burst, so compare the achieved and configured send rates.
- * A round that gets fewer echoes than expected fails with its received and expected counts;
- * the benchmark cannot tell whether a missing raw echo was dropped or just late.
+ * The open-loop sender keeps its planned deadlines after a pause. It does not cap the
+ * catch-up burst because pacing overdue sends would change the load offered to the
+ * transport. Compare the achieved and configured send rates.
  *
  * RTT (used by the existing CSV plots) starts at actual send, before message construction.
  * Scheduled-to-echo starts at the planned deadline, and send lateness ends at actual send.
  * All three are reported in microseconds and retain samples above ten seconds.
  *
- * With `real-message=on` echoed IDs must be in sequence. Raw mode pairs by arrival order
- * and checks payload size, not content or same-size duplicates. Echoes reply to their
- * own senders and each repetition owns its receiver. Plots are used only after all
- * distribution reporting succeeds. Timestamp bookkeeping, the dedicated sender and
- * echo routing affect benchmark measurements; compare like-for-like configurations.
+ * With `real-message=on`, an unexpected echo ID (e.g. 2 instead of 1) fails the round
+ * on receipt. If only the last echo is missing, there is no later ID to reveal the gap.
+ * Raw mode pairs echoes by arrival order and checks payload size, not content or
+ * same-size duplicates.
+ *
+ * In either mode, a timeout waiting for echoes fails the round and reports the received
+ * and expected counts. A shortfall alone cannot distinguish a dropped echo from a late one.
+ *
+ * Each repetition has its own receiver. The echo actor replies to each message's sender.
+ * Plots are used only after all distribution reporting succeeds. Timestamp bookkeeping,
+ * the dedicated sender and echo routing affect benchmark measurements; compare
+ * like-for-like configurations.
  */
 object LatencySpec extends MultiNodeConfig {
   val first = role("first")
