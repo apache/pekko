@@ -260,28 +260,21 @@ object Behaviors {
     scaladsl.Behaviors.logMessages(logOptions, behavior)
 
   /**
-   * Wrap the given behavior such that it is restarted (i.e. reset to its
-   * initial state) whenever it throws an exception of the given class or a
-   * subclass thereof. Exceptions that are not subtypes of `Thr` will not be
-   * caught and thus lead to the termination of the actor.
-   *
-   * It is possible to specify different supervisor strategies, such as restart,
-   * resume, backoff.
-   *
-   * The [[SupervisorStrategy]] is only invoked for "non fatal" (see [[scala.util.control.NonFatal]])
-   * exceptions.
-   *
-   * Example:
+   * Wrap the given behavior with supervision. For example, let `dbConnector` be a
+   * behavior that handles `DbCommand` messages. To use the same [[SupervisorStrategy]]
+   * for all non-fatal exceptions, call `onFailure` without an exception class:
    * {{{
-   * final Behavior[DbCommand] dbConnector = ...
+   * final Behavior<DbCommand> dbRestarts =
+   *     Behaviors.supervise(dbConnector).onFailure(SupervisorStrategy.restart());
+   * }}}
    *
-   * final Behavior[DbCommand] dbRestarts =
-   *    Behaviors.supervise(dbConnector)
-   *      .onFailure(SupervisorStrategy.restart) // handle all NonFatal exceptions
-   *
-   * final Behavior[DbCommand] dbSpecificResumes =
-   *    Behaviors.supervise(dbConnector)
-   *      .onFailure[IndexOutOfBoundsException](SupervisorStrategy.resume) // resume for IndexOutOfBoundsException exceptions
+   * To use different strategies for different exception types, chain calls to
+   * the `onFailure` overload that takes an exception class:
+   * {{{
+   * final Behavior<DbCommand> supervised =
+   *     Behaviors.supervise(dbConnector)
+   *         .onFailure(IllegalStateException.class, SupervisorStrategy.restart())
+   *         .onFailure(IllegalArgumentException.class, SupervisorStrategy.stop());
    * }}}
    */
   def supervise[T](wrapped: Behavior[T]): Supervise[T] =
