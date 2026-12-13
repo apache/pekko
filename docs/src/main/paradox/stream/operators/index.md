@@ -90,32 +90,27 @@ These built-in sinks are available from @scala[`org.apache.pekko.stream.scaladsl
 
 ## Additional Sink and Source converters
 
-Sources and sinks for integrating with `java.io.InputStream` and `java.io.OutputStream` can be found on
-`StreamConverters`. As they are blocking APIs the implementations of these operators are run on a separate
-dispatcher configured through the `pekko.stream.blocking-io-dispatcher`.
+With `StreamConverters.fromInputStream` and `fromOutputStream`, the stream stage calls the blocking
+Java API. These stages use the dispatcher selected by
+`pekko.stream.materializer.blocking-io-dispatcher` by default.
+
+With `asInputStream` and `asOutputStream`, **your code calls the Java API**. The stages inherit the
+stream dispatcher unless overridden. Changing the stage dispatcher does not move calls on the
+materialized handle to another thread.
 
 @@@ warning
 
-Be aware that `asInputStream` and `asOutputStream` materialize `InputStream` and `OutputStream` respectively as
-blocking API implementation. They will block the thread until data will be available from upstream.
-Because of blocking nature these objects cannot be used in `mapMaterializeValue` section as it causes deadlock
-of the stream materialization process.
-For example, following snippet will fall with timeout exception:
-
-```scala
-...
-.toMat(StreamConverters.asInputStream().mapMaterializedValue { inputStream =>
-        inputStream.read()  // this could block forever
-        ...
-}).run()
-```
+A read can wait for initialization or data. A write can wait for buffer space and for the stage to
+process the write. Closing the output can also wait for the stage. Do not make these calls inside
+`mapMaterializedValue` or a callback the stream needs to make progress. Return from materialization
+first, then use an application executor suitable for blocking work, independent of those callbacks.
 
 @@@
 
 
 | |Operator|Description|
 |--|--|--|
-|StreamConverters|<a name="asinputstream"></a>@ref[asInputStream](StreamConverters/asInputStream.md)|Create a sink which materializes into an `InputStream` that can be read to trigger demand through the sink.|
+|StreamConverters|<a name="asinputstream"></a>@ref[asInputStream](StreamConverters/asInputStream.md)|Create a sink that exposes the stream's bytes through a blocking `InputStream`.|
 |StreamConverters|<a name="asjavastream"></a>@ref[asJavaStream](StreamConverters/asJavaStream.md)|Create a sink which materializes into Java 8 `Stream` that can be run to trigger demand through the sink.|
 |StreamConverters|<a name="asoutputstream"></a>@ref[asOutputStream](StreamConverters/asOutputStream.md)|Create a source that materializes into an `OutputStream`.|
 |StreamConverters|<a name="frominputstream"></a>@ref[fromInputStream](StreamConverters/fromInputStream.md)|Create a source that wraps an `InputStream`.|

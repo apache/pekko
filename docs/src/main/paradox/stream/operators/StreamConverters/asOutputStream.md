@@ -19,22 +19,29 @@ Create a source that materializes into an `OutputStream`.
 
 ## Description
 
-Create a source that materializes into an `OutputStream`. When bytes are written to the `OutputStream` they
-are emitted from the source.
+Writes to the materialized `OutputStream` feed bytes into the source. A write can block the
+**calling thread** waiting for buffer space and for the stage to process the write. Closing the
+output can also wait for the stage. Use `Attributes.inputBuffer` to configure buffering.
 
-The `OutputStream` will no longer be writable when the `Source` has been canceled from its downstream, and
-closing the `OutputStream` will complete the `Source`.
+The source inherits the stream dispatcher by default. Changing it does not move calls made on the
+`OutputStream`. Run the stream first, then write and close on an application executor suited to
+blocking work, not in `mapMaterializedValue` or a callback needed for stream progress.
+
+A successful write does not mean downstream has processed the bytes. Closing the output completes the
+source after buffered data is emitted. The output is no longer writable after downstream cancellation.
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
-**emits** when bytes are written to the `OutputStream`
+**emits** written bytes when there is downstream demand
 
-**completes** when the `OutputStream` is closed
+**completes** after the `OutputStream` is closed and buffered data has been emitted
 @@@
 
 ## Example
-Here is an example of a @apidoc[Source] that materializes into a @javadoc[java.io.OutputStream](java.io.OutputStream), and is connected to a Sink which concatenates the incoming @apidoc[util.ByteString]s
+
+Write and close on `blockingIo`, an application-managed @scala[`ExecutionContext`]@java[`ExecutorService`]
+independent of the stream callbacks. Use the separate result of `Sink.fold` to observe the collected bytes.
 
 Scala
 :   @@snip [ToFromJavaIOStreams.scala](/docs/src/test/scala/docs/stream/operators/converters/ToFromJavaIOStreams.scala) { #asJavaOutputStream }
