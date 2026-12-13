@@ -48,8 +48,8 @@ class RestartDocSpec extends PekkoSpec with CompileOnlySpec {
       val settings = RestartSettings(
         minBackoff = 3.seconds,
         maxBackoff = 30.seconds,
-        randomFactor = 0.2 // adds 20% "noise" to vary the intervals slightly
-      ).withMaxRestarts(20, 5.minutes) // limits the amount of restarts to 20 within 5 minutes
+        randomFactor = 0.2 // adds up to 20% after capping the base delay
+      ).withMaxRestarts(20, 5.minutes) // reset the count after a run lasting over 5 minutes
 
       val restartSource = RestartSource.withBackoff(settings) { () =>
         // Create a source from a future of a source

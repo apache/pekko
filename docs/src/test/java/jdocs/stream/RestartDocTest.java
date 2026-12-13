@@ -74,10 +74,10 @@ public class RestartDocTest {
         RestartSettings.create(
                 Duration.ofSeconds(3), // min backoff
                 Duration.ofSeconds(30), // max backoff
-                0.2 // adds 20% "noise" to vary the intervals slightly
+                0.2 // adds up to 20% after capping the base delay
                 )
             .withMaxRestarts(
-                20, Duration.ofMinutes(5)); // limits the amount of restarts to 20 within 5 minutes
+                20, Duration.ofMinutes(5)); // reset the count after a run lasting over 5 minutes
 
     Source<ServerSentEvent, NotUsed> eventStream =
         RestartSource.withBackoff(
