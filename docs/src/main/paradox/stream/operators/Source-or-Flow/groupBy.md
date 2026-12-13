@@ -21,9 +21,22 @@ Demultiplex the incoming stream into separate output streams.
 
 ## Description
 
-This operation demultiplexes the incoming stream into separate output streams, one for each element key. The
-key is computed for each element using the given function. When a new key is encountered for the first time
-a new substream is opened and subsequently fed with all elements belonging to that key.
+The grouping function computes a key for each element. A new key opens a substream if there is room.
+Elements for an active key go to its existing substream, even at the `maxSubstreams` limit.
+
+By default, both active keys and remembered closed keys count towards `maxSubstreams`. Elements for a
+remembered closed key are skipped without trying to open a new group. With `allowClosedSubstreamRecreation`
+enabled, only active keys count. Once `groupBy` has processed a closure, it can open a new substream for
+that key if there is room.
+
+If a new substream would exceed the limit, the supervision decider receives `TooManySubstreamsOpenException`,
+even though the grouping function returned a valid key. The default `Stop` fails the stream and its active
+substreams. `Resume` drops the element without retrying it or evicting an existing group.
+
+For example, with a limit of one and the first letter as the key, suppose `A1` opens a substream that
+stays active. To skip `B1` and deliver `A2` to that same substream, return `Resume` only for
+`TooManySubstreamsOpenException` and `Stop` for other errors. An unconditional resuming decider would
+also drop elements on non-fatal errors in the grouping function.
 
 Note: If `allowClosedSubstreamRecreation` is set to `true` substream completion and incoming
 elements are subject to race-conditions. If elements arrive for a stream that is in the process
@@ -49,7 +62,7 @@ Java
 
 @@@div { .callout }
 
-**emits** an element for which the grouping function returns a group that has not yet been created. Emits the new group
+**emits** a new substream when one is opened for a key
 
 **backpressures** when there is an element pending for a group whose substream backpressures
 

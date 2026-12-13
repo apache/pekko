@@ -99,6 +99,12 @@ class FlowGroupBySpec extends StreamSpec("""
     ByteString(a)
   }
 
+  private def onGroupLimit(directive: => Supervision.Directive): Attributes =
+    ActorAttributes.supervisionStrategy {
+      case _: TooManySubstreamsOpenException => directive
+      case _                                 => Supervision.Stop
+    }
+
   "groupBy" must {
     "work in the happy case" in {
       new SubstreamsSupport(groupCount = 2) {
@@ -350,6 +356,7 @@ class FlowGroupBySpec extends StreamSpec("""
 
       up.sendNext(2)
       val ex = down.expectError()
+      ex shouldBe a[TooManySubstreamsOpenException]
       ex.getMessage should include("too many substreams")
       s1.expectError(ex)
       up.expectCancellation()
@@ -368,6 +375,54 @@ class FlowGroupBySpec extends StreamSpec("""
       down.expectNoMessage(1.second)
       up.sendComplete()
       down.expectComplete()
+    }
+
+    // Characterize the current Restart branch separately from the documented Resume behavior.
+    List(Supervision.Resume, Supervision.Restart).foreach { directive =>
+      s"keep the active substream when exceeding maxSubstreams with $directive" in {
+        val decisions = new AtomicInteger()
+        val (up, groups) = Flow[String]
+          .groupBy(1, _.head)
+          .prefixAndTail(0)
+          .mergeSubstreams
+          .withAttributes(onGroupLimit {
+            decisions.incrementAndGet()
+            directive
+          })
+          .runWith(TestSource[String](), TestSink())
+
+        groups.request(2)
+        up.sendNext("A1")
+        val a = groups.expectNext()._2.runWith(TestSink[String]())
+        a.request(2).expectNext("A1")
+
+        up.sendNext("B1")
+        up.sendNext("A2")
+        a.expectNext("A2")
+        up.sendComplete()
+        a.expectComplete()
+        groups.expectComplete()
+        decisions.get() shouldBe 1
+      }
+    }
+
+    "still stop on a key function error when resuming only on the group limit" in {
+      val error = TE("key failed")
+      val (up, groups) = Flow[String]
+        .groupBy(1, elem => if (elem == "bad") throw error else elem.head)
+        .prefixAndTail(0)
+        .mergeSubstreams
+        .withAttributes(onGroupLimit(Supervision.Resume))
+        .runWith(TestSource[String](), TestSink())
+
+      groups.request(2)
+      up.sendNext("A1")
+      val a = groups.expectNext()._2.runWith(TestSink[String]())
+      a.request(2).expectNext("A1")
+      up.sendNext("bad")
+      (groups.expectError() should be).theSameInstanceAs(error)
+      (a.expectError() should be).theSameInstanceAs(error)
+      up.expectCancellation()
     }
 
     "emit subscribe before completed" in {
