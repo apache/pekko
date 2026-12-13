@@ -488,7 +488,7 @@ class TestKit(system: ActorSystem) {
    * given object. Wait time is bounded by the given duration, with an
    * AssertionFailure being thrown in case of timeout.
    */
-  def expectMsg[T](max: java.time.Duration, obj: T, hint: String): T = expectMsg(max, obj, hint)
+  def expectMsg[T](max: java.time.Duration, obj: T, hint: String): T = tp.expectMsg(max.asScala, hint, obj)
 
   /**
    * Receive one message from the test actor and assert that the given
