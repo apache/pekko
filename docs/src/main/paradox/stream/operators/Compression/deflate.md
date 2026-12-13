@@ -26,7 +26,10 @@ will SYNC_FLUSH after every @apidoc[util.ByteString] so that it is guaranteed th
 coming out of the flow can be fully decompressed without waiting for additional data. This may
 come at a compression performance cost for very small chunks.
 
-Use the overload method with parameters to control the compression level and compatibility with GZip.  
+Use the overloads to set the compression level and framing. By default (`nowrap = false`), the flow emits a
+[zlib stream](https://www.rfc-editor.org/rfc/rfc1950.html). Set `nowrap = true` to emit
+[raw DEFLATE](https://www.rfc-editor.org/rfc/rfc1951.html), without the zlib header or checksum.
+Use @ref:[Compression.gzip](gzip.md) for the [gzip format](https://www.rfc-editor.org/rfc/rfc1952.html).
 
 Since 1.3.0, an overload with an additional `autoFlush` parameter is also available. If `autoFlush` is `true` (the default
 for the other overloads), the compressor flushes after every single element in the stream. If it is `false`, the

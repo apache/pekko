@@ -13,18 +13,22 @@
 
 package docs.stream.io
 
+import java.net.Socket
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+import scala.concurrent.ExecutionContext
+import scala.concurrent.Future
+import scala.util.Using
 
 import org.apache.pekko
 import pekko.stream.scaladsl.Tcp._
 import pekko.stream.scaladsl._
 import pekko.testkit.PekkoSpec
+import pekko.testkit.SocketUtil
 import pekko.testkit.TestProbe
 import pekko.util.ByteString
-
-import scala.concurrent.Future
-import pekko.testkit.SocketUtil
-import scala.concurrent.ExecutionContext
 
 class StreamTcpDocSpec extends PekkoSpec {
 
@@ -34,37 +38,61 @@ class StreamTcpDocSpec extends PekkoSpec {
   def println(s: String) = ()
 
   "simple server connection" in {
-    {
-      // #echo-server-simple-bind
-      val binding: Future[ServerBinding] =
-        Tcp(system).bind("127.0.0.1", 8888).to(Sink.ignore).run()
+    val port = 0
+    // #echo-server-simple-bind
+    val connections: Source[IncomingConnection, Future[ServerBinding]] =
+      Tcp(system).bind("127.0.0.1", port)
+    // #echo-server-simple-bind
 
-      binding.map { b =>
-        b.unbind().onComplete {
-          case _ => // ...
-        }
-      }
-      // #echo-server-simple-bind
-    }
-    {
-      val (host, port) = SocketUtil.temporaryServerHostnameAndPort()
-      // #echo-server-simple-handle
-      import org.apache.pekko.stream.scaladsl.Framing
+    // #echo-server-simple-handle
+    val echo = Flow[ByteString]
+      .via(Framing.delimiter(ByteString("\n"), maximumFrameLength = 256, allowTruncation = true))
+      .map(_.utf8String)
+      .map(_ + "!!!\n")
+      .map(ByteString(_))
 
-      val connections: Source[IncomingConnection, Future[ServerBinding]] =
-        Tcp(system).bind(host, port)
-      connections.runForeach { connection =>
+    val closeWithoutReply = Flow.fromSinkAndSource(Sink.cancelled[ByteString], Source.empty[ByteString])
+    val atCapacity = new AtomicBoolean(false)
+
+    val binding: Future[ServerBinding] = connections
+      .to(Sink.foreach[IncomingConnection] { connection =>
         println(s"New connection from: ${connection.remoteAddress}")
+        connection.handleWith(if (atCapacity.get()) closeWithoutReply else echo)
+      })
+      .run()
+    // #echo-server-simple-handle
 
-        val echo = Flow[ByteString]
-          .via(Framing.delimiter(ByteString("\n"), maximumFrameLength = 256, allowTruncation = true))
-          .map(_.utf8String)
-          .map(_ + "!!!\n")
-          .map(ByteString(_))
-
-        connection.handleWith(echo)
+    val server = binding.futureValue
+    try {
+      atCapacity.set(true)
+      Using.resource(new Socket()) { client =>
+        client.connect(server.localAddress, 5000)
+        client.setSoTimeout(5000)
+        client.getInputStream.read() shouldBe -1
       }
-      // #echo-server-simple-handle
+
+      atCapacity.set(false)
+      Using.resource(new Socket()) { client =>
+        client.connect(server.localAddress, 5000)
+        client.setSoTimeout(5000)
+        def exchange(request: String, expected: String): Unit = {
+          client.getOutputStream.write(request.getBytes(UTF_8))
+          val bytes = client.getInputStream.readNBytes(expected.getBytes(UTF_8).length)
+          new String(bytes, UTF_8) shouldBe expected
+        }
+
+        exchange("first\n", "first!!!\n")
+
+        // #echo-server-unbind
+        val unbound: Future[Unit] = binding.flatMap(_.unbind())
+        // #echo-server-unbind
+        unbound.futureValue
+        server.whenUnbound.futureValue
+
+        exchange("second\n", "second!!!\n")
+      }
+    } finally {
+      if (!server.whenUnbound.isCompleted) server.unbind().futureValue
     }
   }
 

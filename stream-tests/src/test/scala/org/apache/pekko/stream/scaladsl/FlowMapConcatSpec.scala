@@ -13,13 +13,17 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
+
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.stream.ActorAttributes
 import pekko.stream.Supervision
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.scaladsl.TestSource
 
 class FlowMapConcatSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
@@ -81,6 +85,85 @@ class FlowMapConcatSpec extends StreamSpec("""
         .request(4)
         .expectNext(1, 2, 4, 5)
         .expectComplete()
+    }
+
+    for ((strategy, directive) <- List("resume" -> Supervision.Resume, "restart" -> Supervision.Restart)) {
+      s"wait for demand before inspecting another iterator element when using $strategy" in assertAllStagesStopped {
+        val failure = new Exception("cannot find next element") with NoStackTrace
+        val attempts = new AtomicInteger
+        val (upstream, downstream) = TestSource[Int]()
+          .mapConcat {
+            case 1 =>
+              Iterator(10, 11).filter { n =>
+                if (n == 11) {
+                  attempts.incrementAndGet()
+                  throw failure
+                }
+                true
+              }
+            case n => Iterator.single(n * 10)
+          }
+          .withAttributes(ActorAttributes.supervisionStrategy { cause =>
+            if (cause eq failure) directive else Supervision.Stop
+          })
+          .toMat(TestSink[Int]())(Keep.both)
+          .run()
+
+        downstream.request(1)
+        upstream.sendNext(1).sendNext(2).sendComplete()
+
+        downstream.expectNext(10)
+        attempts.get() shouldBe 0
+
+        downstream.request(1).expectNext(20).expectComplete()
+        attempts.get() shouldBe 1
+      }
+
+      s"discard the rest of an iterator that yielded an invalid element when using $strategy" in
+      assertAllStagesStopped {
+        val (upstream, downstream) = TestSource[Int]()
+          .mapConcat(_ => List(null, "discarded"))
+          .withAttributes(ActorAttributes.supervisionStrategy { cause =>
+            testActor ! cause
+            directive
+          })
+          .toMat(TestSink[String]())(Keep.both)
+          .run()
+
+        downstream.request(1)
+        upstream.sendNext(1)
+        expectMsgType[NullPointerException]
+
+        upstream.sendComplete()
+        downstream.expectComplete()
+      }
+
+      s"supervise iterator errors while handling upstream completion when using $strategy" in assertAllStagesStopped {
+        val failHasNext = new AtomicBoolean
+        val failure = new Exception("iterator no longer readable") with NoStackTrace
+        val (upstream, downstream) = TestSource[Int]()
+          .mapConcat { n =>
+            new Iterator[Int] {
+              override def hasNext: Boolean = if (failHasNext.get()) throw failure else true
+              override def next(): Int = n
+            }
+          }
+          .withAttributes(ActorAttributes.supervisionStrategy { cause =>
+            testActor ! cause
+            if (cause eq failure) directive else Supervision.Stop
+          })
+          .toMat(TestSink[Int]())(Keep.both)
+          .run()
+
+        downstream.request(1)
+        upstream.sendNext(1)
+        downstream.expectNext(1)
+
+        failHasNext.set(true)
+        upstream.sendComplete()
+        downstream.expectComplete()
+        expectMsg(failure)
+      }
     }
 
   }

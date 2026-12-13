@@ -150,14 +150,6 @@ import pekko.annotation.InternalApi
 /**
  * INTERNAL API
  */
-@InternalApi private[pekko] object Always extends TransferState {
-  def isReady = true
-  def isCompleted = false
-}
-
-/**
- * INTERNAL API
- */
 @InternalApi private[pekko] final case class TransferPhase(precondition: TransferState)(val action: () => Unit)
 
 /**

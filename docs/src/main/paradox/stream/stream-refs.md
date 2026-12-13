@@ -88,7 +88,7 @@ A @scala[@scaladoc[`SourceRef`](pekko.stream.SourceRef)]@java[@javadoc[`SourceRe
 can be offered to a remote actor system in order for it to consume some source of data that we have prepared
 locally. 
 
-In order to share a `Source` with a remote endpoint you need to materialize it by running it into the `Sink.sourceRef`.
+To share a `Source` with a remote endpoint, run it into the sink returned by `StreamRefs.sourceRef()`.
 That `Sink` materializes the `SourceRef` that you can then send to other nodes.
 
 Scala
@@ -149,7 +149,7 @@ Java
 
 The process of preparing and running a `SinkRef`-powered distributed stream is shown by the animation below:
 
-![SourceRef usage animation](../images/sink-ref-animation.gif)
+![SinkRef usage animation](../images/sink-ref-animation.gif)
 
 @@@ warning
   A `SinkRef` is *by design* "single-shot"; i.e., it may only be materialized once.

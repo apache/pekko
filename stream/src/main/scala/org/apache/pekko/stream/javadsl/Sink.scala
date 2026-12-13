@@ -203,12 +203,12 @@ object Sink {
   /**
    * A `Sink` that materializes into a [[org.reactivestreams.Publisher]].
    *
-   * If `fanout` is `true`, the materialized `Publisher` will support multiple `Subscriber`s and
+   * If `fanout` is `AsPublisher.WITH_FANOUT`, the materialized `Publisher` will support multiple `Subscriber`s and
    * the size of the `inputBuffer` configured for this operator becomes the maximum number of elements that
    * the fastest [[org.reactivestreams.Subscriber]] can be ahead of the slowest one before slowing
    * the processing down due to back pressure.
    *
-   * If `fanout` is `false` then the materialized `Publisher` will only support a single `Subscriber` and
+   * If `fanout` is `AsPublisher.WITHOUT_FANOUT`, the materialized `Publisher` will only support a single `Subscriber` and
    * reject any additional `Subscriber`s.
    */
   def asPublisher[T](fanout: AsPublisher): Sink[T, Publisher[T]] =
@@ -436,7 +436,7 @@ object Sink {
       .asJava
 
   /**
-   * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
+   * Combines two or more sinks using the given fan-out strategy and discards their materialized values.
    */
   def combine[T, U](
       output1: Sink[U, ?],
@@ -450,7 +450,9 @@ object Sink {
   }
 
   /**
-   * Combine two sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink` with 2 outlets.
+   * Connects the two outlets of the fan-out junction to `first` and `second`.
+   * The combined sink has one inlet and no outlets. At materialization, `matF` receives
+   * the two sinks' materialized values in argument order. Use `Keep.both()` to keep both.
    * @since 1.1.0
    */
   def combineMat[T, U, M1, M2, M](
@@ -463,8 +465,8 @@ object Sink {
   }
 
   /**
-   * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
-   * The fanoutGraph's outlets size must match the provides sinks'.
+   * Combines sinks and keeps their materialized values in iteration order.
+   * The fan-out junction must have one outlet per sink.
    * @since 1.1.0
    */
   def combine[T, U, M](
@@ -555,25 +557,29 @@ object Sink {
       .mapMaterializedValue(_.asJava)
 
   /**
-   * Defers invoking the `create` function to create a sink until there is a first element passed from upstream.
+   * Calls `create` when the first element arrives. If the nested sink is materialized, the outer
+   * `CompletionStage<M>` supplies its materialized value `M`, without waiting for the nested sink to complete.
    *
-   * The materialized future value is completed with the materialized value of the created sink when that has successfully
-   * been materialized.
+   * If upstream ends before the first element, `create` is not called. The outer stage completes exceptionally
+   * with [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
    *
-   * If the `create` function throws or returns or the stream fails to materialize, in this
-   * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
+   * If `create` throws a non-fatal exception, the outer stage completes exceptionally with that exception.
+   * Even after `create` returns a sink, an upstream failure can prevent it from being materialized.
+   * In that case, the outer stage completes exceptionally with the upstream error.
    */
   def lazySink[T, M](create: Creator[? <: Sink[T, M]]): Sink[T, CompletionStage[M]] =
     lazyCompletionStageSink(() => CompletableFuture.completedFuture(create.create()))
 
   /**
-   * Defers invoking the `create` function to create a future sink until there is a first element passed from upstream.
+   * Calls `create` when the first element arrives. If the nested sink is materialized, the outer
+   * `CompletionStage<M>` supplies its materialized value `M`, without waiting for the nested sink to complete.
    *
-   * The materialized future value is completed with the materialized value of the created sink when that has successfully
-   * been materialized.
+   * If upstream ends before the first element, `create` is not called. The outer stage completes exceptionally
+   * with [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
    *
-   * If the `create` function throws or returns a future that is failed, or the stream fails to materialize, in this
-   * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
+   * If `create` throws a non-fatal exception or the stage it returns completes exceptionally,
+   * the outer stage reports the factory error unless it has already failed. An upstream failure
+   * can still fail the outer stage before the factory result is processed.
    */
   def lazyCompletionStageSink[T, M](
       create: Creator[? <: CompletionStage[? <: Sink[T, M]]]): Sink[T, CompletionStage[M]] =
@@ -620,7 +626,7 @@ final class Sink[In, Mat](delegate: scaladsl.Sink[In, Mat]) extends Graph[SinkSh
    *
    * '''Backpressures when''' original [[Sink]] backpressures
    *
-   * '''Cancels when''' original [[Sink]] backpressures
+   * '''Cancels when''' original [[Sink]] cancels
    * @since 1.1.0
    */
   def contramap[In2](f: function.Function[? >: In2, ? <: In]): Sink[In2, Mat] =

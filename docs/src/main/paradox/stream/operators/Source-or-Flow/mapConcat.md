@@ -26,6 +26,11 @@ This can be used to flatten collections into individual stream elements.
 Returning an empty iterable results in zero elements being passed downstream
 rather than the stream being cancelled.
 
+If the mapping function or its iterator throws, `Stop` fails the stream. With
+`Resume` or `Restart`, the operator discards the rest of that input element's
+output and continues with the next input element, if any. Output elements
+already emitted are not affected.
+
 See also @ref:[statefulMapConcat](statefulMapConcat.md), @ref:[flatMapConcat](flatMapConcat.md), @ref:[flatMapMerge](flatMapMerge.md)
 
 ## Example

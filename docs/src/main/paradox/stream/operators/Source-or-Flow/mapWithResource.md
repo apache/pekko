@@ -71,6 +71,10 @@ Scala
 Java
 :   @@snip [UnfoldResource.java](/docs/src/test/java/jdocs/stream/operators/sourceorflow/MapWithResource.java) { #mapWithResource }
 
+@java[The three-argument overload accepts Pekko callbacks that can throw checked exceptions.
+To reuse a `Supplier`, `BiFunction` and `Function` from `java.util.function`, pass method references:
+`source.mapWithResource(open::get, map::apply, close::apply)`.]
+
 In this example we retrieve data from two tables with the same shared connection, and transform the results
 to individual records with @scala[`mapConcat(identity)`]@java[`mapConcat(elems -> elems)`], once done the connection is closed.
 

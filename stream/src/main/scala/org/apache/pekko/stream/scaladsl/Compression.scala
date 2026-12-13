@@ -74,7 +74,8 @@ object Compression {
    * Same as `deflate` with configurable level and nowrap
    *
    * @param level Compression level (0-9)
-   * @param nowrap if true then use GZIP compatible compression
+   * @param nowrap if true, writes raw DEFLATE; otherwise, writes the zlib format.
+   *               Use `gzip` for gzip framing.
    */
   def deflate(level: Int, nowrap: Boolean): Flow[ByteString, ByteString, NotUsed] =
     CompressionUtils.compressorFlow(() => new DeflateCompressor(level, nowrap))
@@ -83,7 +84,8 @@ object Compression {
    * Same as `deflate` with configurable level, nowrap and autoFlush.
    *
    * @param level Compression level (0-9)
-   * @param nowrap if true then use GZIP compatible compression
+   * @param nowrap if true, writes raw DEFLATE; otherwise, writes the zlib format.
+   *               Use `gzip` for gzip framing.
    * @param autoFlush If true will automatically flush after every single element in the stream.
    *
    * @since 1.3.0
@@ -103,7 +105,8 @@ object Compression {
    * Creates a Flow that decompresses a deflate-compressed stream of data.
    *
    * @param maxBytesPerChunk Maximum length of an output [[pekko.util.ByteString]] chunk.
-   * @param nowrap if true then use GZIP compatible decompression
+   * @param nowrap if true, reads raw DEFLATE; otherwise, reads the zlib format.
+   *               Use `gzipDecompress` for gzip framing.
    */
   def inflate(maxBytesPerChunk: Int, nowrap: Boolean): Flow[ByteString, ByteString, NotUsed] =
     Flow[ByteString].via(new DeflateDecompressor(maxBytesPerChunk, nowrap)).named("inflate")

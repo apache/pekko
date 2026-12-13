@@ -19,14 +19,18 @@ import java.util.concurrent.locks.LockSupport
 
 import scala.annotation.tailrec
 import scala.concurrent.Await
+import scala.concurrent.CanAwait
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
+import scala.util.Try
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.stream.ActorAttributes.supervisionStrategy
 import pekko.stream.Attributes
+import pekko.stream.Supervision
 import pekko.stream.Supervision.resumingDecider
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl._
@@ -38,6 +42,21 @@ import pekko.testkit.TestProbe
 import org.scalatest.concurrent.PatienceConfiguration.Timeout
 
 class FlowMapAsyncUnorderedSpec extends StreamSpec {
+
+  private class ForwardingFuture[T](delegate: Future[T]) extends Future[T] {
+    override def onComplete[U](f: Try[T] => U)(implicit executor: ExecutionContext): Unit = delegate.onComplete(f)
+    override def isCompleted: Boolean = delegate.isCompleted
+    override def value: Option[Try[T]] = delegate.value
+    override def ready(atMost: Duration)(implicit permit: CanAwait): this.type = {
+      delegate.ready(atMost)
+      this
+    }
+    override def result(atMost: Duration)(implicit permit: CanAwait): T = delegate.result(atMost)
+    override def transform[S](f: Try[T] => Try[S])(implicit executor: ExecutionContext): Future[S] =
+      delegate.transform(f)
+    override def transformWith[S](f: Try[T] => Future[S])(implicit executor: ExecutionContext): Future[S] =
+      delegate.transformWith(f)
+  }
 
   "A Flow with mapAsyncUnordered" must {
 
@@ -256,6 +275,74 @@ class FlowMapAsyncUnorderedSpec extends StreamSpec {
         .request(10)
         .expectNextUnordered(1, 2, 4, 5)
         .expectComplete()
+    }
+
+    for {
+      parallelism <- 1 to 2
+      directive <- Seq(Supervision.Resume, Supervision.Restart)
+    } {
+      s"drop a null future under $directive supervision with parallelism $parallelism" in {
+        val errors = new AtomicInteger
+        val out = Source(List(1, 2, 3))
+          .mapAsyncUnordered(parallelism)(n => if (n == 2) Future.successful(n) else null)
+          .withAttributes(supervisionStrategy {
+            case _: NullPointerException =>
+              val _ = errors.incrementAndGet()
+              directive
+            case _ => Supervision.Stop
+          })
+          .runWith(TestSink[Int]())
+        try {
+          out.requestNext(2).expectComplete()
+          errors.get() shouldBe 2
+        } finally out.cancel()
+      }
+    }
+
+    for (duringRegistration <- Seq(false, true)) {
+      val operation = if (duringRegistration) "onComplete" else "value"
+
+      s"recover the slot when reading a future's $operation throws" in {
+        val failure = Utils.TE(operation)
+        val broken = new ForwardingFuture[Int](Future.never) {
+          override def value: Option[Try[Int]] =
+            if (duringRegistration) super.value else throw failure
+          override def onComplete[U](f: Try[Int] => U)(implicit executor: ExecutionContext): Unit =
+            throw failure
+        }
+        val pending = Promise[Int]()
+        val out = Source(List(1, 2, 3))
+          .mapAsyncUnordered(2) {
+            case 1 => pending.future
+            case 2 => broken
+            case n => Future.successful(n)
+          }
+          .withAttributes(supervisionStrategy {
+            case ex if ex eq failure => Supervision.Resume
+            case _                   => Supervision.Stop
+          })
+          .runWith(TestSink[Int]())
+        try {
+          // Element 3 can only run if the failed future's slot did not remain occupied by element 2.
+          out.request(2).expectNext(3)
+          pending.success(1)
+          out.expectNext(1).expectComplete()
+        } finally out.cancel()
+      }
+    }
+
+    "handle a pending future that completes during callback registration" in {
+      val pending = Promise[Int]()
+      val duringRegistration = new ForwardingFuture[Int](pending.future) {
+        override def onComplete[U](f: Try[Int] => U)(implicit executor: ExecutionContext): Unit = {
+          pending.success(1)
+          super.onComplete(f)
+        }
+      }
+      Source(List(1, 2))
+        .mapAsyncUnordered(1)(n => if (n == 1) duringRegistration else Future.successful(n))
+        .runWith(TestSink[Int]())
+        .request(2).expectNext(1, 2).expectComplete()
     }
 
     "ignore element when future is completed with null" in {

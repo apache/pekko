@@ -63,6 +63,9 @@ object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
 
   /**
    * Represents an accepted incoming TCP connection.
+   *
+   * @param flow The flow for this accepted connection. It can be materialized only once, either directly
+   *             or via `handleWith`.
    */
   final case class IncomingConnection(
       localAddress: InetSocketAddress,

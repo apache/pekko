@@ -50,15 +50,20 @@ class TimeoutSettingsSpec extends AnyWordSpec with Matchers {
         """).heartbeatInterval shouldEqual 20.second
     }
 
-    "not allow interval to be greater or equal to half the interval" in {
-      intercept[IllegalArgumentException] {
-        conf("""
+    "require heartbeat-interval to be less than half of heartbeat-timeout" in {
+      def withInterval(interval: String): TimeoutSettings =
+        conf(s"""
           heartbeat-timeout=100s
-          heartbeat-interval=50s
+          heartbeat-interval=$interval
           lease-operation-timeout=5s
         """)
-      }.getMessage shouldEqual "requirement failed: heartbeat-interval must be less than half heartbeat-timeout"
 
+      withInterval("49999ms").heartbeatInterval shouldEqual 49999.millis
+      Seq("50s", "50001ms").foreach { interval =>
+        intercept[IllegalArgumentException] {
+          withInterval(interval)
+        }.getMessage shouldEqual "requirement failed: heartbeat-interval must be less than half heartbeat-timeout"
+      }
     }
   }
 

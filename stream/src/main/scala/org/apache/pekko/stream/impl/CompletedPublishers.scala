@@ -73,17 +73,3 @@ import org.reactivestreams.{ Publisher, Subscriber, Subscription }
   override def onComplete(): Unit = ()
   override def onNext(t: T): Unit = ()
 }
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] case object RejectAdditionalSubscribers extends Publisher[Nothing] {
-  import ReactiveStreamsCompliance._
-  override def subscribe(subscriber: Subscriber[? >: Nothing]): Unit =
-    try rejectAdditionalSubscriber(subscriber, "Publisher")
-    catch {
-      case _: SpecViolation => // nothing we can do
-    }
-  def apply[T]: Publisher[T] = this.asInstanceOf[Publisher[T]]
-  override def toString: String = "already-subscribed-publisher"
-}

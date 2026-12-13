@@ -48,6 +48,17 @@ class GraphWireTapSpec extends StreamSpec("""
       tps.expectComplete()
     }
 
+    "deliver the latest pending element without further demand from the main sink" in {
+      val tap, main = TestSink[Int]()
+      val (tapProbe, mainProbe) = Source(1 to 6).wireTapMat(tap)(Keep.right).toMat(main)(Keep.both).run()
+
+      try {
+        mainProbe.request(3).expectNext(1, 2, 3)
+        tapProbe.requestNext(3)
+      } finally mainProbe.cancel()
+      tapProbe.expectComplete()
+    }
+
     "wireTap must cancel if main sink cancels" in {
       val tp, mp = TestSink[Int]()
       val (tps, mps) = Source(1 to 6).wireTapMat(tp)(Keep.right).toMat(mp)(Keep.both).run()

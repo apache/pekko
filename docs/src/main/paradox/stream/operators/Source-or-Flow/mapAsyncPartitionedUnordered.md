@@ -33,6 +33,10 @@ Up to `parallelism` elements can be processed concurrently for a partition and p
 order of the partitions that triggered them. In other words, the order of the output elements will be preserved only within a partition.
 For use cases where order matters, `mapAsyncPartitioned` can be used.
 
+A synchronous exception from either function is supervised in the same way as a failed
+@scala[`Future`] @java[`CompletionStage`], even if the element had to wait for its partition.
+The default `Stop` strategy fails the stream; `Resume` and `Restart` drop the element without retrying it.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

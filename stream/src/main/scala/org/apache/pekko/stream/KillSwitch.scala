@@ -24,15 +24,10 @@ import pekko.stream.stage._
 import pekko.{ Done, NotUsed }
 
 /**
- * Creates shared or single kill switches which can be used to control completion of graphs from the outside.
- *  - The factory ``shared()`` returns a [[SharedKillSwitch]] which provides a [[Graph]] of [[FlowShape]] that can be
- *    used in arbitrary number of graphs and materializations. The switch simultaneously
- *    controls completion in all of those graphs.
- *  - The factory ``single()`` returns a [[Graph]] of [[FlowShape]] that materializes to a [[UniqueKillSwitch]]
- *    which is always unique
- *    to that materialized Flow itself.
- *
- * Creates a [[SharedKillSwitch]] that can be used to externally control the completion of various streams.
+ * Creates switches for controlling stream termination from outside the stream.
+ *  - `single` and `singleBidi` create graphs that materialize to a new [[UniqueKillSwitch]] on each run.
+ *    The switch controls one flow (`single`) or both directions of a bidirectional stage (`singleBidi`).
+ *  - `shared` creates a [[SharedKillSwitch]] that can control multiple materialized flows.
  */
 object KillSwitches {
 
@@ -48,16 +43,16 @@ object KillSwitches {
    * Creates a new [[Graph]] of [[FlowShape]] that materializes to an external switch that allows external completion
    * of that unique materialization. Different materializations result in different, independent switches.
    *
-   * For a Bidi version see [[KillSwitch#singleBidi]]
+   * For a Bidi version see [[KillSwitches#singleBidi]]
    */
   def single[T]: Graph[FlowShape[T, T], UniqueKillSwitch] =
     UniqueKillSwitchStage.asInstanceOf[Graph[FlowShape[T, T], UniqueKillSwitch]]
 
   /**
-   * Creates a new [[Graph]] of [[FlowShape]] that materializes to an external switch that allows external completion
-   * of that unique materialization. Different materializations result in different, independent switches.
+   * Creates a [[Graph]] of [[BidiShape]] that materializes to a [[UniqueKillSwitch]] controlling both directions.
+   * Each materialization has its own independent switch.
    *
-   * For a Flow version see [[KillSwitch#single]]
+   * For a Flow version see [[KillSwitches#single]]
    */
   def singleBidi[T1, T2]: Graph[BidiShape[T1, T1, T2, T2], UniqueKillSwitch] =
     UniqueBidiKillSwitchStage.asInstanceOf[Graph[BidiShape[T1, T1, T2, T2], UniqueKillSwitch]]
@@ -144,21 +139,21 @@ object KillSwitches {
 }
 
 /**
- * A [[KillSwitch]] allows completion of [[Graph]]s from the outside by completing [[Graph]]s of [[FlowShape]] linked
- * to the switch. Depending on whether the [[KillSwitch]] is a [[UniqueKillSwitch]] or a [[SharedKillSwitch]] one or
- * multiple streams might be linked with the switch. For details see the documentation of the concrete subclasses of
- * this interface.
+ * Controls stream termination from outside the stream. A [[UniqueKillSwitch]] controls one materialized
+ * stage of [[FlowShape]] or [[BidiShape]]. A [[SharedKillSwitch]] can control multiple materialized flows.
+ *
+ * Only the first termination request takes effect.
  */
 //#kill-switch
 trait KillSwitch {
 
   /**
-   * After calling [[KillSwitch#shutdown]] the linked [[Graph]]s of [[FlowShape]] are completed normally.
+   * Requests normal completion. Each linked stage cancels its open inputs and completes its open outputs.
    */
   def shutdown(): Unit
 
   /**
-   * After calling [[KillSwitch#abort]] the linked [[Graph]]s of [[FlowShape]] are failed.
+   * Requests failure. Each linked stage cancels its open inputs and fails its open outputs with `ex`.
    */
   def abort(ex: Throwable): Unit
 }
@@ -198,35 +193,27 @@ private[stream] final class TerminationSignal {
 }
 
 /**
- * A [[UniqueKillSwitch]] is always a result of a materialization (unlike [[SharedKillSwitch]] which is constructed
- * before any materialization) and it always controls that graph and operator which yielded the materialized value.
+ * Controls only the stage that materialized this switch. Each materialization of `KillSwitches.single`
+ * or `KillSwitches.singleBidi` creates an independent switch, unlike a [[SharedKillSwitch]].
  *
- * After calling [[UniqueKillSwitch#shutdown]] the running instance of the [[Graph]] of [[FlowShape]] that materialized to the
- * [[UniqueKillSwitch]] will complete its downstream and cancel its upstream (unless if finished or failed already in which
- * case the command is ignored). Subsequent invocations of completion commands will be ignored.
+ * With `single`, the switch controls one flow. With `singleBidi`, a call to `shutdown()` or `abort(ex)`
+ * applies to both directions. Neither command can target one direction alone.
  *
- * After calling [[UniqueKillSwitch#abort]] the running instance of the [[Graph]] of [[FlowShape]] that materialized to the
- * [[UniqueKillSwitch]] will fail its downstream with the provided exception and cancel its upstream
- * (unless if finished or failed already in which case the command is ignored). Subsequent invocations of
- * completion commands will be ignored.
+ * In contrast, the bidirectional stage forwards ordinary upstream completion or failure only to the
+ * matching outlet. Downstream cancellation cancels only the matching inlet. The surrounding graph can
+ * still couple the two directions.
  *
- * It is also possible to individually cancel, complete or fail upstream and downstream parts by calling the corresponding
- * methods.
+ * Only the first termination request takes effect. Requests after the stage has stopped have no effect.
  */
 final class UniqueKillSwitch private[stream] (private val promise: Promise[Done]) extends KillSwitch {
 
   /**
-   * After calling [[UniqueKillSwitch#shutdown]] the running instance of the [[Graph]] of [[FlowShape]] that materialized to the
-   * [[UniqueKillSwitch]] will complete its downstream and cancel its upstream (unless if finished or failed already in which
-   * case the command is ignored). Subsequent invocations of completion commands will be ignored.
+   * Requests cancellation of all open inputs and normal completion of all open outputs of this stage.
    */
   def shutdown(): Unit = promise.trySuccess(Done)
 
   /**
-   * After calling [[UniqueKillSwitch#abort]] the running instance of the [[Graph]] of [[FlowShape]] that materialized to the
-   * [[UniqueKillSwitch]] will fail its downstream with the provided exception and cancel its upstream
-   * (unless if finished or failed already in which case the command is ignored). Subsequent invocations of
-   * completion commands will be ignored.
+   * Requests cancellation of all open inputs and failure of all open outputs of this stage with `ex`.
    */
   def abort(ex: Throwable): Unit = promise.tryFailure(ex)
 
@@ -235,19 +222,14 @@ final class UniqueKillSwitch private[stream] (private val promise: Promise[Done]
 
 /**
  * A [[SharedKillSwitch]] is a provider for [[Graph]]s of [[FlowShape]] that can be completed or failed from the outside.
- * A [[Graph]] returned by the switch can be materialized arbitrary amount of times: every newly materialized [[Graph]]
+ * A [[Graph]] returned by the switch can be materialized any number of times: every newly materialized [[Graph]]
  * belongs to the switch from which it was acquired. Multiple [[SharedKillSwitch]] instances are isolated from each other,
- * shutting down or aborting on instance does not affect the [[Graph]]s provided by another instance.
+ * shutting down or aborting one instance does not affect the [[Graph]]s provided by another instance.
  *
- * After calling [[SharedKillSwitch#shutdown]] all materialized, running instances of all [[Graph]]s provided by the
- * [[SharedKillSwitch]] will complete their downstreams and cancel their upstreams (unless if finished or failed already in which
- * case the command is ignored). Subsequent invocations of [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be
- * ignored.
- *
- * After calling [[SharedKillSwitch#abort]] all materialized, running instances of all [[Graph]]s provided by the
- * [[SharedKillSwitch]] will fail their downstreams with the provided exception and cancel their upstreams
- * (unless it finished or failed already in which case the command is ignored). Subsequent invocations of
- * [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be ignored.
+ * The switch retains the first termination signal it accepts from [[SharedKillSwitch#shutdown]] or
+ * [[SharedKillSwitch#abort]]. Running and later materialized flows cancel their upstreams and either complete their
+ * downstreams normally (shutdown) or fail them with the supplied exception (abort). Already terminated flows are unaffected.
+ * Subsequent termination requests have no effect. Use a new [[SharedKillSwitch]] for a new lifecycle.
  *
  * The [[Graph]]s provided by the [[SharedKillSwitch]] do not modify the passed through elements in any way or affect
  * backpressure in the stream. All provided [[Graph]]s provide the parent [[SharedKillSwitch]] as materialized value.
@@ -259,32 +241,25 @@ final class SharedKillSwitch private[stream] (val name: String) extends KillSwit
   private val _flow: Graph[FlowShape[Any, Any], SharedKillSwitch] = new SharedKillSwitchFlow
 
   /**
-   * After calling [[SharedKillSwitch#shutdown]] all materialized, running instances of all [[Graph]]s provided by the
-   * [[SharedKillSwitch]] will complete their downstreams and cancel their upstreams (unless if finished or failed already in which
-   * case the command is ignored). Subsequent invocations of [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be
-   * ignored.
+   * If this call sets the switch's termination signal, running and later materialized flows cancel their
+   * upstreams and complete their downstreams normally. Otherwise this call has no effect.
    */
   def shutdown(): Unit = terminationSignal.tryComplete(Success(Done))
 
   /**
-   * After calling [[SharedKillSwitch#abort]] all materialized, running instances of all [[Graph]]s provided by the
-   * [[SharedKillSwitch]] will fail their downstreams with the provided exception and cancel their upstreams
-   * (unless it finished or failed already in which case the command is ignored). Subsequent invocations of
-   * [[SharedKillSwitch#shutdown]] and [[SharedKillSwitch#abort]] will be ignored.
-   *
-   * These provided [[Graph]]s materialize to their owning switch. This might make certain integrations simpler than
-   * passing around the switch instance itself.
+   * If this call sets the switch's termination signal, running and later materialized flows cancel their
+   * upstreams and fail their downstreams with `reason`. Otherwise this call has no effect.
    *
    * @param reason The exception to be used for failing the linked [[Graph]]s
    */
   def abort(reason: Throwable): Unit = terminationSignal.tryComplete(Failure(reason))
 
   /**
-   * Returns a typed Flow of a requested type that will be linked to this [[SharedKillSwitch]] instance. By invoking
-   * [[SharedKillSwitch#shutdown]] or [[SharedKillSwitch#abort]] all running instances of all provided [[Graph]]s by this
-   * switch will be stopped normally or failed.
+   * Returns a typed flow linked to this switch. If materialized after the switch has accepted a termination signal,
+   * it cancels upstream and completes or fails downstream according to that signal.
+   * You can use the materialized switch instead of passing it around separately.
    *
-   * @tparam T Type of the elements the Flow will forward
+   * @tparam T Type of the elements the flow will forward
    * @return   A reusable [[Graph]] that is linked with the switch. The materialized value provided is this switch itself.
    */
   def flow[T]: Graph[FlowShape[T, T], SharedKillSwitch] = _flow.asInstanceOf[Graph[FlowShape[T, T], SharedKillSwitch]]

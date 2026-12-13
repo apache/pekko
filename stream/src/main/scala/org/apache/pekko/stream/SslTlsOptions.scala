@@ -103,12 +103,14 @@ object TLSClosing {
   def eagerClose: TLSClosing = EagerClose
 
   /**
-   * Java API: obtain the [[IgnoreCancel]] singleton value.
+   * Scala API: obtain the [[IgnoreCancel]] singleton value.
+   * From Java on the JVM, `org.apache.pekko.stream.IgnoreCancel$.MODULE$` refers to the Scala singleton.
    */
   def ignoreCancel: TLSClosing = IgnoreCancel
 
   /**
-   * Java API: obtain the [[IgnoreComplete]] singleton value.
+   * Scala API: obtain the [[IgnoreComplete]] singleton value.
+   * From Java on the JVM, `org.apache.pekko.stream.IgnoreComplete$.MODULE$` refers to the Scala singleton.
    */
   def ignoreComplete: TLSClosing = IgnoreComplete
 
@@ -252,8 +254,9 @@ object TLSProtocol {
   object NegotiateNewSession extends NegotiateNewSession(None, None, None, None) {
 
     /**
-     * Java API: obtain the default value (which will leave the SSLEngine’s
-     * settings unchanged).
+     * Obtain the default value (which will leave the SSLEngine’s settings unchanged).
+     *
+     * For Java source compatible with both Scala 2.13 and Scala 3 artifacts, use `TLSProtocol.negotiateNewSession()`.
      */
     def withDefaults: NegotiateNewSession = this
 

@@ -21,7 +21,9 @@ Allow switching to alternative Source when a failure has happened upstream.
 
 ## Description
 
-Allow switching to alternative Source when a failure has happened upstream.
+When the recovery function matches a failure and returns an alternative source, the operator
+switches to that source. Matching a failure does not guarantee successful completion. The replacement
+source can emit further elements or complete without emitting any.
 
 Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
 
@@ -29,11 +31,11 @@ Throwing an exception inside `recoverWith` _will_ be logged on ERROR level autom
 
 @@@div { .callout }
 
-**emits** the element is available from the upstream or upstream is failed and pf returns alternative Source
+**emits** when an element is available from the original upstream or the current recovery source
 
 **backpressures** downstream backpressures, after failure happened it backpressures to alternative Source
 
-**completes** upstream completes or upstream failed with exception pf can handle
+**completes** when the original upstream or the current recovery source completes normally
 
 @@@
 

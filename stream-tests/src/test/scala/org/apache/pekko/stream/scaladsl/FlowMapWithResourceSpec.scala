@@ -35,12 +35,11 @@ import org.apache.pekko
 import pekko.Done
 import pekko.stream.ActorAttributes.supervisionStrategy
 import pekko.stream.Supervision.{ restartingDecider, resumingDecider, stoppingDecider }
-import pekko.stream.impl.StreamSupervisor.Children
-import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
+import pekko.stream.impl.fusing.GraphInterpreter
 import pekko.stream.testkit.Utils.{ TE, UnboundedMailboxConfig, assertDispatcher }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
-import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterializer, Attributes, SystemMaterializer }
+import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterializer, Attributes }
 import pekko.testkit.{ EventFilter, TestDuration }
 import pekko.util.ByteString
 
@@ -85,6 +84,33 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       }
     }
     loop(ListBuffer.empty, maxCount).result()
+  }
+
+  private def checkDispatcher(expected: String, attributes: Option[Attributes] = None) = {
+    val closed = Promise[Done]()
+    val source = TestSource[Int]()
+      .mapWithResource(() => newBufferedReader())(
+        // Capture the interpreter running this mapper instead of matching a stream actor by name.
+        (reader, count) => (readLines(reader, count), GraphInterpreter.currentInterpreter.context),
+        reader => {
+          reader.close()
+          closed.success(Done)
+          None
+        })
+    val (pub, sub) = attributes.fold(source)(source.withAttributes).toMat(TestSink())(Keep.both).run()
+    val subscription = sub.expectSubscription()
+    val ref = try {
+      subscription.request(1)
+      pub.sendNext(1)
+      val (lines, actor) = sub.expectNext()
+      lines shouldBe List(manyLinesArray.head)
+      assertDispatcher(actor, expected)
+      watch(actor)
+    } finally subscription.cancel()
+
+    pub.expectCancellation()
+    expectTerminated(ref)
+    closed.future.futureValue shouldBe Done
   }
 
   "MapWithResource" must {
@@ -213,47 +239,12 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
     }
 
     "use dedicated blocking-io-dispatcher by default" in {
-      val p = Source
-        .single(1)
-        .mapWithResource(() => newBufferedReader())((reader, _) => Option(reader.readLine()),
-          reader => {
-            reader.close()
-            None
-          })
-        .runWith(TestSink())
-
-      SystemMaterializer(system).materializer
-        .asInstanceOf[PhasedFusingActorMaterializer]
-        .supervisor
-        .tell(StreamSupervisor.GetChildren, testActor)
-      val ref = expectMsgType[Children].children.find(_.path.toString contains "mapWithResource").get
-      try assertDispatcher(ref, ActorAttributes.IODispatcher.dispatcher)
-      finally p.cancel()
+      checkDispatcher(ActorAttributes.IODispatcher.dispatcher)
     }
 
     "allow overriding the default dispatcher" in {
-      val p = Source
-        .single(1)
-        .mapWithResource(() => newBufferedReader())(
-          (reader, _) => Option(reader.readLine()),
-          reader => {
-            reader.close()
-            None
-          })
-        .withAttributes(
-          Attributes.name("mapWithResourceCustomDispatcher") and
-          ActorAttributes.dispatcher("pekko.actor.default-dispatcher")
-        )
-        .runWith(TestSink())
-
-      SystemMaterializer(system).materializer
-        .asInstanceOf[PhasedFusingActorMaterializer]
-        .supervisor
-        .tell(StreamSupervisor.GetChildren, testActor)
-      val ref = expectMsgType[Children].children
-        .find(_.path.toString contains "mapWithResourceCustomDispatcher").get
-      try assertDispatcher(ref, "pekko.actor.default-dispatcher")
-      finally p.cancel()
+      val dispatcher = "pekko.actor.default-dispatcher"
+      checkDispatcher(dispatcher, Some(ActorAttributes.dispatcher(dispatcher)))
     }
 
     "fail when create throws exception" in {

@@ -34,6 +34,8 @@ This operator is included in:
 
 Materialize an @java[`ActorRef<T>`]@scala[`ActorRef[T]`] which only accepts messages that are of the same type as the stream.
 
+Keep the completion matcher side-effect-free: the source may check whether the same message matches more than once.
+
 See also:
 
 * @ref[ActorSource.actorRefWithBackpressure](actorRefWithBackpressure.md) This operator, but with backpressure control

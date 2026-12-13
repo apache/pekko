@@ -27,7 +27,6 @@ In addition, the @extref:[Pekko Management](pekko-management:) toolbox contains 
 * @extref:[AWS API: EC2 Tag-Based Discovery](pekko-management:discovery/aws.html#discovery-method-aws-api-ec2-tag-based-discovery)
 * @extref:[AWS API: ECS Discovery](pekko-management:discovery/aws.html#discovery-method-aws-api-ecs-discovery)
 * @extref:[Consul](pekko-management:discovery/consul.html)
-* @extref:[Marathon API](pekko-management:discovery/marathon.html)
 
 ## Module info
 

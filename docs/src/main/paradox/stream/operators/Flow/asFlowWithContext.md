@@ -32,7 +32,14 @@ See also:
 
 ## Example
 
-Elements from this flow have a correlation number, but the flow structure should focus on the text message in the elements. The first converter in `asFlowWithContext` applies to the end of the "with context" flow to turn it into a regular flow again. The second converter function chooses the second value in the @scala[tuple]@java[pair] as the context. Another `map` operator makes the first value the stream elements in the `FlowWithContext`. 
+The input is the text `"order"` with context `7`. The regular flow appends `!` to the text and adds `100` to the tag.
+
+The first converter (`collapseContext`) combines the text and its context into a @scala[tuple]@java[pair]
+**before** the regular flow runs. The second converter (`extractContext`) reads the tag from each
+**output** of the regular flow. The context is now `107`, not `7`.
+
+At this point the data is still the whole output @scala[tuple]@java[pair]. The final `map` selects
+the text `"order!"` as the data and keeps `107` as its context.
 
 Scala
 :  @@snip [snip](/docs/src/test/scala/docs/stream/operators/WithContextSpec.scala) { #asFlowWithContext }

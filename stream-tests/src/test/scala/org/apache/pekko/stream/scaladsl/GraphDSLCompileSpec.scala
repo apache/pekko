@@ -293,14 +293,16 @@ class GraphDSLCompileSpec extends StreamSpec {
     "build with variance when indices are not specified" in {
       RunnableGraph.fromGraph(GraphDSL.create() { implicit b =>
         import GraphDSL.Implicits._
+        val fruits: Source[Fruit, NotUsed] = Source.fromIterator[Fruit](apples)
         val fruitMerge = b.add(Merge[Fruit](2))
-        Source.fromIterator[Fruit](apples) ~> fruitMerge
+        fruits                             ~> fruitMerge
         Source.fromIterator[Apple](apples) ~> fruitMerge
         fruitMerge                         ~> Sink.head[Fruit]
         "fruitMerge ~> Sink.head[Apple]" shouldNot compile
 
         val appleMerge = b.add(Merge[Apple](2))
-        "Source[Fruit](apples) ~> appleMerge" shouldNot compile
+        "fruits ~> fruitMerge" should compile
+        "fruits ~> appleMerge" shouldNot compile
         Source.empty[Apple]                ~> appleMerge
         Source.fromIterator[Apple](apples) ~> appleMerge
         appleMerge                         ~> Sink.head[Fruit]
@@ -317,7 +319,8 @@ class GraphDSLCompileSpec extends StreamSpec {
         "fruitBcast ~> Sink.head[Apple]" shouldNot compile
 
         val appleBcast = b.add(Broadcast[Apple](2))
-        "Source[Fruit](apples) ~> appleBcast" shouldNot compile
+        "fruits ~> fruitBcast" should compile
+        "fruits ~> appleBcast" shouldNot compile
         Source.fromIterator[Apple](apples) ~> appleBcast
         appleBcast                         ~> Sink.head[Fruit]
         appleBcast                         ~> Sink.head[Apple]

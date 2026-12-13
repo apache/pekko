@@ -108,10 +108,12 @@ object TLS {
 }
 
 /**
- * This object holds simple wrapping [[pekko.stream.scaladsl.BidiFlow]] implementations that can
- * be used instead of [[TLS]] when no encryption is desired. The flows will
- * just adapt the message protocol by wrapping into [[SessionBytes]] and
- * unwrapping [[SendBytes]].
+ * Provides a Java DSL `BidiFlow` message adapter.
+ * It does not provide TLS encryption.
+ *
+ * `getInstance()` returns a `BidiFlow` with `SessionBytes` as its inbound output type.
+ * The Java DSL's `BidiFlow` is invariant in that type parameter, so the result is not
+ * assignable to the `BidiFlow` with `SslTlsInbound` returned by `TLS.create(...)`.
  */
 object TLSPlacebo {
 

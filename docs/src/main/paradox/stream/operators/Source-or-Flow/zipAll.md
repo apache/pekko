@@ -38,6 +38,14 @@ Scala
 Java
 :   @@snip [Zip.java](/docs/src/test/java/jdocs/stream/operators/source/Zip.java) { #zipAll-simple }
 
+### Keeping both materialized values in Java
+
+For `zipAllMat`, use `Pair::create` instead of `Keep.both()`: the method takes
+a Scala `Function2`, not the Java function type returned by `Keep.both()`.
+The materialized pair contains the left and right materialized values, in that order.
+
+@@snip [Zip.java](/docs/src/test/java/jdocs/stream/operators/source/Zip.java) { #zipAllMat-keep-both }
+
 
 ## Reactive Streams semantics
 

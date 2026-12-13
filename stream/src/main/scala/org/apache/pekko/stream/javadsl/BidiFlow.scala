@@ -93,7 +93,7 @@ object BidiFlow {
 
   /**
    * If the time between two processed elements *in any direction* exceed the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.BackpressureTimeoutException]].
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]].
    *
    * There is a difference between this operator and having two idleTimeout Flows assembled into a BidiStage.
    * If the timeout is configured to be 1 seconds, then this operator will not fail even though there are elements flowing
@@ -129,8 +129,8 @@ final class BidiFlow[I1, O1, I2, O2, Mat](delegate: scaladsl.BidiFlow[I1, O1, I2
    *     +----------------------------+
    * }}}
    * The materialized value of the combined [[BidiFlow]] will be the materialized
-   * value of the current flow (ignoring the other BidiFlow’s value), use
-   * [[BidiFlow#atopMat atopMat]] if a different strategy is needed.
+   * value of the current flow (ignoring the other BidiFlow’s value). To combine
+   * both values, use `atop(bidi, combine)`, for example `atop(bidi, Keep.both())`.
    */
   def atop[OO1, II2, Mat2](bidi: BidiFlow[O1, OO1, II2, I2, Mat2]): BidiFlow[I1, OO1, II2, O2, Mat] =
     new BidiFlow(delegate.atop(bidi.asScala))
@@ -175,8 +175,8 @@ final class BidiFlow[I1, O1, I2, O2, Mat](delegate: scaladsl.BidiFlow[I1, O1, I2
    *     +---------------------------+
    * }}}
    * The materialized value of the combined [[Flow]] will be the materialized
-   * value of the current flow (ignoring the other Flow’s value), use
-   * [[BidiFlow#joinMat joinMat]] if a different strategy is needed.
+   * value of the current flow (ignoring the other Flow’s value). To combine
+   * both values, use `join(flow, combine)`, for example `join(flow, Keep.both())`.
    */
   def join[Mat2](flow: Flow[O1, I2, Mat2]): Flow[I1, O2, Mat] =
     new Flow(delegate.join(flow.asScala))

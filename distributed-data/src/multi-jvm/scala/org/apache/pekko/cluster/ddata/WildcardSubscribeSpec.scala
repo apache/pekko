@@ -16,6 +16,7 @@ package org.apache.pekko.cluster.ddata
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.actor.ActorSelection
 import pekko.cluster.Cluster
 import pekko.remote.testconductor.RoleName
 import pekko.remote.testkit.MultiNodeConfig
@@ -36,6 +37,7 @@ object WildcardSubscribeSpec extends MultiNodeConfig {
       notify-subscribers-interval = 100 millis
       expire-keys-after-inactivity {
         "expiry-*" = 2 seconds
+        "renewal-*" = 1 day
       }
     }
     """))
@@ -209,6 +211,53 @@ class WildcardSubscribeSpec extends MultiNodeSpec(WildcardSubscribeSpec) with ST
         chg2.get(KeyOtherA).value should ===(19)
         enterBarrier("received-2")
       }
+    }
+
+    "propagate a local read's inactivity timestamp to the other replica" in {
+      runOn(first) {
+        val retained = GCounterKey("renewal-retained")
+        val unread = GCounterKey("renewal-unread")
+        val origin = system.actorSelection(replicator.path)
+        val peer = system.actorSelection(node(second) / "user" / "replicator")
+        val originReplies = TestProbe()
+        val peerReplies = TestProbe()
+
+        // An empty status requests full gossip without supplying a timestamp or reading either key.
+        def timestamps(target: ActorSelection, replies: TestProbe): Map[GCounterKey, Long] = {
+          target.tell(Internal.Status(Map.empty, 0, 1, None, Some(cluster.selfUniqueAddress.longUid)), replies.ref)
+          val entries = replies.expectMsgType[Internal.Gossip].updatedData
+          Map(retained -> entries(retained.id)._2, unread -> entries(unread.id)._2)
+        }
+
+        replicator ! Update(retained, GCounter.empty, WriteLocal)(_ :+ 7)
+        expectMsg(UpdateSuccess(retained, None))
+        replicator ! Update(unread, GCounter.empty, WriteLocal)(_ :+ 19)
+        expectMsg(UpdateSuccess(unread, None))
+
+        val initial = timestamps(origin, originReplies)
+        initial(retained) should be > 0L
+        initial(unread) should be > 0L
+        awaitAssert(timestamps(peer, peerReplies) should ===(initial), 10.seconds)
+
+        // The Replicator caches time between gossip ticks. Retry the real read until its timestamp advances.
+        val renewed = awaitAssert({
+            peer ! Get(retained, ReadLocal)
+            expectMsgType[GetSuccess[GCounter]].get(retained).value should ===(BigInt(7))
+            val current = timestamps(peer, peerReplies)
+            current(retained) should be > initial(retained)
+            current(unread) should ===(initial(unread))
+            current(retained)
+          }, 10.seconds)
+
+        // A retried Get may have advanced the peer again. Compare both replicas after we stop reading.
+        awaitAssert({
+            val observed = timestamps(origin, originReplies)
+            observed(retained) should be >= renewed
+            observed(unread) should ===(initial(unread))
+            observed should ===(timestamps(peer, peerReplies))
+          }, 10.seconds)
+      }
+      enterBarrier("renewal-observed")
     }
 
     enterBarrier("done-3")

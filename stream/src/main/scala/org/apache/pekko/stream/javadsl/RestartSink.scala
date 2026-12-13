@@ -19,7 +19,7 @@ import pekko.japi.function.Creator
 import pekko.stream.RestartSettings
 
 /**
- * A RestartSink wraps a [[Sink]] that gets restarted when it completes or fails.
+ * A RestartSink wraps a [[Sink]] that can be restarted when it cancels its input.
  *
  * They are useful for graphs that need to run for longer than the [[Sink]] can necessarily guarantee it will, for
  * example, for [[Sink]] streams that depend on a remote server that may crash or become partitioned. The
@@ -28,14 +28,15 @@ import pekko.stream.RestartSettings
 object RestartSink {
 
   /**
-   * Wrap the given [[Sink]] with a [[Sink]] that will restart it when it fails or complete using an exponential
-   * backoff.
+   * Wrap a [[Sink]] so that it can restart after it cancels its input, using exponential backoff.
    *
-   * This [[Sink]] will not cancel as long as maxRestarts is not reached, since cancellation by the wrapped [[Sink]]
-   * is handled by restarting it. The wrapped [[Sink]] can however be completed by feeding a completion or error into
-   * this [[Sink]]. When that happens, the [[Sink]], if currently running, will terminate and will not be restarted.
-   * This can be triggered simply by the upstream completing, or externally by introducing a [[KillSwitch]] right
-   * before this [[Sink]] in the graph.
+   * By default, cancellation by the wrapped sink triggers a restart whether or not it carries a failure cause.
+   * Set a predicate with `RestartSettings.withRestartOn` to limit which causes trigger a restart. If that predicate
+   * rejects the cause or the restart limit has been reached, the wrapper cancels upstream with the same cause.
+   * The wrapper does not check the wrapped sink's materialized value.
+   *
+   * If upstream completes or fails, the wrapped sink, if running, receives that signal and is not restarted.
+   * You can send either signal by placing a [[KillSwitch]] immediately upstream.
    *
    * The restart process is inherently lossy, since there is no coordination between cancelling and the sending of
    * messages. When the wrapped [[Sink]] does cancel, this [[Sink]] will backpressure, however any elements already

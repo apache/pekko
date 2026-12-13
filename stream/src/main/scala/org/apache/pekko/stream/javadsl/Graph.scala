@@ -28,8 +28,8 @@ import pekko.stream.scaladsl.GenericGraph
 import pekko.util.ConstantFun
 
 /**
- * Merge several streams, taking elements as they arrive from input streams
- * (picking randomly when several have elements ready).
+ * Merge several streams, emitting available elements from the inputs.
+ * The relative order of elements from different inputs is not guaranteed.
  *
  * '''Emits when''' one of the inputs has an element available
  *
@@ -327,11 +327,14 @@ object WireTap {
  *
  * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
  *
- * '''Emits when''' all of the outputs stops backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and the output selected by the partitioner has demand.
+ * Demand from any output can trigger a pull from upstream when no element is pending.
  *
- * '''Backpressures when''' one of the outputs backpressure
+ * '''Backpressures when''' the selected output is open but has no demand. The stage holds the element
+ * instead of pulling another one, even if other outputs have demand.
  *
- * '''Completes when''' upstream completes
+ * '''Completes when''' upstream completes normally and no element is pending. If the outputs stay open,
+ * the stage emits any pending element to its selected output before completing.
  *
  * '''Cancels when'''
  *   when any (eagerCancel=true) or all (eagerCancel=false) of the downstreams cancel
@@ -393,9 +396,8 @@ object Partition {
 }
 
 /**
- * Fan-out the stream to several streams. Each upstream element is emitted to the first available downstream consumer.
- * It will not shutdown until the subscriptions for at least
- * two downstream subscribers have been established.
+ * Each upstream element is emitted to the first available downstream consumer.
+ * A `Balance` has one `in` port and one or more `out` ports.
  *
  * '''Emits when''' any of the outputs stops backpressuring; emits the element to the first available output
  *

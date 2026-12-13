@@ -43,7 +43,8 @@ An alternative way of implementing this is shown in @ref:[splitAfter example](sp
 
 @@@div { .callout }
 
-**emits** an element for which the provided predicate is true, opening and emitting a new substream for subsequent elements
+**emits** a new substream starting with the first input element, and another substream starting with
+each later element for which the predicate returns `true`
 
 **backpressures** when there is an element pending for the next substream, but the previous is not fully consumed yet, or the substream backpressures
 

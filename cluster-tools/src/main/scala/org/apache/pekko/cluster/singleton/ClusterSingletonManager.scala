@@ -1535,7 +1535,9 @@ class ClusterSingletonManager(singletonProps: Props, terminationMessage: Any, se
   }
 
   onTransition {
-    case _ -> (Younger | Oldest) => getNextOldestChanged()
+    // Also when acquiring the lease. A manager that doesn't get the lease would otherwise not observe that
+    // it is no longer the oldest, for example when the node is leaving the cluster.
+    case _ -> (Younger | Oldest | AcquiringLease) => getNextOldestChanged()
   }
 
   onTransition {
