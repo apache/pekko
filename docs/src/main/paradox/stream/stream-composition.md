@@ -138,10 +138,21 @@ As a first example, let's look at a more complex layout:
 
 ![compose_graph.png](../images/compose_graph.png)
 
-The diagram shows a `RunnableGraph` (remember, if there are no unwired ports, the graph is closed, and therefore
-can be materialized) that encapsulates a non-trivial stream processing network. It contains fan-in, fan-out operators,
-directed and non-directed cycles. Passing a closed graph built with `GraphDSL.create()` to `RunnableGraph.fromGraph()`
-allows the creation of a general, closed, and runnable graph. For example the network on the diagram can be realized like this:
+The diagram shows a `RunnableGraph` with fan-in and fan-out operators and a feedback loop.
+
+<a id="composition-feedback"></a>
+
+@@@ note
+
+`ClosedShape` means that no ports are left open. The graph is runnable, but not all stages are guaranteed
+to finish. Here `C` and `F` each have a single outlet that feeds the other, so an element that enters
+this loop can circulate indefinitely. By default, a `Merge` waits for all its inputs to complete,
+so even after `A` completes, each merge still waits for the other.
+See @ref:[Graph cycles, liveness and deadlocks](stream-graphs.md#graph-cycles).
+
+@@@
+
+To build the graph in the diagram, pass the closed graph created with `GraphDSL.create()` to `RunnableGraph.fromGraph()`:
 
 Scala
 :   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #complex-graph }
@@ -185,7 +196,8 @@ it is a good practice to give names to modules to help debugging.
 
 ![compose_graph_shape.png](../images/compose_graph_shape.png)
 
-Since our partial graph has the right shape, it can be already used in the simpler, linear DSL:
+Since `partial` has a `FlowShape`, we can use it in the linear DSL. Its outlet comes from `E`, so connecting
+a sink to it does not drain the @ref:[feedback loop](#composition-feedback) between `C` and `F`:
 
 Scala
 :   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #partial-use }

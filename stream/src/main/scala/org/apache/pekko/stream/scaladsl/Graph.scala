@@ -767,12 +767,10 @@ object WireTap {
 }
 
 /**
- * Fan-out the stream to two output streams - a 'main' and a 'tap' one. Each incoming element is emitted
- * to the 'main' output; elements are also emitted to the 'tap' output if there is demand;
- * otherwise they are dropped.
+ * Sends each incoming element to the main output and, if it has demand, to the tap output.
+ * While the tap has no demand, the junction keeps only the latest element for a later pull.
  *
- * '''Emits when''' element is available and demand exists from the 'main' output; the element will
- * also be sent to the 'tap' output if there is demand.
+ * '''Emits when''' an element is available and the main output has demand
  *
  * '''Backpressures when''' the 'main' output backpressures
  *

@@ -20,6 +20,7 @@ import pekko.Done
 import pekko.NotUsed
 import pekko.testkit.PekkoSpec
 import pekko.stream.scaladsl._
+import pekko.stream.testkit.scaladsl.TestSource
 import pekko.stream._
 
 import scala.concurrent.Future
@@ -199,11 +200,8 @@ class IntegrationDocSpec extends PekkoSpec(IntegrationDocSpec.config) {
     probe.expectMsg("pekkoteam@somewhere.com")
   }
 
-  "actorRefWithBackpressure" in {
-    // #actorRefWithBackpressure
-    val words: Source[String, NotUsed] =
-      Source(List("hello", "hi"))
-
+  // #actorRefWithBackpressure
+  private def ackingSink(receiver: ActorRef): Sink[String, NotUsed] = {
     // sent from actor to stream to "ack" processing of given element
     val AckMessage = AckingReceiver.Ack
 
@@ -212,22 +210,44 @@ class IntegrationDocSpec extends PekkoSpec(IntegrationDocSpec.config) {
     val OnCompleteMessage = AckingReceiver.StreamCompleted
     val onErrorMessage = (ex: Throwable) => AckingReceiver.StreamFailure(ex)
 
-    val probe = TestProbe()
-    val receiver = system.actorOf(Props(new AckingReceiver(probe.ref)))
-    val sink = Sink.actorRefWithBackpressure(
+    Sink.actorRefWithBackpressure(
       receiver,
       onInitMessage = InitMessage,
       ackMessage = AckMessage,
       onCompleteMessage = OnCompleteMessage,
       onFailureMessage = onErrorMessage)
+  }
+  // #actorRefWithBackpressure
 
-    words.map(_.toLowerCase).runWith(sink)
+  "actorRefWithBackpressure" in {
+    // #actorRefWithBackpressure
+    val words: Source[String, NotUsed] =
+      Source(List("hello", "hi"))
+
+    val probe = TestProbe()
+    val receiver = system.actorOf(Props(new AckingReceiver(probe.ref)))
+    words.map(_.toLowerCase).runWith(ackingSink(receiver))
 
     probe.expectMsg("Stream initialized!")
     probe.expectMsg("hello")
     probe.expectMsg("hi")
     probe.expectMsg("Stream completed!")
     // #actorRefWithBackpressure
+  }
+
+  "actorRefWithBackpressure should send the configured failure message" in {
+    val destination = TestProbe()
+    val upstream = TestSource[String]().to(ackingSink(destination.ref)).run()
+
+    destination.expectMsg(AckingReceiver.StreamInitialized)
+    destination.reply(AckingReceiver.Ack)
+    upstream.sendNext("hello")
+    destination.expectMsg("hello")
+    destination.reply(AckingReceiver.Ack)
+
+    val cause = new IllegalStateException("upstream failed")
+    upstream.sendError(cause)
+    assert(destination.expectMsgType[AckingReceiver.StreamFailure].ex eq cause)
   }
 
   // #actorRefWithBackpressure-actor
@@ -533,26 +553,22 @@ class IntegrationDocSpec extends PekkoSpec(IntegrationDocSpec.config) {
   "illustrate use of source actor ref" in {
     //#source-actorRef
     val bufferSize = 10
-
-    val cm: PartialFunction[Any, CompletionStrategy] = {
-      case Done =>
-        CompletionStrategy.immediately
-    }
-
-    val ref = Source
+    val (actorRef, squares) = Source
       .actorRef[Int](
-        completionMatcher = cm,
-        failureMatcher = PartialFunction.empty[Any, Throwable],
+        completionMatcher = { case Done => CompletionStrategy.draining },
+        failureMatcher = PartialFunction.empty,
         bufferSize = bufferSize,
-        overflowStrategy = OverflowStrategy.fail) // note: backpressure is not supported
+        overflowStrategy = OverflowStrategy.dropHead) // backpressure is not supported
       .map(x => x * x)
-      .toMat(Sink.foreach((x: Int) => println(s"completed $x")))(Keep.left)
+      .toMat(Sink.seq)(Keep.both)
       .run()
 
-    ref ! 1
-    ref ! 2
-    ref ! 3
-    ref ! Done
+    actorRef ! 1
+    actorRef ! 2
+    actorRef ! 3
+    actorRef ! Done // drain buffered elements, then complete
     //#source-actorRef
+
+    squares.futureValue shouldBe Seq(1, 4, 9)
   }
 }

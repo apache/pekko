@@ -97,28 +97,32 @@ Java
 
 ### Draining a stream to a strict collection
 
-**Situation:** A possibly unbounded sequence of elements is given as a stream, which needs to be collected into a Scala collection while ensuring boundedness
+**Situation:** You need the elements of a stream as a single collection.
 
-A common situation when working with streams is one where we need to collect incoming elements into a Scala collection.
-This operation is supported via `Sink.seq` which materializes into a @scala[`Future[Seq[T]]`] @java[`CompletionStage<List<T>>`].
-
-The function `limit` or `take` should always be used in conjunction in order to guarantee stream boundedness, thus preventing the program from running out of memory.
-
-For example, this is best avoided:
+`Sink.seq` keeps every element it receives. On normal completion the
+@scala[`Future[Seq[T]]`]@java[`CompletionStage<List<T>>`] contains the whole collection.
+If you know the input is small enough to fit in memory, you can collect it directly:
 
 Scala
-:   @@snip [RecipeSeq.scala](/docs/src/test/scala/docs/stream/cookbook/RecipeSeq.scala) { #draining-to-seq-unsafe }
+:   @@snip [RecipeSeq.scala](/docs/src/test/scala/docs/stream/cookbook/RecipeSeq.scala) { #collect-all }
 
 Java
-:   @@snip [RecipeSeq.java](/docs/src/test/java/jdocs/stream/javadsl/cookbook/RecipeSeq.java) { #draining-to-list-unsafe }
+:   @@snip [RecipeSeq.java](/docs/src/test/java/jdocs/stream/javadsl/cookbook/RecipeSeq.java) { #collect-all }
 
-Rather, use `limit` or `take` to ensure that the resulting @scala[`Seq`] @java[`List`] will contain only up to @scala[`max`] @java[`MAX_ALLOWED_SIZE`] elements:
+If you do not know how many elements will arrive, decide what should happen when the count exceeds your limit:
+
+* If a prefix is enough, `take(2)` completes normally after the first two elements. Here the result is `["a", "b"]`.
+* If you need all the elements or an error, `limit(3)` accepts all three elements in this example.
+  A fourth element would fail the stream with `StreamLimitReachedException` instead of returning a partial collection.
 
 Scala
-:   @@snip [RecipeSeq.scala](/docs/src/test/scala/docs/stream/cookbook/RecipeSeq.scala) { #draining-to-seq-safe }
+:   @@snip [RecipeSeq.scala](/docs/src/test/scala/docs/stream/cookbook/RecipeSeq.scala) { #collect-bounded }
 
 Java
-:   @@snip [RecipeSeq.java](/docs/src/test/java/jdocs/stream/javadsl/cookbook/RecipeSeq.java) { #draining-to-list-safe }
+:   @@snip [RecipeSeq.java](/docs/src/test/java/jdocs/stream/javadsl/cookbook/RecipeSeq.java) { #collect-bounded }
+
+Both operators count elements, not bytes. Choose a bound that accounts for the size of each element.
+Back-pressure alone does not limit the size of the collection.
 
 ### Calculating the digest of a ByteString stream
 

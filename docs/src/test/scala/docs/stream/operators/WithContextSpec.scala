@@ -50,43 +50,22 @@ class WithContextSpec extends PekkoSpec {
 
   "use asFlowWithContext" in {
     // #asFlowWithContext
-    import org.apache.pekko
-    import pekko.NotUsed
-    import pekko.stream.scaladsl.Flow
-    import pekko.stream.scaladsl.FlowWithContext
-    // a regular flow with pairs as elements
-    val flow: Flow[(String, Int), (String, Int), NotUsed] = // ???
-      // #asFlowWithContext
-      Flow[(String, Int)]
+    import org.apache.pekko.stream.scaladsl.{ Flow, Sink, Source, SourceWithContext }
+
+    val flow = Flow[(String, Int)].map { case (text, tag) => (text + "!", tag + 100) }
+
+    val adapted = flow.asFlowWithContext[String, Int, Int](
+      // Build the input to the regular flow.
+      collapseContext = Tuple2.apply)(
+      // Read the context from each output of the regular flow.
+      extractContext = _._2)
+
+    val messages = adapted.map(_._1) // keep the text and the extracted context
+    val source = SourceWithContext.fromTuples(Source.single(("order", 7)))
+    val result = source.via(messages).runWith(Sink.seq)
     // #asFlowWithContext
 
-    // Declare the "flow with context"
-    // ingoing: String and Integer
-    // outgoing: String and Integer
-    val flowWithContext: FlowWithContext[String, Int, String, Int, NotUsed] =
-      // convert the flow of pairs into a "flow with context"
-      flow
-        .asFlowWithContext[String, Int, Int](
-          // at the end of this flow: put the elements and the context back into a tuple
-          collapseContext = Tuple2.apply)(
-          // pick the second element of the incoming pair as context
-          extractContext = _._2)
-        .map(_._1) // keep the first pair element as stream element
-
-    val mapped = flowWithContext
-      // regular operators apply to the element without seeing the context
-      .map(_.reverse)
-
-    // running the flow with some sample data and asserting the outcome
-    import pekko.stream.scaladsl.Source
-    import pekko.stream.scaladsl.Sink
-
-    val values: Seq[(String, Int)] = Seq("eins" -> 1, "zwei" -> 2, "drei" -> 3)
-    val source = Source(values).asSourceWithContext(_._2).map(_._1)
-
-    val result = source.via(mapped).runWith(Sink.seq)
-    result.futureValue should contain theSameElementsInOrderAs Seq("snie" -> 1, "iewz" -> 2, "ierd" -> 3)
-    // #asFlowWithContext
+    result.futureValue shouldBe Seq(("order!", 107))
   }
 
   "group within a count or time window while preserving context" in {

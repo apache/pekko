@@ -400,24 +400,36 @@ Java
 
 **This is a @ref:[may change](../common/may-change.md) feature**
 
-It is possible to acquire an ActorRef that can be addressed from the outside of the operator, similarly how
-@apidoc[stage.AsyncCallback] allows injecting asynchronous events into an operator logic. This reference can be obtained
-by calling `getStageActor(receive)` passing in a function that takes a `Pair` of the sender
-@apidoc[actor.ActorRef] and the received message. This reference can be used to watch other actors by calling its `watch(ref)`
-or `unwatch(ref)` methods. The reference can be also watched by external actors. The current limitations of this
-`ActorRef` are:
+To receive actor messages in a custom operator, call `getStageActor(receive)` in the
+`preStart` hook of @apidoc[stage.GraphStageLogic], not in its constructor. As with
+@apidoc[stage.AsyncCallback], the stream interpreter runs the callback so it can safely access operator state.
 
- * they are not location transparent, they cannot be accessed via remoting.
- * they cannot be returned as materialized values.
- * they cannot be accessed from the constructor of the `GraphStageLogic`, but they can be accessed from the
-`preStart()` method.
+The returned `StageActor` belongs to the operator. Call `watch(ref)` and `unwatch(ref)` on this wrapper
+from the operator logic. Give other actors its @apidoc[actor.ActorRef] via
+@scala[`actor.ref`]@java[`actor.ref()`] so they can send messages to the operator or watch it.
+An address obtained in `preStart` comes too late to return directly as the materialized value.
+Its lifetime is tied to the operator.
+
+The callback takes a single tuple containing the sender and the message, in that order.
+@scala[Its type is `((ActorRef, Any)) => Unit`.]
+@java[The argument is a `scala.Tuple2<ActorRef, Object>`, not an `org.apache.pekko.japi.Pair`.
+Read the sender with `_1()` and the message with `_2()`, then return `scala.runtime.BoxedUnit.UNIT`.]
+
+@@@ div { .group-java }
+
+In this local example the source gives its address to a listener. A caller sends one string to that address
+with an explicit sender. The stage replies to the sender, emits the string when there is demand and completes.
+
+@@snip [GraphStageDocTest.java](/docs/src/test/java/jdocs/stream/GraphStageDocTest.java) { #stage-actor }
+
+@@@
 
 ### Custom materialized values
 
-Custom operators can return materialized values instead of @apidoc[NotUsed] by inheriting from @scala[@scaladoc[GraphStageWithMaterializedValue](pekko.stream.stage.GraphStageWithMaterializedValue)]@java[@javadoc[AbstractGraphStageWithMaterializedValue](pekko.stream.stage.AbstractGraphStageWithMaterializedValue)]
-instead of the simpler `GraphStage`. The difference is that in this case the method
-@scala[@scaladoc[createLogicAndMaterializedValue(inheritedAttributes)](pekko.stream.stage.GraphStageWithMaterializedValue#createLogicAndMaterializedValue(inheritedAttributes:org.apache.pekko.stream.Attributes):(org.apache.pekko.stream.stage.GraphStageLogic,M))]@java[@javadoc[createLogicAndMaterializedValue(inheritedAttributes](pekko.stream.stage.AbstractGraphStageWithMaterializedValue#createLogicAndMaterializedValue(org.apache.pekko.stream.Attributes))] needs to be overridden, and in addition to the
-operator logic the materialized value must be provided
+To return a custom materialized value instead of @apidoc[NotUsed], extend @scala[@scaladoc[GraphStageWithMaterializedValue](pekko.stream.stage.GraphStageWithMaterializedValue)]@java[@javadoc[AbstractGraphStageWithMaterializedValue](pekko.stream.stage.AbstractGraphStageWithMaterializedValue)]
+rather than `GraphStage`. Override
+@scala[@scaladoc[createLogicAndMaterializedValue(inheritedAttributes)](pekko.stream.stage.GraphStageWithMaterializedValue#createLogicAndMaterializedValue(inheritedAttributes:org.apache.pekko.stream.Attributes):(org.apache.pekko.stream.stage.GraphStageLogic,M))]@java[@javadoc[createLogicAndMaterializedValuePair(inheritedAttributes)](pekko.stream.stage.AbstractGraphStageWithMaterializedValue#createLogicAndMaterializedValuePair(org.apache.pekko.stream.Attributes))].
+Return @scala[a tuple]@java[a `Pair` from `org.apache.pekko.japi`] with the `GraphStageLogic` first and the materialized value second.
 
 @@@ warning
 
@@ -437,10 +449,13 @@ Java
 
 ### Using attributes to affect the behavior of an operator
 
-Operators can access the @apidoc[stream.Attributes] object created by the materializer. This contains all the applied (inherited)
-attributes applying to the operator, ordered from least specific (outermost) towards the most specific (innermost)
-attribute. It is the responsibility of the operator to decide how to reconcile this inheritance chain to a final effective
-decision.
+The materializer passes @apidoc[stream.Attributes] to the operator as `inheritedAttributes`, ordered from most to least
+specific. Use @scala[`get`]@java[`getAttribute`] to select the first match for the requested type, including subtypes.
+If you add the same type more than once at the same graph level, the last addition takes precedence.
+
+For example, if a stage is named `original-name` and its enclosing graph is named `whole-graph`,
+@scala[`inheritedAttributes.get[Attributes.Name]`]@java[`inheritedAttributes.getAttribute(Attributes.Name.class)`]
+selects the stage's name, `original-name`. An operator can also define its own policy for combining matching attributes.
 
 See @ref:[Modularity, Composition and Hierarchy](stream-composition.md) for an explanation on how attributes work.
 

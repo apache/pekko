@@ -14,12 +14,17 @@
 package org.apache.pekko.io.dns.internal
 
 import java.net.InetSocketAddress
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.atomic.AtomicBoolean
+
+import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.PekkoException
 import pekko.actor.{ ActorKilledException, Kill, Props }
 import pekko.io.Tcp
 import pekko.io.Tcp.{ Connected, PeerClosed, Register }
-import pekko.io.dns.internal.DnsClient.Answer
+import pekko.io.dns.internal.DnsClient.{ Answer, DropTcpRequest, TcpRequest, TcpRequestFailed }
 import pekko.io.dns.{ RecordClass, RecordType }
 import pekko.testkit.{ EventFilter, ImplicitSender, PekkoSpec, TestProbe }
 
@@ -61,6 +66,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
   "The async TCP DNS client" should {
     val exampleRequestMessage =
       Message(42, MessageFlags(), questions = Seq(Question("pekko.io", RecordType.A, RecordClass.IN)))
+    val exampleRequest = TcpRequest(1, exampleRequestMessage)
     val exampleResponseMessage = Message(42, MessageFlags(answer = true))
     val dnsServerAddress = InetSocketAddress.createUnresolved("foo", 53)
     val localAddress = InetSocketAddress.createUnresolved("localhost", 13441)
@@ -71,7 +77,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
 
-      client ! exampleRequestMessage
+      client ! exampleRequest
 
       tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
       tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
@@ -85,10 +91,222 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       // When a new request arrived after the connection is closed
       registered ! PeerClosed
-      client ! exampleRequestMessage
+      client ! exampleRequest
 
       // Expect a reconnect
       tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+    }
+
+    "report the requests that were not answered when the server closes the connection" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val unansweredRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+      val laterRequest = TcpRequest(3, exampleRequestMessage.copy(id = 44))
+
+      client ! exampleRequest
+      client ! unansweredRequest
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+      registered ! Tcp.Received(encodeLength(exampleResponseMessage.write().length) ++ exampleResponseMessage.write())
+      answerProbe.expectMsg(Answer(42, Nil))
+
+      registered ! PeerClosed
+      // only the request that was not answered, and only once
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe unansweredRequest
+
+      // a new request reconnects, and the failed request is not reported again when that connection is closed
+      client ! laterRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      expectMsgType[Tcp.Write]
+      tcpExtensionProbe.lastSender ! PeerClosed
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe laterRequest
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "dispatch the responses that were received together before it handles the close of the connection" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+      val handlingResponses = new CountDownLatch(1)
+      val closeIsQueued = new CountDownLatch(1)
+      val firstReceived = new AtomicBoolean(true)
+
+      // Holds the client while it handles the responses, until the close of the connection is in its mailbox.
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref) {
+        override protected[pekko] def aroundReceive(receive: Receive, msg: Any): Unit = {
+          msg match {
+            case _: Tcp.Received if firstReceived.compareAndSet(true, false) =>
+              handlingResponses.countDown()
+              closeIsQueued.await()
+            case _ =>
+          }
+          super.aroundReceive(receive, msg)
+        }
+      }))
+      val secondRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+      val unansweredRequest = TcpRequest(3, exampleRequestMessage.copy(id = 44))
+
+      client ! exampleRequest
+      client ! secondRequest
+      client ! unansweredRequest
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+
+      // the server answers two of the pipelined requests and closes the connection (RFC 7766 section 6.2.1.1)
+      val secondResponse = exampleResponseMessage.copy(id = 43).write()
+      registered ! Tcp.Received(
+        encodeLength(exampleResponseMessage.write().length) ++ exampleResponseMessage.write() ++
+        encodeLength(secondResponse.length) ++ secondResponse)
+      try {
+        handlingResponses.await(remainingOrDefault.toMillis, TimeUnit.MILLISECONDS) shouldBe true
+        registered ! PeerClosed
+      } finally closeIsQueued.countDown()
+
+      // both responses are complete, so neither of their requests is failed by the close
+      answerProbe.expectMsg(Answer(42, Nil))
+      answerProbe.expectMsg(Answer(43, Nil))
+      // only the request that was really not answered is (RFC 7766 section 6.2.4)
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe unansweredRequest
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "not fail any request when the server closes the connection after it answered all of them" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+
+      client ! exampleRequest
+      client ! TcpRequest(2, exampleRequestMessage.copy(id = 43))
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+
+      // the second response is split over two segments, and the close follows the last one
+      val secondResponse = exampleResponseMessage.copy(id = 43).write()
+      val responses =
+        encodeLength(exampleResponseMessage.write().length) ++ exampleResponseMessage.write() ++
+        encodeLength(secondResponse.length) ++ secondResponse
+      registered ! Tcp.Received(responses.dropRight(3))
+      registered ! Tcp.Received(responses.takeRight(3))
+      registered ! PeerClosed
+
+      answerProbe.expectMsg(Answer(42, Nil))
+      answerProbe.expectMsg(Answer(43, Nil))
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "not report a request whose lookup has ended when the server closes the connection" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val droppedRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+      // a later attempt with the same id and question as the first one
+      val laterRequest = exampleRequest.copy(attempt = 3)
+
+      client ! exampleRequest
+      client ! droppedRequest
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+      expectMsgType[Tcp.Write]
+      expectMsgType[Tcp.Write]
+
+      registered ! DropTcpRequest(droppedRequest)
+      // the drop of an attempt doesn't drop the request of a later one that uses the same id
+      client ! laterRequest
+      expectMsgType[Tcp.Write]
+      client ! DropTcpRequest(exampleRequest)
+
+      registered ! PeerClosed
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe laterRequest
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "not send or report a request whose lookup has ended while connecting" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val secondRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+
+      client ! exampleRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      client ! secondRequest
+      client ! DropTcpRequest(exampleRequest)
+
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val bytes = secondRequest.message.write()
+      expectMsg(Tcp.Write(encodeLength(bytes.length) ++ bytes))
+
+      tcpExtensionProbe.lastSender ! PeerClosed
+      // only the request that is sent is waiting for an answer
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe secondRequest
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "report the pending requests when connecting to the server fails" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val secondRequest = TcpRequest(2, exampleRequestMessage.copy(id = 43))
+
+      client ! exampleRequest
+      client ! secondRequest
+
+      val connect = tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      EventFilter[PekkoException](start = "Failed to connect to TCP DNS server", occurrences = 1).intercept {
+        tcpExtensionProbe.lastSender ! Tcp.CommandFailed(connect)
+      }
+
+      val failed = Set(answerProbe.expectMsgType[TcpRequestFailed], answerProbe.expectMsgType[TcpRequestFailed])
+      failed.map(_.request) shouldBe Set(exampleRequest, secondRequest)
+    }
+
+    "report the pending requests when the connection just terminates" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+      val connectionProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+
+      client ! exampleRequest
+
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      connectionProbe.send(tcpExtensionProbe.lastSender, Connected(dnsServerAddress, localAddress))
+      connectionProbe.expectMsgType[Register]
+      connectionProbe.expectMsgType[Tcp.Write]
+
+      EventFilter[PekkoException](start = "TCP connection terminated", occurrences = 1).intercept {
+        system.stop(connectionProbe.ref)
+      }
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe exampleRequest
     }
 
     "accept a fragmented TCP response" in {
@@ -97,7 +315,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
 
-      client ! exampleRequestMessage
+      client ! exampleRequest
 
       tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
       tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
@@ -118,8 +336,8 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
 
-      client ! exampleRequestMessage
-      client ! exampleRequestMessage.copy(id = 43)
+      client ! exampleRequest
+      client ! TcpRequest(2, exampleRequestMessage.copy(id = 43))
 
       tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
       tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
@@ -145,7 +363,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
 
-      client ! exampleRequestMessage
+      client ! exampleRequest
 
       tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
       connectionProbe.send(tcpExtensionProbe.lastSender, Connected(dnsServerAddress, localAddress))

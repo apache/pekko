@@ -62,8 +62,8 @@ Pekko Streams was designed during the development of Reactive Streams, so they b
 It may be enlightening to learn that even within the Reactive Streams specification the types had initially attempted to hide `Publisher`, `Subscriber` and the other SPI types from users of the API.
 Though since those internal SPI types would end up surfacing to end users of the standard in some cases, it was decided to [remove the API types, and only keep the SPI types](https://github.com/reactive-streams/reactive-streams-jvm/pull/25) which are the `Publisher`, `Subscriber` et al.
 
-With this historical knowledge and context about the purpose of the standard – being an internal detail of interoperable libraries - we can with certainty say that it can't be really said that a direct _inheritance_ relationship with these types can be considered some form of advantage or meaningful differentiator between libraries.
-Rather, it could be seen that APIs which expose those SPI types to end-users are leaking internal implementation details accidentally. 
+Interoperability depends on following the Reactive Streams protocol, not on having DSL types implement its interfaces directly.
+For example, a `Flow` describes a transformation, and running the graph returned by `toProcessor` creates a `Processor` that other libraries can use.
 
 The @apidoc[Source], @apidoc[Sink] and @apidoc[Flow] types which are part of Pekko Streams have the purpose of providing the fluent DSL, as well as to be "factories" for running those streams.
 Their direct counterparts in Reactive Streams are, respectively, [Publisher](https://javadoc.io/doc/org.reactivestreams/reactive-streams/latest/org/reactivestreams/Publisher.html), [Subscriber](https://javadoc.io/doc/org.reactivestreams/reactive-streams/latest/org/reactivestreams/Subscriber.html) and [Processor](https://javadoc.io/doc/org.reactivestreams/reactive-streams/latest/org/reactivestreams/Processor.html). 

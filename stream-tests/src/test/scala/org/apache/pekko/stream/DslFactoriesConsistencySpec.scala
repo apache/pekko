@@ -202,12 +202,6 @@ class DslFactoriesConsistencySpec extends AnyWordSpec with Matchers {
 
   private def ignore(m: Method): Boolean = {
     val ignores = Seq(
-      // private scaladsl method
-      Ignore(
-        _ == pekko.stream.scaladsl.Source.getClass,
-        _ == "apply",
-        _ == 1,
-        _ == List(classOf[pekko.stream.impl.SourceModule[?, ?]])),
       // no Java equivalent for this Scala only convenience method
       Ignore(
         _ == pekko.stream.scaladsl.Source.getClass,

@@ -14,7 +14,8 @@ If you have questions about the contribution process or discuss specific issues,
 
 Depending on which version (or sometimes module) you want to work on, you should target a specific branch as explained below:
 
-* `main` – active development branch of Pekko (2.0.x)
+* `main` – active development branch of Pekko
+* `2.0.x` – maintenance branch of Pekko 2.0
 * `1.0.x` – maintenance branch of Pekko 1.0
 * `1.1.x` – maintenance branch of Pekko 1.1
 * `1.2.x` – maintenance branch of Pekko 1.2
@@ -260,23 +261,19 @@ e.g. `allCluster`, `allTyped`.
 
 ### Binary compatibility
 
-Binary compatibility rules and guarantees are described in depth in the [Binary Compatibility Rules
-](https://pekko.apache.org/) section of the documentation.
+See [Binary Compatibility Rules](docs/src/main/paradox/common/binary-compatibility-rules.md) for Pekko's guarantees.
 
-Pekko uses [MiMa](https://github.com/lightbend/mima) to validate the binary compatibility of incoming pull requests. If your
-PR fails due to binary compatibility issues, you may see an error like this:
+Pekko uses [MiMa](https://github.com/scala-garden/mima) to check binary compatibility. Its reports identify the
+baseline artifact and the affected member. If MiMa suggests `BinaryApi.keep`, add the entry to
+`<module>/src/main/mima-filters/binary-api` to keep checking that definition after the baseline changes.
 
-```
-[info] stream: found 1 potential binary incompatibilities while checking against org.apache.pekko:pekko-stream_2.13:2.4.2  (filtered 222)
-[error]  * method foldAsync(java.lang.Object,scala.Function2)org.apache.pekko.stream.scaladsl.FlowOps in trait org.apache.pekko.stream.scaladsl.FlowOps is present only in current version
-[error]    filter with: ProblemFilters.exclude[ReversedMissingMethodProblem]("org.apache.pekko.stream.scaladsl.FlowOps.foldAsync")
-```
+Consult a core team member before adding an exception; a filter does not make a breaking change compatible.
 
-In such situations it's good to consult with a core team member whether the violation can be safely ignored or if it would indeed
-break binary compatibility. If the violation can be ignored add exclude statements from the mima output to
-a new file named `<module>/src/main/mima-filters/<last-version>.backwards.excludes/<pr-or-issue>-<issue-number>-<description>.excludes`,
-e.g. `actor/src/main/mima-filters/2.6.0.backwards.excludes/pr-12345-rename-internal-classes.excludes`. Make sure to add a comment
-in the file that describes briefly why the incompatibility can be ignored.
+For an approved exception, add an `.excludes` file in
+`<module>/src/main/mima-filters/<major>.<minor>.x.backwards.excludes/`. Use the release series that introduces the
+exception, not the version MiMa compares against. For example, for a change in the 2.1 series, use
+`actor/src/main/mima-filters/2.1.x.backwards.excludes/pr-12345-rename-internal-class.excludes`. Add a comment to explain
+why the exception is safe.
 
 Situations when it may be acceptable to ignore a MiMa issued warning include:
 
@@ -285,7 +282,7 @@ Situations when it may be acceptable to ignore a MiMa issued warning include:
 - if it is adding API to classes / traits which are only meant for extension by Pekko itself, i.e. should not be extended by end-users
 - other tricky situations
 
-The binary compatibility of the current changes can be checked by running `sbt +mimaReportBinaryIssues`.
+Run `sbt +mimaReportBinaryIssues` to check local changes on the published Scala versions.
 
 ### Wire compatibility
 
@@ -596,25 +593,42 @@ Scala has proven the most viable way to do it, as long as you keep the following
 
 ### Contributing new Pekko Streams operators
 
-Documentation of Pekko Streams operators is automatically enforced.
-If a method exists on Source / Sink / Flow, or any other class listed in `project/StreamOperatorsIndexGenerator.scala`,
-it must also have a corresponding documentation page under `docs/src/main/paradox/streams/operators/...`.
+The docs build checks for a page under `docs/src/main/paradox/stream/operators/` for each operator indexed by
+[StreamOperatorsIndexGenerator](project/StreamOperatorsIndexGenerator.scala). For an operator shared by `Source`
+and `Flow`, put the page in `Source-or-Flow/`, as in [map.md](docs/src/main/paradox/stream/operators/Source-or-Flow/map.md).
 
 Pekko Streams operators' consistency is enforced by `ConsistencySpec`, normally an operator should exist on both Source / SubSource, Flow / SubFlow, Sink / SubSink.
 
-The pages structure is well-defined and must be the same on all documentation pages. Please refer to any neighbouring
-docs pages in there to see the pattern in action. In general the page must consist of:
+After the license header and any blank lines, start the page with a title, a blank line, a one-line description,
+another blank line and a category link. For example, the first five content lines of the shared `map` page are:
 
-- the title, including where the operator is defined (e.g. `ActorFlow.ask` or `Source.map`)
-- a short explanation of what this operator does, 1 sentence is optimal
-- an image explaining the operator more visually (whenever possible)
-- a link to the operators' "category" (these are listed in `docs/src/main/paradox/categories`)
-- the method signature snippet (use the built in directives to generate it)
-- a longer explanation about the operator and its exact semantics (when it pulls, cancels, signals elements)
+```markdown
+# map
+
+Transform each element in the stream by calling a mapping function with it and passing the returned value downstream.
+
+@ref[Simple operators](../index.md#simple-operators)
+```
+
+The generator uses line 3 as the description in the index. Line 5 must start with `@ref[` and use a known
+category name and its matching fragment. For an operator specific to one API, include it in the title
+(e.g. `# ActorFlow.ask`).
+
+After this block, include:
+
+- an optional illustration
+- the method signature using the built-in directives
+- a longer explanation of the operator's semantics (when it pulls, cancels or signals elements)
 - at least one usage example
 
-By using this structure, the surrounding infrastructure will **generate the index pages**, so you do not need to maintain
-the index or category pages manually.
+Edit category introductions in `docs/src/main/categories/`, for example
+[simple-operators.md](docs/src/main/categories/simple-operators.md). The generator reads these introductions
+and the operator pages to build the [operator index](docs/src/main/paradox/stream/operators/index.md).
+Do not edit the index by hand. To regenerate it and build the docs, run:
+
+```shell
+sbt "docs/Compile/managedResources" docs/paradox
+```
 
 #### Adding new top-level objects/classes containing operators
 

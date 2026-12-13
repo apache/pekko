@@ -267,8 +267,8 @@ object Replicator {
    *
    * The subscriber will automatically be unregistered if it is terminated.
    *
-   * If the key is deleted the subscriber is notified with a [[Deleted]]
-   * message.
+   * Subscribers can receive [[Deleted]] for a deletion. With `expire-keys-after-inactivity` configured,
+   * an existing subscriber can also receive [[Expired]] when the entry is removed after inactivity.
    */
   final case class Subscribe[A <: ReplicatedData](key: Key[A], subscriber: ActorRef[SubscribeResponse[A]])
       extends Command

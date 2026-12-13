@@ -85,44 +85,24 @@ public class WithContextTest extends AbstractJavaTest {
   @Test
   public void documentAsFlowWithContext() throws Exception {
     // #asFlowWithContext
+    var flow =
+        Flow.<Pair<String, Integer>>create()
+            .map(pair -> Pair.create(pair.first() + "!", pair.second() + 100));
 
-    // a regular flow with pairs as elements
-    Flow<Pair<String, Integer>, Pair<String, Integer>, NotUsed> flow = // ...
-        // #asFlowWithContext
-        Flow.create();
-    // #asFlowWithContext
-
-    // Declare the "flow with context"
-    // ingoing: String and Integer
-    // outgoing: String and Integer
-    FlowWithContext<String, Integer, String, Integer, NotUsed> flowWithContext =
-        // convert the flow of pairs into a "flow with context"
+    var adapted =
         flow.<String, Integer, Integer>asFlowWithContext(
-                // at the end of this flow: put the elements and the context back into a pair
-                Pair::create,
-                // pick the second element of the incoming pair as context
-                Pair::second)
-            // keep the first pair element as stream element
-            .map(Pair::first);
+            // Build the input to the regular flow.
+            Pair::create,
+            // Read the context from each output of the regular flow.
+            Pair::second);
 
-    FlowWithContext<String, Integer, String, Integer, NotUsed> mapped =
-        flowWithContext
-            // regular operators apply to the element without seeing the context
-            .map(s -> s.replace('e', 'y'));
-
-    // running the flow with some sample data and asserting the outcome
-    Collection<Pair<String, Integer>> values =
-        List.of(Pair.create("eins", 1), Pair.create("zwei", 2), Pair.create("drei", 3));
-
-    SourceWithContext<String, Integer, NotUsed> source =
-        Source.from(values).asSourceWithContext(Pair::second).map(Pair::first);
-
-    CompletionStage<List<Pair<String, Integer>>> result =
-        source.via(mapped).runWith(Sink.seq(), system);
-    List<Pair<String, Integer>> list = result.toCompletableFuture().get(1, TimeUnit.SECONDS);
-    assertThat(
-        list, hasItems(Pair.create("yins", 1), Pair.create("zwyi", 2), Pair.create("dryi", 3)));
+    var messages = adapted.map(Pair::first); // keep the text and the extracted context
+    var source = SourceWithContext.fromPairs(Source.single(Pair.create("order", 7)));
+    var result = source.via(messages).runWith(Sink.seq(), system);
     // #asFlowWithContext
+
+    assertEquals(
+        List.of(Pair.create("order!", 107)), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test

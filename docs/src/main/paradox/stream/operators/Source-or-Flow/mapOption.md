@@ -28,18 +28,26 @@ Transform each element in the stream by calling a mapping function with it and e
 
 ## Description
 
-Transform each element in the stream by calling a mapping function with it and emits the contained item if present.
+The mapping function returns an @scala[`Option`]@java[`Optional`] for each input.
+`mapOption` emits the value if present and skips the input otherwise.
 
 ## Examples
 
+@java[To use a lookup that can return `null`, wrap its result with `Optional.ofNullable` inside the mapping function.
+Here, ID `3` has no entry, so the function returns `Optional.empty()` for that input.
+Both occurrences of ID `2` match, so the stream emits `Lin`, `Lin`, then `Sam`.]
+
 Scala
-:  @@snip [Flow.scala](/docs/src/test/scala/docs/stream/operators/MapOption.scala) { #imports #mapOption }
+:  @@snip [MapOption.scala](/docs/src/test/scala/docs/stream/operators/MapOption.scala) { #imports #mapOption }
+
+Java
+:  @@snip [FlowDocTest.java](/docs/src/test/java/jdocs/stream/FlowDocTest.java) { #mapOption }
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** when the mapping function returns an element present
+**emits** when the mapping function returns a non-empty @scala[`Option`]@java[`Optional`]
 
 **backpressures** when downstream backpressures
 
