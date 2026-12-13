@@ -105,6 +105,13 @@ private[pekko] abstract class Mailbox(val messageQueue: MessageQueue)
    */
   def enqueue(receiver: ActorRef, msg: Envelope): Unit = messageQueue.enqueue(receiver, msg)
 
+  /** INTERNAL API. The deque used by Stash, which may delegate to a thread-local queue. */
+  @pekko.annotation.InternalApi
+  private[pekko] def stashQueue: Option[DequeBasedMessageQueueSemantics] = messageQueue match {
+    case deque: DequeBasedMessageQueueSemantics => Some(deque)
+    case _                                      => None
+  }
+
   /**
    * Try to dequeue the next message from this queue, return null failing that.
    */

@@ -35,6 +35,7 @@ import pekko.actor.{
 import pekko.dispatch.sysmsg.{ Resume, Suspend, SystemMessage }
 import pekko.dispatch.{
   DefaultSystemMessageQueue,
+  DequeBasedMessageQueueSemantics,
   DispatcherPrerequisites,
   Envelope,
   Mailbox,
@@ -366,6 +367,17 @@ class CallingThreadMailbox(_receiver: pekko.actor.Cell, val mailboxType: Mailbox
    * messages pertaining to violated mailbox type requirements less cryptic.
    */
   override val messageQueue: MessageQueue = q.get
+
+  /** INTERNAL API. Stash caches this deque at actor creation, but unstashing may run on another thread. */
+  @pekko.annotation.InternalApi
+  override private[pekko] def stashQueue: Option[DequeBasedMessageQueueSemantics] =
+    super.stashQueue.map { _ =>
+      new DequeBasedMessageQueueSemantics {
+        override def enqueueFirst(receiver: ActorRef, handle: Envelope): Unit = suspendSwitch.locked {
+          queue.asInstanceOf[DequeBasedMessageQueueSemantics].enqueueFirst(receiver, handle)
+        }
+      }
+    }
 
   override def enqueue(receiver: ActorRef, msg: Envelope): Unit = q.get.enqueue(receiver, msg)
   override def dequeue(): Envelope =

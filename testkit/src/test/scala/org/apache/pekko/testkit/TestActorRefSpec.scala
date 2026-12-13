@@ -261,6 +261,30 @@ class TestActorRefSpec extends PekkoSpec("disp1.type=Dispatcher") with BeforeAnd
       a.underlying.dispatcher.getClass should ===(classOf[CallingThreadDispatcher])
     }
 
+    "process messages unstashed by a scheduled self-message before queued self-messages" in {
+      class StashingActor extends Actor with Stash {
+        def receive: Receive = {
+          case "first" =>
+            stash()
+            context.system.scheduler.scheduleOnce(Duration.Zero, self, "release")(context.system.dispatcher, self)
+          case "release" =>
+            context.become {
+              case "first" => sender() ! "first"
+              case "next"  => testActor ! "next"
+            }
+            self ! "next"
+            unstashAll()
+            testActor ! "released"
+        }
+      }
+
+      val ref = TestActorRef(new StashingActor)
+      ref.tell("first", testActor)
+      expectMsg("released")
+      expectMsg("first")
+      expectMsg("next")
+    }
+
     "allow override of dispatcher" in {
       val a = TestActorRef(Props[WorkerActor]().withDispatcher("disp1"))
       a.underlying.dispatcher.getClass should ===(classOf[Dispatcher])

@@ -154,16 +154,14 @@ private[pekko] trait StashSupport {
    * INTERNAL API.
    *
    * The actor's deque-based message queue.
-   * `mailbox.queue` is the underlying `Deque`.
    */
   private[pekko] val mailbox: DequeBasedMessageQueueSemantics = {
-    actorCell.mailbox.messageQueue match {
-      case queue: DequeBasedMessageQueueSemantics => queue
-      case other                                  =>
-        throw ActorInitializationException(
-          self,
-          s"DequeBasedMailbox required, got: ${other.getClass.getName}\n" +
-          """An (unbounded) deque-based mailbox can be configured as follows:
+    val mbox = actorCell.mailbox
+    mbox.stashQueue.getOrElse {
+      throw ActorInitializationException(
+        self,
+        s"DequeBasedMailbox required, got: ${mbox.messageQueue.getClass.getName}\n" +
+        """An (unbounded) deque-based mailbox can be configured as follows:
           |  my-custom-mailbox {
           |    mailbox-type = "org.apache.pekko.dispatch.UnboundedDequeBasedMailbox"
           |  }
