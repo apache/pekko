@@ -24,7 +24,7 @@ import pekko.stream.scaladsl
 
 /**
  * Provides support for `java.util.concurrent.Flow.*` interfaces which mirror the Reactive Streams
- * interfaces from `org.reactivestreams`. See: [http://www.reactive-streams.org/](reactive-streams.org).
+ * interfaces from `org.reactivestreams`. See <a href="https://www.reactive-streams.org/">Reactive Streams</a>.
  */
 object JavaFlowSupport {
   import JavaFlowAndRsConverters.Implicits._
@@ -70,14 +70,17 @@ object JavaFlowSupport {
   object Flow {
 
     /**
-     * Creates a Flow from a Reactive Streams [[org.reactivestreams.Processor]]
+     * Creates a flow from a JDK
+     * <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Flow.Processor.html">Flow.Processor</a>.
      */
     def fromProcessor[I, O](processorFactory: () => juc.Flow.Processor[I, O]): Flow[I, O, NotUsed] = {
       fromProcessorMat(() => (processorFactory(), NotUsed))
     }
 
     /**
-     * Creates a Flow from a Reactive Streams [[java.util.concurrent.Flow.Processor]] and returns a materialized value.
+     * Creates a flow from a JDK
+     * <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Flow.Processor.html">Flow.Processor</a>
+     * and returns a materialized value.
      */
     def fromProcessorMat[I, O, M](processorFactory: () => (juc.Flow.Processor[I, O], M)): Flow[I, O, M] =
       scaladsl.Flow.fromProcessorMat { () =>

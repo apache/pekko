@@ -21,7 +21,7 @@ import org.apache.pekko.stream.impl.JavaFlowAndRsConverters;
 /**
  * Provides support for `java.util.concurrent.Flow.*` interfaces which mirror the Reactive Streams
  * interfaces from `org.reactivestreams`. See <a
- * href="http//www.reactive-streams.org/">reactive-streams.org</a>.
+ * href="https://www.reactive-streams.org/">reactive-streams.org</a>.
  */
 public final class JavaFlowSupport {
 
@@ -32,7 +32,7 @@ public final class JavaFlowSupport {
   }
 
   /**
-   * {@link org.apache.pekko.stream.javadsl.Flow} factories operating with {@code
+   * {@link org.apache.pekko.stream.javadsl.Source} factories operating with {@code
    * java.util.concurrent.Flow.*} interfaces.
    */
   public static final class Source {
