@@ -101,6 +101,23 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       }
     }
 
+    "drain pending bytes after another close before the first request" in {
+      val (outputStream, probe) = StreamConverters
+        .asOutputStream(timeout)
+        .addAttributes(inputBuffer(2, 2))
+        .toMat(TestSink[ByteString]())(Keep.both)
+        .run()
+      val subscription = probe.expectSubscription()
+      try {
+        outputStream.write(Array[Byte](1, 2, 3))
+        outputStream.close()
+        outputStream.close()
+
+        subscription.request(1)
+        probe.expectNext(ByteString(1, 2, 3)).expectComplete()
+      } finally subscription.cancel()
+    }
+
     "not block flushes when buffer is empty" in {
       val (outputStream, probe) = StreamConverters.asOutputStream().toMat(TestSink[ByteString]())(Keep.both).run()
       val s = probe.expectSubscription()
