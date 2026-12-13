@@ -825,26 +825,26 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
-  public void mustBeAbleToUseActorRefSource() throws Exception {
-    final TestKit probe = new TestKit(system);
+  public void mustBeAbleToUseActorRefSource() {
     final Source<Integer, ActorRef> actorRefSource =
         Source.actorRef(
-            msg -> Optional.empty(), msg -> Optional.empty(), 10, OverflowStrategy.fail());
-    final ActorRef ref =
-        actorRefSource
-            .to(
-                Sink.foreach(
-                    new Procedure<Integer>() {
-                      public void apply(Integer elem) {
-                        probe.getRef().tell(elem, ActorRef.noSender());
-                      }
-                    }))
-            .run(system);
+            msg ->
+                msg instanceof Status.Success
+                    ? Optional.of(CompletionStrategy.draining())
+                    : Optional.empty(),
+            msg -> Optional.empty(),
+            10,
+            OverflowStrategy.fail());
+    final var run = actorRefSource.toMat(TestSink.<Integer>create(system), Keep.both()).run(system);
+    final ActorRef ref = run.first();
+    final TestSubscriber.Probe<Integer> probe = run.second();
+    probe.request(3); // Leave demand for an unexpected third element.
     ref.tell(1, ActorRef.noSender());
-    probe.expectMsgEquals(1);
+    probe.expectNext(1);
     ref.tell(2, ActorRef.noSender());
-    probe.expectMsgEquals(2);
+    probe.expectNext(2);
     ref.tell(new Status.Success("ok"), ActorRef.noSender());
+    probe.expectComplete();
   }
 
   @Test
