@@ -38,7 +38,7 @@ import org.scalatest.{ Args, Assertion, Reporter }
 object StreamTestKitSpec {
   // Use ScalaTest's runner so it constructs the NoArgTest and reports the outcome returned by withFixture.
   private def runFixture(body: ActorSystem => Assertion, beforeShutdown: () => Unit = () => (),
-      strict: Boolean = false): List[Event] = {
+      strict: Boolean = false, atSuiteStart: ActorSystem => Unit = _ => ()): List[Event] = {
     var calls = 0
     val events = List.newBuilder[Event]
     val reporter = new Reporter {
@@ -49,6 +49,7 @@ object StreamTestKitSpec {
         calls += 1
         body(system)
       }
+      override protected def atStartup(): Unit = atSuiteStart(system)
       override protected def beforeTermination(): Unit = beforeShutdown()
     }
     val suite = if (strict) new Fixture {
@@ -84,12 +85,20 @@ class StreamTestKitSpec extends PekkoSpec {
   "StreamSpec" must {
     "run each body once and preserve its outcome, even when cleanup is needed" in {
       runFixture(_ => succeed).count(_.isInstanceOf[TestSucceeded]) shouldBe 1
-      withLiveSystemStream(pending).count(_.isInstanceOf[TestPending]) shouldBe 1
-      withLiveSystemStream(cancel("cancelled")).count(_.isInstanceOf[TestCanceled]) shouldBe 1
       val original = new IllegalStateException("original failure")
       val failures = withLiveSystemStream(throw original).collect { case event: TestFailed => event.throwable }
       failures should have size 1
       (failures.head.get should be).theSameInstanceAs(original)
+    }
+
+    for (strict <- List(false, true)) {
+      s"preserve a shared stream and the outcome of a pending test (strict = $strict)" in {
+        withSuiteStream(pending, strict).count(_.isInstanceOf[TestPending]) shouldBe 1
+      }
+
+      s"preserve a shared stream and the outcome of a canceled test (strict = $strict)" in {
+        withSuiteStream(cancel("cancelled"), strict).count(_.isInstanceOf[TestCanceled]) shouldBe 1
+      }
     }
 
     "report a live system stream before cleaning it up when checks are enabled" in {
@@ -99,31 +108,31 @@ class StreamTestKitSpec extends PekkoSpec {
     }
 
     "allow a system stream to remain usable until teardown by default" in {
-      assertStreamUsableAtTeardown(strict = false, custom = false)
+      withSuiteStream(succeed, strict = false).count(_.isInstanceOf[TestSucceeded]) shouldBe 1
     }
 
     "leave streams on an explicitly owned materializer alone even with checks enabled" in {
-      assertStreamUsableAtTeardown(strict = true, custom = true)
+      withSuiteStream(succeed, strict = true, custom = true).count(_.isInstanceOf[TestSucceeded]) shouldBe 1
     }
   }
 
-  private def assertStreamUsableAtTeardown(strict: Boolean, custom: Boolean): Assertion = {
+  private def withSuiteStream(result: => Assertion, strict: Boolean, custom: Boolean = false): List[Event] = {
     var finish: () => Unit = () => ()
     var completed = false
     val events = runFixture(
-      sys => {
+      _ => result,
+      () => finish(),
+      strict,
+      atSuiteStart = sys => {
         val owner = if (custom) Materializer(sys) else Materializer.matFromSystem(sys)
         val (input, output) = Source.maybe[Int].toMat(Sink.head)(Keep.both).run()(owner)
         finish = () =>
           try completed = input.trySuccess(Some(42)) && Try(Await.result(output, 3.seconds)).toOption.contains(42)
           finally if (custom) owner.shutdown()
-        succeed
-      },
-      () => finish(),
-      strict)
+      })
 
-    events.count(_.isInstanceOf[TestSucceeded]) shouldBe 1
     completed shouldBe true
+    events
   }
 
   val ex = new Exception("Boom!")

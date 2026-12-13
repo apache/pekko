@@ -53,7 +53,9 @@ abstract class StreamSpec(_system: ActorSystem) extends PekkoSpec(_system) with 
 
   override def withFixture(test: NoArgTest): Outcome = {
     val outcome = super.withFixture(test)
-    if (outcome.isSucceeded && !checkAllStagesStoppedAfterTest) outcome
+    // Pending and canceled tests must not stop streams owned by the suite.
+    val checkStages = outcome.isSucceeded && checkAllStagesStoppedAfterTest
+    if (!outcome.isFailed && !checkStages) outcome
     else Try(SystemMaterializer(_system).materializer) match {
       case Success(impl: PhasedFusingActorMaterializer) =>
         // Never replace a test failure (or a failed stage check) with a failure in diagnostics or cleanup.
@@ -63,7 +65,7 @@ abstract class StreamSpec(_system: ActorSystem) extends PekkoSpec(_system) with 
             case NonFatal(ex) => log.warning("Stream fixture cleanup failed: {}", ex.toString)
           }
 
-        if (outcome.isSucceeded) {
+        if (checkStages) {
           // Check for natural termination first. Stopping the children here would hide a leaked stage.
           try {
             assertNoChildren(impl.system, impl.supervisor,
@@ -75,7 +77,7 @@ abstract class StreamSpec(_system: ActorSystem) extends PekkoSpec(_system) with 
               Failed(ex)
           }
         } else {
-          if (outcome.isFailed) bestEffort {
+          bestEffort {
             implicit val ec = impl.system.dispatcher
             println("--- Stream actors debug dump (only works for tests using system materializer) ---")
             printDebugDump(impl.supervisor)
@@ -84,8 +86,8 @@ abstract class StreamSpec(_system: ActorSystem) extends PekkoSpec(_system) with 
           bestEffort(stopAllChildren(impl.system, impl.supervisor))
           outcome
         }
-      case Failure(ex) if outcome.isSucceeded => Failed(ex)
-      case _                                  => outcome
+      case Failure(ex) if checkStages => Failed(ex)
+      case _                          => outcome
     }
   }
 }
