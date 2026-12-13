@@ -59,6 +59,7 @@ or set it for a given Flow by using ActorAttributes.
 ## Mapper failures
 
 If `f` throws a non-fatal exception, the default supervision directive, `Stop`, fails the stream.
+If the explicit `close` callback returns an element, the stage can emit it before signaling that failure.
 Two other directives skip the failed input without retrying it, assuming creation and cleanup succeed:
 
 * `Resume` keeps the resource. Changes the mapper made before throwing are not rolled back.

@@ -1203,6 +1203,7 @@ trait FlowOps[+Out, +Mat] {
    * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
    * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
    * `create` again if cleanup succeeds. Neither directive retries the input.
+   * With `Stop`, the stage can emit a value returned by `close` before signaling the mapper failure.
    *
    * The stage calls `close` once per successful acquisition, not once per stream. On restart, a value
    * returned by `close` can be emitted before the next mapped result. On upstream completion or failure,
