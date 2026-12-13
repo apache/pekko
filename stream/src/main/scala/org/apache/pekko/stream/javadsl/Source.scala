@@ -4281,6 +4281,8 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
   /**
    * Like [[#flatMapPrefix]], but `matF` combines the original materialized value with a `CompletionStage`
    * for the nested flow's materialized value. This stage reports materialization, not stream completion.
+   * If upstream fails or downstream cancels under the default `EagerCancellation` policy before the nested
+   * flow materializes, the `CompletionStage` fails with a `NeverMaterializedException`.
    */
   def flatMapPrefixMat[Out2, Mat2, Mat3](
       n: Int,
