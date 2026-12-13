@@ -25,30 +25,32 @@ To use Pekko Streams, add the module to your project:
 <a id="kill-switch"></a>
 ## Controlling stream completion with KillSwitch
 
-A @apidoc[stream.KillSwitch] allows the completion of operators of @apidoc[stream.FlowShape] from the outside. It consists of a flow element that
-can be linked to an operator of `FlowShape` needing completion control.
-The `KillSwitch` @scala[trait] @java[interface] allows to:
- 
- * complete the stream(s) via @apidoc[shutdown()](stream.KillSwitch) {scala="#shutdown():Unit" java="#shutdown()"}
- * fail the stream(s) via @apidoc[abort(Throwable error)](stream.KillSwitch) {scala="#abort(ex:Throwable):Unit" java="#abort(java.lang.Throwable)"}
+A @apidoc[stream.KillSwitch] lets you stop a stream from the outside. For each stage controlled by the switch:
 
+ * @apidoc[shutdown()](stream.KillSwitch) {scala="#shutdown():Unit" java="#shutdown()"}
+   cancels its open inputs and completes its open outputs normally.
+ * @apidoc[abort(error)](stream.KillSwitch) {scala="#abort(ex:Throwable):Unit" java="#abort(java.lang.Throwable)"}
+   cancels its open inputs and fails its open outputs with the supplied error.
+
+Only the first termination request takes effect.
 
 Scala
 :   @@snip [KillSwitch.scala](/stream/src/main/scala/org/apache/pekko/stream/KillSwitch.scala) { #kill-switch }
 
-After the first call to either `shutdown` or `abort`, all subsequent calls to any of these methods will be ignored.
-Stream completion is performed by both
-
- * cancelling its upstream.
- * completing (in case of `shutdown`) or failing (in case of `abort`) its downstream
-
-A `KillSwitch` can control the completion of one or multiple streams, and therefore comes in two different flavours.
-
 <a id="unique-kill-switch"></a>
 ### UniqueKillSwitch
 
-@apidoc[stream.UniqueKillSwitch] allows to control the completion of **one** materialized @apidoc[stream.Graph] of @apidoc[stream.FlowShape]. Refer to the
-below for usage examples.
+The following factories return graphs that materialize to a new, independent @apidoc[stream.UniqueKillSwitch] on each run:
+
+ * `KillSwitches.single` controls one flow (@apidoc[stream.FlowShape]).
+ * `KillSwitches.singleBidi` controls both directions of one bidirectional stage (@apidoc[stream.BidiShape]).
+   You cannot use the switch to stop just one direction.
+
+Ordinary stream signals are different. The bidirectional stage forwards completion or failure from one
+upstream to its matching downstream, and cancellation in the reverse direction. Other operators in the
+graph can still couple the two directions.
+
+The following examples use `KillSwitches.single`.
 
  * **Shutdown**
 
@@ -179,9 +181,8 @@ Java
 
 We now wrap the @apidoc[stream.*.Sink] and @apidoc[stream.*.Source] in a @apidoc[stream.*.Flow] using @apidoc[Flow.fromSinkAndSource](stream.*.Flow$) {scala="#fromSinkAndSource[I,O](sink:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SinkShape[I],_],source:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[O],_]):org.apache.pekko.stream.scaladsl.Flow[I,O,org.apache.pekko.NotUsed]" java="#fromSinkAndSource(org.apache.pekko.stream.Graph,org.apache.pekko.stream.Graph)"}. This bundles
 up the two sides of the channel into one and forces users of it to always define a publisher and subscriber side
-(even if the subscriber side is dropping). It also allows us to attach a @apidoc[stream.KillSwitch] as
-a bidirectional operator (with `BidiShape`, created by `KillSwitches.singleBidi`) which in turn makes it possible to close both the original `Sink` and `Source` at the
-same time.
+(even if the subscriber side is dropping). We attach `KillSwitches.singleBidi` so that one command
+stops both publishing and receiving for that registration. Other registrations have their own switches.
 Finally, we add `backpressureTimeout` on the consumer side to ensure that subscribers that block the channel for more
 than 3 seconds are forcefully removed (and their stream failed).
 
