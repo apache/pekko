@@ -2749,25 +2749,26 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.buffer(size, overflowStrategy))
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` if the upstream completes before emitting `n` elements)
-   * and returns a pair containing a strict sequence of the taken element
-   * and a stream representing the remaining elements. If ''n'' is zero or negative, then this will return a pair
-   * of an empty collection and a stream containing the whole upstream unchanged.
+   * Emits one pair: a prefix of up to `n` elements
+   * and a source for the remaining elements.
+   * If upstream completes early, the pair contains the available prefix and an empty tail.
+   * If `n` is zero or negative, the prefix is empty and the tail contains the entire input.
    *
-   * In case of an upstream error, depending on the current state
-   *  - the master stream signals the error if less than `n` elements have been seen, and therefore the substream
-   *    has not yet been emitted
-   *  - the tail substream signals the error after the prefix and tail has been emitted by the main stream
-   *    (at that point the main stream has already completed)
+   * An upstream failure before the pair is emitted fails the output of this operator. A later upstream
+   * failure is signalled on the still-open tail instead.
    *
-   * '''Emits when''' the configured number of prefix elements are available. Emits this prefix, and the rest
-   * as a substream
+   * Materialize a live tail promptly, even if only to cancel it. The subscription timeout
+   * (`pekko.stream.materializer.subscription-timeout.timeout`, default `5s`) is not a deadline for
+   * consuming the tail. Observe the tail consumer's result to check whether processing succeeded.
    *
-   * '''Backpressures when''' downstream backpressures or substream backpressures
+   * '''Emits when''' there is demand and either the prefix is ready or upstream has completed normally
    *
-   * '''Completes when''' prefix elements have been consumed and substream has been consumed
+   * '''Backpressures when''' downstream has not requested the pair or the live tail backpressures
    *
-   * '''Cancels when''' downstream cancels or substream cancels
+   * '''Completes when''' the pair has been emitted, without waiting for the tail to be consumed
+   *
+   * '''Cancels when''' downstream cancels before the pair is emitted, the live tail is cancelled,
+   * or an unmaterialized tail times out in `cancel` mode (the default)
    */
   def prefixAndTail(n: Int): javadsl.Flow[In, pekko.japi.Pair[java.util.List[Out], javadsl.Source[Out, NotUsed]], Mat] =
     new Flow(delegate.prefixAndTail(n).map { case (taken, tail) => pekko.japi.Pair(taken.asJava, tail.asJava) })
