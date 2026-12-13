@@ -411,6 +411,39 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void subFlowShouldStopBeforeOrAtTheMarker() throws Exception {
+    var grouped = Flow.of(String.class).groupBy(1, ignored -> 0);
+    Predicate<String> notDone = text -> !text.equals("DONE");
+    var exclusive = grouped.takeWhile(notDone);
+    var inclusive = grouped.takeWhile(notDone, true);
+    var until = grouped.takeUntil("DONE"::equals);
+
+    var first = List.of("DONE", "after");
+    assertEquals(List.of(), collectSubFlow(first, exclusive));
+    assertEquals(List.of("DONE"), collectSubFlow(first, inclusive));
+    assertEquals(List.of("DONE"), collectSubFlow(first, until));
+
+    var later = List.of("data", "DONE", "after");
+    assertEquals(List.of("data"), collectSubFlow(later, exclusive));
+    assertEquals(List.of("data", "DONE"), collectSubFlow(later, inclusive));
+    assertEquals(List.of("data", "DONE"), collectSubFlow(later, until));
+
+    var noMarker = List.of("data");
+    assertEquals(List.of("data"), collectSubFlow(noMarker, exclusive));
+    assertEquals(List.of("data"), collectSubFlow(noMarker, inclusive));
+    assertEquals(List.of("data"), collectSubFlow(noMarker, until));
+  }
+
+  private List<String> collectSubFlow(List<String> input, SubFlow<String, String, NotUsed> subFlow)
+      throws Exception {
+    return Source.from(input)
+        .via(subFlow.mergeSubstreams())
+        .runWith(Sink.seq(), system)
+        .toCompletableFuture()
+        .get(3, TimeUnit.SECONDS);
+  }
+
+  @Test
   public void mustBeAbleToUseVia() {
     final TestKit probe = new TestKit(system);
     final Iterable<Integer> input = List.of(0, 1, 2, 3, 4, 5, 6, 7);
