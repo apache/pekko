@@ -2922,13 +2922,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * operator itself—and thereby all substreams—once all internal or
    * explicit buffers are filled.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision#stop]] the stream and substreams will be completed
-   * with failure.
+   * If the predicate `p` throws a non-fatal exception while a substream is active, the supervision
+   * decision `Resume` drops the element and continues in the same substream. `Stop` and `Restart`
+   * fail both the active substream and the outer stream with that exception.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision#resume]] or [[pekko.stream.Supervision#restart]]
-   * the element is dropped and the stream and substreams continue.
+   * If a consumer cancels the active substream normally while upstream and the outer stream are still open,
+   * `Stop` propagates cancellation upstream. With `Resume` or `Restart`, `splitWhen` skips non-matching
+   * elements and starts a new substream with the next matching element, if any.
    *
    * '''Emits when''' the first input element arrives or a later element satisfies the predicate.
    * That element is the first element of the new substream.
@@ -2936,9 +2936,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Backpressures when''' there is an element pending for the next substream, but the previous
    * is not fully consumed yet, or the substream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes. With the default cancellation strategy, `Stop` also
+   * completes the outer stream when the active substream is cancelled normally.
    *
-   * '''Cancels when''' downstream cancels and substreams cancel
+   * '''Cancels when''' the outer stream cancels with no active substream, the active substream
+   * cancels and the supervision decision is `Stop`, or both have cancelled. If the outer stream
+   * cancels first and the substream then cancels under `Resume` or `Restart`, `splitWhen` can
+   * keep pulling until the next match or upstream completion.
    *
    * See also [[Flow.splitAfter]].
    */
