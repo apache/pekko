@@ -27,9 +27,11 @@ Chunk up this stream into groups of elements received within a time window, or l
 the elements, whatever happens first. Empty groups will not be emitted if no elements are received from upstream.
 The last group before end-of-stream will contain the buffered elements since the previously emitted group.
 
-If the group is empty and the next element weighs more than `maxWeight`, it forms a group of its own.
-For example, with `maxWeight = 10` and an identity cost function, a stream containing only `11` emits
-`[11]` when there is downstream demand. This also applies when you set `maxNumber`.
+The weight limit controls grouping, not the size of individual elements. For example, with
+`maxWeight = 10` and an identity cost function, a single `11` produces `[11]`. If a group is already
+open when `11` arrives, the operator keeps `11` for the next group and emits the current group first.
+So `1, 11, 1` produces `[1]`, `[11]`, `[1]`, even with `maxNumber = 3`. Each group requires downstream demand.
+
 If your application requires a strict weight limit, check individual elements before grouping.
 
 The `groupedWeightedWithin` operator adheres to the ActorAttributes.SupervisionStrategy attribute. On `Supervision.Resume` the offending element is skipped and the current group is kept; on `Supervision.Restart` the current group is dropped.
