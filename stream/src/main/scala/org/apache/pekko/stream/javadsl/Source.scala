@@ -775,12 +775,14 @@ object Source {
    * Start a new `Source` from some resource which can be opened, read and closed.
    * Interaction with resource happens in a blocking way.
    *
-   * Example:
+   * Given a `Path path` to a UTF-8 file, emit each line, including blank lines.
+   * `Optional.ofNullable` preserves an empty string and signals end of input only when `readLine()` returns `null`.
    * {{{
-   * Source.unfoldResource(
-   *   () -> new BufferedReader(new FileReader("...")),
-   *   reader -> reader.readLine(),
-   *   reader -> reader.close())
+   * Source<String, NotUsed> lines =
+   *     Source.<String, BufferedReader>unfoldResource(
+   *         () -> Files.newBufferedReader(path, StandardCharsets.UTF_8),
+   *         reader -> Optional.ofNullable(reader.readLine()),
+   *         BufferedReader::close);
    * }}}
    *
    * You can use the supervision strategy to handle exceptions for `read` function. All exceptions thrown by `create`
