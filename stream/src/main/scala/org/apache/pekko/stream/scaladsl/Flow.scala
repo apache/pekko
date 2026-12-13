@@ -2680,12 +2680,9 @@ trait FlowOps[+Out, +Mat] {
    * elements are subject to race-conditions. If elements arrive for a stream that is in the process
    * of closing these elements might get lost.
    *
-   * The object returned from this method is not a normal [[Source]] or [[Flow]],
-   * it is a [[SubFlow]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubFlow]] for more information.
+   * This method returns a [[SubFlow]]. Subsequent operators apply to each substream.
+   * Call [[SubFlow#mergeSubstreams mergeSubstreams]] to merge the substreams into a single stream.
+   * To attach a [[Sink]] to each substream instead, use [[SubFlow#to to(sink)]].
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `groupBy`
