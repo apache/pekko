@@ -666,6 +666,7 @@ public class GraphStageDocTest extends AbstractJavaTest {
 
   // #materialized
 
+  @Test
   public void demonstrateACustomMaterializedValue() throws Exception {
     // tests:
     RunnableGraph<CompletionStage<Integer>> flow =
