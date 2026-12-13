@@ -400,17 +400,29 @@ Java
 
 **This is a @ref:[may change](../common/may-change.md) feature**
 
-It is possible to acquire an ActorRef that can be addressed from the outside of the operator, similarly how
-@apidoc[stage.AsyncCallback] allows injecting asynchronous events into an operator logic. This reference can be obtained
-by calling `getStageActor(receive)` passing in a function that takes a `Pair` of the sender
-@apidoc[actor.ActorRef] and the received message. This reference can be used to watch other actors by calling its `watch(ref)`
-or `unwatch(ref)` methods. The reference can be also watched by external actors. The current limitations of this
-`ActorRef` are:
+To receive actor messages in a custom operator, call `getStageActor(receive)` in the
+`preStart` hook of @apidoc[stage.GraphStageLogic], not in its constructor. As with
+@apidoc[stage.AsyncCallback], the stream interpreter runs the callback so it can safely access operator state.
 
- * they are not location transparent, they cannot be accessed via remoting.
- * they cannot be returned as materialized values.
- * they cannot be accessed from the constructor of the `GraphStageLogic`, but they can be accessed from the
-`preStart()` method.
+The returned `StageActor` belongs to the operator. Call `watch(ref)` and `unwatch(ref)` on this wrapper
+from the operator logic. Give other actors its @apidoc[actor.ActorRef] via
+@scala[`actor.ref`]@java[`actor.ref()`] so they can send messages to the operator or watch it.
+An address obtained in `preStart` comes too late to return directly as the materialized value.
+Its lifetime is tied to the operator.
+
+The callback takes a single tuple containing the sender and the message, in that order.
+@scala[Its type is `((ActorRef, Any)) => Unit`.]
+@java[The argument is a `scala.Tuple2<ActorRef, Object>`, not an `org.apache.pekko.japi.Pair`.
+Read the sender with `_1()` and the message with `_2()`, then return `scala.runtime.BoxedUnit.UNIT`.]
+
+@@@ div { .group-java }
+
+In this local example the source gives its address to a listener. A caller sends one string to that address
+with an explicit sender. The stage replies to the sender, emits the string when there is demand and completes.
+
+@@snip [GraphStageDocTest.java](/docs/src/test/java/jdocs/stream/GraphStageDocTest.java) { #stage-actor }
+
+@@@
 
 ### Custom materialized values
 
