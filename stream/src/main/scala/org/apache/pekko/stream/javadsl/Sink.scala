@@ -299,11 +299,11 @@ object Sink {
     new Sink(scaladsl.Sink.lastOption[In].mapMaterializedValue(_.map(_.toJava)(ExecutionContext.parasitic).asJava))
 
   /**
-   * A `Sink` that materializes into a `CompletionStage` of `List<In>` containing the last `n` collected elements.
+   * A `Sink` that collects the last `n` elements in stream order, or all elements if fewer than `n` arrive.
    *
-   * If the stream completes before signaling at least n elements, the `CompletionStage` will complete with all elements seen so far.
-   * If the stream never completes the `CompletionStage` will never complete.
-   * If there is a failure signaled in the stream the `CompletionStage` will be completed with failure.
+   * The materialized `CompletionStage` remains pending while the stream runs and yields a `List` on normal completion.
+   * If upstream fails, the result fails with the same cause. If the stage stops abruptly before receiving
+   * an upstream completion or failure, the result fails with `AbruptStageTerminationException`.
    */
   def takeLast[In](n: Int): Sink[In, CompletionStage[java.util.List[In]]] = {
     import scala.jdk.CollectionConverters._
