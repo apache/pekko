@@ -4441,10 +4441,13 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * '''Backpressures when''' there is an element pending for the next substream, but the previous is not fully consumed yet, or the substream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes. With the default cancellation strategy, `Stop` also
+   * completes the outer stream when the active substream is cancelled normally.
    *
-   * '''Cancels when''' the outer stream cancels with no active substream, or the active substream
-   * cancels and the supervision decision is `Stop`
+   * '''Cancels when''' the outer stream cancels with no active substream, the active substream
+   * cancels and the supervision decision is `Stop`, or both have cancelled. If the outer stream
+   * cancels first and the substream then cancels under `Resume` or `Restart`, `splitWhen` can
+   * keep pulling until the next match or upstream completion.
    *
    * See also [[Source.splitAfter]].
    */
