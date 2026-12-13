@@ -61,6 +61,11 @@ class FlowLimitWeightedSpec extends StreamSpec("""
       result should be(input.toSeq)
     }
 
+    "emit a zero-cost element after reaching the limit" in {
+      val result = Source(List("ab", "c", "")).limitWeighted(3L)(_.length.toLong).runWith(Sink.seq)
+      Await.result(result, remainingOrDefault) should be(Seq("ab", "c", ""))
+    }
+
     "throw a StreamLimitReachedException when n < accumulated cost" in {
       val input = List("this", "is", "some", "string")
       def costFn(e: String): Long = e.length
