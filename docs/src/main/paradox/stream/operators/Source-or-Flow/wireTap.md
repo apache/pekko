@@ -27,6 +27,9 @@ With the `Sink` overload, each element goes to the main output. If the tap outle
 receives the element. Otherwise the junction keeps the latest element for the tap, replacing any previous
 pending element.
 
+The function overload `wireTap(f)` uses `Sink.foreach(f)` as the tap, so the same rule applies:
+`f` is not guaranteed to see every element.
+
 For example, suppose the main output receives `1`, `2` and `3` before the tap requests anything. The tap can
 then receive `3` without waiting for the main output to request `4`.
 
