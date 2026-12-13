@@ -120,10 +120,12 @@ object SourceQueueWithComplete {
 trait SinkQueue[T] {
 
   /**
-   * Pulls elements from the stream and returns a [[CompletionStage]] that:
-   * - fails if the stream is failed
-   * - completes with Empty in case the stream is completed
-   * - completes with `element` in case the next element is available from the stream.
+   * Returns a `CompletionStage` that completes with an `Optional` containing the next element.
+   * After any buffered elements, a pull yields `Optional.empty()` on normal completion
+   * or completes exceptionally on upstream failure. Stop pulling after receiving `Optional.empty()`.
+   *
+   * If the maximum number of pulls is already pending, another pull completes exceptionally with
+   * `IllegalStateException` without failing the stream.
    */
   def pull(): CompletionStage[Optional[T]]
 }
