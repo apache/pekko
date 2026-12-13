@@ -300,7 +300,10 @@ object SupervisorStrategy extends SupervisorStrategyLowPriorityImplicits {
       .to(immutable.IndexedSeq)
 
   private[pekko] def withinTimeRangeOption(withinTimeRange: Duration): Option[Duration] =
-    if (withinTimeRange.isFinite && withinTimeRange >= Duration.Zero) Some(withinTimeRange) else None
+    if (!withinTimeRange.isFinite || withinTimeRange < Duration.Zero) None
+    // Both classic strategies cache the restart window in whole milliseconds.
+    else if (withinTimeRange > Duration.Zero && withinTimeRange.toMillis == 0L) Some(Duration(1, TimeUnit.MILLISECONDS))
+    else Some(withinTimeRange)
 
   private[pekko] def maxNrOfRetriesOption(maxNrOfRetries: Int): Option[Int] =
     if (maxNrOfRetries < 0) None else Some(maxNrOfRetries)
@@ -459,7 +462,8 @@ abstract class SupervisorStrategy {
  *
  * @param maxNrOfRetries the number of times a child actor is allowed to be restarted, negative value means no limit,
  *   if the limit is exceeded the child actor is stopped
- * @param withinTimeRange duration of the time window for maxNrOfRetries, Duration.Inf means no window
+ * @param withinTimeRange duration of the time window for maxNrOfRetries, Duration.Inf means no window.
+ *   Positive durations shorter than one millisecond use a one-millisecond window.
  * @param decider mapping from Throwable to [[pekko.actor.SupervisorStrategy.Directive]], you can also use a
  *   [[Seq]] of Throwables which maps the given Throwables to restarts, otherwise escalates.
  * @param loggingEnabled the strategy logs the failure if this is enabled (true), by default it is enabled
@@ -574,7 +578,8 @@ case class AllForOneStrategy(
  *
  * @param maxNrOfRetries the number of times a child actor is allowed to be restarted, negative value means no limit
  *  if the duration is infinite. If the limit is exceeded the child actor is stopped
- * @param withinTimeRange duration of the time window for maxNrOfRetries, Duration.Inf means no window
+ * @param withinTimeRange duration of the time window for maxNrOfRetries, Duration.Inf means no window.
+ *   Positive durations shorter than one millisecond use a one-millisecond window.
  * @param decider mapping from Throwable to [[pekko.actor.SupervisorStrategy.Directive]], you can also use a
  *   [[Seq]] of Throwables which maps the given Throwables to restarts, otherwise escalates.
  * @param loggingEnabled the strategy logs the failure if this is enabled (true), by default it is enabled
