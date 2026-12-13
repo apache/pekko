@@ -915,9 +915,9 @@ object Source {
    * Elements in the buffer will be discarded if downstream is terminated.
    *
    * Pushed elements may be dropped if there is no space available in the buffer. Elements will also be dropped if the
-   * queue is failed through the materialized `BoundedQueueSource` or the `Source` is cancelled by the downstream.
+   * queue is failed through the materialized `BoundedSourceQueue` or the `Source` is cancelled by the downstream.
    * An element that was reported to be `enqueued` is not guaranteed to be processed by the rest of the stream. If the
-   * queue is failed by calling `BoundedQueueSource.fail` or the downstream cancels the stream, elements in the buffer
+   * queue is failed by calling `BoundedSourceQueue.fail` or the downstream cancels the stream, elements in the buffer
    * are discarded.
    *
    * Acknowledgement of pushed elements is immediate.
@@ -926,7 +926,7 @@ object Source {
    * `QueueOfferResult.Enqueued`       element was added to buffer, but may still be discarded later when the queue is
    *                                   failed or cancelled
    * `QueueOfferResult.Dropped`        element was dropped
-   * `QueueOfferResult.QueueComplete`  the queue was completed with [[pekko.stream.BoundedSourceQueue.complete]]
+   * `QueueOfferResult.QueueClosed`    the queue was completed with [[pekko.stream.BoundedSourceQueue.complete]]
    * `QueueOfferResult.Failure`        the queue was failed with [[pekko.stream.BoundedSourceQueue.fail]] or if
    *                                   the stream failed
    *
