@@ -2818,9 +2818,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   /**
    * This operation demultiplexes the incoming stream into separate output
    * streams, one for each element key. The key is computed for each element
-   * using the given function. When a new key is encountered for the first time
-   * a new substream is opened and subsequently fed with all elements belonging to
-   * that key.
+   * using the given function. A new key opens a substream if there is room.
+   * Elements for an active key go to its existing substream even at the limit.
    *
    * WARNING: If `allowClosedSubstreamRecreation` is set to `false` (default behavior) the operator
    * keeps track of all keys of streams that have already been closed. If you expect an infinite
@@ -2850,8 +2849,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Function `f`  MUST NOT return `null`. This will throw exception and trigger supervision decision mechanism.
    *
-   * '''Emits when''' an element for which the grouping function returns a group that has not yet been created.
-   * Emits the new group
+   * '''Emits when''' a new substream is opened for a key. Emits that substream.
    *
    * '''Backpressures when''' there is an element pending for a group whose substream backpressures
    *
@@ -2859,8 +2857,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels and all substreams cancel
    *
-   * @param maxSubstreams configures the maximum number of substreams (keys)
-   *        that are supported; if more distinct keys are encountered then the stream fails
+   * @param maxSubstreams maximum number of active and remembered closed keys combined.
+   *        With recreation enabled, only active keys count. If a new substream would exceed the limit,
+   *        the supervision decider receives `TooManySubstreamsOpenException`. The default `Stop` fails
+   *        the stream and active substreams. `Resume` drops that element and keeps the existing groups.
    * @param f computes the key for each element
    * @param allowClosedSubstreamRecreation enables recreation of already closed substreams if elements with their
    *        corresponding keys arrive after completion
@@ -2874,14 +2874,17 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   /**
    * This operation demultiplexes the incoming stream into separate output
    * streams, one for each element key. The key is computed for each element
-   * using the given function. When a new key is encountered for the first time
-   * a new substream is opened and subsequently fed with all elements belonging to
-   * that key.
+   * using the given function. A new key opens a substream if there is room.
+   * Elements for an active key go to its existing substream even at the limit.
    *
    * WARNING: The operator keeps track of all keys of streams that have already been closed.
    * If you expect an infinite number of keys this can cause memory issues. Elements belonging
    * to those keys are drained directly and not send to the substream.
    *
+   * @param maxSubstreams maximum number of active and remembered closed keys combined.
+   *        If a new substream would exceed the limit, the supervision decider receives
+   *        `TooManySubstreamsOpenException`. The default `Stop` fails the stream and active substreams.
+   *        `Resume` drops that element and keeps the existing groups.
    * @see [[#groupBy]]
    */
   def groupBy[K](maxSubstreams: Int, f: function.Function[? >: Out, ? <: K]): SubFlow[In, Out, Mat] =
