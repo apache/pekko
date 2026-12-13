@@ -180,6 +180,19 @@ val add: BiFunction[State, Add, Effect[Added, State]] =
 newCommandHandlerBuilder().forAnyState().onCommand(classOf[Add], add).build()
 ```
 
+In the same behavior's `eventHandler`, Scala 2.13 can accept a two-argument lambda with
+`onEvent(classOf[Added], ...)` but reject it with `onEvent[Added](classOf[Added], ...)`.
+To keep the explicit type argument, give the handler a `BiFunction` type first. For a counter
+with `case class State(total: Int)`:
+
+```scala
+import java.util.function.BiFunction
+
+val applyAdded: BiFunction[State, Added, State] =
+  (state, event) => State(state.total + event.amount)
+newEventHandlerBuilder().forAnyState().onEvent[Added](classOf[Added], applyAdded).build()
+```
+
 ## Dependency Changes in Pekko 2.x
 
 * Java 17 is the minimum supported Java version and Scala 2.12 is no longer supported. Pekko 2.x is published for
