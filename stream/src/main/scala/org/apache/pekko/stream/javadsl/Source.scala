@@ -1557,30 +1557,31 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.divertToMat(sinkGraph(that), when.test)(combinerToScala(matF)))
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
-   * '''Emits when''' element is available and demand exists from the downstream; the element will
-   * also be sent to the wire-tap Sink if there is demand.
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels
+   * '''Cancels when''' the main output cancels
    */
   def wireTap(that: Graph[? <: SinkShape[? >: Out], ?]): javadsl.Source[Out, Mat] =
     new Source(delegate.wireTap(sinkGraph(that)))
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to [[#alsoToMat]] which does backpressure instead of dropping elements.
+   * Use [[#alsoToMat]] if the side sink should backpressure the main stream.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -2223,22 +2224,19 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
+   * The stream can end without delivering it. Do not rely on `f` being called for every element.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   *
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
-   *
-   * This operation is useful for inspecting the passed through element, usually by means of side-effecting
-   * operations (such as `println`, or emitting metrics), for each element without having to modify it.
+   * Use this to inspect elements without changing them, for example to record metrics.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
    * For logging signals (elements, completion, error) consider using the [[log]] operator instead,
    * along with appropriate `ActorAttributes.createLogLevels`.
    *
-   * '''Emits when''' upstream emits an element
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
