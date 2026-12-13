@@ -39,10 +39,10 @@ Java
 
 @@@div { .callout }
 
-**emits** while the predicate is true and until the first false result
+**emits** while the predicate returns `true`. If `inclusive` is `true`, also emits the first element for which the predicate returns `false`.
 
 **backpressures** when downstream backpressures
 
-**completes** when predicate returned false or upstream completes
+**completes** when the predicate first returns `false` or upstream completes
 
 @@@

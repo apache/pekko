@@ -22,6 +22,10 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import java.io.BufferedReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.*;
@@ -56,6 +60,7 @@ import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import scala.util.Try;
 
 @SuppressWarnings("serial")
@@ -120,6 +125,34 @@ public class SourceTest extends StreamTestJupiter {
         .thenAccept(elem -> probe.getRef().tell(elem, ActorRef.noSender()));
 
     probe.expectMsgEquals("de");
+  }
+
+  @Test
+  public void groupedWeightedWithinMustKeepAnOverweightElementInItsOwnGroup() throws Exception {
+    assertWeightedGroups(Source.single(11L), List.of(List.of(11L)));
+  }
+
+  @Test
+  public void groupedWeightedWithinMustKeepAnOverweightMiddleElement() throws Exception {
+    assertWeightedGroups(
+        Source.from(List.of(1L, 11L, 1L)), List.of(List.of(1L), List.of(11L), List.of(1L)));
+  }
+
+  private void assertWeightedGroups(Source<Long, NotUsed> source, List<List<Long>> expected)
+      throws Exception {
+    final var window = Duration.ofSeconds(30);
+    final var byWeight = source.groupedWeightedWithin(10L, value -> value, window);
+    final var byWeightAndCount = source.groupedWeightedWithin(10L, 3, value -> value, window);
+
+    assertEquals(
+        expected,
+        byWeight.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        byWeightAndCount
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 
   @Test
@@ -792,26 +825,26 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
-  public void mustBeAbleToUseActorRefSource() throws Exception {
-    final TestKit probe = new TestKit(system);
+  public void mustBeAbleToUseActorRefSource() {
     final Source<Integer, ActorRef> actorRefSource =
         Source.actorRef(
-            msg -> Optional.empty(), msg -> Optional.empty(), 10, OverflowStrategy.fail());
-    final ActorRef ref =
-        actorRefSource
-            .to(
-                Sink.foreach(
-                    new Procedure<Integer>() {
-                      public void apply(Integer elem) {
-                        probe.getRef().tell(elem, ActorRef.noSender());
-                      }
-                    }))
-            .run(system);
+            msg ->
+                msg instanceof Status.Success
+                    ? Optional.of(CompletionStrategy.draining())
+                    : Optional.empty(),
+            msg -> Optional.empty(),
+            10,
+            OverflowStrategy.fail());
+    final var run = actorRefSource.toMat(TestSink.<Integer>create(system), Keep.both()).run(system);
+    final ActorRef ref = run.first();
+    final TestSubscriber.Probe<Integer> probe = run.second();
+    probe.request(3); // Leave demand for an unexpected third element.
     ref.tell(1, ActorRef.noSender());
-    probe.expectMsgEquals(1);
+    probe.expectNext(1);
     ref.tell(2, ActorRef.noSender());
-    probe.expectMsgEquals(2);
+    probe.expectNext(2);
     ref.tell(new Status.Success("ok"), ActorRef.noSender());
+    probe.expectComplete();
   }
 
   @Test
@@ -919,6 +952,55 @@ public class SourceTest extends StreamTestJupiter {
             .map(Optional::get)
             .runFold("", (acc, elem) -> acc + elem, system);
     Assertions.assertEquals("12345", result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void unfoldResourceReadsBlankLinesAndClosesAtEndOfFile(@TempDir Path directory)
+      throws Exception {
+    final Path path = directory.resolve("lines.txt");
+    Files.writeString(path, "caf\u00e9\n\nend", StandardCharsets.UTF_8);
+    final AtomicInteger closes = new AtomicInteger();
+
+    final Source<String, NotUsed> lines =
+        Source.<String, BufferedReader>unfoldResource(
+            () -> Files.newBufferedReader(path, StandardCharsets.UTF_8),
+            reader -> Optional.ofNullable(reader.readLine()),
+            reader -> {
+              reader.close();
+              closes.incrementAndGet();
+            });
+
+    assertEquals(
+        List.of("caf\u00e9", "", "end"),
+        lines.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(1, closes.get());
+  }
+
+  @Test
+  public void unfoldResourceReadsAFreshQueueOnEachRun() throws Exception {
+    // #unfold-resource-queue
+    final List<Optional<String>> entries =
+        List.of(
+            Optional.of("A"),
+            Optional.of("B"),
+            Optional.of("A"),
+            Optional.of("C"),
+            Optional.empty());
+
+    final Source<String, NotUsed> source =
+        Source.unfoldResource(
+            () -> new ArrayBlockingQueue<>(entries.size(), false, entries),
+            BlockingQueue::take,
+            queue -> {});
+
+    final CompletionStage<List<String>> result = source.runWith(Sink.seq(), system);
+    // #unfold-resource-queue
+
+    final List<String> expected = List.of("A", "B", "A", "C");
+    assertEquals(expected, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        source.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test
@@ -1534,6 +1616,15 @@ public class SourceTest extends StreamTestJupiter {
     List<Integer> emittedValues = result.toCompletableFuture().get();
     assertThat(emittedValues, is(List.of(1, 2, 3, 1, 2, 3, 1, 2, 3)));
     // #cycle
+  }
+
+  @Test
+  public void cycleSourceMustStartEachMaterializationIndependently() throws Exception {
+    final Source<Integer, NotUsed> source = Source.cycle(() -> List.of(11, 22, 33).iterator());
+    for (int run = 0; run < 2; run++) {
+      assertEquals(
+          11, source.runWith(Sink.head(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
   }
 
   @Test

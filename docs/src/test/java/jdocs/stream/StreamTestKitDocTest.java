@@ -30,6 +30,7 @@ import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.*;
 import org.apache.pekko.japi.Pair;
+import org.apache.pekko.japi.pf.PFBuilder;
 import org.apache.pekko.stream.*;
 import org.apache.pekko.stream.javadsl.*;
 import org.apache.pekko.stream.testkit.*;
@@ -178,6 +179,63 @@ public class StreamTestKitDocTest extends AbstractJavaTest {
         .expectNext(4, 8)
         .expectComplete();
     // #test-sink-probe
+  }
+
+  private TestSubscriber.Probe<Integer> singleElementProbe() {
+    final TestSubscriber.Probe<Integer> probe =
+        Source.single(7).runWith(TestSink.create(system), system);
+    probe.request(1);
+    return probe;
+  }
+
+  @Test
+  public void expectNextWithTimeoutPFMatchesTheElement() {
+    final int result =
+        singleElementProbe()
+            .expectNextWithTimeoutPF(
+                Duration.ofSeconds(3),
+                new PFBuilder<Object, Integer>().match(Integer.class, n -> n + 1).build());
+    assertEquals(8, result);
+  }
+
+  @Test
+  public void expectNextWithTimeoutPFRejectsADifferentElement() {
+    final TestSubscriber.Probe<Integer> probe = singleElementProbe();
+    final AssertionError error =
+        assertThrows(
+            AssertionError.class,
+            () ->
+                probe.expectNextWithTimeoutPF(
+                    Duration.ofSeconds(3),
+                    new PFBuilder<Object, Integer>().matchEquals(8, n -> n).build()));
+    assertTrue(error.getMessage().contains("unexpected message OnNext(7)"));
+  }
+
+  @Test
+  public void expectNextWithTimeoutPFRejectsAnEventMatcher() {
+    final TestSubscriber.Probe<Integer> probe = singleElementProbe();
+    final AssertionError error =
+        assertThrows(
+            AssertionError.class,
+            () ->
+                probe.expectNextWithTimeoutPF(
+                    Duration.ofSeconds(3),
+                    new PFBuilder<Object, Integer>()
+                        .matchEquals(new TestSubscriber.OnNext<>(7), event -> event.element())
+                        .build()));
+    assertTrue(error.getMessage().contains("unexpected message OnNext(7)"));
+  }
+
+  @Test
+  public void expectEventWithTimeoutPFMatchesTheEvent() {
+    final int result =
+        singleElementProbe()
+            .expectEventWithTimeoutPF(
+                Duration.ofSeconds(3),
+                new PFBuilder<TestSubscriber.SubscriberEvent, Integer>()
+                    .matchEquals(new TestSubscriber.OnNext<>(7), event -> event.element())
+                    .build());
+    assertEquals(7, result);
   }
 
   @Test

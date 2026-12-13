@@ -18,8 +18,11 @@ import java.util
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.event.Logging
 import pekko.stream.scaladsl.Source
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler }
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.{ Attributes, Inlet, SinkShape }
 import pekko.testkit.TestEvent.Mute
 import pekko.testkit.TestEvent.UnMute
 import pekko.testkit._
@@ -205,6 +208,50 @@ class StreamTestKitSpec extends PekkoSpec {
         .request(4)
         .expectNextN(util.Arrays.asList(1, 2, 3, 4))
         .expectComplete()
+    }
+  }
+
+  "TestSinkStage" must {
+    def failureSink(onFailure: Throwable => Unit): GraphStage[SinkShape[Int]] =
+      new GraphStage[SinkShape[Int]] {
+        private val input = Inlet[Int]("failureSink.in")
+        override val shape: SinkShape[Int] = SinkShape(input)
+
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler {
+            setHandler(input, this)
+            override def preStart(): Unit = pull(input)
+            override def onPush(): Unit = throw new AssertionError("unexpected element")
+            override def onUpstreamFailure(cause: Throwable): Unit = onFailure(cause)
+          }
+      }
+
+    "report the upstream failure separately from a thrown callback exception" in {
+      val upstream = new RuntimeException("failed")
+      val callback = new RuntimeException("failed")
+      val received = TestProbe()
+      val events = TestProbe()
+      val stage = failureSink { cause =>
+        received.ref ! cause
+        throw callback
+      }
+
+      EventFilter.custom({ case error: Logging.Error => error.cause eq callback }, occurrences = 1).intercept {
+        Source.failed[Int](upstream).runWith(TestSinkStage(stage, events))
+      }
+      received.expectMsgType[Throwable] shouldBe theSameInstanceAs(upstream)
+      events.expectMsgPF() {
+        case GraphStageMessages.StageFailure(GraphStageMessages.Failure(cause), thrown) =>
+          cause shouldBe theSameInstanceAs(upstream)
+          thrown shouldBe theSameInstanceAs(callback)
+      }
+    }
+
+    "report the upstream failure when the callback returns normally" in {
+      val upstream = new RuntimeException("failed")
+      val events = TestProbe()
+      Source.failed[Int](upstream).runWith(TestSinkStage(failureSink(_ => ()), events))
+      events.expectMsgType[GraphStageMessages.Failure].ex shouldBe theSameInstanceAs(upstream)
     }
   }
 }

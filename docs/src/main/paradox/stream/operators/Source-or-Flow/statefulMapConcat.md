@@ -13,12 +13,12 @@ Transform each element into zero or more elements that are individually passed d
 
 @ref[Simple operators](../index.md#simple-operators)
 
-@@@ warning
+@@@ note
 
-The `statefulMapConcat` operator doesn't handle upstream's completion signal since the state kept in the closure can be lost.
+A plain mapping function is only called for input elements. To emit final elements when upstream completes normally,
+have the factory return a @apidoc[StatefulMapConcatAccumulator] and override its `onComplete()` method.
 
-- for stateful mapping, use @ref:[statefulMap](./statefulMap.md)
-- for stateful map concat, use @ref:[statefulMap](./statefulMap.md) with @ref:[mapConcat](./mapConcat.md).
+For stateful mapping to a single element per input, see @ref:[statefulMap](./statefulMap.md).
 
 @@@
 
@@ -54,8 +54,7 @@ Scala
 Java
 :   @@snip [StatefulMapConcat.java](/docs/src/test/java/jdocs/stream/operators/flow/StatefulMapConcat.java) { #denylist }
 
-For cases where there is a need to emit elements based on the state when the stream ends, it is possible to add an extra
-element signalling the end of the stream before the `statefulMapConcat` operator.
+If you use a plain mapping function, you can append an explicit end marker to the input to emit elements based on its state.
 
 In this sample we collect all elements starting with the letter `b` and emit those once we have reached the end of the stream using
 a special end element. The end element is a special string to keep the sample concise, in a real application it may make sense to use types instead.
@@ -76,10 +75,10 @@ For even more fine grained capabilities than can be achieved with `statefulMapCo
 
 @@@div { .callout }
 
-**emits** when the mapping function returns an element or there are still remaining elements from the previously calculated collection
+**emits** elements returned by the mapping function or by the accumulator's `onComplete()` method
 
 **backpressures** when downstream backpressures or there are still available elements from the previously calculated collection
 
-**completes** when upstream completes and all remaining elements has been emitted
+**completes** when upstream completes and all remaining elements, including any returned by `onComplete()`, have been emitted
 
 @@@

@@ -9,7 +9,7 @@
 
 # RetryFlow.withBackoff
 
-Wrap the given @apidoc[Flow] and retry individual elements in that stream with an exponential backoff. A decider function tests every emitted element and can return a new element to be sent to the wrapped flow for another try.
+Wrap the given @apidoc[Flow] and retry individual elements in that stream with an exponential backoff. While retries remain, a decider can use each result to request another attempt.
 
 @ref[Error handling](../index.md#error-handling)
 
@@ -19,7 +19,7 @@ Wrap the given @apidoc[Flow] and retry individual elements in that stream with a
 
 ## Description
 
-When an element is emitted by the wrapped `flow` it is passed to the `decideRetry` function, which may return an element to retry in the `flow`. 
+If retries remain, the `decideRetry` function receives the input and the result emitted by the wrapped `flow`. It may return an element to retry.
 
 The retry backoff is controlled by the `minBackoff`, `maxBackoff` and `randomFactor` parameters.
 At most `maxRetries` will be made after the initial try.
@@ -42,6 +42,34 @@ Scala
 
 Java
 :   @@snip [RetryFlowTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/RetryFlowTest.java) { #withBackoff-demo }
+
+### Retrying a failed asynchronous lookup
+
+Suppose `lookup(key)` is an idempotent read that returns a @scala[`Future[String]`]@java[`CompletionStage<String>`]
+with a non-null value on success. We want to retry a `TimeoutException`, but not other failures.
+
+Convert the timeout to a **result element** inside `mapAsync(1)`, before it can fail the stream.
+Each success or timeout then produces one result for the key.
+@java[Declare the result types inside the enclosing class. The Java example handles a timeout directly or wrapped once in a `CompletionException`.]
+
+Scala
+:   @@snip [RetryFlowSpec.scala](/stream-tests/src/test/scala/org/apache/pekko/stream/scaladsl/RetryFlowSpec.scala) { #async-lookup }
+
+Java
+:   @@snip [RetryFlowTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/RetryFlowTest.java) { #lookup-outcome }
+
+    @@snip [RetryFlowTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/RetryFlowTest.java) { #async-lookup }
+
+With `maxRetries = 1`, suppose A times out once and then succeeds, and B succeeds on its first try.
+The calls are A, A, B, and the two successes reach downstream in order. If A times out twice,
+the second timeout is emitted as
+@scala[`Left(timeout)`]@java[`TimedOut(timeout)`] without another retry decision.
+
+An unexpected failure still fails the stream under the default stopping strategy. It is not a
+result for `decideRetry`. Dropping an input with resuming or restarting supervision, or returning
+a successful `null` from `mapAsync`, does not produce a result either. While the wrapped flow stays
+open without replying to A, B must wait. Backoff starts **after** a retry decision; it does not
+set a timeout on the lookup.
 
 ## Reactive Streams semantics
 

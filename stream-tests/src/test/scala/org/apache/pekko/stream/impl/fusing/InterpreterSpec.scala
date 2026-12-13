@@ -258,6 +258,31 @@ class InterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       lastEvents() should be(Set(OnNext(Vector(3)), OnComplete))
     }
 
+    List(3, 4).foreach { secondWeight =>
+      s"wait for demand before and after groupedWeighted emits weights 2 and $secondWeight" in new OneBoundedSetup[Int](
+        GroupedWeighted[Int](5L, _.toLong)) {
+        lastEvents() should be(Set.empty)
+
+        downstream.requestOne()
+        lastEvents() should be(Set(RequestOne))
+
+        upstream.onNext(2)
+        lastEvents() should be(Set(RequestOne))
+
+        upstream.onNext(secondWeight)
+        lastEvents() should be(Set(OnNext(Vector(2, secondWeight))))
+
+        downstream.requestOne()
+        lastEvents() should be(Set(RequestOne))
+
+        upstream.onNext(1)
+        lastEvents() should be(Set(RequestOne))
+
+        upstream.onComplete()
+        lastEvents() should be(Set(OnNext(Vector(1)), OnComplete))
+      }
+    }
+
     "implement batch (conflate)" in new OneBoundedSetup[Int](
       Batch(1L, ConstantFun.zeroLong, (in: Int) => in, (agg: Int, x: Int) => agg + x)) {
 

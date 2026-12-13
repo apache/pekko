@@ -454,19 +454,24 @@ class FusingSpec extends StreamSpec {
       refs.toSet should have size (in.size + 1) // outer/main actor + 1 actor per subflow
     }
 
-    "use one actor per grouped substream when there is an async boundary around the flow (operator)" in {
-      val in = 0 to 9
-      Source(in)
-        .via(snitchFlow)
-        .groupBy(in.size, identity)
-        .via(snitchFlow)
-        .async
-        .mergeSubstreams
-        .runWith(Sink.seq)
-        .futureValue
-        .sorted should ===(in)
-      val refs = receiveN(in.size + in.size) // each element through the first map, then the second map
-      refs.toSet should have size (in.size + 1) // outer/main actor + 1 actor per subflow
+    "isolate each group on its own actor with SubFlow.async" in {
+      val grouped = Source(1 to 6)
+        .map(n => (n, actorRunningStage))
+        .groupBy(2, _._1 % 2)
+        .map { case (n, outer) => (n, outer, actorRunningStage) }
+
+      val fused = grouped.mergeSubstreams.runWith(Sink.seq).futureValue
+      fused.map(_._1).sorted should ===(1 to 6)
+      fused.flatMap { case (_, outer, inner) => List(outer, inner) }.toSet should have size 1
+
+      // Sort by input value: the two groups can be merged in either order.
+      val split = grouped.async.mergeSubstreams.runWith(Sink.seq).futureValue.sortBy(_._1)
+      split.map(_._1) should ===(1 to 6)
+      val (_, outer, odd) = split.head
+      val even = split(1)._3
+      split.map(_._2).toSet should ===(Set(outer))
+      split.map(_._3) should ===(Seq(odd, even, odd, even, odd, even))
+      Set(outer, odd, even) should have size 3
     }
 
     // an UnfoldResourceSource equivalent without an async boundary
