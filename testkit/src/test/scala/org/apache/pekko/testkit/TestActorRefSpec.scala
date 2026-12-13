@@ -285,6 +285,31 @@ class TestActorRefSpec extends PekkoSpec("disp1.type=Dispatcher") with BeforeAnd
       expectMsg("next")
     }
 
+    "process an ordinary message on its own calling thread while another thread holds a deque-based actor" in {
+      val entered = TestLatch()
+      class HoldingActor extends Actor {
+        def receive: Receive = {
+          case "hold" =>
+            entered.countDown()
+            val lock = context.asInstanceOf[ActorCell].mailbox.asInstanceOf[CallingThreadMailbox].ctdLock
+            // wait until the test thread has queued its message and is waiting for the actor
+            awaitCond(lock.hasQueuedThreads, interval = 10.millis)
+            testActor ! "released"
+          case "ordinary" =>
+            testActor ! Thread.currentThread
+        }
+      }
+
+      val ref = TestActorRef(Props(new HoldingActor).withMailbox("pekko.actor.mailbox.unbounded-deque-based"))
+      val holder = new Thread(() => ref.tell("hold", testActor))
+      holder.start()
+      Await.ready(entered, remainingOrDefault)
+      ref.tell("ordinary", testActor)
+      expectMsg("released")
+      expectMsg(Thread.currentThread)
+      holder.join()
+    }
+
     "allow override of dispatcher" in {
       val a = TestActorRef(Props[WorkerActor]().withDispatcher("disp1"))
       a.underlying.dispatcher.getClass should ===(classOf[Dispatcher])

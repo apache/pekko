@@ -35,7 +35,6 @@ import pekko.actor.{
 import pekko.dispatch.sysmsg.{ Resume, Suspend, SystemMessage }
 import pekko.dispatch.{
   DefaultSystemMessageQueue,
-  DequeBasedMessageQueueSemantics,
   DispatcherPrerequisites,
   Envelope,
   Mailbox,
@@ -249,16 +248,12 @@ class CallingThreadDispatcher(_configurator: MessageDispatcherConfigurator) exte
   protected[pekko] override def executeTask(invocation: TaskInvocation): Unit = { invocation.run() }
 
   /**
-   * Stash holds on to `mbox.messageQueue`, the queue of the thread that created
-   * the actor, and unstashes into it. When this thread processes a different
-   * queue, take those messages first so that they are neither stuck until the
-   * next send nor overtaken by messages already queued here.
+   * Messages restored from the stash (see `CallingThreadMailbox.messageQueue`)
+   * come first, so that they run right after the handler that unstashed them,
+   * on whichever thread that is. Ordinary messages stay on their caller's queue.
    */
   private def dequeueNext(mbox: CallingThreadMailbox, queue: MessageQueue): Envelope = {
-    val stashQueue = mbox.messageQueue
-    val unstashed =
-      if ((stashQueue ne queue) && stashQueue.isInstanceOf[DequeBasedMessageQueueSemantics]) stashQueue.dequeue()
-      else null
+    val unstashed = mbox.messageQueue.dequeue()
     if (unstashed ne null) unstashed else queue.dequeue()
   }
 
@@ -377,10 +372,12 @@ class CallingThreadMailbox(_receiver: pekko.actor.Cell, val mailboxType: Mailbox
   }
 
   /**
-   * This is only a marker to be put in the messageQueue's stead to make error
-   * messages pertaining to violated mailbox type requirements less cryptic.
+   * This is not any thread's queue. It is a marker to be put in the messageQueue's
+   * stead to make error messages pertaining to violated mailbox type requirements
+   * less cryptic, and the queue that `Stash` unstashes into. Since only unstashed
+   * messages land here, the dispatcher processes it before the calling thread's queue.
    */
-  override val messageQueue: MessageQueue = q.get
+  override val messageQueue: MessageQueue = mailboxType.create(Some(self), Some(system))
 
   override def enqueue(receiver: ActorRef, msg: Envelope): Unit = q.get.enqueue(receiver, msg)
   override def dequeue(): Envelope =
