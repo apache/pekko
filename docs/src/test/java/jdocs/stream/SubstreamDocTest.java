@@ -20,6 +20,7 @@ import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -58,16 +59,24 @@ public class SubstreamDocTest extends AbstractJavaTest {
         .runWith(Sink.ignore(), system);
     // #groupBy3
 
+    // #boundedMerge
+    var result =
+        Source.from(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+            .groupBy(3, elem -> elem % 3)
+            .mergeSubstreamsWithParallelism(3)
+            .runWith(Sink.seq(), system);
+    // #boundedMerge
+
+    var elements = result.toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
+    Assertions.assertEquals(10, elements.size());
+    for (var expected : List.of(List.of(1, 4, 7, 10), List.of(2, 5, 8), List.of(3, 6, 9))) {
+      Assertions.assertEquals(expected, elements.stream().filter(expected::contains).toList());
+    }
+
     // #groupBy4
-    Source.from(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
-        .groupBy(3, elem -> elem % 3)
-        .mergeSubstreamsWithParallelism(2)
-        .runWith(Sink.ignore(), system);
-    // concatSubstreams is equivalent to mergeSubstreamsWithParallelism(1)
-    Source.from(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
-        .groupBy(3, elem -> elem % 3)
-        .concatSubstreams()
-        .runWith(Sink.ignore(), system);
+    var groups = Source.from(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)).groupBy(3, elem -> elem % 3);
+    var twoSlots = groups.mergeSubstreamsWithParallelism(2);
+    var oneSlot = groups.concatSubstreams();
     // #groupBy4
   }
 
