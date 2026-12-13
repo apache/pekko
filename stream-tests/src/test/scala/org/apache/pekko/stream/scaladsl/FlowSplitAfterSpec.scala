@@ -158,6 +158,24 @@ class FlowSplitAfterSpec extends StreamSpec("""
       Await.result(groups, 3.seconds) shouldBe Seq(Seq(1, 2), Seq(4), Seq(5))
     }
 
+    "finish the first group without evaluating another element after the master takes one group" in {
+      val evaluated = new AtomicInteger
+      val (terminated, first) = Source(List(1, 2, 3, 4))
+        .watchTermination(Keep.right)
+        .via(Split.after[Int] { elem =>
+          val _ = evaluated.incrementAndGet()
+          elem % 2 == 0
+        })
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      val group = Await.result(first, remainingOrDefault)
+      Await.result(group.runWith(Sink.seq), remainingOrDefault) shouldBe Seq(1, 2)
+      // Wait for the upstream side of Split to terminate before checking the predicate calls.
+      Await.result(terminated, remainingOrDefault) shouldBe pekko.Done
+      evaluated.get() shouldBe 2
+    }
+
     "not start an empty substream when completion follows a single split element" in {
       val groups = Source.unfold(false) {
         case false => Some((true, 2))
