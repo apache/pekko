@@ -35,27 +35,10 @@ In this example, a first element of `1` selects a flow that multiplies by ten.
 Any other first element selects a flow that passes its input through unchanged.
 
 Scala
-:   ```scala
-    def scale(keepFirst: Boolean): Flow[Int, Int, NotUsed] =
-      Flow[Int].flatMapPrefix(1) { prefix =>
-        val data = if (keepFirst) Flow[Int].prepend(Source(prefix)) else Flow[Int]
-        if (prefix.headOption.contains(1)) data.map(_ * 10) else data
-      }
-    ```
+:   @@snip [FlowDocSpec.scala](/docs/src/test/scala/docs/stream/FlowDocSpec.scala) { #flatMapPrefix }
 
 Java
-:   ```java
-    static Flow<Integer, Integer, NotUsed> scale(boolean keepFirst) {
-      return Flow.of(Integer.class)
-          .flatMapPrefix(
-              1,
-              prefix -> {
-                var data = Flow.of(Integer.class);
-                if (keepFirst) data = data.prepend(Source.from(prefix));
-                return !prefix.isEmpty() && prefix.get(0) == 1 ? data.map(n -> n * 10) : data;
-              });
-    }
-    ```
+:   @@snip [FlowDocTest.java](/docs/src/test/java/jdocs/stream/FlowDocTest.java) { #flatMapPrefix }
 
 For input `[1, 2, 3]`, `scale(false)` treats the first element as a header and emits `[20, 30]`.
 With `scale(true)`, @ref:[`prepend`](prepend.md) puts the first element back before the transformation,
