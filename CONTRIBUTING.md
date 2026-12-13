@@ -610,7 +610,7 @@ Transform each element in the stream by calling a mapping function with it and p
 @ref[Simple operators](../index.md#simple-operators)
 ```
 
-The generator uses line 3 as the description in the index. Line 5 must start with `@ref` and use a known
+The generator uses line 3 as the description in the index. Line 5 must start with `@ref[` and use a known
 category name and its matching fragment. For an operator specific to one API, include it in the title
 (e.g. `# ActorFlow.ask`).
 
