@@ -59,6 +59,27 @@ public class RunnableGraphTest extends StreamTestJupiter {
   }
 
   @Test
+  public void repeatedNamesShouldPreserveTheInputBufferAtMaterialization() throws Exception {
+    final Source<Attributes, CompletionStage<NotUsed>> source =
+        Source.fromMaterializer((mat, attributes) -> Source.single(attributes));
+    final RunnableGraph<CompletionStage<Attributes>> graph =
+        source
+            .toMat(Sink.head(), Keep.right())
+            .addAttributes(Attributes.inputBuffer(2, 8))
+            .named("first")
+            .named("second");
+
+    final Attributes observed = graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS);
+
+    assertEquals(
+        Optional.of(new Attributes.InputBuffer(2, 8)),
+        observed.getAttribute(Attributes.InputBuffer.class));
+    assertEquals(
+        List.of(new Attributes.Name("second"), new Attributes.Name("first")),
+        graph.getAttributes().getAttributeList(Attributes.Name.class));
+  }
+
+  @Test
   public void emptyOrNullNameShouldLeaveAttributesUnchanged() {
     final RunnableGraph<NotUsed> graph =
         Source.empty()
