@@ -52,12 +52,14 @@ public class Lazy {
             });
 
     numbers.via(flow).run(system);
-    // prints:
+    // One possible output:
     // Source producing 1
     // Creating the actual flow
     // Actual flow mapped 1
     // Source producing 2
     // Actual flow mapped 2
+    // Source producing 3
+    // Actual flow mapped 3
     // #simple-example
   }
 
