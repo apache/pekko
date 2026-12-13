@@ -196,6 +196,27 @@ class FlowDelaySpec extends StreamSpec {
         // C displaces A, promoting the already buffered B. D then displaces B.
         check(DelayOverflowStrategy.dropHead, 2, List("A", "B", "C", "D"), "C", List("C", "D"))
 
+        // The first pull only covers the seed. B replaces A before the next pull, without advancing the clock.
+        var pendingA = Option.empty[Cancellable]
+        val reachedB = Promise[Option[Cancellable]]()
+        val deferred = Source(List("seed", "A", "B"))
+          .delayWith(
+            () =>
+              (element: String) => {
+                if (element == "A") clock.observeNextTimer((_, task) => pendingA = Some(task))
+                if (element == "B") reachedB.success(pendingA)
+                if (element == "A") 1.minute else Duration.Zero
+              },
+            DelayOverflowStrategy.dropHead)
+          .withAttributes(inputBuffer(1, 1))
+          .runWith(TestSink[String]())(mat)
+        try {
+          deferred.request(1).expectNext("seed")
+          val previous = Await.result(reachedB.future, 5.seconds.dilated)
+          deferred.request(1).expectNext("B").expectComplete()
+          previous.exists(_.isCancelled) shouldBe true
+        } finally deferred.cancel()
+
         // With two slots dropTail replaces B, not A. D arrives after C has been admitted.
         var first = Option.empty[Cancellable]
         val stillArmed = Promise[Boolean]()
