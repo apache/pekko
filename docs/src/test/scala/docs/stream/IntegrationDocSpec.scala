@@ -533,26 +533,22 @@ class IntegrationDocSpec extends PekkoSpec(IntegrationDocSpec.config) {
   "illustrate use of source actor ref" in {
     //#source-actorRef
     val bufferSize = 10
-
-    val cm: PartialFunction[Any, CompletionStrategy] = {
-      case Done =>
-        CompletionStrategy.immediately
-    }
-
-    val ref = Source
+    val (actorRef, squares) = Source
       .actorRef[Int](
-        completionMatcher = cm,
-        failureMatcher = PartialFunction.empty[Any, Throwable],
+        completionMatcher = { case Done => CompletionStrategy.draining },
+        failureMatcher = PartialFunction.empty,
         bufferSize = bufferSize,
-        overflowStrategy = OverflowStrategy.fail) // note: backpressure is not supported
+        overflowStrategy = OverflowStrategy.dropHead) // backpressure is not supported
       .map(x => x * x)
-      .toMat(Sink.foreach((x: Int) => println(s"completed $x")))(Keep.left)
+      .toMat(Sink.seq)(Keep.both)
       .run()
 
-    ref ! 1
-    ref ! 2
-    ref ! 3
-    ref ! Done
+    actorRef ! 1
+    actorRef ! 2
+    actorRef ! 3
+    actorRef ! Done // drain buffered elements, then complete
     //#source-actorRef
+
+    squares.futureValue shouldBe Seq(1, 4, 9)
   }
 }
