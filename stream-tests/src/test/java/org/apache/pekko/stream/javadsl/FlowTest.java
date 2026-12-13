@@ -99,21 +99,33 @@ public class FlowTest extends StreamTestJupiter {
   public void javaFlowProcessorMatShouldKeepEachProcessorsMaterializedValue() throws Exception {
     final var calls = new AtomicInteger();
     final var flow =
-        JavaFlowSupport.Flow.<Integer, Integer, Integer>fromProcessorMat(
+        JavaFlowSupport.Flow.<List<Object>, List<Object>, Object>fromProcessorMat(
             () -> {
-              final int id = calls.incrementAndGet();
-              return Pair.create(
-                  JavaFlowSupport.Flow.toProcessor(Flow.of(Integer.class).map(n -> n + id))
-                      .run(system),
-                  id);
+              calls.incrementAndGet();
+              final var marker = new Object();
+              final var append =
+                  Flow.<List<Object>>create()
+                      .map(input -> Stream.concat(input.stream(), Stream.of(marker)).toList());
+              return Pair.create(JavaFlowSupport.Flow.toProcessor(append).run(system), marker);
             });
-    final var graph = Source.single(10).viaMat(flow, Keep.right()).toMat(Sink.head(), Keep.both());
-    for (int id = 1; id <= 2; id++) {
-      final var run = graph.run(system);
-      assertEquals(id, run.first());
-      assertEquals(10 + id, run.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    final var twice = flow.viaMat(flow, Keep.both());
+    final var graph =
+        Source.single(List.<Object>of())
+            .viaMat(twice, Keep.right())
+            .toMat(Sink.head(), Keep.both());
+    final var seen = new HashSet<Object>();
+    assertEquals(0, calls.get());
+    for (int run = 1; run <= 2; run++) {
+      final var result = graph.run(system);
+      final var markers = result.first();
+      final var output = result.second().toCompletableFuture().get(3, TimeUnit.SECONDS);
+      assertEquals(2 * run, calls.get());
+      assertEquals(2, output.size());
+      assertSame(markers.first(), output.get(0));
+      assertSame(markers.second(), output.get(1));
+      assertTrue(seen.add(markers.first()));
+      assertTrue(seen.add(markers.second()));
     }
-    assertEquals(2, calls.get());
   }
 
   @Test
