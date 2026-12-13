@@ -737,6 +737,26 @@ class RestartSpec
         .mapMaterializedValue(ports => innerPorts.ref ! ports)
     }
 
+    "deliver the final output after the inner input cancels without restarting" in assertAllStagesStopped {
+      val created = new AtomicInteger
+      val reply = Promise[Int]()
+      val settings = shortRestartSettings.withRestartOn(_ => false)
+      val restart = RestartFlow.withBackoff(settings) { () =>
+        created.incrementAndGet()
+        Flow.fromSinkAndSource(Sink.head[Int], Source.future(reply.future))
+      }
+      val (upstream, downstream) = TestSource[Int]().via(restart).toMat(TestSink[Int]())(Keep.both).run()
+
+      downstream.request(1)
+      upstream.sendNext(7)
+      upstream.expectCancellation()
+
+      // The independent output finishes only after the input cancellation has reached the caller.
+      reply.success(42)
+      downstream.expectNext(42).expectComplete()
+      created.get() shouldBe 1
+    }
+
     "propagate a late output failure after cancelling the input without restarting" in assertAllStagesStopped {
       val created = new AtomicInteger
       val failedStep = Promise[Int]()
