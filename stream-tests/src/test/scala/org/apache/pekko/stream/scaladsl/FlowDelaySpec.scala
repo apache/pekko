@@ -379,6 +379,21 @@ class FlowDelaySpec extends StreamSpec {
       capped.unit shouldBe SECONDS
     }
 
+    "increase, cap and reset a Java linear delay" in {
+      import java.time.Duration.ofMillis
+
+      val inputs = List(1, 2, 3, 4, 0, 5)
+      val seen = List.newBuilder[Int]
+      val strategy = javadsl.DelayStrategy.linearIncreasingDelay[Int](
+        ofMillis(3),
+        i => { seen += i; i > 0 },
+        ofMillis(2),
+        ofMillis(9))
+
+      inputs.map(strategy.nextDelay) shouldBe List(5L, 8L, 9L, 9L, 2L, 5L).map(ofMillis)
+      seen.result() shouldBe inputs
+    }
+
     "cap a Java linear increase before adding a step that would overflow" in {
       val initial = java.time.Duration.ofNanos(1)
       val step = java.time.Duration.ofSeconds(Long.MaxValue, 999999999)
