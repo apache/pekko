@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.time.Duration;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -67,6 +68,20 @@ public class FlowDocTest extends AbstractJavaTest {
 
     int result = zeroes.runWith(fold, system).toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(0, result);
+  }
+
+  @Test
+  public void mapOptionSkipsMissingLookups() throws Exception {
+    // #mapOption
+    final Map<Integer, String> names = Map.of(1, "Sam", 2, "Lin");
+    final Flow<Integer, String, NotUsed> lookup =
+        Flow.of(Integer.class).mapOption(id -> Optional.ofNullable(names.get(id)));
+    final CompletionStage<List<String>> result =
+        Source.from(List.of(2, 3, 2, 1)).via(lookup).runWith(Sink.seq(), system);
+    // #mapOption
+
+    assertEquals(
+        List.of("Lin", "Lin", "Sam"), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test
