@@ -90,32 +90,27 @@ These built-in sinks are available from @scala[`org.apache.pekko.stream.scaladsl
 
 ## Additional Sink and Source converters
 
-Sources and sinks for integrating with `java.io.InputStream` and `java.io.OutputStream` can be found on
-`StreamConverters`. As they are blocking APIs the implementations of these operators are run on a separate
-dispatcher configured through the `pekko.stream.blocking-io-dispatcher`.
+With `StreamConverters.fromInputStream` and `fromOutputStream`, the stream stage calls the blocking
+Java API. These stages use the dispatcher selected by
+`pekko.stream.materializer.blocking-io-dispatcher` by default.
+
+With `asInputStream` and `asOutputStream`, **your code calls the Java API**. The stages inherit the
+stream dispatcher unless overridden. Changing the stage dispatcher does not move calls on the
+materialized handle to another thread.
 
 @@@ warning
 
-Be aware that `asInputStream` and `asOutputStream` materialize `InputStream` and `OutputStream` respectively as
-blocking API implementation. They will block the thread until data will be available from upstream.
-Because of blocking nature these objects cannot be used in `mapMaterializeValue` section as it causes deadlock
-of the stream materialization process.
-For example, following snippet will fall with timeout exception:
-
-```scala
-...
-.toMat(StreamConverters.asInputStream().mapMaterializedValue { inputStream =>
-        inputStream.read()  // this could block forever
-        ...
-}).run()
-```
+A read can wait for initialization or data. A write can wait for buffer space and for the stage to
+process the write. Closing the output can also wait for the stage. Do not make these calls inside
+`mapMaterializedValue` or a callback the stream needs to make progress. Return from materialization
+first, then use an application executor suitable for blocking work, independent of those callbacks.
 
 @@@
 
 
 | |Operator|Description|
 |--|--|--|
-|StreamConverters|<a name="asinputstream"></a>@ref[asInputStream](StreamConverters/asInputStream.md)|Create a sink which materializes into an `InputStream` that can be read to trigger demand through the sink.|
+|StreamConverters|<a name="asinputstream"></a>@ref[asInputStream](StreamConverters/asInputStream.md)|Create a sink that exposes the stream's bytes through a blocking `InputStream`.|
 |StreamConverters|<a name="asjavastream"></a>@ref[asJavaStream](StreamConverters/asJavaStream.md)|Create a sink which materializes into Java 8 `Stream` that can be run to trigger demand through the sink.|
 |StreamConverters|<a name="asoutputstream"></a>@ref[asOutputStream](StreamConverters/asOutputStream.md)|Create a source that materializes into an `OutputStream`.|
 |StreamConverters|<a name="frominputstream"></a>@ref[fromInputStream](StreamConverters/fromInputStream.md)|Create a source that wraps an `InputStream`.|
@@ -293,7 +288,7 @@ the inputs in different ways.
 |Source/Flow|<a name="merge"></a>@ref[merge](Source-or-Flow/merge.md)|Merge multiple sources.|
 |Source/Flow|<a name="mergeall"></a>@ref[mergeAll](Source-or-Flow/mergeAll.md)|Merge multiple sources.|
 |Source/Flow|<a name="mergelatest"></a>@ref[mergeLatest](Source-or-Flow/mergeLatest.md)|Merge multiple sources.|
-|Source/Flow|<a name="mergepreferred"></a>@ref[mergePreferred](Source-or-Flow/mergePreferred.md)|Merge multiple sources.|
+|Source/Flow|<a name="mergepreferred"></a>@ref[mergePreferred](Source-or-Flow/mergePreferred.md)|Merge two sources, giving one input preference when both have elements ready.|
 |Source/Flow|<a name="mergeprioritized"></a>@ref[mergePrioritized](Source-or-Flow/mergePrioritized.md)|Merge multiple sources.|
 |Source|<a name="mergeprioritizedn"></a>@ref[mergePrioritizedN](Source/mergePrioritizedN.md)|Merge multiple sources with priorities.|
 |Source/Flow|<a name="mergesorted"></a>@ref[mergeSorted](Source-or-Flow/mergeSorted.md)|Merge multiple sources.|
@@ -325,7 +320,7 @@ There is a number of fan-out operators for which currently no 'fluent' is API av
 |Source/Flow|<a name="alsoto"></a>@ref[alsoTo](Source-or-Flow/alsoTo.md)|Attaches the given `Sink` to this `Flow`, meaning that elements that pass through this `Flow` will also be sent to the `Sink`.|
 |Source/Flow|<a name="alsotoall"></a>@ref[alsoToAll](Source-or-Flow/alsoToAll.md)|Attaches the given @apidoc[Sink]s to this @apidoc[Flow], meaning that elements that pass through this @apidoc[Flow] will also be sent to all those @apidoc[Sink]s.|
 |Source/Flow|<a name="divertto"></a>@ref[divertTo](Source-or-Flow/divertTo.md)|Each upstream element will either be diverted to the given sink, or the downstream consumer according to the predicate function applied to the element.|
-|Source/Flow|<a name="wiretap"></a>@ref[wireTap](Source-or-Flow/wireTap.md)|Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements that pass through will also be sent to the wire-tap `Sink`, without the latter affecting the mainline flow.|
+|Source/Flow|<a name="wiretap"></a>@ref[wireTap](Source-or-Flow/wireTap.md)|Lets a side `Sink` observe elements without backpressuring the main stream.|
 
 ## Watching status operators
 
@@ -379,7 +374,7 @@ For more background see the @ref[Error Handling in Streams](../stream-error.md) 
 
 | |Operator|Description|
 |--|--|--|
-|Source/Flow|<a name="maperror"></a>@ref[mapError](Source-or-Flow/mapError.md)|While similar to `recover` this operator can be used to transform an error signal to a different one *without* logging it as an error in the process.|
+|Source/Flow|<a name="maperror"></a>@ref[mapError](Source-or-Flow/mapError.md)|Transform a matching upstream failure into another failure, not a fallback element.|
 |Source/Flow|<a name="onerrorcomplete"></a>@ref[onErrorComplete](Source-or-Flow/onErrorComplete.md)|Allows completing the stream when an upstream error occurs.|
 |Source/Flow|<a name="onerrorcontinue"></a>@ref[onErrorContinue](Source-or-Flow/onErrorContinue.md)|Continues the stream when an upstream error occurs.|
 |Source/Flow|<a name="onerrorresume"></a>@ref[onErrorResume](Source-or-Flow/onErrorResume.md)|Allows transforming a failure signal into a stream of elements provided by a factory function.|
@@ -391,8 +386,8 @@ For more background see the @ref[Error Handling in Streams](../stream-error.md) 
 |RestartSource|<a name="withbackoff"></a>@ref[withBackoff](RestartSource/withBackoff.md)|Wrap the given @apidoc[Source] with a @apidoc[Source] that will restart it when it fails or completes using an exponential backoff.|
 |RestartFlow|<a name="withbackoff"></a>@ref[withBackoff](RestartFlow/withBackoff.md)|Wrap the given @apidoc[Flow] with a @apidoc[Flow] that will restart it when it fails or complete using an exponential backoff.|
 |RestartSink|<a name="withbackoff"></a>@ref[withBackoff](RestartSink/withBackoff.md)|Wrap the given @apidoc[Sink] with a @apidoc[Sink] that will restart it when it fails or complete using an exponential backoff.|
-|RetryFlow|<a name="withbackoff"></a>@ref[withBackoff](RetryFlow/withBackoff.md)|Wrap the given @apidoc[Flow] and retry individual elements in that stream with an exponential backoff. A decider function tests every emitted element and can return a new element to be sent to the wrapped flow for another try.|
-|RetryFlow|<a name="withbackoffandcontext"></a>@ref[withBackoffAndContext](RetryFlow/withBackoffAndContext.md)|Wrap the given @apidoc[FlowWithContext] and retry individual elements in that stream with an exponential backoff. A decider function tests every emitted element and can return a new element to be sent to the wrapped flow for another try.|
+|RetryFlow|<a name="withbackoff"></a>@ref[withBackoff](RetryFlow/withBackoff.md)|Wrap the given @apidoc[Flow] and retry individual elements in that stream with an exponential backoff. While retries remain, a decider can use each result to request another attempt.|
+|RetryFlow|<a name="withbackoffandcontext"></a>@ref[withBackoffAndContext](RetryFlow/withBackoffAndContext.md)|Wrap the given @apidoc[FlowWithContext] and retry individual elements in that stream with an exponential backoff. While retries remain, a decider can use each result and its context to request another attempt.|
 
 @@@ index
 

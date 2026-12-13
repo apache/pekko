@@ -83,7 +83,11 @@ object FlowWithContext {
  * use [[FlowWithContext.via]] to manually provide the context propagation for otherwise unsupported
  * operations.
  *
- * An "empty" flow can be created by calling `FlowWithContext[Ctx, T]`.
+ * To create a pass-through flow, specify the element type first and the context type second:
+ *
+ * {{{
+ * FlowWithContext.<String, Integer>create()
+ * }}}
  */
 final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
     delegate: javadsl.Flow[Pair[In, CtxIn], Pair[Out, CtxOut], Mat])

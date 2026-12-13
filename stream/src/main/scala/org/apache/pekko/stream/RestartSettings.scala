@@ -57,7 +57,10 @@ final class RestartSettings private (
   def withMaxRestarts(count: Int, within: java.time.Duration): RestartSettings =
     copy(maxRestarts = count, maxRestartsWithin = within.toScala)
 
-  /** Decides whether the failure should restart the stream or make the surrounding stream fail */
+  /**
+   * Decides which causes trigger a restart. For [[scaladsl.RestartSink]], this predicate
+   * receives the wrapped sink's cancellation cause, including normal cancellations.
+   */
   def withRestartOn(restartOn: function.Predicate[Throwable]): RestartSettings =
     copy(restartOn = t => restartOn.test(t))
 

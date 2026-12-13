@@ -9,7 +9,7 @@
 
 # RetryFlow.withBackoffAndContext
 
-Wrap the given @apidoc[FlowWithContext] and retry individual elements in that stream with an exponential backoff. A decider function tests every emitted element and can return a new element to be sent to the wrapped flow for another try.
+Wrap the given @apidoc[FlowWithContext] and retry individual elements in that stream with an exponential backoff. While retries remain, a decider can use each result and its context to request another attempt.
 
 @ref[Error handling](../index.md#error-handling)
 
@@ -20,15 +20,18 @@ Wrap the given @apidoc[FlowWithContext] and retry individual elements in that st
 
 ## Description
 
-When an element is emitted by the wrapped `flow` it is passed to the `decideRetry` function, which may return an element to retry in the `flow`. 
+While retries remain, `decideRetry` receives two @scala[tuples]@java[`org.apache.pekko.japi.Pair`s]:
+the input and context of the current attempt, and the result and context emitted by the wrapped `flow`.
+It can return a new input and context to retry after backoff.
 
 The retry backoff is controlled by the `minBackoff`, `maxBackoff` and `randomFactor` parameters.
 At most `maxRetries` will be made after the initial try.
 
 The wrapped `flow` must have **one-in one-out semantics**. It may not filter, nor duplicate elements. The `RetryFlow` will fail if two elements are emitted from the `flow`, it will be stuck "forever" if nothing is emitted. Just one element will be emitted into the `flow` at any time. The `flow` needs to emit an element before the next will be emitted to it. 
 
-Elements are retried as long as `maxRetries` is not reached and the `decideRetry` function returns a new element to be sent to `flow`. The `decideRetry` function gets passed in the original element sent to the `flow` and the element emitted by it together with their contexts as @scala[tuples]@java[`org.apache.pekko.japi.Pair`s].
-When `decideRetry` returns @scala[`None`]@java[`Optional.empty`], no retries will be issued, and the response will be emitted downstream.
+If `decideRetry` returns @scala[`None`]@java[`Optional.empty`], the result and its context go downstream.
+Once the retry budget is exhausted, the result and its context go downstream without calling `decideRetry`.
+For example, with `maxRetries = 1`, the decider can request a second attempt but does not see its result.
 
 @@@ note
 

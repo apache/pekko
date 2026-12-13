@@ -34,10 +34,33 @@ Java
 
 ## Retry
 
-@scala[`org.apache.pekko.pattern.retry`]@java[@javadoc[org.apache.pekko.pattern.Patterns.retry](pekko.pattern.Patterns#retry)] will retry a @scala[@scaladoc[Future](scala.concurrent.Future)]@java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)] some number of times with a delay between each attempt. The `attempts` parameter is the maximum number of retry attempts after the initial attempt.
+@scala[`org.apache.pekko.pattern.retry`]@java[@javadoc[org.apache.pekko.pattern.Patterns.retry](pekko.pattern.Patterns#retry)]
+calls the supplied function for each attempt to obtain a
+@scala[@scaladoc[Future](scala.concurrent.Future)]@java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)].
+You can configure a delay between attempts. The `attempts` parameter is the maximum number of retry attempts after the initial attempt.
 
 Scala
 :   @@snip [FutureDocSpec.scala](/docs/src/test/scala/docs/future/FutureDocSpec.scala) { #retry }
 
 Java
-:   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #imports #retry }
+:   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-basic }
+
+A successful result can also trigger a retry. While retries remain, the predicate receives
+`(result, null)` on success. Here the first lookup returns `"pending"`, so the predicate asks
+for another lookup without scheduling a delay. The second returns `"ready"`, so the operation
+stops after two calls.
+
+Scala
+:   @@snip [FutureDocSpec.scala](/docs/src/test/scala/docs/future/FutureDocSpec.scala) { #retry-result }
+
+Java
+:   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-result }
+
+You can also supply a delay function. The predicate below retries only on failure,
+so the successful first call does not invoke the delay function.
+
+Scala
+:   @@snip [FutureDocSpec.scala](/docs/src/test/scala/docs/future/FutureDocSpec.scala) { #retry-delay }
+
+Java
+:   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-delay }

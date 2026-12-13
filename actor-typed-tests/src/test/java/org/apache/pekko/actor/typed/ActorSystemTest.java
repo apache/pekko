@@ -14,6 +14,7 @@
 package org.apache.pekko.actor.typed;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -34,10 +35,14 @@ public class ActorSystemTest {
   }
 
   @Test
-  public void testGetWhenTerminatedWithoutTermination() {
-    final ActorSystem<Void> system =
-        ActorSystem.create(Behaviors.empty(), "GetWhenTerminatedWithoutTermination");
-    assertFalse(system.getWhenTerminated().toCompletableFuture().isDone());
+  public void testGetWhenTerminatedBeforeClose() throws Exception {
+    final CompletionStage<Done> terminated;
+    try (ActorSystem<Void> system =
+        ActorSystem.create(Behaviors.empty(), "GetWhenTerminatedBeforeClose")) {
+      terminated = system.getWhenTerminated();
+      assertFalse(terminated.toCompletableFuture().isDone());
+    }
+    assertEquals(Done.done(), terminated.toCompletableFuture().get(2, SECONDS));
   }
 
   @Test

@@ -98,9 +98,9 @@ private[testkit] class TestSinkStage[T, M](
           inHandler.onUpstreamFailure(ex)
           probe.ref ! GraphStageMessages.Failure(ex)
         } catch {
-          case NonFatal(ex) =>
-            probe.ref ! GraphStageMessages.StageFailure(GraphStageMessages.Failure(ex), ex)
-            throw ex
+          case NonFatal(callbackFailure) =>
+            probe.ref ! GraphStageMessages.StageFailure(GraphStageMessages.Failure(ex), callbackFailure)
+            throw callbackFailure
         }
       }
     }

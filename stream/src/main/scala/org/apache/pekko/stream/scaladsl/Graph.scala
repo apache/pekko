@@ -86,8 +86,8 @@ object Merge {
 }
 
 /**
- * Merge several streams, taking elements as they arrive from input streams
- * (picking randomly when several have elements ready).
+ * Merge several streams, emitting available elements from the inputs.
+ * The relative order of elements from different inputs is not guaranteed.
  *
  * '''Emits when''' one of the inputs has an element available
  *
@@ -767,12 +767,10 @@ object WireTap {
 }
 
 /**
- * Fan-out the stream to two output streams - a 'main' and a 'tap' one. Each incoming element is emitted
- * to the 'main' output; elements are also emitted to the 'tap' output if there is demand;
- * otherwise they are dropped.
+ * Sends each incoming element to the main output and, if it has demand, to the tap output.
+ * While the tap has no demand, the junction keeps only the latest element for a later pull.
  *
- * '''Emits when''' element is available and demand exists from the 'main' output; the element will
- * also be sent to the 'tap' output if there is demand.
+ * '''Emits when''' an element is available and the main output has demand
  *
  * '''Backpressures when''' the 'main' output backpressures
  *
@@ -989,11 +987,9 @@ object Balance {
 }
 
 /**
- * Fan-out the stream to several streams. Each upstream element is emitted to the first available downstream consumer.
- * It will not shut down until the subscriptions
- * for at least two downstream subscribers have been established.
+ * Each upstream element is emitted to the first available downstream consumer.
  *
- * A `Balance` has one `in` port and 2 or more `out` ports.
+ * A `Balance` has one `in` port and one or more `out` ports.
  *
  * '''Emits when''' any of the outputs stops backpressuring; emits the element to the first available output
  *
@@ -1165,11 +1161,7 @@ object ZipWith extends ZipWithApply
 
 /**
  * Combine the elements of multiple streams into a stream of combined elements using a combiner function,
- * picking always the latest of the elements of each source. The combined stream completes immediately if
- * some upstreams have already completed while some upstreams did not emitted any value yet.
- * If all upstreams produced some value and the optional parameter `eagerComplete` is true (default),
- * the combined stream completes when any of the upstreams completes, otherwise, the combined stream
- * will wait for all upstreams to complete.
+ * picking always the latest of the elements of each source.
  *
  * No element is emitted until at least one element from each Source becomes available. Whenever a new
  * element appears, the zipping function is invoked with a tuple containing the new element
@@ -1180,7 +1172,9 @@ object ZipWith extends ZipWithApply
  *
  *   '''Backpressures when''' downstream backpressures
  *
- *   '''Completes when''' any of the upstreams completes
+ *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+ *   completion ends the stream if `eagerComplete` is true (the default), or the last if it is false.
+ *   If a combination is pending, it is emitted before completion.
  *
  *   '''Cancels when''' downstream cancels
  */

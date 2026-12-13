@@ -36,10 +36,14 @@ would have no way to determine whether an element was skipped
 or merely reordered and still in flight.
 
 For this reason, @apidoc[FlowWithContext] allows filtering operations
-(such as `filter`, `filterNot`, `collect`, etc.) and grouping operations
-(such as `grouped`, `sliding`, etc.) but not reordering operations
-(such as `mapAsyncUnordered` and `statefulMapConcat`). Finally,
-also 'one-to-n' operations such as `mapConcat` are allowed.
+(such as `filter`, `filterNot`, `collect`, etc.), grouping operations
+(such as `grouped`, `sliding`, etc.), and one-to-many operations such as
+`mapConcat`. It does not provide `mapAsyncUnordered` or `statefulMapConcat`.
+
+Keeping each result paired with its context does not guarantee input order.
+`mapAsyncPartitionedUnordered` keeps each emitted result paired with its
+original context but can emit results from different partitions out of order.
+Use `mapAsyncPartitioned` if the downstream depends on input order.
 
 Filtering operations will drop the context along with dropped elements,
 while grouping operations will keep all contexts from the elements in
@@ -93,3 +97,13 @@ case, a better solution is usually to build the flow from the ground
 up as a @apidoc[FlowWithContext], instead of first building a
 @apidoc[Flow] and trying to convert it to @apidoc[FlowWithContext]
 after-the-fact.
+
+## Combining materialized values in Java
+
+To keep the materialized value of the appended flow as well as the source's value, use the
+regular Java `viaMat` operator on pairs and wrap the resulting source with `SourceWithContext.fromPairs`.
+
+Java
+:   @@snip [WithContextTest.java](/docs/src/test/java/jdocs/stream/operators/WithContextTest.java) { #withContextViaMat }
+
+For a `FlowWithContext`, use `asFlow()` and `FlowWithContext.fromPairs` the same way.

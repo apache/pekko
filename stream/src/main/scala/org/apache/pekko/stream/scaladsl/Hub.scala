@@ -501,9 +501,8 @@ object BroadcastHub {
    * materializations of the [[Source]] will see the same (failure or completion) state. [[Source]]s that are
    * cancelled are simply removed from the dynamic set of consumers.
    *
-   * @param startAfterNrOfConsumers Elements are buffered until this number of consumers have been connected.
-   *                                This is only used initially when the operator is starting up, i.e. it is not honored when consumers have
-   *                                been removed (canceled).
+   * @param startAfterNrOfConsumers The hub starts pulling from upstream once this many consumers are connected.
+   *                                Zero starts without waiting for consumers. This threshold only applies at startup.
    * @param bufferSize              Buffer size used by the producer. Gives an upper bound on how "far" from each other two
    *                                concurrent consumers can be in terms of element. If this buffer is full, the producer
    *                                is backpressured. Must be a power of two and less than 4096.

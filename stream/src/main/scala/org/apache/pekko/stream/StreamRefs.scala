@@ -54,10 +54,10 @@ object SinkRef {
 @DoNotInherit
 trait SinkRef[In] {
 
-  /** Scala API: Get [[scaladsl.Sink]] underlying to this source ref. */
+  /** Scala API: Get the [[scaladsl.Sink]] represented by this `SinkRef`. */
   def sink(): Sink[In, NotUsed]
 
-  /** Java API: Get [[javadsl.Sink]] underlying to this source ref. */
+  /** Java API: Get the [[javadsl.Sink]] represented by this `SinkRef`. */
   final def getSink(): javadsl.Sink[In, NotUsed] = sink().asJava
 }
 
@@ -76,7 +76,7 @@ object SourceRef {
  * Usually obtaining a SourceRef would be done via Actor messaging, in which one system asks a remote one,
  * to share some data with it, and the remote one decides to do so in a back-pressured streaming fashion -- using a stream ref.
  *
- * To create a [[SourceRef]] you have to materialize the `Source` that you want to obtain a reference to by attaching it to a `Sink.sourceRef`.
+ * To create a [[SourceRef]] you have to materialize the `Source` that you want to obtain a reference to by using the sink returned by `StreamRefs.sourceRef()`.
  *
  * Stream refs can be seen as Reactive Streams over network boundaries.
  * See also [[pekko.stream.SinkRef]] which is the dual of a `SourceRef`.
