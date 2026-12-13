@@ -528,6 +528,41 @@ class FutureDocSpec extends PekkoSpec {
     Await.result(retried, 1.second) should ===(5)
   }
 
+  "retry a successful lookup while the result is pending" in {
+    implicit val scheduler: pekko.actor.Scheduler = system.scheduler
+
+    // #retry-result
+    val calls = new java.util.concurrent.atomic.AtomicInteger()
+    val status = pekko.pattern.retry[String](
+      attempt = () => Future.successful(if (calls.incrementAndGet() == 1) "pending" else "ready"),
+      shouldRetry = (result: String, error: Throwable) => error == null && result == "pending",
+      attempts = 3,
+      delay = Duration.Zero)
+    // #retry-result
+
+    Await.result(status, 3.seconds) shouldBe "ready"
+    calls.get() shouldBe 2
+  }
+
+  "skip the delay function when the first attempt succeeds" in {
+    implicit val scheduler: pekko.actor.Scheduler = system.scheduler
+
+    // #retry-delay
+    val delayCalls = new java.util.concurrent.atomic.AtomicInteger()
+    val withDelay = pekko.pattern.retry[String](
+      attempt = () => Future.successful("test"),
+      shouldRetry = (_: String, error: Throwable) => error != null,
+      attempts = 3,
+      delayFunction = (_: Int) => {
+        delayCalls.incrementAndGet()
+        Some(200.millis)
+      })
+    // #retry-delay
+
+    Await.result(withDelay, 3.seconds) shouldBe "test"
+    delayCalls.get() shouldBe 0
+  }
+
   "demonstrate context.dispatcher" in {
     // #context-dispatcher
     class A extends Actor {

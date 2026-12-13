@@ -45,18 +45,22 @@ Scala
 Java
 :   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-basic }
 
-@@@ div { .group-java }
-
 A successful result can also trigger a retry. While retries remain, the predicate receives
 `(result, null)` on success. Here the first lookup returns `"pending"`, so the predicate asks
 for another lookup without scheduling a delay. The second returns `"ready"`, so the operation
 stops after two calls.
 
-@@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-result }
+Scala
+:   @@snip [FutureDocSpec.scala](/docs/src/test/scala/docs/future/FutureDocSpec.scala) { #retry-result }
+
+Java
+:   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-result }
 
 You can also supply a delay function. The predicate below retries only on failure,
 so the successful first call does not invoke the delay function.
 
-@@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-delay }
+Scala
+:   @@snip [FutureDocSpec.scala](/docs/src/test/scala/docs/future/FutureDocSpec.scala) { #retry-delay }
 
-@@@
+Java
+:   @@snip [FutureDocTest.java](/docs/src/test/java/jdocs/future/FutureDocTest.java) { #retry-delay }
