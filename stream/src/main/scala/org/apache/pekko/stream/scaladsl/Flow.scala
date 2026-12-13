@@ -688,15 +688,19 @@ object Flow {
   // format: ON
 
   /**
-   * Turn a `Future[Flow]` into a flow that will consume the values of the source when the future completes successfully.
-   * If the `Future` is completed with a failure the stream is failed.
+   * Pass elements through the nested flow once the supplied future completes successfully.
+   * The materialized `Future[M]` completes with the nested flow's materialized value.
    *
-   * The materialized future value is completed with the materialized value of the future flow or failed with a
-   * [[NeverMaterializedException]] if upstream fails or downstream cancels before the future has completed.
+   * An upstream failure while the supplied future is pending does not prevent materialization.
+   * Once the nested flow materializes, it receives the upstream failure and can recover from it.
    *
-   * The operator's default behavior in case of downstream cancellation before nested flow materialization (future completion) is to cancel immediately.
-   *  This behavior can be controlled by setting the [[pekko.stream.Attributes.NestedMaterializationCancellationPolicy.PropagateToNested]] attribute,
-   * this will delay downstream cancellation until nested flow's materialization which is then immediately cancelled (with the original cancellation cause).
+   * If the supplied future itself fails, the stream fails with that error and the materialized future
+   * fails with a [[NeverMaterializedException]] whose cause is that error.
+   *
+   * By default, if downstream cancels while the operator is waiting, the operator cancels upstream without
+   * materializing the nested flow. The materialized future fails with a [[NeverMaterializedException]]. With
+   * [[pekko.stream.Attributes.NestedMaterializationCancellationPolicy.PropagateToNested]], the operator
+   * instead waits for the nested flow to materialize and then cancels it with the original cause.
    */
   def futureFlow[I, O, M](flow: Future[Flow[I, O, M]]): Flow[I, O, Future[M]] =
     Flow.fromGraph(new FutureFlow(flow))
