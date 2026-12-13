@@ -31,6 +31,7 @@ See also @ref:[limit](limit.md) which puts a limit on the number of elements ins
 
 ## Examples
 
+To cap the number of bytes collected in memory from an untrusted source, put `limitWeighted` before `runReduce`.
 Here the cost of each `ByteString` is its length in bytes. The limit is 10,000 bytes, not 10,000 chunks.
 The source keeps emitting nonempty chunks, so it eventually exceeds the byte limit and the
 materialized @scala[`Future[ByteString]`]@java[`CompletionStage<ByteString>`] fails:
