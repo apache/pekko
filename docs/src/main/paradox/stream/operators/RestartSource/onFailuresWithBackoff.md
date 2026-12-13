@@ -51,7 +51,8 @@ Java
 Here each function stands for a read. The fourth read throws when the `map` inside the source returned by the restart factory invokes it.
 With the default stopping supervision, that source fails and `onFailuresWithBackoff` starts another attempt after a backoff.
 The sink only logs integers. Moving the read to the sink or to a `map` after `onFailuresWithBackoff` would put the failure outside the restart boundary.
-A failure can overtake elements, so the sink may not see every value from a failed attempt.
+In `runExample`, the sink receives 1, 2 and 3 before the fourth read throws.
+If you add a buffer or an asynchronous boundary after `map` inside the wrapped source, a failure can overtake elements still in transit.
 
 Scala
 :  @@snip [Restart.scala](/docs/src/test/scala/docs/stream/operators/source/Restart.scala) { #restart-failure-inner-failure }
