@@ -4528,11 +4528,14 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
   /**
    * At materialization, `matF` receives the previous materialized value and a `Future[Done]` that reports
    * termination at this point in the stream. Its return value is the new materialized value.
-   * Use `Keep.right` to keep the watch.
+   * If you only need one value, prefer `Keep.left` for the previous value or `Keep.right` for the watch
+   * instead of writing a custom combiner.
    *
    * The watch succeeds with `Done` on normal upstream completion or ordinary downstream cancellation.
    * An upstream failure fails the watch with the same error. A downstream cancellation carrying a failure
    * fails the watch with that cause if it reaches the watch before it completes.
+   * If the stage stops without observing completion, failure or cancellation, the watch fails with
+   * `AbruptStageTerminationException`.
    * Success does not imply that all input was consumed or that the sink finished its cleanup.
    */
   def watchTermination[Mat2](matF: (Mat, Future[Done]) => Mat2): ReprMat[Out, Mat2] =

@@ -9,7 +9,7 @@
 
 # watchTermination
 
-Reports completion, failure or downstream cancellation at this point in the stream.
+At materialization, the combiner receives a @scala[`Future[Done]`]@java[`CompletionStage<Done>`] that reports completion, failure or downstream cancellation at this point in the stream.
 
 @ref[Watching status operators](../index.md#watching-status-operators)
 
@@ -21,14 +21,15 @@ Reports completion, failure or downstream cancellation at this point in the stre
 
 ## Description
 
-At materialization, the combiner receives the previous materialized value and a
-@scala[`Future[Done]`]@java[`CompletionStage<Done>`] that reports termination at this point in the stream.
-The combiner returns the new materialized value. It is not a termination callback.
+The combiner runs when the stream is materialized, not when it terminates.
+It takes the previous materialized value and the watch and returns the new materialized value.
 
 - Normal upstream completion or ordinary downstream cancellation completes the watch successfully with `Done`.
 - An upstream failure fails the watch with the same error.
 - If a downstream cancellation carrying a failure reaches the still-open watch, it fails with that cause.
   Not every downstream error reaches this point.
+- If the stage stops without observing completion, failure or cancellation, the watch fails with
+  `AbruptStageTerminationException`.
 
 A successful watch does not mean that all input was consumed, the entire graph finished or the sink completed its cleanup.
 The operator otherwise passes through elements unchanged.
