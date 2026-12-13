@@ -2019,8 +2019,9 @@ final class SubSource[Out, Mat](
    * An upstream failure before the pair is emitted fails the output of this operator. A later upstream
    * failure is signalled on the still-open tail instead.
    *
-   * Consume or cancel a live tail promptly. To check whether processing the tail succeeded,
-   * observe the result of the tail consumer.
+   * Materialize a live tail promptly, even if only to cancel it. The subscription timeout
+   * (`pekko.stream.materializer.subscription-timeout.timeout`, default `5s`) is not a deadline for
+   * consuming the tail. Observe the tail consumer's result to check whether processing succeeded.
    *
    * '''Emits when''' there is demand and either the prefix is ready or upstream has completed normally
    *
@@ -2028,7 +2029,8 @@ final class SubSource[Out, Mat](
    *
    * '''Completes when''' the pair has been emitted, without waiting for the tail to be consumed
    *
-   * '''Cancels when''' downstream cancels before the pair is emitted, or the live tail is cancelled
+   * '''Cancels when''' downstream cancels before the pair is emitted, the live tail is cancelled,
+   * or an unmaterialized tail times out in `cancel` mode (the default)
    */
   def prefixAndTail(n: Int): SubSource[
     pekko.japi.Pair[java.util.List[Out @uncheckedVariance], javadsl.Source[Out @uncheckedVariance, NotUsed]], Mat] =
