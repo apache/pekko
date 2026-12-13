@@ -39,7 +39,7 @@ object Dependencies {
   val logbackVersion = "1.6.8"
 
   val jacksonAnnotationsVersion = "2.23"
-  val jacksonVersion2 = "2.23.0"
+  val jacksonVersion2 = "2.23.1"
   val jacksonVersion3 = "3.3.0"
 
   val scala213Version = "2.13.18"
