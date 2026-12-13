@@ -618,10 +618,11 @@ previous work. In the other case, the invocation is processed
 immediately on the current thread. Futures scheduled via this dispatcher are
 also executed immediately.
 
-When an actor unstashes messages, they go to the front of the current
-thread's queue. For example, if a scheduled self-message causes a
-`TestActorRef` to unstash messages, it processes them after the current
-handler returns, without waiting for another message from the test thread.
+Messages that an actor unstashes are processed right after the current
+handler returns, ahead of messages already queued, even when that handler
+runs on another thread. For example, if a scheduled self-message causes a
+`TestActorRef` to unstash messages, it processes them without waiting for
+another message from the test thread.
 
 This scheme makes the `CallingThreadDispatcher` work like a general
 purpose dispatcher for any actors which never block on external events.

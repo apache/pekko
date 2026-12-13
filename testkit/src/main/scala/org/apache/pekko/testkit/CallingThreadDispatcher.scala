@@ -249,6 +249,20 @@ class CallingThreadDispatcher(_configurator: MessageDispatcherConfigurator) exte
   protected[pekko] override def executeTask(invocation: TaskInvocation): Unit = { invocation.run() }
 
   /**
+   * Stash holds on to `mbox.messageQueue`, the queue of the thread that created
+   * the actor, and unstashes into it. When this thread processes a different
+   * queue, take those messages first so that they are neither stuck until the
+   * next send nor overtaken by messages already queued here.
+   */
+  private def dequeueNext(mbox: CallingThreadMailbox, queue: MessageQueue): Envelope = {
+    val stashQueue = mbox.messageQueue
+    val unstashed =
+      if ((stashQueue ne queue) && stashQueue.isInstanceOf[DequeBasedMessageQueueSemantics]) stashQueue.dequeue()
+      else null
+    if (unstashed ne null) unstashed else queue.dequeue()
+  }
+
+  /**
    * This method must be called with this thread's queue.
    *
    * If the catch block is executed, then a non-empty mailbox may be stalled as
@@ -282,7 +296,7 @@ class CallingThreadDispatcher(_configurator: MessageDispatcherConfigurator) exte
       val recurse = {
         mbox.processAllSystemMessages()
         val handle = mbox.suspendSwitch.fold[Envelope](null) {
-          if (mbox.isClosed) null else queue.dequeue()
+          if (mbox.isClosed) null else dequeueNext(mbox, queue)
         }
         if (handle ne null) {
           try {
@@ -367,17 +381,6 @@ class CallingThreadMailbox(_receiver: pekko.actor.Cell, val mailboxType: Mailbox
    * messages pertaining to violated mailbox type requirements less cryptic.
    */
   override val messageQueue: MessageQueue = q.get
-
-  /** INTERNAL API. Stash caches this deque at actor creation, but unstashing may run on another thread. */
-  @pekko.annotation.InternalApi
-  override private[pekko] def stashQueue: Option[DequeBasedMessageQueueSemantics] =
-    super.stashQueue.map { _ =>
-      new DequeBasedMessageQueueSemantics {
-        override def enqueueFirst(receiver: ActorRef, handle: Envelope): Unit = suspendSwitch.locked {
-          queue.asInstanceOf[DequeBasedMessageQueueSemantics].enqueueFirst(receiver, handle)
-        }
-      }
-    }
 
   override def enqueue(receiver: ActorRef, msg: Envelope): Unit = q.get.enqueue(receiver, msg)
   override def dequeue(): Envelope =
