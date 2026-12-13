@@ -225,6 +225,60 @@ class PersistenceProbeEventSourcedSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "tag each event in a batch with its own resulting state" in {
+      val behavior = EventSourcedBehavior[Unit, Int, Int](
+        PersistenceId.ofUniqueId("batch-tags"),
+        0,
+        (_, _) => Effect.persist(List(2, 3)),
+        _ + _).withTaggerForState((state, _) => Set(s"total-$state"))
+
+      PersistenceProbeBehavior.fromEventSourced[Unit, Int, Int](behavior) { (testkit, events, _) =>
+        testkit.run(())
+        events.drain() shouldBe Seq(PersistenceEffect(2, 1L, Set("total-2")), PersistenceEffect(3, 2L, Set("total-5")))
+      }
+    }
+
+    "evaluate the snapshot predicate during the batch and snapshot its final state once" in {
+      val behavior = EventSourcedBehavior[Unit, Int, Int](
+        PersistenceId.ofUniqueId("batch-snapshot"),
+        0,
+        (_, _) => Effect.persist(List(2, 3, 4)),
+        _ + _).snapshotWhen((state, event, seqNr) => state == 2 && event == 3 && seqNr == 2L)
+
+      PersistenceProbeBehavior.fromEventSourced[Unit, Int, Int](behavior) { (testkit, _, snapshots) =>
+        testkit.run(())
+        snapshots.drain() shouldBe Seq(PersistenceEffect(9, 3L, Set.empty))
+      }
+    }
+
+    "notice a retention boundary inside a batch even when it starts at a nonzero offset" in {
+      val behavior = EventSourcedBehavior[Unit, Int, Int](
+        PersistenceId.ofUniqueId("batch-retention"),
+        0,
+        (_, _) => Effect.persist(List(2, 3)),
+        _ + _).withRetention(RetentionCriteria.snapshotEvery(numberOfEvents = 3, keepNSnapshots = 2))
+
+      PersistenceProbeBehavior.fromEventSourced[Unit, Int, Int](behavior, Some(10 -> 2L)) { (testkit, _, snapshots) =>
+        testkit.run(())
+        snapshots.drain() shouldBe Seq(PersistenceEffect(15, 4L, Set.empty))
+      }
+    }
+
+    "not publish a prefix of a lazy batch if a later event handler fails" in {
+      val behavior = EventSourcedBehavior[Unit, Int, Int](
+        PersistenceId.ofUniqueId("batch-failure"),
+        0,
+        (_, _) => Effect.persist(LazyList(2, 3)),
+        (state, evt) => if (evt == 3) throw new IllegalStateException("rejected") else state + evt)
+
+      PersistenceProbeBehavior.fromEventSourced[Unit, Int, Int](behavior) { (testkit, events, snapshots) =>
+        val failure = the[IllegalStateException] thrownBy testkit.run(())
+        failure.getMessage shouldBe "rejected"
+        events.hasEffects shouldBe false
+        snapshots.hasEffects shouldBe false
+      }
+    }
+
     "not publish events if the event handler fails" in {
       val behavior =
         EventSourcedBehavior[Int, Int, Unit](
