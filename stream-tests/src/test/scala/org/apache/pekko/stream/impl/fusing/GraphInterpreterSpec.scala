@@ -301,6 +301,26 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       calls should ===(2)
     }
 
+    "drain a completed MergeLatest input's pending list and keep pulling the other input" in new MergeLatestSetup() {
+      left.onNext(1)
+      lastEvents() should ===(Set(RequestOne(left)))
+      right.onNext(10)
+      left.onNext(2)
+      right.onComplete()
+      lastEvents() should ===(Set.empty[TestEvent])
+
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(1, 10))))
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(2, 10)), RequestOne(left)))
+
+      left.onNext(3)
+      left.onComplete()
+      lastEvents() should ===(Set.empty[TestEvent])
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(3, 10)), OnComplete(sink)))
+    }
+
     "drain accepted MergeLatest updates on eager completion without pulling again" in new MergeLatestSetup(true) {
       left.onNext(1)
       lastEvents() should ===(Set(RequestOne(left)))
