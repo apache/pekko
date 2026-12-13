@@ -738,14 +738,18 @@ private[remote] abstract class ArteryTransport(_system: ExtendedActorSystem, _pr
     cmd match {
       case SetThrottle(address, direction, Blackhole) =>
         testState.blackhole(localAddress.address, address, direction)
+        Future.successful(true)
       case SetThrottle(address, direction, Unthrottled) =>
         testState.passThrough(localAddress.address, address, direction)
+        Future.successful(true)
       case TestManagementCommands.FailInboundStreamOnce(ex) =>
         testState.failInboundStreamOnce(ex)
+        Future.successful(true)
       case TestManagementCommands.FailOutboundStreamMaterializationOnce(ex) =>
         testState.failOutboundStreamMaterializationOnce(ex)
+        Future.successful(true)
+      case _ => super.managementCommand(cmd)
     }
-    Future.successful(true)
   }
 
   // InboundContext

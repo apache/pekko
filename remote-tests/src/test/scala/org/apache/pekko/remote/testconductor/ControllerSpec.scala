@@ -21,6 +21,7 @@ import java.net.ServerSocket
 import org.apache.pekko
 import pekko.actor.{ AddressFromURIString, PoisonPill, Props, Status }
 import pekko.remote.testconductor.Controller.NodeInfo
+import pekko.remote.transport.ThrottlerTransportAdapter.{ Direction, SetThrottle, TokenBucket }
 import pekko.testkit.ImplicitSender
 import pekko.testkit.PekkoSpec
 
@@ -28,6 +29,10 @@ object ControllerSpec {
   val config = """
     pekko.testconductor.barrier-timeout = 5s
     pekko.actor.provider = remote
+    pekko.remote.artery.enabled = on
+    pekko.remote.artery.canonical.hostname = "127.0.0.1"
+    pekko.remote.artery.canonical.port = 0
+    pekko.remote.artery.advanced.test-mode = on
     pekko.actor.debug.fsm = on
     pekko.actor.debug.lifecycle = on
     """
@@ -49,6 +54,41 @@ class ControllerSpec extends PekkoSpec(ControllerSpec.config) with ImplicitSende
       c ! Controller.GetNodes
       expectMsgType[Iterable[RoleName]].toSet should ===(Set(A, B))
       c ! PoisonPill // clean up so network connections don't accumulate during test run
+    }
+
+    "check the player applying a rate limit, not the peer or controller" in {
+      val c = system.actorOf(Props(classOf[Controller], 1, new InetSocketAddress(InetAddress.getLoopbackAddress, 0)))
+      val artery = AddressFromURIString("pekko://sys@127.0.0.1:2552")
+      val classic = AddressFromURIString("pekko.trttl.gremlin.tcp://sys@127.0.0.1:2553")
+      try {
+        c ! NodeInfo(A, artery, testActor)
+        expectMsg(ToClient(Done))
+        c ! NodeInfo(B, classic, testActor)
+        expectMsg(ToClient(Done))
+
+        c ! Throttle(A, B, Direction.Send, 1f)
+        expectMsgType[Status.Failure].cause shouldBe a[UnsupportedOperationException]
+        c ! Throttle(B, A, Direction.Send, 1f)
+        expectMsg(ToClient(ThrottleMsg(artery, Direction.Send, 1f)))
+      } finally c ! PoisonPill
+    }
+
+    "reject unsupported rates without disrupting Artery blackhole or pass-through commands" in {
+      val tc = TestConductor(system)
+      tc.startController(1, A, new InetSocketAddress(InetAddress.getLoopbackAddress, 0)).futureValue
+
+      tc.throttle(A, A, Direction.Both, 1).failed.futureValue shouldBe a[UnsupportedOperationException]
+      for (rate <- Seq(Double.MinPositiveValue, -Double.MinPositiveValue, Double.NaN, Double.MaxValue)) {
+        tc.throttle(A, A, Direction.Both, rate).failed.futureValue shouldBe a[IllegalArgumentException]
+      }
+      tc.blackhole(A, A, Direction.Both).futureValue shouldBe Done
+      tc.passThrough(A, A, Direction.Both).futureValue shouldBe Done
+    }
+
+    "report an unsupported Artery transport command as unhandled" in {
+      val tc = TestConductor(system)
+      val command = SetThrottle(tc.address, Direction.Send, TokenBucket(1000, 125000.0, 0L, 0))
+      tc.transport.managementCommand(command).futureValue shouldBe false
     }
 
     "reply with the actually bound socket address" in {
