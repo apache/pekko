@@ -17,7 +17,34 @@ import org.apache.pekko
 import pekko.persistence.journal.JournalSpec
 import pekko.persistence.{ PersistenceSpec, PluginCleanup }
 
-class LeveldbJournalNativeSpec
+import org.scalatest.{ Args, Status, Suite }
+import org.scalatest.wordspec.AnyWordSpec
+
+class LeveldbJournalNativeSpec extends Suite {
+  // Keep the outer suite identity and test names for ScalaTest's -t and -z selectors.
+  private trait SelectedSuite extends Suite {
+    override def suiteId: String = LeveldbJournalNativeSpec.this.suiteId
+    override def suiteName: String = LeveldbJournalNativeSpec.this.suiteName
+    override def rerunner: Option[String] = LeveldbJournalNativeSpec.this.rerunner
+  }
+
+  // PluginCleanup accesses the actor system during construction, before any test can run.
+  private val arch = System.getProperty("os.arch", "")
+  private val selected: Suite =
+    if (scala.util.Properties.isMac && (arch == "aarch64" || arch == "arm64"))
+      new AnyWordSpec with SelectedSuite {
+        "The native LevelDB journal is unavailable on macOS ARM64 (leveldbjni-all 1.8)" ignore {
+          pending
+        }
+      }
+    else new NativeJournalSpec with SelectedSuite
+
+  override def testNames: Set[String] = selected.testNames
+  override def tags: Map[String, Set[String]] = selected.tags
+  override def run(testName: Option[String], args: Args): Status = selected.run(testName, args)
+}
+
+private abstract class NativeJournalSpec
     extends JournalSpec(
       config = PersistenceSpec.config(
         "leveldb",
