@@ -80,6 +80,16 @@ class StreamTestKitSpec extends PekkoSpec {
       p.request(1).expectNext(2).expectComplete()
     }
 
+    "switch from direct subscription demand to requestNext on the same probe" in {
+      val p = Source(List(7, 4, 9)).runWith(TestSink[Int]())
+      val subscription = p.expectSubscription()
+      subscription.request(1)
+      p.expectNext(7)
+      p.requestNext(4)
+      p.requestNext() should ===(9)
+      p.expectComplete()
+    }
+
     "send only the requested demand after observing the subscription" in {
       val upstream = TestPublisher.manualProbe[Int]()
       val p = Source.fromPublisher(upstream).runWith(TestSink[Int]())
