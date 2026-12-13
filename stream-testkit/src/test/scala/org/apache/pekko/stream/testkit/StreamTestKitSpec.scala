@@ -16,15 +16,112 @@ package org.apache.pekko.stream.testkit
 import java.util
 
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Promise }
+import scala.util.Try
 
 import org.apache.pekko
-import pekko.stream.scaladsl.Source
+import pekko.Done
+import pekko.actor.ActorSystem
+import pekko.stream.Materializer
+import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.TestEvent.Mute
 import pekko.testkit.TestEvent.UnMute
 import pekko.testkit._
 
+import org.scalatest.events.{ Event, TestCanceled, TestFailed, TestPending, TestSucceeded }
+import org.scalatest.{ Args, Assertion, Reporter }
+
+object StreamTestKitSpec {
+  // Use ScalaTest's runner so it constructs the NoArgTest and reports the outcome returned by withFixture.
+  private def runFixture(body: ActorSystem => Assertion, beforeShutdown: () => Unit = () => (),
+      strict: Boolean = false): List[Event] = {
+    var calls = 0
+    val events = List.newBuilder[Event]
+    val reporter = new Reporter {
+      override def apply(event: Event): Unit = events += event
+    }
+    class Fixture extends StreamSpec("pekko.stream.testkit.all-stages-stopped-timeout = 1 s") {
+      "fixture body" in {
+        calls += 1
+        body(system)
+      }
+      override protected def beforeTermination(): Unit = beforeShutdown()
+    }
+    val suite = if (strict) new Fixture {
+      override protected def checkAllStagesStoppedAfterTest: Boolean = true
+    }
+    else new Fixture
+    val status = suite.run(None, Args(reporter))
+    status.waitUntilCompleted()
+    status.unreportedException.foreach(throw _)
+    assert(calls == 1, s"fixture body ran $calls times")
+    events.result()
+  }
+}
+
 class StreamTestKitSpec extends PekkoSpec {
+  import StreamTestKitSpec.runFixture
+
+  private def withLiveSystemStream(result: => Assertion, strict: Boolean = false): List[Event] = {
+    val completion = Promise[Done]()
+    var cleaned = false
+    val events = runFixture(
+      sys => {
+        completion.completeWith(Source.never[Int].runWith(Sink.ignore)(Materializer.matFromSystem(sys)))
+        result
+      },
+      // Observe actual termination before PekkoSpec shuts down the actor system.
+      () => cleaned = Try(Await.ready(completion.future, 3.seconds)).isSuccess,
+      strict)
+    cleaned shouldBe true
+    events
+  }
+
+  "StreamSpec" must {
+    "run each body once and preserve its outcome, even when cleanup is needed" in {
+      runFixture(_ => succeed).count(_.isInstanceOf[TestSucceeded]) shouldBe 1
+      withLiveSystemStream(pending).count(_.isInstanceOf[TestPending]) shouldBe 1
+      withLiveSystemStream(cancel("cancelled")).count(_.isInstanceOf[TestCanceled]) shouldBe 1
+      val original = new IllegalStateException("original failure")
+      val failures = withLiveSystemStream(throw original).collect { case event: TestFailed => event.throwable }
+      failures should have size 1
+      (failures.head.get should be).theSameInstanceAs(original)
+    }
+
+    "report a live system stream before cleaning it up when checks are enabled" in {
+      val failures = withLiveSystemStream(succeed, strict = true).collect { case event: TestFailed => event.message }
+      failures should have size 1
+      failures.head should include("expected no StreamSupervisor children")
+    }
+
+    "allow a system stream to remain usable until teardown by default" in {
+      assertStreamUsableAtTeardown(strict = false, custom = false)
+    }
+
+    "leave streams on an explicitly owned materializer alone even with checks enabled" in {
+      assertStreamUsableAtTeardown(strict = true, custom = true)
+    }
+  }
+
+  private def assertStreamUsableAtTeardown(strict: Boolean, custom: Boolean): Assertion = {
+    var finish: () => Unit = () => ()
+    var completed = false
+    val events = runFixture(
+      sys => {
+        val owner = if (custom) Materializer(sys) else Materializer.matFromSystem(sys)
+        val (input, output) = Source.maybe[Int].toMat(Sink.head)(Keep.both).run()(owner)
+        finish = () =>
+          try completed = input.trySuccess(Some(42)) && Try(Await.result(output, 3.seconds)).toOption.contains(42)
+          finally if (custom) owner.shutdown()
+        succeed
+      },
+      () => finish(),
+      strict)
+
+    events.count(_.isInstanceOf[TestSucceeded]) shouldBe 1
+    completed shouldBe true
+  }
 
   val ex = new Exception("Boom!")
 
