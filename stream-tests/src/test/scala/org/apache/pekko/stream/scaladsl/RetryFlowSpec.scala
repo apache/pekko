@@ -18,16 +18,19 @@ import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.stream.OverflowStrategy
+import pekko.actor.{ ActorRef, ActorSystem, Cancellable }
+import pekko.event.LoggingAdapter
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
+import pekko.stream.{ OverflowStrategy, SystemMaterializer }
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestKit, TestProbe }
 
-import org.scalatest.matchers.{ MatchResult, Matcher }
+import com.typesafe.config.{ Config, ConfigValueFactory }
 
 class RetryFlowSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 1
     pekko.stream.materializer.max-input-buffer-size = 1
-  """) with CustomMatchers {
+  """) {
 
   final val Failed = new Exception("prepared failure")
   final val FailedElem: Try[Int] = Failure(Failed)
@@ -268,39 +271,53 @@ class RetryFlowSpec extends StreamSpec("""
       sink.expectNext(FailedElem -> maxRetries)
     }
 
-    "exponentially backoff between retries" in {
-      val NumRetries = 7
-
-      val nanoTimeOffset = System.nanoTime()
-      case class State(retriedAt: List[Long])
-
-      val flow = FlowWithContext.fromTuples[State, NotUsed, State, NotUsed, NotUsed](Flow.fromFunction {
-        case (State(retriedAt), _) => State(System.nanoTime - nanoTimeOffset :: retriedAt) -> NotUsed
-      })
-
-      val (source, sink) = TestSource[(State, NotUsed)]()
-        .via(RetryFlow.withBackoffAndContext(10.millis, 5.seconds, 0d, NumRetries, flow) {
-          case (_, (s, _)) => Some(s -> NotUsed)
+    "back off exponentially between retries" in {
+      val config = system.settings.config.withValue(
+        "pekko.scheduler.implementation",
+        ConfigValueFactory.fromAnyRef(classOf[RetryFlowTestScheduler].getName))
+      val isolated = ActorSystem("RetryFlowBackoff", config)
+      try {
+        val clock = isolated.scheduler.asInstanceOf[RetryFlowTestScheduler]
+        val events = TestProbe()
+        val flow = FlowWithContext.fromTuples(Flow.fromFunction[(Int, Int), (Int, Int)] {
+          case input @ (value, context) =>
+            events.ref ! input
+            (value + 1, context + 10)
         })
-        .toMat(TestSink())(Keep.both)
-        .run()
-
-      sink.request(1)
-
-      source.sendNext(State(Nil) -> NotUsed)
-      val (State(retriedAt), _) = sink.expectNext()
-
-      val timesBetweenRetries = retriedAt
-        .sliding(2)
-        .collect {
-          case before :: after :: Nil => before - after
+        val retry = RetryFlow.withBackoffAndContext(10.millis, 5.seconds, 0d, maxRetries = 7, flow) {
+          case (_, result) =>
+            clock.observeNextTimer(events.ref)
+            Some(result)
         }
-        .toIndexedSeq
 
-      timesBetweenRetries.reverse should strictlyIncrease
+        val (source, sink) = TestSource[(Int, Int)]()
+          .via(retry)
+          .toMat(TestSink())(Keep.both)
+          .run()(SystemMaterializer(isolated).materializer)
 
-      source.sendComplete()
-      sink.expectComplete()
+        sink.request(1)
+        source.sendNext(0 -> 100)
+        events.expectMsg(0 -> 100)
+
+        List(10, 20, 40, 80, 160, 320, 640).zipWithIndex.foreach {
+          case (delay, index) =>
+            // Seeing the inner input alone does not mean its retry has been scheduled.
+            events.expectMsg(delay.millis)
+            val deadline = clock.currentTimeMs + delay
+            clock.timePasses((delay - 1).millis)
+            events.expectNoMessage(Duration.Zero)
+            clock.timePasses(1.millis)
+            events.expectMsg(deadline)
+            events.expectMsg((index + 1) -> (110 + 10 * index))
+        }
+
+        sink.expectNext(8 -> 180)
+        source.sendComplete()
+        sink.expectComplete()
+        events.expectNoMessage(Duration.Zero)
+      } finally {
+        TestKit.shutdownActorSystem(isolated, verifySystemShutdown = true)
+      }
     }
 
   }
@@ -573,19 +590,32 @@ class RetryFlowSpec extends StreamSpec("""
 
 }
 
-trait CustomMatchers {
+// RetryFlowCoordinator registers the one-shot timer on the same call stack as decideRetry.
+// Observe only that registration, not unrelated timers on the actor system.
+private final class RetryFlowTestScheduler(
+    config: Config,
+    log: LoggingAdapter,
+    threadFactory: java.util.concurrent.ThreadFactory)
+    extends ExplicitlyTriggeredScheduler(config, log, threadFactory) {
 
-  class StrictlyIncreasesMatcher() extends Matcher[Seq[Long]] {
+  private val nextTimer = new ThreadLocal[ActorRef]
 
-    def apply(left: Seq[Long]): MatchResult = {
-      val result = left.sliding(2).map(pair => pair.head < pair.last).reduceOption(_ && _).getOrElse(false)
+  def observeNextTimer(observer: ActorRef): Unit = nextTimer.set(observer)
 
-      MatchResult(
-        result,
-        s"""Collection $left elements are not increasing strictly""",
-        s"""Collection $left elements are increasing strictly""")
+  override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(implicit
+      executor: scala.concurrent.ExecutionContext): Cancellable = {
+    val observer = nextTimer.get()
+    if (observer eq null) super.scheduleOnce(delay, runnable)
+    else {
+      nextTimer.remove()
+      val timer = super.scheduleOnce(delay,
+        () => {
+          // Record the firing time before handing off to the stage's asynchronous callback.
+          observer ! currentTimeMs
+          runnable.run()
+        })
+      observer ! delay
+      timer
     }
   }
-
-  def strictlyIncrease = new StrictlyIncreasesMatcher()
 }
