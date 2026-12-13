@@ -449,10 +449,13 @@ Java
 
 ### Using attributes to affect the behavior of an operator
 
-Operators can access the @apidoc[stream.Attributes] object created by the materializer. This contains all the applied (inherited)
-attributes applying to the operator, ordered from least specific (outermost) towards the most specific (innermost)
-attribute. It is the responsibility of the operator to decide how to reconcile this inheritance chain to a final effective
-decision.
+The materializer passes @apidoc[stream.Attributes] to the operator as `inheritedAttributes`, ordered from most to least
+specific. Use @scala[`get`]@java[`getAttribute`] to select the first match for the requested type, including subtypes.
+If you add the same type more than once at the same graph level, the last addition takes precedence.
+
+For example, if a stage is named `original-name` and its enclosing graph is named `whole-graph`,
+@scala[`inheritedAttributes.get[Attributes.Name]`]@java[`inheritedAttributes.getAttribute(Attributes.Name.class)`]
+selects the stage's name, `original-name`. An operator can also define its own policy for combining matching attributes.
 
 See @ref:[Modularity, Composition and Hierarchy](stream-composition.md) for an explanation on how attributes work.
 
