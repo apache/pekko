@@ -117,7 +117,18 @@ object TestActorRefSpec {
 
 }
 
-class TestActorRefSpec extends PekkoSpec("disp1.type=Dispatcher") with BeforeAndAfterEach with DefaultTimeout {
+class TestActorRefSpec
+    extends PekkoSpec("""
+      disp1.type = Dispatcher
+      bounded-deque-capacity-2 {
+        mailbox-type = "org.apache.pekko.dispatch.BoundedDequeBasedMailbox"
+        mailbox-capacity = 2
+        # a full queue drops to dead letters at once instead of blocking
+        mailbox-push-timeout-time = 0s
+      }
+      """)
+    with BeforeAndAfterEach
+    with DefaultTimeout {
 
   import TestActorRefSpec._
 
@@ -308,6 +319,29 @@ class TestActorRefSpec extends PekkoSpec("disp1.type=Dispatcher") with BeforeAnd
       expectMsg("released")
       expectMsg(Thread.currentThread)
       holder.join()
+    }
+
+    "give unstashed messages their own bounded deque capacity, ahead of queued self-messages" in {
+      class BoundedStashingActor extends Actor with Stash {
+        def receive: Receive = {
+          case "release" =>
+            context.become { case msg => testActor ! msg }
+            // fill this thread's queue to its capacity of 2 before unstashing 2 more
+            self ! "x"
+            self ! "y"
+            unstashAll()
+          case _ => stash()
+        }
+      }
+
+      val ref = TestActorRef(Props(new BoundedStashingActor).withMailbox("bounded-deque-capacity-2"))
+      ref ! "a"
+      ref ! "b"
+      ref ! "release"
+      expectMsg("a")
+      expectMsg("b")
+      expectMsg("x")
+      expectMsg("y")
     }
 
     "allow override of dispatcher" in {

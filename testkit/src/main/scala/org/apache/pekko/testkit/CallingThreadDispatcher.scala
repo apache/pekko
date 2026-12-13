@@ -63,6 +63,9 @@ import com.typesafe.config.Config
  * within one of its methods taking a closure argument.
  *
  * System messages always go directly to the actors SystemMessageQueue which isn't thread local.
+ *
+ * Unstashed messages go to the mailbox's messageQueue, which isn't thread local either;
+ * runQueue processes it before the calling thread's queue.
  */
 
 private[testkit] object CallingThreadDispatcherQueues
@@ -372,10 +375,19 @@ class CallingThreadMailbox(_receiver: pekko.actor.Cell, val mailboxType: Mailbox
   }
 
   /**
-   * This is not any thread's queue. It is a marker to be put in the messageQueue's
-   * stead to make error messages pertaining to violated mailbox type requirements
-   * less cryptic, and the queue that `Stash` unstashes into. Since only unstashed
-   * messages land here, the dispatcher processes it before the calling thread's queue.
+   * This is not any thread's queue: it is the queue that `Stash` unstashes into, and it
+   * also stands in for `messageQueue` so that errors about violated mailbox type
+   * requirements stay readable. Since only unstashed messages land here, the dispatcher
+   * processes it before the calling thread's queue.
+   *
+   * It is created from the same `MailboxType` as the per-thread queues, so with a
+   * bounded mailbox it has its own capacity, just as each calling thread's queue does:
+   * unstashed messages do not count against the capacity of any thread's queue.
+   *
+   * `hasMessages` only looks at the calling thread's queue, not at this one. That is
+   * enough: messages are only unstashed while the actor runs, under `ctdLock`, and the
+   * thread holding the lock keeps processing until this queue is empty or the actor is
+   * suspended (`resume` then drains it). A thread waiting for the lock never needs to see it.
    */
   override val messageQueue: MessageQueue = mailboxType.create(Some(self), Some(system))
 
