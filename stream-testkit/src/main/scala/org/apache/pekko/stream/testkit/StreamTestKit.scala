@@ -819,13 +819,14 @@ object TestSubscriber {
     /**
      * JAVA API
      *
-     * Expect a stream element and test it with partial function.
+     * Apply the partial function to the next element, not to the enclosing OnNext event.
+     * To match the event instead, use expectEventWithTimeoutPF.
      *
      * @param max wait no more than max time, otherwise throw AssertionError
      * @since 1.1.0
      */
     def expectNextWithTimeoutPF[T](max: java.time.Duration, f: PartialFunction[Any, T]): T =
-      expectEventWithTimeoutPF(max.toScala, f)
+      expectNextWithTimeoutPF(max.toScala, f)
 
     /**
      * Expect a stream element during specified time or timeout and test it with partial function.
