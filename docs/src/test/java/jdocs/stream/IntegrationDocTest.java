@@ -16,6 +16,7 @@ package jdocs.stream;
 import static jdocs.stream.TwitterStreamQuickstartDocTest.Model.PEKKO;
 import static jdocs.stream.TwitterStreamQuickstartDocTest.Model.tweets;
 import static org.apache.pekko.pattern.Patterns.ask;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.typesafe.config.Config;
@@ -38,6 +39,7 @@ import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.*;
 import org.apache.pekko.stream.*;
 import org.apache.pekko.stream.javadsl.*;
+import org.apache.pekko.stream.testkit.javadsl.TestSource;
 import org.apache.pekko.testkit.TestProbe;
 import org.apache.pekko.testkit.javadsl.TestKit;
 import org.apache.pekko.util.Timeout;
@@ -409,30 +411,52 @@ public class IntegrationDocTest extends AbstractJavaTest {
     // #ask
   }
 
+  // #actorRefWithBackpressure
+  private static Sink<String, NotUsed> ackingSink(ActorRef receiver) {
+    return Sink.actorRefWithBackpressure(
+        receiver,
+        new StreamInitialized(),
+        Ack.INSTANCE,
+        new StreamCompleted(),
+        ex -> new StreamFailure(ex));
+  }
+
+  // #actorRefWithBackpressure
+
   @Test
-  public void actorRefWithBackpressure() throws Exception {
-    // #actorRefWithBackpressure
+  // #actorRefWithBackpressure
+  public void actorRefWithBackpressure() {
     Source<String, NotUsed> words = Source.from(List.of("hello", "hi"));
 
     final TestKit probe = new TestKit(system);
 
     ActorRef receiver = system.actorOf(Props.create(AckingReceiver.class, probe.getRef()));
 
-    Sink<String, NotUsed> sink =
-        Sink.<String>actorRefWithBackpressure(
-            receiver,
-            new StreamInitialized(),
-            Ack.INSTANCE,
-            new StreamCompleted(),
-            ex -> new StreamFailure(ex));
-
-    words.map(el -> el.toLowerCase()).runWith(sink, system);
+    words.map(el -> el.toLowerCase()).runWith(ackingSink(receiver), system);
 
     probe.expectMsg("Stream initialized");
     probe.expectMsg("hello");
     probe.expectMsg("hi");
     probe.expectMsg("Stream completed");
-    // #actorRefWithBackpressure
+  }
+
+  // #actorRefWithBackpressure
+
+  @Test
+  public void actorRefWithBackpressureSendsConfiguredFailureMessage() {
+    final TestKit destination = new TestKit(system);
+    final var upstream =
+        TestSource.<String>create(system).to(ackingSink(destination.getRef())).run(system);
+
+    destination.expectMsgClass(StreamInitialized.class);
+    destination.reply(Ack.INSTANCE);
+    upstream.sendNext("hello");
+    destination.expectMsg("hello");
+    destination.reply(Ack.INSTANCE);
+
+    final var cause = new IllegalStateException("upstream failed");
+    upstream.sendError(cause);
+    assertSame(cause, destination.expectMsgClass(StreamFailure.class).getCause());
   }
 
   @Test
