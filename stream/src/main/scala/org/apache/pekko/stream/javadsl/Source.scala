@@ -132,8 +132,10 @@ object Source {
    * Source.cycle(() -> List.of(1, 2, 3).iterator());
    * }}}
    *
-   * Start a new 'cycled' `Source` from the given elements. The producer stream of elements
-   * will continue infinitely by repeating the sequence of elements provided by function parameter.
+   * Each materialization calls `f` on its first pull and again whenever the iterator runs out.
+   * Return a fresh iterator on each call. The source emits its elements in order and may
+   * start the next cycle before another request arrives. With default supervision, an
+   * empty iterator fails the stream with `IllegalArgumentException`.
    */
   def cycle[O](f: function.Creator[? <: java.util.Iterator[O]]): javadsl.Source[O, NotUsed] =
     new Source(scaladsl.Source.cycle(() => f.create().asScala))

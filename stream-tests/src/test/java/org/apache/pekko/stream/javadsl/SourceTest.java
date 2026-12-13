@@ -1592,6 +1592,15 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void cycleSourceMustStartEachMaterializationIndependently() throws Exception {
+    final Source<Integer, NotUsed> source = Source.cycle(() -> List.of(11, 22, 33).iterator());
+    for (int run = 0; run < 2; run++) {
+      assertEquals(
+          11, source.runWith(Sink.head(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
   public void cycleSourceMustThrow() {
     ExecutionException exception =
         Assertions.assertThrows(

@@ -312,16 +312,21 @@ object Source {
     StreamConverters.fromJavaStream(stream)
 
   /**
-   * Creates [[Source]] that will continually produce given elements in specified order.
-   *
-   * Starts a new 'cycled' `Source` from the given elements. The producer stream of elements
-   * will continue infinitely by repeating the sequence of elements provided by function parameter.
+   * Each materialization calls `f` on its first pull and again whenever the iterator runs out.
+   * Return a fresh iterator on each call. The source emits its elements in order and may
+   * start the next cycle before another request arrives. With default supervision, an
+   * empty iterator fails the stream with `IllegalArgumentException`.
    */
   @inline def cycle[T](f: () => Iterator[T]): Source[T, NotUsed] = {
-    val iterator = Iterator.continually {
-      val i = f(); if (i.isEmpty) throw new IllegalArgumentException("empty iterator") else i
-    }.flatten
-    fromGraphStage(new IteratorSource[T](() => iterator, DefaultAttributes.cycledSource))
+    // Inlined Scala 2.13 clients link to the first two generated lambdas in this order:
+    // Function0 => Iterator and Iterator => Iterator. Keep the explicit identity below.
+    val nextIterator = () => {
+      val i = f()
+      if (i.isEmpty) throw new IllegalArgumentException("empty iterator") else i
+    }
+    val elements = (i: Iterator[T]) => i
+    val createIterator = () => Iterator.continually(nextIterator()).flatMap(elements)
+    fromGraphStage(new IteratorSource[T](createIterator, DefaultAttributes.cycledSource))
   }
 
   /**
