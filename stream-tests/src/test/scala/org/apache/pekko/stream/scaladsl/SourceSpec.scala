@@ -677,7 +677,7 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
       } finally continuing.cancel()
     }
 
-    "restart with a fresh iterator but resume on the same one after a failed next" in {
+    "start fresh on rematerialization or restart but keep the iterator on resume after a failed next" in {
       val failure = TE("next")
       def source() = {
         var failOnce = true
@@ -691,7 +691,10 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
           })
       }
 
-      (source().runWith(Sink.head).failed.futureValue should be).theSameInstanceAs(failure)
+      val stopping = source()
+      (stopping.runWith(Sink.head).failed.futureValue should be).theSameInstanceAs(failure)
+      stopping.runWith(Sink.head).futureValue shouldBe 11
+
       source().withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
         .runWith(Sink.head).futureValue shouldBe 22
       source().withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
