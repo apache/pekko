@@ -33,11 +33,6 @@ If a new substream would exceed the limit, the supervision decider receives `Too
 even though the grouping function returned a valid key. The default `Stop` fails the stream and its active
 substreams. `Resume` drops the element without retrying it or evicting an existing group.
 
-For example, with a limit of one and the first letter as the key, suppose `A1` opens a substream that
-stays active. To skip `B1` and deliver `A2` to that same substream, return `Resume` only for
-`TooManySubstreamsOpenException` and `Stop` for other errors. An unconditional resuming decider would
-also drop elements on non-fatal errors in the grouping function.
-
 Note: If `allowClosedSubstreamRecreation` is set to `true` substream completion and incoming
 elements are subject to race-conditions. If elements arrive for a stream that is in the process
 of closing these elements might get lost.
@@ -57,6 +52,18 @@ Scala
 
 Java
 :   @@snip [GroupBy.java](/docs/src/test/java/jdocs/stream/operators/SourceOrFlow.java) { #groupBy }
+
+### Resume only at the substream limit
+
+With one slot, `A1` opens the group for `A`. The decider skips `B1` because opening a second group
+would exceed the limit. The result is `A1`, `A2`. Returning `Stop` for other errors avoids silently
+dropping elements if the grouping function fails.
+
+Scala
+:   @@snip [FlowErrorDocSpec.scala](/docs/src/test/scala/docs/stream/FlowErrorDocSpec.scala) { #groupBy-limit }
+
+Java
+:   @@snip [FlowErrorDocTest.java](/docs/src/test/java/jdocs/stream/FlowErrorDocTest.java) { #groupBy-limit }
 
 ## Reactive Streams semantics
 
