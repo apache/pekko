@@ -193,7 +193,7 @@ object Dependencies {
         .exclude("org.testng", "testng")
 
       val protobufRuntime = "com.google.protobuf" % "protobuf-java" % Protobuf.protobufJavaVersion % Test
-      val scalaPbRuntime = "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.21" % Test
+      val scalaPbRuntime = "com.thesamet.scalapb" %% "scalapb-runtime" % "0.11.22" % Test
 
       // YCSB (Yahoo Cloud Serving Benchmark https://ycsb.site)
       val ycsb = "site.ycsb" % "core" % "0.17.0" % Test
