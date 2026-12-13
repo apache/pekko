@@ -488,6 +488,8 @@ object Sink {
    * Each `pull()` returns a `CompletionStage` that completes with an `Optional` containing the next element.
    * After any buffered elements, a pull yields `Optional.empty()` on normal completion
    * or completes exceptionally on upstream failure. Stop pulling after receiving `Optional.empty()`.
+   * The sink stays active until a pull receives the completion marker or the upstream failure.
+   * If you stop pulling early, call `cancel()` on the materialized `SinkQueueWithCancel`.
    *
    * `maxConcurrentPulls` must be positive. If that many pulls are already waiting for elements,
    * another pull completes exceptionally with `IllegalStateException` without failing the stream.
@@ -503,6 +505,8 @@ object Sink {
    * Each `pull()` returns a `CompletionStage` that completes with an `Optional` containing the next element.
    * After any buffered elements, a pull yields `Optional.empty()` on normal completion
    * or completes exceptionally on upstream failure. Stop pulling after receiving `Optional.empty()`.
+   * The sink stays active until a pull receives the completion marker or the upstream failure.
+   * If you stop pulling early, call `cancel()` on the materialized `SinkQueueWithCancel`.
    *
    * If a pull is already waiting for an element, another pull completes exceptionally with
    * `IllegalStateException` without failing the stream. The sink backpressures upstream when its input
