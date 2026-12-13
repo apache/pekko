@@ -2776,24 +2776,27 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.prefixAndTail(n).map { case (taken, tail) => pekko.japi.Pair(taken.asJava, tail.asJava) })
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements),
-   * then apply `f` on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
-   * This method returns a flow consuming the rest of the stream producing the materialized flow's output.
+   * Collects up to `n` elements and passes this prefix to `f` to select a nested flow. Only the remaining
+   * elements are sent to that flow. If upstream completes normally before emitting `n` elements,
+   * `f` receives the shorter prefix. The selected flow then sees completed input and can still emit elements.
    *
-   * '''Emits when''' the materialized flow emits.
-   *  Notice the first `n` elements are buffered internally before materializing the flow and connecting it to the rest of the upstream - producing elements at its own discretion (might 'swallow' or multiply elements).
+   * <strong>Emits when</strong> the nested flow emits and downstream has demand.
    *
-   * '''Backpressures when''' downstream backpressures
+   * <strong>Backpressures when</strong> the nested flow's input backpressures. For positive `n` on a live upstream,
+   * downstream demand normally starts prefix collection. The operator can collect the whole prefix
+   * without another downstream request. After materialization, the nested flow's input drives further pulls.
+   * A flow with independent input and output can keep consuming input after its output completes.
    *
-   * '''Completes when''' the materialized flow completes.
-   *  If upstream completes before producing `n` elements, `f` will be applied with the provided elements,
-   *  the resulting flow will be materialized and signalled for upstream completion, it can then complete or continue to emit elements at its own discretion.
+   * <strong>Completes when</strong> the nested flow's output completes.
    *
-   * '''Cancels when''' the materialized flow cancels.
-   *  Notice that when downstream cancels prior to prefix completion, the cancellation cause is stashed until prefix completion (or upstream completion) and then handed to the materialized flow.
+   * <strong>Cancels when</strong> the nested flow cancels its input. If downstream cancellation reaches this operator
+   * before the nested flow materializes, the default `EagerCancellation` policy cancels without calling `f`.
+   * The opt-in `PropagateToNested` policy, available through
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, lets the operator continue
+   * collecting the prefix. If the nested flow materializes, the operator cancels its output with the original cause.
    *
-   *  @param n the number of elements to accumulate before materializing the downstream flow.
-   *  @param f a function that produces the downstream flow based on the upstream's prefix.
+   * @param n the maximum number of elements to collect for the prefix
+   * @param f selects the nested flow from the prefix
    */
   def flatMapPrefix[Out2, Mat2](
       n: Int,
@@ -2804,8 +2807,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   }
 
   /**
-   * mat version of [[#flatMapPrefix]], this method gives access to a future materialized value of the downstream flow (as a completion stage).
-   * see [[#flatMapPrefix]] for details.
+   * Like [[#flatMapPrefix]], but `matF` combines the original materialized value with a `CompletionStage`
+   * for the nested flow's materialized value. This stage reports materialization, not stream completion.
+   * If upstream fails or downstream cancels under the default `EagerCancellation` policy before the nested
+   * flow materializes, the `CompletionStage` fails with a `NeverMaterializedException`.
    */
   def flatMapPrefixMat[Out2, Mat2, Mat3](
       n: Int,
