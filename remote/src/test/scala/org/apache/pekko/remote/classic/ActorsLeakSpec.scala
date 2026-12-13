@@ -133,14 +133,16 @@ class ActorsLeakSpec extends PekkoSpec(ActorsLeakSpec.config) with ImplicitSende
       // Quarantine an old incarnation case
       var previousIncarnation = Option.empty[(Address, Int)]
       for (_ <- 1 to 3) {
-        // Let the first incarnation bind an available port, then reuse its address after shutdown.
-        val port = previousIncarnation.fold(0) { case (address, _) => address.port.get }
+        // The first listener supplies the advertised port. Later incarnations keep that address but bind
+        // independently: this test sends replies over the passive connection opened by each incarnation.
+        val advertisedPort = previousIncarnation.fold(0) { case (address, _) => address.port.get }
         val remoteSystem =
           ActorSystem(
             "remote",
             ConfigFactory.parseString(s"""
                 pekko.remote.artery.enabled = false
-                pekko.remote.classic.netty.tcp.port = $port
+                pekko.remote.classic.netty.tcp.port = $advertisedPort
+                pekko.remote.classic.netty.tcp.bind-port = 0
               """.stripMargin).withFallback(config))
 
         try {
@@ -153,7 +155,7 @@ class ActorsLeakSpec extends PekkoSpec(ActorsLeakSpec.config) with ImplicitSende
           }
           previousIncarnation = Some(remoteAddress -> currentUid)
 
-          remoteSystem.actorOf(Props[StoppableActor](), "stoppable")
+          val stoppable = remoteSystem.actorOf(Props[StoppableActor](), "stoppable")
 
           // the message from remote to local will cause inbound connection established
           val probe = TestProbe()(remoteSystem)
@@ -168,7 +170,9 @@ class ActorsLeakSpec extends PekkoSpec(ActorsLeakSpec.config) with ImplicitSende
 
           // the message from local to remote should reuse passive inbound connection
           system.actorSelection(RootActorPath(remoteAddress) / "user" / "stoppable") ! Identify(1)
-          expectMsgType[ActorIdentity].ref.nonEmpty should be(true)
+          val identified = expectMsgType[ActorIdentity].ref
+          identified.map(_.path.address) shouldBe Some(remoteAddress)
+          identified.map(_.path.uid) shouldBe Some(stoppable.path.uid)
 
           val afterQuarantineActors = targets.flatMap(collectLiveActors).toSet
 
