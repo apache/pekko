@@ -484,42 +484,33 @@ object Sink {
   }
 
   /**
-   * Creates a `Sink` that is materialized as a [[pekko.stream.javadsl.SinkQueueWithCancel]].
-   * [[pekko.stream.javadsl.SinkQueueWithCancel.pull]] method is pulling element from the stream and returns ``CompletionStage[Option[T]]``.
-   * `CompletionStage` completes when element is available.
+   * Materializes a [[org.apache.pekko.stream.javadsl.SinkQueueWithCancel]] for pulling elements from the stream.
+   * Each `pull()` returns a `CompletionStage` that completes with an `Optional` containing the next element.
+   * After any buffered elements, a pull yields `Optional.empty()` on normal completion
+   * or completes exceptionally on upstream failure. Stop pulling after receiving `Optional.empty()`.
+   * The sink stays active until a pull receives the completion marker or the upstream failure.
+   * If you stop pulling early, call `cancel()` on the materialized `SinkQueueWithCancel`.
    *
-   * Before calling pull method second time you need to ensure that number of pending pulls is less then ``maxConcurrentPulls``
-   * or wait until some of the previous Futures completes.
-   * Pull returns Failed future with ''IllegalStateException'' if there will be more then ``maxConcurrentPulls`` number of pending pulls.
-   *
-   * `Sink` will request at most number of elements equal to size of `inputBuffer` from
-   * upstream and then stop back pressure.  You can configure size of input
-   * buffer by using [[Sink.withAttributes]] method.
-   *
-   * For stream completion you need to pull all elements from [[pekko.stream.javadsl.SinkQueueWithCancel]] including last None
-   * as completion marker
-   *
-   * @see [[pekko.stream.javadsl.SinkQueueWithCancel]]
+   * `maxConcurrentPulls` must be positive. If that many pulls are already waiting for elements,
+   * another pull completes exceptionally with `IllegalStateException` without failing the stream.
+   * The input buffer limits the number of buffered elements, not pending pulls. Configure its size
+   * with `withAttributes` and `Attributes.inputBuffer`.
+   * The sink backpressures upstream when the buffer is full.
    */
   def queue[T](maxConcurrentPulls: Int): Sink[T, SinkQueueWithCancel[T]] =
     new Sink(scaladsl.Sink.queue[T](maxConcurrentPulls).mapMaterializedValue(_.asJava))
 
   /**
-   * Creates a `Sink` that is materialized as a [[pekko.stream.javadsl.SinkQueueWithCancel]].
-   * [[pekko.stream.javadsl.SinkQueueWithCancel.pull]] method is pulling element from the stream and returns ``CompletionStage[Option[T]]``.
-   * `CompletionStage` completes when element is available.
+   * Materializes a [[org.apache.pekko.stream.javadsl.SinkQueueWithCancel]] with at most one pending pull.
+   * Each `pull()` returns a `CompletionStage` that completes with an `Optional` containing the next element.
+   * After any buffered elements, a pull yields `Optional.empty()` on normal completion
+   * or completes exceptionally on upstream failure. Stop pulling after receiving `Optional.empty()`.
+   * The sink stays active until a pull receives the completion marker or the upstream failure.
+   * If you stop pulling early, call `cancel()` on the materialized `SinkQueueWithCancel`.
    *
-   * Before calling pull method second time you need to wait until previous CompletionStage completes.
-   * Pull returns Failed future with ''IllegalStateException'' if previous future has not yet completed.
-   *
-   * `Sink` will request at most number of elements equal to size of `inputBuffer` from
-   * upstream and then stop back pressure.  You can configure size of input
-   * buffer by using [[Sink.withAttributes]] method.
-   *
-   * For stream completion you need to pull all elements from [[pekko.stream.javadsl.SinkQueueWithCancel]] including last None
-   * as completion marker
-   *
-   * @see [[pekko.stream.javadsl.SinkQueueWithCancel]]
+   * If a pull is already waiting for an element, another pull completes exceptionally with
+   * `IllegalStateException` without failing the stream. The sink backpressures upstream when its input
+   * buffer is full. To allow more pending pulls, use `queue(maxConcurrentPulls)` rather than a larger buffer.
    */
   def queue[T](): Sink[T, SinkQueueWithCancel[T]] = queue(1)
 
