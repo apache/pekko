@@ -69,21 +69,18 @@ trait Conductor { this: TestConductorExt =>
   }
 
   /**
-   * Start the `Controller`, which in turn will
-   * bind to a TCP port as specified in the `pekko.testconductor.port` config
-   * property, where 0 denotes automatic allocation. Since the latter is
-   * actually preferred, a `Future[Int]` is returned which will be completed
-   * with the port number actually chosen, so that this can then be communicated
-   * to the players for their proper start-up.
+   * Bind the controller to the TCP address in `controllerPort` and start the local player.
+   * A port of zero requests an automatically allocated port. In contrast, `MultiNodeSpec`
+   * requires a nonzero `multinode.server-port` (default 4711).
    *
-   * This method also invokes [[pekko.remote.testconductor.Player]].startClient,
-   * since it is expected that the conductor participates in barriers for
-   * overall coordination. The returned Future will only be completed once the
-   * client’s start-up finishes, which in fact waits for all other players to
-   * connect.
+   * The returned `Future[InetSocketAddress]` succeeds with the bound address after the
+   * local player's `startClient` completes. Startup waits for the expected participants
+   * to connect. If they need the address to do so, use [[sockAddr]] rather than waiting
+   * for this future.
    *
-   * @param participants gives the number of participants which shall connect
-   * before any of their startClient() operations complete.
+   * @param participants number of players required for initial startup, including the local player
+   * @param name role of the local player
+   * @param controllerPort address and port to bind
    */
   def startController(
       participants: Int,
@@ -99,9 +96,9 @@ trait Conductor { this: TestConductorExt =>
   }
 
   /**
-   * Obtain the port to which the controller’s socket is actually bound. This
-   * will deviate from the configuration in `pekko.testconductor.port` in case
-   * that was given as zero.
+   * Query the controller's bound TCP address after calling [[startController]].
+   * This query does not wait for the other players to connect. If the requested
+   * port was zero, the result includes the allocated port.
    */
   def sockAddr: Future[InetSocketAddress] = {
     import Settings.QueryTimeout
