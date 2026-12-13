@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
@@ -338,16 +339,25 @@ public class GraphDslTest extends StreamTestJupiter {
   }
 
   @Test
-  public void canUseMapMaterializedValueOnGraphs() {
-    Graph<SourceShape<Object>, NotUsed> srcGraph = Source.empty();
-    // FIXME https://github.com/akka/akka/issues/30487
-    // it looks like the Graph.mapMaterializedValue static forwarder is no longer
-    // generated on Scala 3
-    //    Graph<SourceShape<Object>, Pair<NotUsed, NotUsed>> mappedMatValueSrcGraph =
-    //        Graph.mapMaterializedValue(srcGraph, notUsed -> new Pair<>(notUsed, notUsed));
-    //    Sink<Object, CompletionStage<Done>> snk = Sink.ignore();
-    //    Pair<NotUsed, NotUsed> pair =
-    // Source.fromGraph(mappedMatValueSrcGraph).to(snk).run(system);
-    //    assertEquals(pair, new Pair<>(NotUsed.getInstance(), NotUsed.getInstance()));
+  public void canUseMapMaterializedValueOnGraphs() throws Exception {
+    final AtomicInteger calls = new AtomicInteger();
+    final Graph<SourceShape<Integer>, NotUsed> source = Source.from(List.of(3, 1, 2));
+    final Graph<SourceShape<Integer>, Integer> mapped =
+        Graph.mapMaterializedValue(
+            source,
+            value -> {
+              assertSame(NotUsed.getInstance(), value);
+              return calls.incrementAndGet();
+            });
+    final RunnableGraph<Pair<Integer, CompletionStage<List<Integer>>>> graph =
+        Source.fromGraph(mapped).toMat(Sink.seq(), Keep.both());
+
+    assertEquals(0, calls.get());
+    for (int run = 1; run <= 2; run++) {
+      final Pair<Integer, CompletionStage<List<Integer>>> pair = graph.run(system);
+      assertEquals(run, pair.first());
+      assertEquals(List.of(3, 1, 2), pair.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+      assertEquals(run, calls.get());
+    }
   }
 }
