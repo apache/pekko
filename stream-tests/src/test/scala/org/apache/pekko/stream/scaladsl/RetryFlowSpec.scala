@@ -938,6 +938,34 @@ class RetryFlowLifecycleSpec extends StreamSpec(
       bench.upstream.expectCancellation()
     }
 
+    "emit only the latest response when the wrapped flow completes before a second retry is sent" in
+    assertAllStagesStopped {
+      val inner = TestProbe()
+      val retry =
+        RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 2, Flow.fromGraph(new ControlledInner(inner.ref))) {
+          (in, _) => Some(in + 1)
+        }
+      val (control, downstream) = Source.single(10)
+        .viaMat(retry)(Keep.right)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      control.invoke(Read)
+      inner.expectMsg(10)
+      control.invoke(Respond(41))
+      inner.expectMsg(ResponseDemand)
+      control.invoke(Read)
+      inner.expectMsg(11)
+      control.invoke(Respond(73))
+
+      // The next retry is planned, but the wrapped flow never requests another input.
+      inner.expectMsg(ResponseDemand)
+      control.invoke(CompleteOutput)
+      downstream.expectNext(73).expectComplete()
+    }
+
     "not replay an earlier response after a retry has been sent" in assertAllStagesStopped {
       val bench = new Bench()
       bench.startAttempt()
