@@ -145,7 +145,8 @@ The diagram shows a `RunnableGraph` with fan-in and fan-out operators and a feed
 @@@ note
 
 `ClosedShape` means that no ports are left open. The graph is runnable, but not all stages are guaranteed
-to finish. Here `C` and `F` feed each other. By default, a `Merge` waits for all its inputs to complete,
+to finish. Here `C` and `F` each have a single outlet that feeds the other, so an element that enters
+this loop can circulate indefinitely. By default, a `Merge` waits for all its inputs to complete,
 so even after `A` completes, each merge still waits for the other.
 See @ref:[Graph cycles, liveness and deadlocks](stream-graphs.md#graph-cycles).
 
