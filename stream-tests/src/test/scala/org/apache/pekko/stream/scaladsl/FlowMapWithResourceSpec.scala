@@ -328,6 +328,45 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       closedCounter.get() should ===(1)
     }
 
+    "emit close results on restart and completion without retrying the failed input" in {
+      def check(supervision: Attributes, expectedLifecycle: List[String], expectedOutput: List[String]): Unit = {
+        val lifecycle = ListBuffer.empty[String]
+        val inputs = ListBuffer.empty[Int]
+        var nextId = 0
+        var failOnce = true
+        val result = Source(List(1, 2, 3))
+          .mapWithResource(() => {
+            nextId += 1
+            lifecycle += s"open $nextId"
+            nextId
+          })(
+            (id, input) => {
+              inputs += input
+              if (input == 2 && failOnce) {
+                failOnce = false
+                throw TE("mapper failed")
+              }
+              s"$id:$input"
+            },
+            id => {
+              lifecycle += s"close $id"
+              Some(s"close-$id")
+            })
+          .addAttributes(supervision)
+          .runWith(Sink.seq)
+
+        result.futureValue shouldBe expectedOutput
+        inputs.toList shouldBe List(1, 2, 3)
+        lifecycle.toList shouldBe expectedLifecycle
+      }
+
+      check(supervisionStrategy(resumingDecider), List("open 1", "close 1"), List("1:1", "1:3", "close-1"))
+      check(
+        supervisionStrategy(restartingDecider),
+        List("open 1", "close 1", "open 2", "close 2"),
+        List("1:1", "close-1", "2:3", "close-2"))
+    }
+
     "will close the resource when upstream complete" in {
       val closedCounter = new AtomicInteger(0)
       val (pub, sub) = TestSource[Int]()
