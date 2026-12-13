@@ -2552,7 +2552,8 @@ final class SubFlow[In, Out, Mat](
   /**
    * Merge two sources. Prefer one source if both sources have elements ready.
    *
-   * '''emits''' when one of the inputs has an element available. If multiple have elements available, prefer the 'right' one when 'preferred' is 'true', or the 'left' one when 'preferred' is 'false'.
+   * '''emits''' when either input has an element available. When both do, `preferred = true` favors this
+   * stream (left) and `preferred = false` favors `that` (right).
    *
    * '''backpressures''' when downstream backpressures
    *

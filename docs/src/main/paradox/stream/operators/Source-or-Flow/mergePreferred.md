@@ -9,7 +9,7 @@
 
 # mergePreferred
 
-Merge multiple sources.
+Merge two sources, giving one input preference when both have elements ready.
 
 @ref[Fan-in operators](../index.md#fan-in-operators)
 
@@ -20,10 +20,11 @@ Merge multiple sources.
 
 ## Description
 
-Merge multiple sources. If all sources have elements ready, emit the preferred source first. Then emit the
-preferred source again if another element is pushed. Otherwise, emit all the secondary sources. Repeat until streams
-are empty. For the case with two sources, when `preferred` is set to true then prefer the right source, otherwise 
-prefer the left source (see examples).
+In `left.mergePreferred(right, ...)`, set `preferred` to `true` to favor `left` (the source or flow on
+which you call the operator), or to `false` to favor `right` (the source passed as the argument).
+
+If only one input has an element ready, it can emit without waiting for the preferred input.
+Preference does not guarantee which element comes first or a fixed order between inputs.
 
 ## Example
 Scala

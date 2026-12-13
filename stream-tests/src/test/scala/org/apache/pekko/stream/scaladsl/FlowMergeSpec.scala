@@ -13,9 +13,12 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import scala.concurrent.Promise
+
 import org.apache.pekko
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.StreamTestKit._
+import pekko.stream.testkit.scaladsl.TestSink
 
 import org.reactivestreams.Publisher
 
@@ -139,6 +142,35 @@ class FlowMergeSpec extends BaseTwoStreamsSetup {
 
     }
 
+    "prefer the receiver for true and the other source for false in both DSLs" in assertAllStagesStopped {
+      type Input = Source[String, pekko.NotUsed]
+
+      def check(expected: String)(merge: (Input, Input) => Input): Unit = {
+        val leftReady, rightReady = Promise[Unit]()
+        def input(label: String, ready: Promise[Unit]): Input =
+          Source.repeat(label).map { element =>
+            ready.trySuccess(())
+            element
+          }
+
+        val probe = merge(input("left", leftReady), input("right", rightReady)).runWith(TestSink())
+        try {
+          // Withhold demand until both inputs have supplied an element. Either can already be queued first.
+          leftReady.future.futureValue
+          rightReady.future.futureValue
+          val elements = Vector.fill(8)(probe.request(1).expectNext())
+          elements.count(_ == expected) should be > elements.count(_ != expected)
+        } finally probe.cancel()
+      }
+
+      for ((preferred, expected) <- List(true -> "left", false -> "right")) {
+        check(expected)((left, right) => left.mergePreferred(right, preferred))
+        check(expected)((left, right) => left.via(Flow[String].mergePreferred(right, preferred)))
+        check(expected)((left, right) => left.asJava.mergePreferred(right.asJava, preferred, false).asScala)
+        check(expected)((left, right) => left.via(Flow[String].asJava.mergePreferred(right.asJava, preferred, false)))
+      }
+    }
+
     "works in number example for mergePreferred" in {
       // #mergePreferred
       import org.apache.pekko.stream.scaladsl.{ Sink, Source }
@@ -146,11 +178,11 @@ class FlowMergeSpec extends BaseTwoStreamsSetup {
       val sourceA = Source(List(1, 2, 3, 4))
       val sourceB = Source(List(10, 20, 30, 40))
 
-      sourceA.mergePreferred(sourceB, false).runWith(Sink.foreach(println))
-      // prints 1, 10, ... since both sources have their first element ready and the left source is preferred
+      // Prefer sourceA when both inputs have elements ready.
+      sourceA.mergePreferred(sourceB, preferred = true).runWith(Sink.foreach(println))
 
-      sourceA.mergePreferred(sourceB, true).runWith(Sink.foreach(println))
-      // prints 10, 1, ... since both sources have their first element ready and the right source is preferred
+      // Prefer sourceB when both inputs have elements ready.
+      sourceA.mergePreferred(sourceB, preferred = false).runWith(Sink.foreach(println))
       // #mergePreferred
     }
 
