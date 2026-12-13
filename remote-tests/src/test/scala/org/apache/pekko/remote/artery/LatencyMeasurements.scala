@@ -64,6 +64,11 @@ object LatencyMeasurements {
     barrier
   }
 
+  private[artery] sealed trait RoundPhase
+  private[artery] case object Warmup extends RoundPhase
+  private[artery] case object Echoes extends RoundPhase
+  private[artery] case object Sending extends RoundPhase
+
   /**
    * Run a single benchmark round. Reporting runs only after the receiver validates all echoes
    * and the round's generator and warm-up have finished.
@@ -76,7 +81,8 @@ object LatencyMeasurements {
       payloadSize: Int,
       totalMessages: Int,
       timeout: FiniteDuration,
-      warmupMessages: Int = 30)(
+      warmupMessages: Int = 30,
+      deadlineFor: (RoundPhase, Deadline) => Deadline = (_, end) => end)(
       message: Int => AnyRef,
       onReceive: Int => Unit)(
       report: (LatencyMeasurements, Long) => A): A = {
@@ -134,7 +140,8 @@ object LatencyMeasurements {
     var failed: Throwable = null
     var warmupSwitch: UniqueKillSwitch = null
     var warmupDone: Future[Done] = null
-    val deadline = timeout.fromNow
+    // By default all three waits share one absolute deadline, including time spent warming up.
+    val end = timeout.fromNow
     val elapsed = try {
       val (kill, warming) = Source(1 to warmupMessages)
         .throttle(10, 1.second, 10, ThrottleMode.Shaping)
@@ -143,13 +150,13 @@ object LatencyMeasurements {
         .run()(SystemMaterializer(system).materializer)
       warmupSwitch = kill
       warmupDone = warming
-      await(warming, deadline, s"Latency round '$name' did not finish warming up within $timeout")
+      await(warming, deadlineFor(Warmup, end), s"Latency round '$name' did not finish warming up within $timeout")
       generator.start()
       val duration = await(
         echoes.future,
-        deadline,
+        deadlineFor(Echoes, end),
         s"Latency round '$name' incomplete: received ${measurements.receivedCount}/$totalMessages echoes within $timeout")
-      await(sent.future, deadline, s"Latency round '$name' did not finish sending within $timeout")
+      await(sent.future, deadlineFor(Sending, end), s"Latency round '$name' did not finish sending within $timeout")
       duration
     } catch {
       case ex: Throwable =>

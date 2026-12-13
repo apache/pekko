@@ -27,7 +27,21 @@ import org.apache.pekko
 import pekko.testkit.{ PekkoSpec, TestProbe }
 
 class LatencyMeasurementsSpec extends PekkoSpec {
+  import LatencyMeasurements.{ Echoes, RoundPhase, Warmup }
   import system.dispatcher
+
+  // Wait for the observable event before giving the real Await.ready an expired deadline.
+  private final class ExpireAt(target: RoundPhase) extends ((RoundPhase, Deadline) => Deadline) {
+    private val signal = Promise[Deadline]()
+
+    def expire(): Unit = {
+      signal.success(Deadline.now)
+      ()
+    }
+
+    override def apply(phase: RoundPhase, end: Deadline): Deadline =
+      if (phase == target) Await.result(signal.future, 3.seconds) else end
+  }
 
   private def testMessage(index: Int): TestMessage =
     TestMessage(index, "test", true, "test", Array[Byte](1), Vector.empty)
@@ -170,11 +184,13 @@ class LatencyMeasurementsSpec extends PekkoSpec {
     }
 
     "fail an incomplete raw round even when the generator sent all messages" in {
+      val deadline = new ExpireAt(Echoes)
       val echo = TestProbe()
       val received = Promise[Unit]()
       val round = Future {
         blocking {
-          LatencyMeasurements.run(system, echo.ref, "raw-shortfall", 1000, 1, 2, 2.seconds, warmupMessages = 0)(
+          LatencyMeasurements.run(system, echo.ref, "raw-shortfall", 1000, 1, 2, 2.seconds, warmupMessages = 0,
+            deadlineFor = deadline)(
             index => Array(index.toByte),
             _ => { received.success(()); () }) { (_, _) =>
             fail("An incomplete raw round must not be reported as a success")
@@ -186,22 +202,28 @@ class LatencyMeasurementsSpec extends PekkoSpec {
       echo.reply(first)
       echo.expectMsgType[Array[Byte]].toSeq should ===(Seq[Byte](1))
       Await.result(received.future, 3.seconds)
+      deadline.expire()
       val ex = intercept[IllegalStateException](Await.result(round, 3.seconds))
       ex.getMessage should include("received 1/2 echoes")
+      ex.getCause shouldBe a[TimeoutException]
     }
 
     "count raw shortfalls and wait for the current receive callback before returning" in {
+      val deadline = new ExpireAt(Echoes)
       val echo = TestProbe()
       val receiverWatcher = TestProbe()
       val received = Promise[Unit]()
+      val secondSendStarted = Promise[Unit]()
       val senderInterrupted = Promise[Unit]()
       val releaseSender = new CountDownLatch(1)
       val releaseReceiver = new CountDownLatch(1)
       val round = Future {
         blocking {
-          LatencyMeasurements.run(system, echo.ref, "raw", 1000, 1, 2, 2.seconds, warmupMessages = 0)(
+          LatencyMeasurements.run(system, echo.ref, "raw", 1000, 1, 2, 2.seconds, warmupMessages = 0,
+            deadlineFor = deadline)(
             index => {
               if (index == 1) {
+                secondSendStarted.success(())
                 try releaseSender.await()
                 catch {
                   case ex: InterruptedException =>
@@ -225,11 +247,14 @@ class LatencyMeasurementsSpec extends PekkoSpec {
         receiverWatcher.watch(echo.lastSender)
         echo.reply(first)
         Await.result(received.future, 3.seconds)
+        Await.result(secondSendStarted.future, 3.seconds)
+        deadline.expire()
         Await.result(senderInterrupted.future, 3.seconds)
         intercept[TimeoutException](Await.ready(round, 100.millis))
         releaseReceiver.countDown()
         val ex = intercept[IllegalStateException](Await.result(round, 3.seconds))
         ex.getMessage should include("received 1/2 echoes")
+        ex.getCause shouldBe a[TimeoutException]
         receiverWatcher.expectTerminated(echo.lastSender)
       } finally {
         releaseSender.countDown()
@@ -238,12 +263,14 @@ class LatencyMeasurementsSpec extends PekkoSpec {
     }
 
     "stop warm-up without starting measured sends if the round expires while warming up" in {
+      val deadline = new ExpireAt(Warmup)
       val echo = TestProbe()
       val measuredSends = new AtomicInteger
       val round = Future {
         blocking {
           // Without explicit teardown this warm-up cannot naturally finish in the test's time budget.
-          LatencyMeasurements.run(system, echo.ref, "warmup", 1000, 1, 2, 1.second, warmupMessages = 1000)(
+          LatencyMeasurements.run(system, echo.ref, "warmup", 1000, 1, 2, 1.second, warmupMessages = 1000,
+            deadlineFor = deadline)(
             index => {
               measuredSends.incrementAndGet()
               testMessage(index)
@@ -256,8 +283,10 @@ class LatencyMeasurementsSpec extends PekkoSpec {
       echo.expectMsgType[Array[Byte]].length should ===(0)
       val watcher = TestProbe()
       watcher.watch(echo.lastSender)
+      deadline.expire()
       val ex = intercept[IllegalStateException](Await.result(round, 3.seconds))
       ex.getMessage should include("did not finish warming up")
+      ex.getCause shouldBe a[TimeoutException]
       watcher.expectTerminated(echo.lastSender)
       measuredSends.get() should ===(0)
     }
