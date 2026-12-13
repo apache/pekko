@@ -71,6 +71,7 @@ Java
 other clients. To stop an existing handler, use its own stream rather than attaching another one.
 
 With the default `halfClose = false` for a plain server, completing writes requests a full close.
+When no write is in progress, cancelling reads alone also requests a full close.
 With `halfClose = true`, the server can keep reading after it finishes writing, and cancelling reads
 alone need not stop writes. The no-reply example has no pending writes.
 
