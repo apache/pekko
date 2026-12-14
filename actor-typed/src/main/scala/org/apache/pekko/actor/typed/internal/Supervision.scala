@@ -303,7 +303,7 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
       strategy match {
         case _: Restart =>
           // if unlimited restarts then don't restart if starting fails as it would likely be an infinite restart loop
-          if (strategy.unlimitedRestarts() || ((restartCount + 1) >= strategy.maxRestarts && deadlineHasTimeLeft)) {
+          if (strategy.unlimitedRestarts() || (restartCount >= strategy.maxRestarts && deadlineHasTimeLeft)) {
             // don't log here as it'll be logged as ActorInitializationException
             throw t
           } else {
@@ -336,7 +336,11 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
   private def handleException(ctx: TypedActorContext[Any], signalRestart: Throwable => Unit): Catcher[Behavior[T]] = {
     case NonFatal(t) if isInstanceOfTheThrowableClass(t) =>
       ctx.asScala.cancelAllTimers()
-      if (strategy.maxRestarts != -1 && restartCount >= strategy.maxRestarts && deadlineHasTimeLeft) {
+      val limited = strategy match {
+        case _: Restart => !strategy.unlimitedRestarts()
+        case _: Backoff => strategy.maxRestarts > 0
+      }
+      if (limited && restartCount >= strategy.maxRestarts && deadlineHasTimeLeft) {
         strategy match {
           case _: Restart => throw t
           case _: Backoff =>
