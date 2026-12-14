@@ -25,6 +25,8 @@ Pass incoming elements to a function that returns a @scala[`Future`] @java[`Comp
 downstream. Up to `parallelism` elements can be processed concurrently, but regardless of their completion time the incoming
 order will be kept when results complete. For use cases where order does not matter `mapAsyncUnordered` can be used.
 
+![mapAsync marble diagram](../../../images/operators/mapAsync.svg)
+
 If a @scala[`Future`] @java[`CompletionStage`] completes with `null`, element is not passed downstream.
 If a @scala[`Future`] @java[`CompletionStage`] fails, the stream also fails (unless a different supervision strategy is applied)
 

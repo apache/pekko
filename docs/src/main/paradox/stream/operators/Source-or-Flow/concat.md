@@ -23,6 +23,8 @@ After completion of the original upstream the elements of the given source will 
 
 After completion of the original upstream the elements of the given source will be emitted.
 
+![concat marble diagram](../../../images/operators/concat.svg)
+
 Both streams will be materialized together.
 
 @@@ note

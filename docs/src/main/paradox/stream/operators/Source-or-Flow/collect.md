@@ -23,6 +23,8 @@ Apply a partial function to each incoming element, if the partial function is de
 Apply a partial function to each incoming element, if the partial function is defined for a value the returned
 value is passed downstream. This can often replace `filter` followed by `map` to achieve the same in one single operator.
 
+![collect marble diagram](../../../images/operators/collect.svg)
+
 @java[`collect` is supposed to be used with @apidoc[japi.pf.PFBuilder] to construct the partial function.
 There is also a @ref:[collectType](collectType.md) that often can be easier to use than the `PFBuilder` and
 then combine with ordinary `filter` and `map` operators.]

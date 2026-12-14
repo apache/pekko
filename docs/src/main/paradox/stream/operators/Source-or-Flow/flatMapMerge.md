@@ -25,6 +25,8 @@ request any more elements meaning that it back pressures until one of the existi
 Order of the elements for each `Source` is preserved but there is no deterministic order between elements from
 different active `Source`s.
 
+![flatMapMerge marble diagram](../../../images/operators/flatMapMerge.svg)
+
 If the mapping function throws a non-fatal exception before returning a `Source`, the
 @ref:[supervision strategy](../../stream-error.md#supervision-strategies) applies. The default `Stop` fails
 the stream. With `Resume`, the operator skips that input and continues.
