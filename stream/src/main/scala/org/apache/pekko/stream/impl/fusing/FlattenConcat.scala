@@ -252,10 +252,9 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
             override def onUpstreamFinish(): Unit = if (!sinkIn.isAvailable) removeSource(self)
             override def onUpstreamFailure(ex: Throwable): Unit = {
               upstreamFailure = Some(ex)
-              // if it's the current emitting source, fail the stage
-              if (queue.peek() eq self) {
-                super.onUpstreamFailure(ex)
-              } // else just mark the source as failed
+              // Only fail in order. The outer handler also closes prefetched Java streams,
+              // which have no SubSinkInlet for failStage to cancel.
+              if (queue.peek() eq self) FlattenConcatLogic.this.onUpstreamFailure(ex)
             }
           })
 

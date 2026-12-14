@@ -31,7 +31,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.pattern.FutureTimeoutSupport
 import pekko.stream._
-import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink }
 import pekko.stream.testkit.{ ScriptedTest, StreamSpec }
 
 import org.scalatest.time.{ Seconds, Span }
@@ -156,6 +156,34 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
         } else probe.cancel()
         expectMsg("closed")
       }
+    }
+
+    "close prefetched Java streams when a materialized head fails" in {
+      val gate = Promise[Int]()
+      val head = Source.future(gate.future).map(_ + 1) // Materialize the substream instead of using the future fast path.
+      val opened = new AtomicInteger
+      val closed = new AtomicInteger
+      val lifecycle = testActor
+      val tail = Source.fromJavaStream(() => {
+        val stream = Collections.singleton(3).stream().onClose(() => { closed.incrementAndGet(); () })
+        if (opened.incrementAndGet() == 2) lifecycle ! "window full"
+        stream
+      })
+
+      StreamTestKit.assertAllStagesStopped {
+        val probe = Source(List(head, Source.single(2), tail, tail, tail))
+          .flatMapConcat(4, identity)
+          .runWith(TestSink())
+
+        probe.request(1)
+        expectMsg("window full")
+        closed.get() shouldBe 0
+        val ex = new BoomException
+        gate.failure(ex)
+        (probe.expectError() should be).theSameInstanceAs(ex)
+      }
+      opened.get() shouldBe 2 // The last stream must stay outside the prefetch window.
+      closed.get() shouldBe 2
     }
 
     "work with value presented failed sources" in {

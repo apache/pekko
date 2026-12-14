@@ -40,6 +40,9 @@ With `parallelism` greater than one, a later source's failure may surface only w
 To keep processing other customers, handle expected failures inside the returned `Source`.
 This does not undo events already delivered.
 
+With `parallelism` greater than one, `Source.fromJavaStream` can open a Java stream before its turn to emit.
+If the current substream signals a failure, `flatMapConcat` closes the Java streams it has already opened for later sources.
+
 See also: @ref:[flatMapMerge](flatMapMerge.md), @ref:[mapConcat](mapConcat.md)
 
 ## Example
