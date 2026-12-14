@@ -23,6 +23,8 @@ The cost function assigns a weight to each element. If an element would put the 
 `max`, the stream fails with a @apidoc[StreamLimitReachedException](StreamLimitReachedException)
 instead of emitting that element.
 
+![limitWeighted marble diagram](../../../images/operators/limitWeighted.svg)
+
 Reaching `max` does not complete the stream. For example, with a limit of 3 and string length as
 the cost, `["ab", "c", ""]` passes through unchanged. The first two strings use all three units,
 but the empty string costs nothing.

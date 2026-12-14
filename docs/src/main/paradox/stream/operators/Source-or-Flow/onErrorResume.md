@@ -37,6 +37,8 @@ This method is Java API only, use @ref[recoverWith](recoverWith.md) in Scala.
 
 Transform a failure signal into a stream of elements provided by a factory function.
 
+![onErrorResume marble diagram](../../../images/operators/onErrorResume.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

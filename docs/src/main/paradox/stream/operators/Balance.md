@@ -21,6 +21,8 @@ Fan out a stream to one or more outputs.
 
 Each upstream element is emitted to the first available downstream consumer. At least one output is required.
 
+![Balance marble diagram](../../images/operators/Balance.svg)
+
 The factory overloads that omit `eagerCancel` set it to `false`. To cancel upstream when any downstream cancels,
 use `new Balance[Int](2, waitForAllDownstreams = false, eagerCancel = true)` in Scala or
 `Balance.create(2, false, true)` in Java.

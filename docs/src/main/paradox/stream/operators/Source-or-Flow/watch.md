@@ -24,6 +24,8 @@ Watch a specific `ActorRef` and signal a failure downstream once the actor termi
 The signaled failure will be an @java[@javadoc:[WatchedActorTerminatedException](pekko.stream.WatchedActorTerminatedException)]
 @scala[@scaladoc[WatchedActorTerminatedException](pekko.stream.WatchedActorTerminatedException)].
 
+![watch marble diagram](../../../images/operators/watch.svg)
+
 ## Example
 
 An `ActorRef` can be watched and the stream will fail with `WatchedActorTerminatedException` when the

@@ -23,6 +23,8 @@ Prepends the given source to the flow, consuming it until completion before the 
 
 Prepends the given source to the flow, consuming it until completion before the original source is consumed.
 
+![prependLazy marble diagram](../../../images/operators/prependLazy.svg)
+
 Both streams will be materialized together, however, the original stream will be pulled for the first time only after the prepended upstream was completed. (In contrast, @ref[prepend](prepend.md), introduces single-element buffers after both, original and given sources so that the original source is also pulled once immediately.)
 
 Use `prependLazyMat` to combine the materialized values without changing when the original stream is pulled.

@@ -23,6 +23,8 @@ Merge two sources, giving one input preference when both have elements ready.
 In `left.mergePreferred(right, ...)`, set `preferred` to `true` to favor `left` (the source or flow on
 which you call the operator), or to `false` to favor `right` (the source passed as the argument).
 
+![mergePreferred marble diagram](../../../images/operators/mergePreferred.svg)
+
 If only one input has an element ready, it can emit without waiting for the preferred input.
 Preference does not guarantee which element comes first or a fixed order between inputs.
 

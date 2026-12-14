@@ -27,6 +27,8 @@ is backpressure and a maximum weight batched elements is not yet reached. The we
 applying `costFn`. When the maximum total weight is reached and downstream still backpressures batch will also
 backpressure.
 
+![batchWeighted marble diagram](../../../images/operators/batchWeighted.svg)
+
 Will eagerly pull elements, this behavior may result in a single pending (i.e. buffered) element which cannot be
 aggregated to the batched value.
 

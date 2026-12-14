@@ -22,6 +22,8 @@ Fan-out the stream to several streams.
 Fan-out the stream to several streams. Each upstream element is emitted to one downstream consumer according to the
 partitioner function applied to the element.
 
+![Partition marble diagram](../../images/operators/Partition.svg)
+
 ## Example
 
 Here is an example of using `Partition` to split a `Source` of integers to one `Sink` for the even numbers and

@@ -23,6 +23,8 @@ Like `extrapolate`, but does not have the `initial` argument, and the `Iterator`
 Like `extrapolate`, but does not have the `initial` argument, and the `Iterator` is also used in lieu of the original 
 element, allowing for it to be rewritten and/or filtered.
 
+![expand marble diagram](../../../images/operators/expand.svg)
+
 See @ref:[Understanding extrapolate and expand](../../stream-rate.md#understanding-extrapolate-and-expand) for more information
 and examples.
 

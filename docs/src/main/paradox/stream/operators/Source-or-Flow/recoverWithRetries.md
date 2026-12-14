@@ -26,6 +26,8 @@ a failure has been recovered up to *attempts* number of times so that each time 
 it is fed into the *pf* and a new Source may be materialized. Note that if you pass in 0, this won't
 attempt to recover at all. A negative `attempts` number is interpreted as "infinite", which results in the exact same behavior as `recoverWith`.
 
+![recoverWithRetries marble diagram](../../../images/operators/recoverWithRetries.svg)
+
 Matching a failure does not guarantee successful completion. A selected replacement source can emit
 further elements or complete without emitting any.
 
