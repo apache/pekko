@@ -82,6 +82,48 @@ class StreamTestKitSpec extends PekkoSpec {
     events
   }
 
+  "StreamTestKit.snapshotString" must {
+    import pekko.stream.snapshot._
+
+    def render(logics: Seq[LogicSnapshot], connections: Seq[ConnectionSnapshot]): String = {
+      val shell = RunningInterpreterImpl(logics, connections, "idle", logics.size, Nil)
+      scaladsl.StreamTestKit.snapshotString(StreamSnapshotImpl(system.deadLetters.path, Seq(shell), Nil))
+    }
+
+    "keep both brackets on empty lists" in {
+      render(Nil, Nil) should include("logics: [\n  ],\n  connections: [\n  ]")
+    }
+
+    "keep the empty logic list of an uninitialized shell" in {
+      val snapshot = StreamSnapshotImpl(system.deadLetters.path, Nil, Seq(UninitializedInterpreterImpl(Nil)))
+      scaladsl.StreamTestKit.snapshotString(snapshot) should include("logics: [\n  ]\n)\n    Not initialized")
+    }
+
+    "keep the empty connection list of a portless stage" in {
+      val stage = LogicSnapshotImpl(0, "Portless", Attributes.none)
+      render(Seq(stage), Nil) should include("Portless attrs: []\n  ],\n  connections: [\n  ]")
+    }
+
+    "close a single connection without changing the logic separators" in {
+      val source = LogicSnapshotImpl(0, "Source", Attributes.none)
+      val sink = LogicSnapshotImpl(1, "Sink", Attributes.none)
+      val link = ConnectionSnapshotImpl(0, sink, source, ConnectionSnapshot.ShouldPull)
+      val rendered = render(Seq(source, sink), Seq(link))
+      rendered should include("Source attrs: [],\n    Sink attrs: []\n  ],")
+      rendered should include("connections: [\n    Connection(0, Sink, Source, ShouldPull)\n  ]")
+    }
+
+    "close every connection on its own line" in {
+      val source = LogicSnapshotImpl(0, "Source", Attributes.none)
+      val map = LogicSnapshotImpl(1, "Map", Attributes.none)
+      val sink = LogicSnapshotImpl(2, "Sink", Attributes.none)
+      val first = ConnectionSnapshotImpl(0, map, source, ConnectionSnapshot.ShouldPull)
+      val last = ConnectionSnapshotImpl(1, sink, map, ConnectionSnapshot.ShouldPush)
+      render(Seq(source, map, sink), Seq(first, last)) should include(
+        "Connection(0, Map, Source, ShouldPull)\n    Connection(1, Sink, Map, ShouldPush)\n  ]")
+    }
+  }
+
   "StreamSpec" must {
     "run each body once and preserve its outcome, even when cleanup is needed" in {
       runFixture(_ => succeed).count(_.isInstanceOf[TestSucceeded]) shouldBe 1
