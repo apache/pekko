@@ -140,6 +140,8 @@ as an element of the outer stream.
 `prefixAndTail(0)` takes no elements, so each tail is a live `Source` for the entire segment.
 `concatSubstreams` puts these sources in input order. For each source, `mapAsync(1)` runs the sink and
 waits for its materialized `Future` or `CompletionStage` before starting the next sink.
+Use a non-null result for each segment: `mapAsync` skips `null`. For a completion signal in Java,
+convert a `CompletionStage<Void>` to a `CompletionStage<Done>` with `stage.thenApply(ignored -> Done.getInstance())`.
 The examples use an actor system named `system` (implicit in Scala).
 
 Scala
