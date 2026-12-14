@@ -963,6 +963,23 @@ class SupervisionSpec extends ScalaTestWithActorTestKit("""
       probe.expectMessage(State(0, Map.empty))
     }
 
+    Seq(0, -2).foreach { limit =>
+      s"allow consecutive setup retries with a non-positive backoff limit of $limit" in new FailingDeferredTestSetup(
+        failCount = 2,
+        strategy = SupervisorStrategy
+          .restartWithBackoff(10.millis, 10.millis, 0.0)
+          .withResetBackoffAfter(1.minute)
+          .withMaxRestarts(limit)) {
+
+        LoggingTestKit.error[TestException].withOccurrences(2).expect {
+          spawn(behv)
+          probe.expectMessage(StartFailed)
+          probe.expectMessage(StartFailed)
+          probe.expectMessage(Started)
+        }
+      }
+    }
+
     "fail if reaching maximum number of restarts with backoff" in {
       val probe = TestProbe[Event]("evt")
       val startedProbe = TestProbe[Event]("started")
