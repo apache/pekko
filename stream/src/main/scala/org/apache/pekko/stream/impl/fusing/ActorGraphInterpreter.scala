@@ -578,7 +578,7 @@ import org.reactivestreams.Subscription
           // TODO: add interpreter name back
           if (GraphInterpreter.Debug) println(s" subscribe subscriber=$sub")
         } else
-          rejectAdditionalSubscriber(subscriber, s"${Logging.simpleName(this)}")
+          rejectAdditionalSubscriber(sub, s"${Logging.simpleName(this)}")
       }
 
     def requestMore(elements: Long): Unit = {
