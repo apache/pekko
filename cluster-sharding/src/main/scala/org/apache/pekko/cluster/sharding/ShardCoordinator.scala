@@ -862,18 +862,15 @@ abstract class ShardCoordinator(
         continueGetShardHome(shard, region, getShardHomeSender)
 
       case ShardStarted(shard) =>
-        unAckedHostShards.get(shard) match {
-          case Some(cancel) =>
-            cancel.cancel()
-            unAckedHostShards = unAckedHostShards - shard
-          case _ =>
-        }
+        if (state.shards.get(shard).contains(sender()))
+          cancelUnAckedHostShard(shard)
 
       case ResendShardHost(shard, region) =>
-        state.shards.get(shard) match {
-          case Some(`region`) => sendHostShardMsg(shard, region)
-          case _              => // Reallocated to another region
-        }
+        if (!rebalanceInProgress.contains(shard) &&
+          !gracefulShutdownInProgress.contains(region) &&
+          !regionTerminationInProgress.contains(region) &&
+          state.shards.get(shard).contains(region))
+          sendHostShardMsg(shard, region)
 
       case RebalanceTick =>
         if (state.regions.nonEmpty && !preparingForShutdown) {
@@ -912,6 +909,7 @@ abstract class ShardCoordinator(
           }
 
           // The shard could have been removed by ShardRegionTerminated
+          cancelUnAckedHostShard(shard)
           if (state.shards.contains(shard)) {
             update(ShardHomeDeallocated(shard)) { evt =>
               log.debug("{}: Shard [{}] deallocated after", typeName, shard)
@@ -931,19 +929,15 @@ abstract class ShardCoordinator(
             shard,
             handOffTimeout.pretty)
 
-          // was that due to a graceful region shutdown?
-          // if so, consider the region as still alive and let it retry to gracefully shutdown later
-          state.shards.get(shard).foreach { region =>
-            gracefulShutdownInProgress -= region
-          }
-
+          // Keep any shutting-down owner in gracefulShutdownInProgress so it is not chosen for
+          // new allocations while shutting down; its next GracefulShutdownReq will retry the shard.
           clearRebalanceInProgress(shard)
         }
 
       case GracefulShutdownReq(region) =>
-        if (!gracefulShutdownInProgress(region)) {
-          state.regions.get(region) match {
-            case Some(shards) =>
+        state.regions.get(region) match {
+          case Some(shards) =>
+            if (!gracefulShutdownInProgress(region)) {
               if (log.isDebugEnabled) {
                 if (verboseDebug)
                   log.debug(
@@ -959,10 +953,20 @@ abstract class ShardCoordinator(
               }
               gracefulShutdownInProgress += region
               shutdownShards(region, shards.toSet)
+            } else {
+              val shardsToShutdown = shards.filterNot(rebalanceInProgress.contains).toSet
+              if (shardsToShutdown.nonEmpty) {
+                log.debug(
+                  "{}: Retrying graceful shutdown of region [{}] for [{}] remaining shards",
+                  typeName,
+                  region,
+                  shardsToShutdown.size)
+                shutdownShards(region, shardsToShutdown)
+              }
+            }
 
-            case None =>
-              log.debug("{}: Unknown region requested graceful shutdown [{}]", typeName, region)
-          }
+          case None =>
+            log.debug("{}: Unknown region requested graceful shutdown [{}]", typeName, region)
         }
 
       case ShardRegion.GetClusterShardingStats(waitMax) =>
@@ -1278,6 +1282,7 @@ abstract class ShardCoordinator(
       }
       regionTerminationInProgress += ref
       state.regions(ref).foreach { s =>
+        cancelUnAckedHostShard(s)
         self.tell(GetShardHome(s), ignoreRef)
       }
 
@@ -1311,7 +1316,17 @@ abstract class ShardCoordinator(
     case _ => // ignore all
   }
 
+  private def cancelUnAckedHostShard(shard: ShardId): Unit = {
+    unAckedHostShards.get(shard) match {
+      case Some(cancel) =>
+        cancel.cancel()
+        unAckedHostShards = unAckedHostShards - shard
+      case None =>
+    }
+  }
+
   def sendHostShardMsg(shard: ShardId, region: ActorRef): Unit = {
+    cancelUnAckedHostShard(shard)
     region ! HostShard(shard)
     val cancel = context.system.scheduler.scheduleOnce(shardStartTimeout, self, ResendShardHost(shard, region))
     unAckedHostShards = unAckedHostShards.updated(shard, cancel)
@@ -1381,6 +1396,7 @@ abstract class ShardCoordinator(
       handOffTimeout: FiniteDuration,
       isRebalance: Boolean): Unit = {
     if (!rebalanceInProgress.contains(shard)) {
+      cancelUnAckedHostShard(shard)
       rebalanceInProgress = rebalanceInProgress.updated(shard, Set.empty)
       rebalanceWorkers += context.actorOf(
         rebalanceWorkerProps(
@@ -1390,6 +1406,12 @@ abstract class ShardCoordinator(
           handOffTimeout,
           state.regions.keySet.union(state.regionProxies),
           isRebalance = isRebalance).withDispatcher(context.props.dispatcher))
+    } else if (!isRebalance) {
+      log.info(
+        "{}: Shutdown handoff for shard [{}] from [{}] deferred because rebalance is already in progress.",
+        typeName,
+        shard,
+        from)
     }
   }
 

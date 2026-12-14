@@ -659,6 +659,7 @@ private[pekko] class ShardRegion(
   var shardsByRef = Map.empty[ActorRef, ShardId]
   var startingShards = Set.empty[ShardId]
   var handingOff = Set.empty[ActorRef]
+  private var rehostAfterHandOff = Set.empty[ShardId]
   var gracefulShutdownInProgress = false
   var preparingForShutdown = false
 
@@ -838,6 +839,8 @@ private[pekko] class ShardRegion(
         log.debug("{}: Host Shard [{}] ", typeName, shard)
         regionByShard = regionByShard.updated(shard, self)
         regions = regions.updated(self, regions.getOrElse(self, Set.empty) + shard)
+        if (shards.get(shard).exists(handingOff.contains))
+          rehostAfterHandOff += shard
 
         // Start the shard, if already started this does nothing
         getShard(shard)
@@ -864,6 +867,7 @@ private[pekko] class ShardRegion(
     case BeginHandOff(shard) =>
       log.debug("{}: BeginHandOff shard [{}]", typeName, shard)
       if (!preparingForShutdown) {
+        rehostAfterHandOff -= shard
         if (regionByShard.contains(shard)) {
           val regionRef = regionByShard(shard)
           val updatedShards = regions(regionRef) - shard
@@ -878,6 +882,7 @@ private[pekko] class ShardRegion(
 
     case msg @ HandOff(shard) =>
       log.debug("{}: HandOff shard [{}]", typeName, shard)
+      rehostAfterHandOff -= shard
 
       // must drop requests that came in between the BeginHandOff and now,
       // because they might be forwarded from other regions and there
@@ -1026,12 +1031,15 @@ private[pekko] class ShardRegion(
       }
       if (handingOff.contains(ref)) {
         handingOff = handingOff - ref
+        val rehost = rehostAfterHandOff.contains(shardId)
+        rehostAfterHandOff -= shardId
         log.debug("{}: Shard [{}] handoff complete", typeName, shardId)
-        // The shard may have been allocated to this region again while the old incarnation was still
-        // stopping (e.g. waiting for lease cleanup). Start the replacement now instead of waiting for
-        // the next retry tick to re-request the home of the buffered messages.
+        // The shard may have been allocated to this region again (or retained after a handoff
+        // timeout) while the old incarnation was still stopping (e.g. stopping entities or
+        // waiting for lease cleanup). Start the replacement as soon as the old shard terminates
+        // instead of waiting for a retry tick or another message.
         if (!gracefulShutdownInProgress && regionByShard.get(shardId).contains(self) &&
-          shardBuffers.contains(shardId))
+          (shardBuffers.contains(shardId) || rehost))
           getShard(shardId)
       } else {
         // if persist fails it will stop
@@ -1223,9 +1231,11 @@ private[pekko] class ShardRegion(
   }
 
   def initializeShard(id: ShardId, shard: ActorRef): Unit = {
-    log.debug("{}: Shard was initialized [{}]", typeName, id)
-    startingShards -= id
-    deliverBufferedMessages(id, shard)
+    if (shards.get(id).contains(shard) && !handingOff.contains(shard)) {
+      log.debug("{}: Shard was initialized [{}]", typeName, id)
+      startingShards -= id
+      deliverBufferedMessages(id, shard)
+    }
   }
 
   def bufferMessage(shardId: ShardId, msg: Any, snd: ActorRef) = {
@@ -1347,40 +1357,45 @@ private[pekko] class ShardRegion(
     if (startingShards.contains(id))
       None
     else {
-      shards
-        .get(id)
-        .orElse(entityProps match {
-          case Some(props) if !shardsByRef.values.exists(_ == id) =>
-            log.debug(ShardingLogMarker.shardStarted(typeName, id), "{}: Starting shard [{}] in region", typeName, id)
-            val name = URLEncoder.encode(id, StandardCharsets.UTF_8)
-            val shard = context.watch(
-              context.actorOf(
-                Shard
-                  .props(
-                    typeName,
-                    id,
-                    props,
-                    settings,
-                    extractEntityId,
-                    extractShardId,
-                    handOffStopMessage,
-                    rememberEntitiesProvider,
-                    rememberEntityStarterManager)
-                  .withDispatcher(context.props.dispatcher),
-                name))
-            shardsByRef = shardsByRef.updated(shard, id)
-            shards = shards.updated(id, shard)
-            startingShards += id
-            if (settings.passivationStrategy != ClusterShardingSettings.NoPassivationStrategy) {
-              val update = ShardsUpdated(shards.size)
-              shards.values.foreach(_ ! update)
-            }
-            None
-          case Some(_) =>
-            None
-          case None =>
-            throw new IllegalStateException("Shard must not be allocated to a proxy only ShardRegion")
-        })
+      shards.get(id) match {
+        case Some(shard) if handingOff.contains(shard) =>
+          None
+        case some @ Some(_) =>
+          some
+        case None =>
+          entityProps match {
+            case Some(props) if !shardsByRef.values.exists(_ == id) =>
+              log.debug(ShardingLogMarker.shardStarted(typeName, id), "{}: Starting shard [{}] in region", typeName, id)
+              val name = URLEncoder.encode(id, StandardCharsets.UTF_8)
+              val shard = context.watch(
+                context.actorOf(
+                  Shard
+                    .props(
+                      typeName,
+                      id,
+                      props,
+                      settings,
+                      extractEntityId,
+                      extractShardId,
+                      handOffStopMessage,
+                      rememberEntitiesProvider,
+                      rememberEntityStarterManager)
+                    .withDispatcher(context.props.dispatcher),
+                  name))
+              shardsByRef = shardsByRef.updated(shard, id)
+              shards = shards.updated(id, shard)
+              startingShards += id
+              if (settings.passivationStrategy != ClusterShardingSettings.NoPassivationStrategy) {
+                val update = ShardsUpdated(shards.size)
+                shards.values.foreach(_ ! update)
+              }
+              None
+            case Some(_) =>
+              None
+            case None =>
+              throw new IllegalStateException("Shard must not be allocated to a proxy only ShardRegion")
+          }
+      }
     }
   }
 

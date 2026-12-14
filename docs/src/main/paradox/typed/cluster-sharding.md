@@ -199,6 +199,11 @@ During shard handoff, the coordinator first waits for all participating regions 
 they have stopped routing messages to the previous owner. If that owner terminates during this phase,
 the handoff can complete once the remaining regions acknowledge, without waiting for the terminated
 owner to confirm that the shard has stopped. This also applies to handoff during graceful shutdown.
+While a handoff is in progress, the coordinator suppresses stale `HostShard` resends for that shard,
+and a region undergoing graceful shutdown remains excluded from new allocations even if an individual
+shard handoff times out and is retried. On the region side, messages arriving while a shard is still
+stopping for handoff are buffered rather than delivered to the stopping incarnation, and retried
+handoff requests for a shard still stopping entities are all acknowledged once its entities stop.
 
 A new rebalance algorithm is included in Pekko. It can reach optimal balance in a few rebalance rounds
 (typically 1 or 2 rounds). For backwards compatibility the new algorithm is not enabled by default.
@@ -853,7 +858,8 @@ declined, there is nothing to release and the shard stops as soon as the result 
 stops anyway. When the node is preparing for shutdown, the shard stops right away without waiting.
 
 If a shard can't acquire a lease it will remain uninitialized so messages for entities it owns will
-be buffered in the `ShardRegion`. If the lease is lost after initialization the Shard will be terminated.
+be buffered in the `ShardRegion`. If the lease is lost while loading remembered entities, after initialization,
+or while stopping entities during hand-off, the `Shard` will be terminated immediately.
 
 A lease can also be used for the coordinator singleton by setting it in the
 `pekko.cluster.sharding.coordinator-singleton` properties. If the coordinator singleton loses its
