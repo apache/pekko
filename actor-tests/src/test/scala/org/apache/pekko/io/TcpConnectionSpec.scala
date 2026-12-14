@@ -133,13 +133,13 @@ class TcpConnectionSpec extends PekkoSpec("""
 
     "send incoming data to the connection handler" in new EstablishedConnectionTest() {
       run {
-        serverSideChannel.write(ByteBuffer.wrap("testdata".getBytes("ASCII")))
+        serverSideChannel.write(ByteBuffer.wrap("testdata".getBytes("ASCII"))) should ===(8)
 
         expectReceivedString("testdata")
 
-        // have two packets in flight before the selector notices
-        serverSideChannel.write(ByteBuffer.wrap("testdata2".getBytes("ASCII")))
-        serverSideChannel.write(ByteBuffer.wrap("testdata3".getBytes("ASCII")))
+        // TCP may coalesce these writes or deliver them in separate reads.
+        serverSideChannel.write(ByteBuffer.wrap("testdata2".getBytes("ASCII"))) should ===(9)
+        serverSideChannel.write(ByteBuffer.wrap("testdata3".getBytes("ASCII"))) should ===(9)
 
         expectReceivedString("testdata2testdata3")
       }
@@ -379,6 +379,8 @@ class TcpConnectionSpec extends PekkoSpec("""
         // the selector interprets SuspendReading to deregister interest for reading
         interestCallReceiver.expectMsg(-OP_READ)
 
+        clientSelectionKey should be(selectedAs(OP_READ, remainingOrDefault))
+
         // this simulates a race condition where ChannelReadable was already underway while
         // processing SuspendReading
         selector.send(connectionActor, ChannelReadable)
@@ -391,7 +393,7 @@ class TcpConnectionSpec extends PekkoSpec("""
         interestCallReceiver.expectMsg(OP_READ)
 
         // data should be received only after ResumeReading
-        expectReceivedString("testdata")
+        expectReceivedString("testdata", readOnResume = true)
       }
     }
 
@@ -1286,16 +1288,20 @@ class TcpConnectionSpec extends PekkoSpec("""
         pullFromServerSide(remaining - read, remainingTries - 1, into)
       }
 
-    @tailrec final def expectReceivedString(data: String): Unit = {
+    @tailrec final def expectReceivedString(data: String, readOnResume: Boolean = false): Unit = {
       data.length should be > 0
 
-      selector.send(connectionActor, ChannelReadable)
+      // ResumeReading performs its own first read. Otherwise the selector probe must wait for real data.
+      if (!readOnResume) {
+        clientSelectionKey should be(selectedAs(OP_READ, remainingOrDefault))
+        selector.send(connectionActor, ChannelReadable)
+      }
 
       val gotReceived = connectionHandler.expectMsgType[Received]
       val receivedString = gotReceived.data.decodeString("ASCII")
       data.startsWith(receivedString) should ===(true)
       if (receivedString.length < data.length)
-        expectReceivedString(data.drop(receivedString.length))
+        expectReceivedString(data.drop(receivedString.length), readOnResume = false)
     }
 
     def assertThisConnectionActorTerminated(): Unit = {
