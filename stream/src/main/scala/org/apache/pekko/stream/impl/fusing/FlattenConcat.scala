@@ -137,11 +137,10 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
       }
 
       private def cancelInflightSources(cause: Throwable): Unit = {
-        if (queue.nonEmpty) {
-          var source = queue.dequeue()
-          while ((source ne null) && (source.isInstanceOf[InflightSource[T] @unchecked])) {
-            source.asInstanceOf[InflightSource[T]].cancel(cause)
-            source = queue.dequeue()
+        while (queue.nonEmpty) {
+          queue.dequeue() match {
+            case source: InflightSource[T] @unchecked => source.cancel(cause)
+            case _                                    => // A SingleSource needs no cancellation, but later sources might.
           }
         }
       }
