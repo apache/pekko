@@ -17,15 +17,17 @@ import java.net.InetSocketAddress
 import java.util.Optional
 import javax.net.ssl.SSLContext
 
-import scala.concurrent.Promise
+import scala.concurrent.{ Future, Promise }
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.stream.ActorAttributes.Dispatcher
 import pekko.stream.Attributes.{ Name, SourceLocation }
 import pekko.stream.javadsl
 import pekko.stream.scaladsl.{ Flow, GraphDSL, Keep, Merge, Partition, ResourceMapperFixtures, Sink, Source, Tcp }
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.TestSink
-import pekko.stream.{ FlowShape, Materializer }
+import pekko.stream.{ Attributes, FlowShape, Inlet, Materializer, Outlet }
 import pekko.testkit.PekkoSpec
 
 class MaterializerStateSpec extends PekkoSpec() {
@@ -104,6 +106,76 @@ class MaterializerStateSpec extends PekkoSpec() {
             attributes.get[Dispatcher] shouldBe
             Some(Dispatcher("pekko.stream.materializer.blocking-io-dispatcher"))
           }, remainingOrDefault)
+      } finally {
+        mat.shutdown()
+      }
+    }
+
+    "snapshot the backing materializer from a sub-fusing stage" in {
+      implicit val mat: Materializer = Materializer(system)
+      try {
+        val ownerLast = Promise[Int]()
+        val siblingLast = Promise[Int]()
+        val nestedLast = Promise[Int]()
+        val siblingStarted = Promise[Unit]()
+        val nestedStarted = Promise[Unit]()
+        val nestedResult = Promise[Future[Seq[Int]]]()
+        val requestSnapshot = Promise[() => Unit]()
+        val snapshots = Promise[Future[Seq[StreamSnapshot]]]()
+
+        def liveUntil(first: Int, last: Promise[Int], started: Promise[Unit]) =
+          Source.single(first).concatLazy(Source.future(last.future)).map { value =>
+            if (value == first) {
+              val _ = started.trySuccess(())
+            }
+            value
+          }
+
+        val snapshottingFlow = new GraphStage[FlowShape[Int, Int]] {
+          val in = Inlet[Int]("SnapshottingFlow.in")
+          val out = Outlet[Int]("SnapshottingFlow.out")
+          override val shape: FlowShape[Int, Int] = FlowShape(in, out)
+
+          override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler with OutHandler {
+              override def preStart(): Unit = {
+                val nested = liveUntil(3, nestedLast, nestedStarted)
+                  .named("snapshot-nested")
+                  .runWith(Sink.seq)(subFusingMaterializer)
+                val _ = nestedResult.success(nested)
+                val request = getAsyncCallback[Unit] { _ =>
+                  val _ = snapshots.complete(Try(MaterializerState.streamSnapshots(subFusingMaterializer)))
+                }
+                val _ = requestSnapshot.success(() => request.invoke(()))
+              }
+
+              override def onPull(): Unit = pull(in)
+              override def onPush(): Unit = push(out, grab(in))
+              setHandlers(in, out, this)
+            }
+        }
+
+        val owner = Source.future(ownerLast.future).via(snapshottingFlow).runWith(Sink.seq)
+        val sibling = liveUntil(2, siblingLast, siblingStarted).named("snapshot-sibling").runWith(Sink.seq)
+        val reported =
+          try {
+            siblingStarted.future.futureValue
+            nestedStarted.future.futureValue
+            val invokeSnapshot = requestSnapshot.future.futureValue
+            invokeSnapshot()
+            snapshots.future.futureValue.futureValue
+          } finally {
+            val _ = ownerLast.trySuccess(11)
+            val _ = siblingLast.trySuccess(12)
+            val _ = nestedLast.trySuccess(13)
+          }
+
+        val names = reported.iterator.flatMap(_.activeInterpreters).flatMap(_.logics)
+          .flatMap(_.attributes.attributeList.collect { case Attributes.Name(name) => name }).toSet
+        (names should contain).allOf("snapshot-nested", "snapshot-sibling")
+        owner.futureValue shouldBe Seq(11)
+        sibling.futureValue shouldBe Seq(2, 12)
+        nestedResult.future.futureValue.futureValue shouldBe Seq(3, 13)
       } finally {
         mat.shutdown()
       }
