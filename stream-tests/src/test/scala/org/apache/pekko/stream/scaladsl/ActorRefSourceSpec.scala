@@ -91,7 +91,7 @@ class ActorRefSourceSpec extends StreamSpec {
       expectTerminated(ref)
     }
 
-    "signal buffered elements and complete the stream after receiving Status.Success" in {
+    "drain buffered elements and complete after receiving 'ok'" in {
       val s = TestSubscriber.manualProbe[Int]()
       val ref = Source
         .actorRef({ case "ok" => CompletionStrategy.draining }, PartialFunction.empty, 3, OverflowStrategy.fail)
@@ -107,23 +107,22 @@ class ActorRefSourceSpec extends StreamSpec {
       s.expectComplete()
     }
 
-    "signal buffered elements and complete the stream after receiving a Status.Success companion" in {
-      val s = TestSubscriber.manualProbe[Int]()
-      val ref = Source
-        .actorRef({ case "ok" => CompletionStrategy.draining }, PartialFunction.empty, 3, OverflowStrategy.fail)
-        .to(Sink.fromSubscriber(s))
+    "emit the Status.Success companion as data and complete on a matching instance" in {
+      val (ref, probe) = Source
+        .actorRef[Any](
+          { case _: Status.Success => CompletionStrategy.draining },
+          PartialFunction.empty,
+          1,
+          OverflowStrategy.fail)
+        .toMat(TestSink[Any]())(Keep.both)
         .run()
-      val sub = s.expectSubscription()
-      ref ! 1
-      ref ! 2
-      ref ! 3
-      ref ! "ok"
-      sub.request(10)
-      s.expectNext(1, 2, 3)
-      s.expectComplete()
+
+      ref ! Status.Success
+      ref ! Status.Success("ok")
+      probe.request(2).expectNext(Status.Success).expectComplete()
     }
 
-    "signal buffered elements and complete the stream after receiving a Status.Success with CompletionStrategy.Draining" in {
+    "drain buffered elements as demand arrives after receiving 'ok'" in {
       val (ref, s) = Source
         .actorRef({ case "ok" => CompletionStrategy.draining }, PartialFunction.empty, 100, OverflowStrategy.fail)
         .toMat(TestSink[Int]())(Keep.both)
@@ -140,7 +139,7 @@ class ActorRefSourceSpec extends StreamSpec {
       s.expectComplete()
     }
 
-    "not signal buffered elements but complete immediately the stream after receiving a Status.Success with CompletionStrategy.Immediately" in {
+    "complete without draining when 'ok' selects immediate completion" in {
       val (ref, s) = Source
         .actorRef({ case "ok" => CompletionStrategy.immediately }, PartialFunction.empty, 100, OverflowStrategy.fail)
         .toMat(TestSink[Int]())(Keep.both)
@@ -164,7 +163,7 @@ class ActorRefSourceSpec extends StreamSpec {
       verifyNext(1)
     }
 
-    "not buffer elements after receiving Status.Success" in {
+    "not buffer additional elements after receiving 'ok'" in {
       val s = TestSubscriber.manualProbe[Int]()
       val ref = Source
         .actorRef({ case "ok" => CompletionStrategy.draining }, PartialFunction.empty, 3, OverflowStrategy.dropBuffer)

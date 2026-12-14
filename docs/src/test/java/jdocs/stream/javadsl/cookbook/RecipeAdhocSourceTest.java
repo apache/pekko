@@ -19,7 +19,6 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
@@ -71,38 +70,35 @@ public class RecipeAdhocSourceTest extends RecipeTest {
   // #adhoc-source
 
   @Test
-  @Disabled
-  public void noStart() throws Exception {
-    new TestKit(system) {
-      {
-        AtomicBoolean isStarted = new AtomicBoolean();
-        adhocSource(
-            Source.empty()
-                .mapMaterializedValue(
-                    x -> {
-                      isStarted.set(true);
-                      return x;
-                    }),
-            duration200mills,
-            3);
-        Thread.sleep(300);
-        assertEquals(false, isStarted.get());
-      }
-    };
+  public void materializeEmptySourceOnlyOnDemand() {
+    AtomicInteger starts = new AtomicInteger();
+    Source<String, ?> source =
+        Source.<String>empty().mapMaterializedValue(ignored -> starts.incrementAndGet());
+    TestSubscriber.Probe<String> probe =
+        adhocSource(source, duration200mills, 3).runWith(TestSink.create(system), system);
+
+    probe.ensureSubscription();
+    assertEquals(0, starts.get());
+    probe.request(1).expectComplete();
+    assertEquals(1, starts.get());
   }
 
   @Test
-  @Disabled
-  public void startStream() throws Exception {
-    new TestKit(system) {
-      {
-        TestSubscriber.Probe<String> probe =
-            adhocSource(Source.repeat("a"), duration200mills, 3)
-                .toMat(TestSink.create(system), Keep.right())
-                .run(system);
-        probe.requestNext("a");
-      }
-    };
+  public void materializeEachRunOnItsOwnDemand() {
+    AtomicInteger starts = new AtomicInteger();
+    Source<String, ?> source =
+        Source.single("a").mapMaterializedValue(ignored -> starts.incrementAndGet());
+    Source<String, ?> recipe = adhocSource(source, duration200mills, 3);
+    TestSubscriber.Probe<String> first = recipe.runWith(TestSink.create(system), system);
+    TestSubscriber.Probe<String> second = recipe.runWith(TestSink.create(system), system);
+
+    first.ensureSubscription();
+    second.ensureSubscription();
+    assertEquals(0, starts.get());
+    first.requestNext("a").expectComplete();
+    assertEquals(1, starts.get());
+    second.requestNext("a").expectComplete();
+    assertEquals(2, starts.get());
   }
 
   @Test

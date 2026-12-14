@@ -30,13 +30,12 @@ or mailboxes in the process. Another pitfall is that Actor messages can be lost
 and must be retransmitted in that case. Failure to do so would lead to holes at
 the receiving side.
 
-For these reasons we decided to bundle up a solution to these problems as the
-Pekko Streams API. The purpose is to offer an intuitive and safe way to
-formulate stream processing setups such that we can then execute them
-efficiently and with bounded resource usage—no more OutOfMemoryErrors. In order
-to achieve this our streams need to be able to limit the buffering that they
-employ, they need to be able to slow down producers if the consumers cannot
-keep up. This feature is called back-pressure and is at the core of the
+Pekko Streams uses back-pressure to slow down producers when consumers
+cannot keep up. This helps limit buffering between operators. It does not
+limit the size of a result that an operator builds. For example, `Sink.seq`
+can request one element at a time and still keep every element it receives.
+
+Back-pressure is at the core of the
 [Reactive Streams](https://www.reactive-streams.org/) initiative, which Pekko Streams
 implements. For you this means that the hard problem of propagating and
 reacting to back-pressure has been incorporated in the design of Pekko Streams

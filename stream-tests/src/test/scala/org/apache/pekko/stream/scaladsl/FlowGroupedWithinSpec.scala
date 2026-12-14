@@ -13,16 +13,19 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.time.{ Duration => JavaDuration }
+import java.util.Collections
 import java.util.concurrent.ThreadLocalRandom.{ current => random }
 
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.stream.ActorAttributes
 import pekko.stream.Supervision
 import pekko.stream.ThrottleMode
 import pekko.stream.testkit._
-import pekko.testkit.TimingTest
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, TimingTest }
 import pekko.util.ConstantFun
 
 class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
@@ -460,6 +463,106 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       downstream.expectNext(Vector(3L, 4L, 5L): Seq[Long])
       downstream.request(1)
       downstream.expectNext(Vector(6L): Seq[Long])
+      downstream.expectComplete()
+    }
+  }
+}
+
+class FlowGroupedWithinEagerSpec
+    extends StreamSpec(s"""
+    pekko.scheduler.implementation = "${classOf[ExplicitlyTriggeredScheduler].getName}"
+    pekko.stream.materializer.initial-input-buffer-size = 1
+    pekko.stream.materializer.max-input-buffer-size = 1
+  """) {
+
+  private val window = 1.second
+
+  private def startScala(group: Source[Long, NotUsed] => Source[Seq[Long], NotUsed])
+      : (TestPublisher.Probe[Long], TestSubscriber.Probe[Seq[Long]]) = {
+    val upstream = TestPublisher.probe[Long]()
+    val downstream = TestSubscriber.probe[Seq[Long]]()
+    group(Source.fromPublisher(upstream)).runWith(Sink.fromSubscriber(downstream))
+    upstream.expectRequest() shouldBe 1L
+    downstream.ensureSubscription()
+    (upstream, downstream)
+  }
+
+  private def send(upstream: TestPublisher.Probe[Long], element: Long): Unit = {
+    upstream.sendNext(element)
+    // The replacement request acknowledges this element leaving the one-slot input boundary.
+    upstream.expectRequest() shouldBe 1L
+  }
+
+  "groupedWithin" must {
+    "emit the promoted single-element group on demand before the timer" in {
+      val (upstream, downstream) = startScala(_.groupedWithin(1, window))
+      send(upstream, 1L)
+      send(upstream, 2L)
+
+      downstream.request(1).expectNext(Vector(1L))
+      downstream.request(1).expectNext(Vector(2L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+  }
+
+  "groupedWeightedWithin" must {
+    "emit a promoted group at the weight limit on demand before the timer" in {
+      val (upstream, downstream) = startScala(_.groupedWeightedWithin(10L, window)(identity))
+      send(upstream, 6L)
+      send(upstream, 10L)
+
+      downstream.request(1).expectNext(Vector(6L))
+      downstream.request(1).expectNext(Vector(10L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+
+    "emit an overweight promoted group on demand before the timer through the Java DSL" in {
+      val upstream = TestPublisher.probe[Long]()
+      val downstream = TestSubscriber.probe[java.util.List[Long]]()
+      pekko.stream.javadsl.Source
+        .fromPublisher(upstream)
+        .groupedWeightedWithin(10L, 10, (value: Long) => java.lang.Long.valueOf(value), JavaDuration.ofSeconds(1))
+        .runWith(pekko.stream.javadsl.Sink.fromSubscriber(downstream), system)
+      upstream.expectRequest() shouldBe 1L
+      downstream.ensureSubscription()
+      send(upstream, 6L)
+      send(upstream, 15L)
+
+      downstream.request(1).expectNext(Collections.singletonList(6L))
+      downstream.request(1).expectNext(Collections.singletonList(15L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+
+    "append zero-weight elements to a promoted full group while backpressured" in {
+      val (upstream, downstream) = startScala(_.groupedWeightedWithin(10L, 3, window)(identity))
+      send(upstream, 6L)
+      send(upstream, 10L)
+      downstream.request(1).expectNext(Vector(6L))
+
+      send(upstream, 0L)
+      downstream.request(1).expectNext(Vector(10L, 0L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+
+    "still wait for the timer if a promoted group is below both limits" in {
+      val (upstream, downstream) = startScala(_.groupedWeightedWithin(10L, 3, window)(identity))
+      send(upstream, 6L)
+      send(upstream, 5L)
+      downstream.request(1).expectNext(Vector(6L))
+
+      downstream.request(1).expectNoMessage(50.millis)
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(window)
+      downstream.expectNext(Vector(5L))
+
+      upstream.sendComplete()
       downstream.expectComplete()
     }
   }

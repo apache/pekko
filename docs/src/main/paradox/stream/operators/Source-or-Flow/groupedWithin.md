@@ -31,12 +31,26 @@ See also:
 * @ref[groupedWeighted](groupedWeighted.md) for a variant that groups based on element weight
 * @ref[groupedWeightedWithin](groupedWeightedWithin.md) for a variant that groups based on element weight and a time window
 
+## Grouping with context
+
+Use `via` to batch elements and their contexts in a `SourceWithContext` or `FlowWithContext`.
+Group the @scala[tuples]@java[pairs] before splitting each batch into its elements and contexts. Both sequences keep
+the same order, so a context stays in the same position as its element, even when values repeat.
+Use `via`, not `unsafeDataVia`, because grouping can turn several inputs into one output.
+Batches are only emitted when there is downstream demand.
+
+Scala
+:  @@snip [groupedWithin with context](/docs/src/test/scala/docs/stream/operators/WithContextSpec.scala) { #groupedWithinWithContext }
+
+Java
+:  @@snip [groupedWithin with context](/docs/src/test/java/jdocs/stream/operators/WithContextTest.java) { #groupedWithinWithContext }
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** when the configured time elapses since the last group has been emitted,
-but not if no elements has been grouped (i.e: no empty groups), or when limit has been reached.
+**emits** with downstream demand when the group contains the configured number of elements, including when a buffered
+element starts the next group, or when the time window elapses for a non-empty group.
 
 **backpressures** when downstream backpressures, and there are *n+1* buffered elements
 

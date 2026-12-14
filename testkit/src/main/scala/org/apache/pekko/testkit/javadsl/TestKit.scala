@@ -41,10 +41,8 @@ import pekko.testkit.{ TestActor, TestDuration, TestProbe }
  *    blocks); take care not to run tests within a single test class instance in
  *    parallel.
  *
- *  - It should be noted that for CI servers and the like all maximum Durations
- *    are scaled using the `dilated` method, which uses the
- *    TestKitExtension.Settings.TestTimeFactor settable via pekko.conf entry
- *    "pekko.test.timefactor".
+ *  - `pekko.test.timefactor` scales the maximum in `within` and `expectMsgEquals(max, obj)`,
+ *    but not the explicit duration in `expectNoMessage(max)`.
  */
 class TestKit(system: ActorSystem) {
 
@@ -297,8 +295,8 @@ class TestKit(system: ActorSystem) {
 
   /**
    * Receive one message from the test actor and assert that it equals the given
-   * object. Wait time is bounded by the given duration, with an
-   * AssertionFailure being thrown in case of timeout.
+   * object, or fail with an AssertionError on timeout. Unlike `expectNoMessage(max)`,
+   * this method scales `max` by `pekko.test.timefactor`.
    *
    * @return the received object
    */
@@ -311,8 +309,8 @@ class TestKit(system: ActorSystem) {
 
   /**
    * Receive one message from the test actor and assert that it equals the
-   * given object. Wait time is bounded by the given duration, with an
-   * AssertionFailure being thrown in case of timeout.
+   * given object, or fail with an AssertionError on timeout. Unlike `expectNoMessage(max)`,
+   * this method scales `max` by `pekko.test.timefactor`.
    */
   def expectMsg[T](max: java.time.Duration, obj: T): T = tp.expectMsg(max.toScala, obj)
 
@@ -321,7 +319,7 @@ class TestKit(system: ActorSystem) {
    * given object. Wait time is bounded by the given duration, with an
    * AssertionFailure being thrown in case of timeout.
    */
-  def expectMsg[T](max: java.time.Duration, obj: T, hint: String): T = expectMsg(max, obj, hint)
+  def expectMsg[T](max: java.time.Duration, obj: T, hint: String): T = tp.expectMsg(max.toScala, hint, obj)
 
   /**
    * Receive one message from the test actor and assert that the given
@@ -413,8 +411,7 @@ class TestKit(system: ActorSystem) {
 
   /**
    * Assert that no message is received. Waits for the default period configured as
-   * `pekko.actor.testkit.expect-no-message-default`.
-   * That timeout is scaled using the configuration entry "pekko.actor.testkit.typed.timefactor".
+   * `pekko.test.expect-no-message-default` and scaled by `pekko.test.timefactor`.
    */
   def expectNoMessage(): Unit = tp.expectNoMessage()
 

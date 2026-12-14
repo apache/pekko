@@ -42,6 +42,12 @@ import com.typesafe.config.ConfigFactory
 object MailboxSelectorSpec {
   val config = ConfigFactory.parseString(
     """
+      worker-dispatcher {
+        type = Dispatcher
+        mailbox-type = "org.apache.pekko.dispatch.NonBlockingBoundedMailbox"
+        mailbox-capacity = 2
+      }
+
       specific-mailbox {
         mailbox-type = "org.apache.pekko.dispatch.NonBlockingBoundedMailbox"
         mailbox-capacity = 4
@@ -117,6 +123,21 @@ class MailboxSelectorSpec(config: Config)
       val mailbox = actor.ask(WhatsYourMailbox(_)).futureValue
       mailbox shouldBe a[BoundedMessageQueueSemantics]
       mailbox.asInstanceOf[BoundedNodeMessageQueue].capacity should ===(4)
+    }
+
+    "only use a dispatcher config for the mailbox when explicitly selected" in {
+      val path = "worker-dispatcher"
+      val dispatcher = DispatcherSelector.fromConfig(path)
+      val dispatcherOnly = spawn(behavior, dispatcher)
+      val both = spawn(behavior, dispatcher.withMailboxFromConfig(path))
+
+      dispatcherOnly.ask(WhatsYourDispatcher(_)).futureValue shouldBe path
+      dispatcherOnly.ask(WhatsYourMailbox(_)).futureValue shouldBe a[NodeMessageQueue]
+
+      both.ask(WhatsYourDispatcher(_)).futureValue shouldBe path
+      val mailbox = both.ask(WhatsYourMailbox(_)).futureValue
+      mailbox shouldBe a[BoundedNodeMessageQueue]
+      mailbox.asInstanceOf[BoundedNodeMessageQueue].capacity shouldBe 2
     }
 
     "select an specific mailbox from DispatcherSelector " in {

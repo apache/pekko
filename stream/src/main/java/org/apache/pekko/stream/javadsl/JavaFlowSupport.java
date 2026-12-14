@@ -21,7 +21,7 @@ import org.apache.pekko.stream.impl.JavaFlowAndRsConverters;
 /**
  * Provides support for `java.util.concurrent.Flow.*` interfaces which mirror the Reactive Streams
  * interfaces from `org.reactivestreams`. See <a
- * href="http//www.reactive-streams.org/">reactive-streams.org</a>.
+ * href="https://www.reactive-streams.org/">reactive-streams.org</a>.
  */
 public final class JavaFlowSupport {
 
@@ -32,7 +32,7 @@ public final class JavaFlowSupport {
   }
 
   /**
-   * {@link org.apache.pekko.stream.javadsl.Flow} factories operating with {@code
+   * {@link org.apache.pekko.stream.javadsl.Source} factories operating with {@code
    * java.util.concurrent.Flow.*} interfaces.
    */
   public static final class Source {
@@ -84,7 +84,10 @@ public final class JavaFlowSupport {
       throw new RuntimeException("No instances allowed!");
     }
 
-    /** Creates a Flow from a {@link java.util.concurrent.Flow.Processor} */
+    /**
+     * Creates a Flow from a {@link java.util.concurrent.Flow.Processor}. The factory is called once
+     * per materialization and must return a new processor each time.
+     */
     public static <I, O> org.apache.pekko.stream.javadsl.Flow<I, O, NotUsed> fromProcessor(
         Creator<java.util.concurrent.Flow.Processor<I, O>> processorFactory) throws Exception {
       return fromProcessorMat(() -> Pair.apply(processorFactory.create(), NotUsed));
@@ -92,19 +95,20 @@ public final class JavaFlowSupport {
 
     /**
      * Creates a Flow from a {@link java.util.concurrent.Flow.Processor} and returns a materialized
-     * value.
+     * value. The factory is called once per materialization and must return a new processor each
+     * time.
      */
     public static <I, O, M> org.apache.pekko.stream.javadsl.Flow<I, O, M> fromProcessorMat(
         org.apache.pekko.japi.function.Creator<
                 org.apache.pekko.japi.Pair<java.util.concurrent.Flow.Processor<I, O>, M>>
             processorFactory)
         throws Exception {
-      final Pair<java.util.concurrent.Flow.Processor<I, O>, M> value = processorFactory.create();
-      final java.util.concurrent.Flow.Processor<I, O> processor = value.first();
-      final M mat = value.second();
-
       return org.apache.pekko.stream.javadsl.Flow.fromProcessorMat(
-          () -> org.apache.pekko.japi.Pair.apply(JavaFlowAndRsConverters.asRs(processor), mat));
+          () -> {
+            final Pair<java.util.concurrent.Flow.Processor<I, O>, M> value =
+                processorFactory.create();
+            return Pair.apply(JavaFlowAndRsConverters.asRs(value.first()), value.second());
+          });
     }
 
     /**
@@ -175,14 +179,15 @@ public final class JavaFlowSupport {
     /**
      * A `Sink` that materializes into a {@link java.util.concurrent.Flow.Publisher}.
      *
-     * <p>If {@code fanout} is {@code WITH_FANOUT}, the materialized {@code Publisher} will support
-     * multiple {@code Subscriber}s and the size of the {@code inputBuffer} configured for this
-     * operator becomes the maximum number of elements that the fastest {@link
+     * <p>If {@code fanout} is {@code AsPublisher.WITH_FANOUT}, the materialized {@code Publisher}
+     * will support multiple {@code Subscriber}s and the size of the {@code inputBuffer} configured
+     * for this operator becomes the maximum number of elements that the fastest {@link
      * java.util.concurrent.Flow.Subscriber} can be ahead of the slowest one before slowing the
      * processing down due to back pressure.
      *
-     * <p>If {@code fanout} is {@code WITHOUT_FANOUT} then the materialized {@code Publisher} will
-     * only support a single {@code Subscriber} and reject any additional {@code Subscriber}s.
+     * <p>If {@code fanout} is {@code AsPublisher.WITHOUT_FANOUT} then the materialized {@code
+     * Publisher} will only support a single {@code Subscriber} and reject any additional {@code
+     * Subscriber}s.
      */
     public static <T>
         org.apache.pekko.stream.javadsl.Sink<T, java.util.concurrent.Flow.Publisher<T>> asPublisher(

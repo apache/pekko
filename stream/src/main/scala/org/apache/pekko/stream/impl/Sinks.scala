@@ -176,6 +176,10 @@ import org.reactivestreams.Subscriber
           failStage(ex)
         }
 
+        override def postStop(): Unit = {
+          if (!p.isCompleted) p.failure(new AbruptStageTerminationException(this))
+        }
+
         setHandler(in, this)
       }, p.future)
   }

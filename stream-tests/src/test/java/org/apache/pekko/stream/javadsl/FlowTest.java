@@ -79,6 +79,68 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void javaFlowProcessorShouldBeCreatedForEachMaterialization() throws Exception {
+    final var calls = new AtomicInteger();
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer>fromProcessor(
+            () -> {
+              final int id = calls.incrementAndGet();
+              return JavaFlowSupport.Flow.toProcessor(Flow.of(Integer.class).map(n -> n + id))
+                  .run(system);
+            });
+    final var graph = Source.single(10).via(flow).toMat(Sink.head(), Keep.right());
+    assertEquals(0, calls.get());
+    assertEquals(11, graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(12, graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  public void javaFlowProcessorMatShouldKeepEachProcessorsMaterializedValue() throws Exception {
+    final var calls = new AtomicInteger();
+    final var flow =
+        JavaFlowSupport.Flow.<List<Object>, List<Object>, Object>fromProcessorMat(
+            () -> {
+              calls.incrementAndGet();
+              final var marker = new Object();
+              final var append =
+                  Flow.<List<Object>>create()
+                      .map(input -> Stream.concat(input.stream(), Stream.of(marker)).toList());
+              return Pair.create(JavaFlowSupport.Flow.toProcessor(append).run(system), marker);
+            });
+    final var twice = flow.viaMat(flow, Keep.both());
+    final var graph =
+        Source.single(List.<Object>of())
+            .viaMat(twice, Keep.right())
+            .toMat(Sink.head(), Keep.both());
+    final var seen = new HashSet<Object>();
+    assertEquals(0, calls.get());
+    for (int run = 1; run <= 2; run++) {
+      final var result = graph.run(system);
+      final var markers = result.first();
+      final var output = result.second().toCompletableFuture().get(3, TimeUnit.SECONDS);
+      assertEquals(2 * run, calls.get());
+      assertEquals(2, output.size());
+      assertSame(markers.first(), output.get(0));
+      assertSame(markers.second(), output.get(1));
+      assertTrue(seen.add(markers.first()));
+      assertTrue(seen.add(markers.second()));
+    }
+  }
+
+  @Test
+  public void javaFlowProcessorFactoryFailureShouldOccurAtMaterialization() throws Exception {
+    final Exception failure = new Exception("processor creation failed");
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer>fromProcessor(
+            () -> {
+              throw failure;
+            });
+    final var graph = Source.single(10).via(flow).to(Sink.ignore());
+    assertSame(failure, assertThrows(Exception.class, () -> graph.run(system)));
+  }
+
+  @Test
   public void mustBeAbleToUseSimpleOperators() {
     final TestKit probe = new TestKit(system);
     final String[] lookup = {"a", "b", "c", "d", "e", "f"};
@@ -408,6 +470,39 @@ public class FlowTest extends StreamTestJupiter {
     probe.expectMsgEquals(1);
     probe.expectNoMessage(Duration.ofMillis(200));
     future.toCompletableFuture().get(3, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void subFlowShouldStopBeforeOrAtTheMarker() throws Exception {
+    var grouped = Flow.of(String.class).groupBy(1, ignored -> 0);
+    Predicate<String> notDone = text -> !text.equals("DONE");
+    var exclusive = grouped.takeWhile(notDone);
+    var inclusive = grouped.takeWhile(notDone, true);
+    var until = grouped.takeUntil("DONE"::equals);
+
+    var first = List.of("DONE", "after");
+    assertEquals(List.of(), collectSubFlow(first, exclusive));
+    assertEquals(List.of("DONE"), collectSubFlow(first, inclusive));
+    assertEquals(List.of("DONE"), collectSubFlow(first, until));
+
+    var later = List.of("data", "DONE", "after");
+    assertEquals(List.of("data"), collectSubFlow(later, exclusive));
+    assertEquals(List.of("data", "DONE"), collectSubFlow(later, inclusive));
+    assertEquals(List.of("data", "DONE"), collectSubFlow(later, until));
+
+    var noMarker = List.of("data");
+    assertEquals(List.of("data"), collectSubFlow(noMarker, exclusive));
+    assertEquals(List.of("data"), collectSubFlow(noMarker, inclusive));
+    assertEquals(List.of("data"), collectSubFlow(noMarker, until));
+  }
+
+  private List<String> collectSubFlow(List<String> input, SubFlow<String, String, NotUsed> subFlow)
+      throws Exception {
+    return Source.from(input)
+        .via(subFlow.mergeSubstreams())
+        .runWith(Sink.seq(), system)
+        .toCompletableFuture()
+        .get(3, TimeUnit.SECONDS);
   }
 
   @Test

@@ -9,7 +9,7 @@
 
 # mapError
 
-While similar to `recover` this operator can be used to transform an error signal to a different one *without* logging it as an error in the process.
+Transform a matching upstream failure into another failure, not a fallback element.
 
 @ref[Error handling](../index.md#error-handling)
 
@@ -21,19 +21,19 @@ While similar to `recover` this operator can be used to transform an error signa
 
 ## Description
 
-While similar to `recover` this operator can be used to transform an error signal to a different one *without* logging
-it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-would log the `t2` error.
+`mapError` changes the failure signal, not the elements. If the mapper matches the upstream failure,
+downstream receives the exception returned by the mapper. Otherwise, the original failure passes
+through unchanged. Use @ref[`recover`](recover.md) to emit a final element and complete normally instead.
 
-Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
 
-Similarly to `recover` throwing an exception inside `mapError` _will_ be logged on ERROR level automatically.
+A failure can overtake buffered elements. Mapping the failure cannot restore skipped elements.
 
 ## Example
 
-The following example demonstrates a stream which throws `ArithmeticException` when the element `0` goes through 
-the `map` operator. The`mapError` is used to transform this exception to `UnsupportedOperationException`.
+When the input is `0`, the division in `map` throws an `ArithmeticException`. The mapper returns an
+`UnsupportedOperationException`, so `Sink.seq` fails with that exception instead of producing a list.
 
 Scala
 :  @@snip [MapError.scala](/docs/src/test/scala/docs/stream/operators/sourceorflow/MapError.scala) { #map-error }
@@ -45,9 +45,12 @@ Java
 
 @@@div { .callout }
 
-**emits** when element is available from the upstream or upstream is failed and pf returns an element
+**emits** when upstream provides an element and downstream has demand. The element passes through unchanged.
+
 **backpressures** when downstream backpressures
-**completes** when upstream completes or upstream failed with exception pf can handle
+
+**completes** when upstream completes normally
+
+**fails** when upstream fails, with the mapped exception on a match or the original exception otherwise
 
 @@@
-

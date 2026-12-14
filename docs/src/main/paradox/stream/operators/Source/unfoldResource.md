@@ -58,6 +58,19 @@ If the resource produces more than one element at a time, combining `unfoldResou
 @scala[`mapConcat(identity)`]@java[`mapConcat(elems -> elems)`] will give you a stream of individual elements.
 See @ref:[mapConcat](../Source-or-Flow/mapConcat.md) for details.
 
+@@@div { .group-java }
+
+### Reading a finite blocking queue
+
+When a `BlockingQueue` is temporarily empty, `take()` waits for an entry. To signal the end of the
+stream, put `Optional.empty()` after the last value. Here each run gets a fresh, preloaded queue
+and collects `[A, B, A, C]`. The close function does nothing because `ArrayBlockingQueue` has no
+close method.
+
+@@snip [SourceTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/SourceTest.java) { #unfold-resource-queue }
+
+@@@
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

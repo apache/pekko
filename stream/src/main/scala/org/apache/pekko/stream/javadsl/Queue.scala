@@ -31,16 +31,25 @@ import pekko.stream.QueueOfferResult
 trait SourceQueue[T] {
 
   /**
-   * Offers an element to a stream and returns a [[CompletionStage]] that:
-   * - completes with `Enqueued` if the element is consumed by a stream
-   * - completes with `Dropped` when the stream dropped the offered element
-   * - completes with `QueueClosed` when the stream is completed whilst the [[CompletionStage]] is active
-   * - completes with `Failure(f)` in case of failure to enqueue element from upstream
-   * - fails when stream is already completed
+   * Offers an element to the queue and returns a [[CompletionStage]] that can complete normally with:
    *
-   * Additionally when using the backpressure overflowStrategy:
-   * - If the buffer is full the [[CompletionStage]] won't be completed until there is space in the buffer
-   * - Calling offer before the [[CompletionStage]] is completed, in this case it will return a failed [[CompletionStage]]
+   *  - `Enqueued`: the queue accepted the element. With a positive `bufferSize`, adding the element to the
+   *    buffer is enough, even without downstream demand. With `bufferSize = 0`, the queue first pushes
+   *    the element at its outlet. Neither case confirms downstream processing.
+   *  - `Dropped`: the queue dropped this offer instead of accepting it.
+   *  - `QueueClosed`: downstream cancelled while this offer was waiting in the queue.
+   *  - `QueueOfferResult.Failure`: the queue failed explicitly or because of its overflow strategy.
+   *
+   * With `bufferSize = 0`, offers can wait for downstream demand under any overflow strategy.
+   * With a positive `bufferSize`, only `OverflowStrategy.backpressure` lets offers wait for space.
+   * `Source.queue(bufferSize, overflowStrategy)` allows one pending offer. The three-argument
+   * overload allows up to `maxConcurrentOffers`, independently of `bufferSize`.
+   *
+   * If another offer would have to wait when all pending slots are taken, the overflow strategy applies.
+   * With `OverflowStrategy.backpressure`, the new offer's `CompletionStage` completes exceptionally
+   * instead of completing with a `QueueOfferResult.Failure` value.
+   *
+   * An offer made after the queue has stopped also completes exceptionally.
    *
    * @param elem element to send to a stream
    */
@@ -111,10 +120,14 @@ object SourceQueueWithComplete {
 trait SinkQueue[T] {
 
   /**
-   * Pulls elements from the stream and returns a [[CompletionStage]] that:
-   * - fails if the stream is failed
-   * - completes with Empty in case the stream is completed
-   * - completes with `element` in case the next element is available from the stream.
+   * Returns a `CompletionStage` that completes with an `Optional` containing the next element.
+   * After any buffered elements, a pull yields `Optional.empty()` on normal completion
+   * or completes exceptionally on upstream failure. Stop pulling after receiving `Optional.empty()`.
+   * The sink stays active until a pull receives the completion marker or the upstream failure.
+   * If you stop pulling early, call `cancel()` on the materialized `SinkQueueWithCancel`.
+   *
+   * If the maximum number of pulls is already pending, another pull completes exceptionally with
+   * `IllegalStateException` without failing the stream.
    */
   def pull(): CompletionStage[Optional[T]]
 }

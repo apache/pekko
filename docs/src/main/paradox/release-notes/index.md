@@ -19,9 +19,16 @@
 
 @@toc { depth=1 }
 
+## Unreleased
+
+* Stream TestKit: In 2.0.0, the `java.time.Duration` overload of `expectNextWithTimeoutPF` passed the `OnNext`
+  event to the matcher. It now passes the element. To keep matching `OnNext`, use `expectEventWithTimeoutPF`.
+  For that event matcher, use `TestSubscriber.SubscriberEvent` instead of `Object` as the Java `PFBuilder` input type.
+  ([PR4230](https://github.com/apache/pekko/pull/4230))
+
 @@@ index
 
-* [2.0 Milestone Releases](releases-2.0.md)
+* [2.0 Releases](releases-2.0.md)
 * [1.7 Releases](releases-1.7.md)
 * [1.6 Releases](releases-1.6.md)
 * [1.5 Releases](releases-1.5.md)

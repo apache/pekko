@@ -32,16 +32,25 @@ import pekko.stream.QueueOfferResult
 trait SourceQueue[T] {
 
   /**
-   * Offers an element to a stream and returns a `Future` that:
-   * - completes with `Enqueued` if the element is consumed by a stream
-   * - completes with `Dropped` when the stream dropped the offered element
-   * - completes with `QueueClosed` when the stream is completed whilst the `Future` is active
-   * - completes with `Failure(f)` in case of failure to enqueue element from upstream
-   * - fails when stream is already completed
+   * Offers an element to the queue and returns a `Future` that can succeed with:
    *
-   * Additionally when using the backpressure overflowStrategy:
-   * - If the buffer is full the `Future` won't be completed until there is space in the buffer
-   * - Calling offer before the `Future` is completed, in this case it will return a failed `Future`
+   *  - `Enqueued`: the queue accepted the element. With a positive `bufferSize`, adding the element to the
+   *    buffer is enough, even without downstream demand. With `bufferSize = 0`, the queue first pushes
+   *    the element at its outlet. Neither case confirms downstream processing.
+   *  - `Dropped`: the queue dropped this offer instead of accepting it.
+   *  - `QueueClosed`: downstream cancelled while this offer was waiting in the queue.
+   *  - `QueueOfferResult.Failure`: the queue failed explicitly or because of its overflow strategy.
+   *
+   * With `bufferSize = 0`, offers can wait for downstream demand under any overflow strategy.
+   * With a positive `bufferSize`, only `OverflowStrategy.backpressure` lets offers wait for space.
+   * `Source.queue(bufferSize, overflowStrategy)` allows one pending offer. The three-argument
+   * overload allows up to `maxConcurrentOffers`, independently of `bufferSize`.
+   *
+   * If another offer would have to wait when all pending slots are taken, the overflow strategy applies.
+   * With `OverflowStrategy.backpressure`, the new offer's `Future` fails instead of completing
+   * with a `QueueOfferResult.Failure` value.
+   *
+   * An offer made after the queue has stopped also returns a failed `Future`.
    *
    * @param elem element to send to a stream
    */

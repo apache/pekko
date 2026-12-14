@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl.io
 
 import java.io.{ IOException, InputStream }
+import java.util.Objects
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{ BlockingQueue, LinkedBlockingDeque, TimeUnit }
 
@@ -156,10 +157,7 @@ private[stream] object InputStreamSinkStage {
 
   @scala.throws(classOf[IOException])
   override def read(a: Array[Byte], begin: Int, length: Int): Int = {
-    require(a.length > 0, "array size must be >= 0")
-    require(begin >= 0, "begin must be >= 0")
-    require(length >= 0, "length must be >= 0")
-    require(begin + length <= a.length, "begin + length must be smaller or equal to the array length")
+    Objects.checkFromIndexSize(begin, length, a.length)
 
     if (length == 0) 0
     else
@@ -229,7 +227,10 @@ private[stream] object InputStreamSinkStage {
 
   private def waitIfNotInitialized(): Unit = {
     if (!isInitialized) {
-      sharedBuffer.poll(readTimeout.toMillis, TimeUnit.MILLISECONDS) match {
+      val first =
+        try sharedBuffer.poll(readTimeout.toMillis, TimeUnit.MILLISECONDS)
+        catch { case ex: InterruptedException => throw new IOException(ex) }
+      first match {
         case Initialized => isInitialized = true
         case null        => throw new IOException(s"Timeout after $readTimeout waiting for Initialized message from stage")
         case entry       => require(false, s"First message must be Initialized notification, got $entry")
@@ -247,8 +248,10 @@ private[stream] object InputStreamSinkStage {
           case Finished =>
             isStageAlive = false
             None
-          case Failed(e) => throw new IOException(e)
-          case _         => None
+          case Failed(e) =>
+            isStageAlive = false
+            throw new IOException(e)
+          case _ => None
         }
       case Some(_) => detachedChunk
     }
