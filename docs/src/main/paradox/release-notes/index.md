@@ -37,9 +37,9 @@
   until downed; failed read attempts stop and are retried only on the next `keep-alive-interval`.
   ([PR4347](https://github.com/apache/pekko/pull/4347))
 * Typed Persistence: In 2.1, `snapshotWhen` (Scala) and `shouldSnapshot` (Java) see the state after each
-  event in a batch, as they already did for single writes. In 2.0.0, batches supplied the previous state.
-  Review predicates that compensated for it: a different first match can change when old snapshots or,
-  if enabled, events are deleted.
+  event in a batch, as they already did for single writes. In Pekko 2.0.x and earlier (1.x and 2.0.x),
+  batches supplied the previous state. Review predicates that compensated for it: a different first match
+  can cause retention cleanup of old snapshots or, if enabled, events to happen earlier or later.
   ([PR4342](https://github.com/apache/pekko/pull/4342))
 
 @@@ index

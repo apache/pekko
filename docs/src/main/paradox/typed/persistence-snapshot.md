@@ -38,9 +38,9 @@ Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #snapshottingPredicate }
 
 In Pekko 2.1, `snapshotWhen` (Scala) and `shouldSnapshot` (Java) see the state **after** applying
-the event, whether it is persisted alone or in a batch. In Pekko 2.0.0, a batch passed the state
-**before** the event. When upgrading from 2.0 to 2.1, remove any workaround that applies the event
-again inside a batch predicate. For example, if a counter should snapshot when the updated total is 5,
+the event, whether it is persisted alone or in a batch. In Pekko 2.0.x and earlier (1.x and 2.0.x),
+a batch passed the state **before** the event. When upgrading from 1.x or 2.0.x to 2.1, remove any
+workaround that applies the event again inside a batch predicate. For example, if a counter should snapshot when the updated total is 5,
 check `total == 5` rather than `total + delta == 5`. Single-event writes already use the updated state.
 
 For example, adding 2, 3 and 4 to a total of zero in one batch gives the predicate totals of 2 and 5
