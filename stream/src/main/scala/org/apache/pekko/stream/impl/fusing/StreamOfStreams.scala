@@ -832,7 +832,7 @@ import pekko.util.OptionVal
       case RequestOneScheduledBeforeMaterialization if newState.isInstanceOf[CancelScheduledBeforeMaterialization] =>
         // cancellation is allowed to replace pull
         if (!status.compareAndSet(RequestOneScheduledBeforeMaterialization, newState))
-          dispatchCommand(RequestOneScheduledBeforeMaterialization)
+          dispatchCommand(newState)
 
       case _: CancelScheduledBeforeMaterialization if newState.isInstanceOf[CancelScheduledBeforeMaterialization] =>
       // already cancelled, just ignore the new cancel and keep the old cause
