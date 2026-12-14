@@ -15,7 +15,6 @@ package docs.stream.operators.converters
 
 // #import
 import java.io.{ ByteArrayInputStream, ByteArrayOutputStream, InputStream, OutputStream }
-import java.nio.file.Files
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -55,18 +54,18 @@ class ToFromJavaIOStreams extends PekkoSpec with Futures {
   }
 
   "open a fresh input stream for each materialization" in {
-    val path = Files.createTempFile("input-stream", ".tmp")
+    val path = java.nio.file.Files.createTempFile("input-stream", ".tmp")
     try {
       // #named-pipe
       val input: Source[ByteString, Future[IOResult]] =
-        StreamConverters.fromInputStream(() => Files.newInputStream(path))
+        StreamConverters.fromInputStream(() => java.nio.file.Files.newInputStream(path))
       // #named-pipe
 
       for (expected <- List(ByteString("first"), ByteString("second"))) {
-        Files.write(path, expected.toArray)
+        java.nio.file.Files.write(path, expected.toArray)
         input.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expected
       }
-    } finally Files.delete(path)
+    } finally java.nio.file.Files.delete(path)
   }
 
   "demonstrate usage as java.io.InputStream" in {

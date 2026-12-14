@@ -22,8 +22,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -97,15 +95,15 @@ public class ToFromJavaIOStreams extends AbstractJavaTest {
 
   @Test
   public void openAFreshInputStreamForEachMaterialization() throws Exception {
-    final Path path = Files.createTempFile("input-stream", ".tmp");
+    final java.nio.file.Path path = java.nio.file.Files.createTempFile("input-stream", ".tmp");
     try {
       // #named-pipe
       Source<ByteString, CompletionStage<IOResult>> input =
-          StreamConverters.fromInputStream(() -> Files.newInputStream(path));
+          StreamConverters.fromInputStream(() -> java.nio.file.Files.newInputStream(path));
       // #named-pipe
 
       for (byte[] expected : new byte[][] {{1, 2}, {3, 4, 5}}) {
-        Files.write(path, expected);
+        java.nio.file.Files.write(path, expected);
         ByteString read =
             input
                 .runFold(emptyByteString(), ByteString::concat, system)
@@ -114,7 +112,7 @@ public class ToFromJavaIOStreams extends AbstractJavaTest {
         assertArrayEquals(expected, read.toArray());
       }
     } finally {
-      Files.delete(path);
+      java.nio.file.Files.delete(path);
     }
   }
 
