@@ -13,21 +13,42 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+
 import scala.concurrent.duration._
+import scala.concurrent.{ Future, TimeoutException }
+import scala.jdk.CollectionConverters._
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
+import pekko.Done
 import pekko.NotUsed
-import pekko.stream.OverflowStrategy
+import pekko.actor.{ ActorRef, ActorSystem, Cancellable }
+import pekko.event.LoggingAdapter
+import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
+import pekko.stream.stage.{ AsyncCallback, GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
+import pekko.stream.{
+  ActorAttributes,
+  Attributes,
+  FlowShape,
+  Inlet,
+  Outlet,
+  OverflowStrategy,
+  SourceShape,
+  SystemMaterializer
+}
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestKit, TestProbe }
 
-import org.scalatest.matchers.{ MatchResult, Matcher }
+import com.typesafe.config.{ Config, ConfigValueFactory }
 
 class RetryFlowSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 1
     pekko.stream.materializer.max-input-buffer-size = 1
-  """) with CustomMatchers {
+  """) {
 
   final val Failed = new Exception("prepared failure")
   final val FailedElem: Try[Int] = Failure(Failed)
@@ -113,6 +134,68 @@ class RetryFlowSpec extends StreamSpec("""
 
       source.sendComplete()
       sink.expectComplete()
+    }
+
+    final class ScriptedLookup(replies: Future[String]*) {
+      private val remaining = replies.iterator
+      val calls = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      val decisions = new java.util.concurrent.atomic.AtomicInteger()
+
+      private def lookup(key: String): Future[String] = {
+        calls.add(key)
+        remaining.next()
+      }
+
+      def run(keys: String*) = {
+        // #async-lookup
+        import system.dispatcher
+
+        val attempt = Flow[String].mapAsync(1) { key =>
+          lookup(key)
+            .map[Either[TimeoutException, String]](Right(_))
+            .recover { case timeout: TimeoutException => Left(timeout) }
+        }
+
+        val retrying = RetryFlow.withBackoff(10.millis, 1.second, 0d, maxRetries = 1, attempt) { (key, result) =>
+          // #async-lookup
+          decisions.incrementAndGet()
+          // #async-lookup
+          if (result.isLeft) Some(key) else None
+        }
+        // #async-lookup
+
+        Source(keys.toList).via(retrying).runWith(TestSink())
+      }
+    }
+
+    "retry a timed-out lookup before processing the next key" in {
+      val script = new ScriptedLookup(
+        Future.failed(new TimeoutException("first")),
+        Future.successful("alpha"),
+        Future.successful("beta"))
+
+      script.run("A", "B").request(2).expectNext(Right("alpha"), Right("beta")).expectComplete()
+      script.calls.asScala.toList shouldBe List("A", "A", "B")
+      script.decisions.get() shouldBe 2
+    }
+
+    "emit the last lookup timeout when the retry budget is exhausted" in {
+      val last = new TimeoutException("second")
+      val script = new ScriptedLookup(Future.failed(new TimeoutException("first")), Future.failed(last))
+
+      script.run("A").request(1).expectNext(Left(last)).expectComplete()
+      script.calls.asScala.toList shouldBe List("A", "A")
+      script.decisions.get() shouldBe 1
+    }
+
+    "fail on an unexpected lookup error without asking for a retry" in {
+      val cause = new IllegalArgumentException("invalid key")
+      val script = new ScriptedLookup(Future.failed(cause))
+
+      val error = script.run("A").request(1).expectError()
+      Iterator.iterate(error)(_.getCause).takeWhile(_ != null).exists(_ eq cause) shouldBe true
+      script.calls.asScala.toList shouldBe List("A")
+      script.decisions.get() shouldBe 0
     }
 
     "retry up to maxRetries times and then return failed element" in {
@@ -268,39 +351,53 @@ class RetryFlowSpec extends StreamSpec("""
       sink.expectNext(FailedElem -> maxRetries)
     }
 
-    "exponentially backoff between retries" in {
-      val NumRetries = 7
-
-      val nanoTimeOffset = System.nanoTime()
-      case class State(retriedAt: List[Long])
-
-      val flow = FlowWithContext.fromTuples[State, NotUsed, State, NotUsed, NotUsed](Flow.fromFunction {
-        case (State(retriedAt), _) => State(System.nanoTime - nanoTimeOffset :: retriedAt) -> NotUsed
-      })
-
-      val (source, sink) = TestSource[(State, NotUsed)]()
-        .via(RetryFlow.withBackoffAndContext(10.millis, 5.seconds, 0d, NumRetries, flow) {
-          case (_, (s, _)) => Some(s -> NotUsed)
+    "back off exponentially between retries" in {
+      val config = system.settings.config.withValue(
+        "pekko.scheduler.implementation",
+        ConfigValueFactory.fromAnyRef(classOf[RetryFlowTestScheduler].getName))
+      val isolated = ActorSystem("RetryFlowBackoff", config)
+      try {
+        val clock = isolated.scheduler.asInstanceOf[RetryFlowTestScheduler]
+        val events = TestProbe()
+        val flow = FlowWithContext.fromTuples(Flow.fromFunction[(Int, Int), (Int, Int)] {
+          case input @ (value, context) =>
+            events.ref ! input
+            (value + 1, context + 10)
         })
-        .toMat(TestSink())(Keep.both)
-        .run()
-
-      sink.request(1)
-
-      source.sendNext(State(Nil) -> NotUsed)
-      val (State(retriedAt), _) = sink.expectNext()
-
-      val timesBetweenRetries = retriedAt
-        .sliding(2)
-        .collect {
-          case before :: after :: Nil => before - after
+        val retry = RetryFlow.withBackoffAndContext(10.millis, 5.seconds, 0d, maxRetries = 7, flow) {
+          case (_, result) =>
+            clock.observeNextTimer(events.ref)
+            Some(result)
         }
-        .toIndexedSeq
 
-      timesBetweenRetries.reverse should strictlyIncrease
+        val (source, sink) = TestSource[(Int, Int)]()
+          .via(retry)
+          .toMat(TestSink())(Keep.both)
+          .run()(SystemMaterializer(isolated).materializer)
 
-      source.sendComplete()
-      sink.expectComplete()
+        sink.request(1)
+        source.sendNext(0 -> 100)
+        events.expectMsg(0 -> 100)
+
+        List(10, 20, 40, 80, 160, 320, 640).zipWithIndex.foreach {
+          case (delay, index) =>
+            // Seeing the inner input alone does not mean its retry has been scheduled.
+            events.expectMsg(delay.millis)
+            val deadline = clock.currentTimeMs + delay
+            clock.timePasses((delay - 1).millis)
+            events.expectNoMessage(Duration.Zero)
+            clock.timePasses(1.millis)
+            events.expectMsg(deadline)
+            events.expectMsg((index + 1) -> (110 + 10 * index))
+        }
+
+        sink.expectNext(8 -> 180)
+        source.sendComplete()
+        sink.expectComplete()
+        events.expectNoMessage(Duration.Zero)
+      } finally {
+        TestKit.shutdownActorSystem(isolated, verifySystemShutdown = true)
+      }
     }
 
   }
@@ -573,19 +670,386 @@ class RetryFlowSpec extends StreamSpec("""
 
 }
 
-trait CustomMatchers {
+// RetryFlowCoordinator registers the one-shot timer on the same call stack as decideRetry.
+// Observe only that registration, not unrelated timers on the actor system.
+private final class RetryFlowTestScheduler(
+    config: Config,
+    log: LoggingAdapter,
+    threadFactory: java.util.concurrent.ThreadFactory)
+    extends ExplicitlyTriggeredScheduler(config, log, threadFactory) {
 
-  class StrictlyIncreasesMatcher() extends Matcher[Seq[Long]] {
+  private val nextTimer = new ThreadLocal[ActorRef]
 
-    def apply(left: Seq[Long]): MatchResult = {
-      val result = left.sliding(2).map(pair => pair.head < pair.last).reduceOption(_ && _).getOrElse(false)
+  def observeNextTimer(observer: ActorRef): Unit = nextTimer.set(observer)
 
-      MatchResult(
-        result,
-        s"""Collection $left elements are not increasing strictly""",
-        s"""Collection $left elements are increasing strictly""")
+  override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(implicit
+      executor: scala.concurrent.ExecutionContext): Cancellable = {
+    val observer = nextTimer.get()
+    if (observer eq null) super.scheduleOnce(delay, runnable)
+    else {
+      nextTimer.remove()
+      val timer = super.scheduleOnce(delay,
+        () => {
+          // Record the firing time before handing off to the stage's asynchronous callback.
+          observer ! currentTimeMs
+          runnable.run()
+        })
+      observer ! delay
+      timer
+    }
+  }
+}
+
+private object RetryFlowLifecycleSpec {
+  sealed trait Command
+  case object Read extends Command
+  final case class Respond(value: Int) extends Command
+  final case class RespondAndFailInput(value: Int) extends Command
+  case object CancelInput extends Command
+  final case class CloseBoth(afterCancel: () => Unit) extends Command
+  case object CompleteOutput extends Command
+  case object FailOutput extends Command
+  case object ResponseDemand
+  case object InputDemand
+  case object InputCancelled
+}
+
+class RetryFlowLifecycleSpec extends StreamSpec(
+      s"""pekko.scheduler.implementation = "${classOf[ExplicitlyTriggeredScheduler].getName}" """) {
+  import RetryFlowLifecycleSpec._
+
+  private val failure = new IllegalStateException("wrapped flow failed")
+
+  // Model the wrapped flow only. Requests on the inlet and responses on the outlet are
+  // driven independently, with no extra boundary or prefetch between it and RetryFlow.
+  private final class ControlledInner(events: ActorRef)
+      extends GraphStageWithMaterializedValue[FlowShape[Int, Int], AsyncCallback[Command]] {
+    private val in = Inlet[Int]("retryTest.in")
+    private val out = Outlet[Int]("retryTest.out")
+    override val shape: FlowShape[Int, Int] = FlowShape(in, out)
+
+    override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, AsyncCallback[Command]) = {
+      class Logic extends GraphStageLogic(shape) {
+        val control: AsyncCallback[Command] = getAsyncCallback {
+          case Read                       => pull(in)
+          case Respond(value)             => push(out, value)
+          case CancelInput                => cancel(in, NoMoreElementsNeeded)
+          case RespondAndFailInput(value) =>
+            push(out, value)
+            cancel(in, failure)
+          case CloseBoth(afterCancel) =>
+            cancel(in, NoMoreElementsNeeded)
+            afterCancel()
+            complete(out)
+          case CompleteOutput => complete(out)
+          case FailOutput     => fail(out, failure)
+        }
+        setHandler(in,
+          new InHandler {
+            override def onPush(): Unit = events ! grab(in)
+            override def onUpstreamFinish(): Unit = ()
+          })
+        setHandler(out,
+          new OutHandler {
+            override def onPull(): Unit = events ! ResponseDemand
+          })
+      }
+      val logic = new Logic
+      (logic, logic.control)
     }
   }
 
-  def strictlyIncrease = new StrictlyIncreasesMatcher()
+  private final class ControlledUpstream(events: ActorRef, afterPush: () => Unit)
+      extends GraphStageWithMaterializedValue[SourceShape[Int], AsyncCallback[Int]] {
+    private val out = Outlet[Int]("retryTest.source.out")
+    override val shape: SourceShape[Int] = SourceShape(out)
+
+    override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, AsyncCallback[Int]) = {
+      class Logic extends GraphStageLogic(shape) with OutHandler {
+        val send: AsyncCallback[Int] = getAsyncCallback { value =>
+          push(out, value)
+          afterPush()
+        }
+        override def onPull(): Unit = events ! InputDemand
+        override def onDownstreamFinish(cause: Throwable): Unit = {
+          events ! InputCancelled
+          super.onDownstreamFinish(cause)
+        }
+        setHandler(out, this)
+      }
+      val logic = new Logic
+      (logic, logic.send)
+    }
+  }
+
+  private final class Bench(
+      backoff: FiniteDuration = Duration.Zero,
+      attributes: Attributes = Attributes.none) {
+    val inner = TestProbe()
+    val retryFlow = RetryFlow.withBackoff(backoff, 1.second, 0d, 1, Flow.fromGraph(new ControlledInner(inner.ref))) {
+      (in, result) => if (result == -1) Some(in + 1) else None
+    }
+    val ((upstream, control), downstream) =
+      TestSource[Int]().viaMat(retryFlow)(Keep.both).toMat(TestSink[Int]())(Keep.both).withAttributes(attributes).run()
+
+    def send(command: Command): Unit = control.invokeWithFeedback(command).futureValue shouldBe Done
+
+    def startAttempt(): Unit = {
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      send(Read)
+      upstream.sendNext(10)
+      inner.expectMsg(10)
+    }
+
+    def startRetry(): Unit = {
+      send(Respond(-1))
+      // RetryFlow has already scheduled the retry when the wrapped flow observes this pull.
+      inner.expectMsg(ResponseDemand)
+    }
+
+    def expectLastResult(result: Int): Unit = {
+      downstream.expectNext(result)
+      downstream.expectComplete()
+      upstream.expectCancellation()
+    }
+  }
+
+  "RetryFlow lifecycle" should {
+    "wait for wrapped-flow demand when the zero-delay retry timer fires first" in assertAllStagesStopped {
+      val bench = new Bench()
+      bench.startAttempt()
+      // With ExplicitlyTriggeredScheduler the zero-delay callback is enqueued in the same
+      // interpreter before the test sends its next command. No elapsed wall-clock delay is needed.
+      bench.startRetry()
+      bench.send(Read)
+      bench.inner.expectMsg(11)
+      bench.send(Respond(11))
+      bench.downstream.expectNext(11)
+
+      bench.downstream.request(1)
+      bench.inner.expectMsg(ResponseDemand)
+      bench.send(Read)
+      bench.upstream.sendNext(20)
+      bench.inner.expectMsg(20)
+      bench.send(Respond(20))
+      bench.downstream.expectNext(20)
+      bench.upstream.sendComplete()
+      bench.downstream.expectComplete()
+    }
+
+    for ((backoff, state) <- Seq(1.second -> "during backoff", Duration.Zero -> "while awaiting demand")) {
+      s"emit the last result and complete when the wrapped input cancels $state" in assertAllStagesStopped {
+        val bench = new Bench(backoff)
+        bench.startAttempt()
+        bench.startRetry()
+        bench.send(CancelInput)
+        bench.expectLastResult(-1)
+      }
+    }
+
+    for ((result, description) <- Seq(-1 -> "retryable", 42 -> "non-retryable")) {
+      s"emit a final $description result after the wrapped input cancels" in assertAllStagesStopped {
+        val bench = new Bench()
+        bench.startAttempt()
+        bench.send(CancelInput)
+        bench.send(Respond(result))
+        bench.expectLastResult(result)
+      }
+    }
+
+    "reject another response before the retry has been sent" in assertAllStagesStopped {
+      val bench = new Bench(1.second)
+      bench.startAttempt()
+      bench.startRetry()
+      bench.send(Respond(42))
+      bench.downstream.expectError().getMessage should include("the flow must be one-in one-out")
+      bench.upstream.expectCancellation()
+    }
+
+    "complete when the wrapped input cancels before the first attempt can reach it" in assertAllStagesStopped {
+      val firstPushQueued = new CountDownLatch(1)
+      val cancelQueued = new CountDownLatch(1)
+      val outer = TestProbe()
+      val inner = TestProbe()
+      val upstream = Source.fromGraph(new ControlledUpstream(outer.ref,
+        () => {
+          firstPushQueued.countDown()
+          require(cancelQueued.await(5, SECONDS))
+        }))
+      val retry = RetryFlow.withBackoff(1.second, 1.second, 0d, 1, Flow.fromGraph(new ControlledInner(inner.ref))) {
+        (_, _) => None
+      }
+      val ((send, wrapped), downstream) = upstream
+        .viaMat(retry)(Keep.both)
+        .toMat(TestSink[Int]())(Keep.both)
+        .withAttributes(ActorAttributes.syncProcessingLimit(1))
+        .run()
+
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      wrapped.invoke(Read)
+      outer.expectMsg(InputDemand)
+      send.invoke(10)
+      try {
+        firstPushQueued.await(5, SECONDS) shouldBe true
+        // The cancellation callback runs before the actor resumes its queued first input push.
+        wrapped.invoke(CancelInput)
+      } finally cancelQueued.countDown()
+      downstream.expectComplete()
+    }
+
+    "keep the last response when the timer runs before the input cancellation is delivered" in assertAllStagesStopped {
+      val bench = new Bench(1.second, ActorAttributes.syncProcessingLimit(1))
+      bench.startAttempt()
+      bench.send(Read)
+      bench.startRetry()
+
+      val inputCancelled = new CountDownLatch(1)
+      val timerEnqueued = new CountDownLatch(1)
+      bench.control.invoke(CloseBoth(() => {
+        inputCancelled.countDown()
+        require(timerEnqueued.await(5, SECONDS))
+      }))
+      try {
+        inputCancelled.await(5, SECONDS) shouldBe true
+        // Enqueue the timer before the fused interpreter can process the cancellation on its next turn.
+        system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(1.second)
+      } finally timerEnqueued.countDown()
+
+      bench.expectLastResult(-1)
+    }
+
+    "emit the last result when the wrapped output completes during backoff" in assertAllStagesStopped {
+      val bench = new Bench(1.second)
+      bench.startAttempt()
+      bench.startRetry()
+      bench.send(CompleteOutput)
+      bench.expectLastResult(-1)
+    }
+
+    "complete without a result when the wrapped flow finishes its in-flight attempt without a response" in
+    assertAllStagesStopped {
+      val bench = new Bench()
+      bench.startAttempt()
+      bench.send(CancelInput)
+      bench.send(CompleteOutput)
+      bench.downstream.expectComplete()
+      bench.upstream.expectCancellation()
+    }
+
+    "emit only the latest response when the wrapped flow completes before a second retry is sent" in
+    assertAllStagesStopped {
+      val inner = TestProbe()
+      val retry =
+        RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 2, Flow.fromGraph(new ControlledInner(inner.ref))) {
+          (in, _) => Some(in + 1)
+        }
+      val (control, downstream) = Source.single(10)
+        .viaMat(retry)(Keep.right)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      control.invoke(Read)
+      inner.expectMsg(10)
+      control.invoke(Respond(41))
+      inner.expectMsg(ResponseDemand)
+      control.invoke(Read)
+      inner.expectMsg(11)
+      control.invoke(Respond(73))
+
+      // The next retry is planned, but the wrapped flow never requests another input.
+      inner.expectMsg(ResponseDemand)
+      control.invoke(CompleteOutput)
+      downstream.expectNext(73).expectComplete()
+    }
+
+    "not replay an earlier response after a retry has been sent" in assertAllStagesStopped {
+      val bench = new Bench()
+      bench.startAttempt()
+      bench.startRetry()
+      bench.send(Read)
+      bench.inner.expectMsg(11)
+      bench.send(CancelInput)
+      bench.send(CompleteOutput)
+      bench.downstream.expectComplete()
+      bench.upstream.expectCancellation()
+    }
+
+    "propagate failure of the wrapped output after input cancellation" in assertAllStagesStopped {
+      val bench = new Bench()
+      bench.startAttempt()
+      bench.send(CancelInput)
+      bench.send(FailOutput)
+      bench.downstream.expectError(failure)
+      bench.upstream.expectCancellation()
+    }
+
+    "preserve a queued failure after a finite source completes" in assertAllStagesStopped {
+      val inner = TestProbe()
+      val retry =
+        RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 1, Flow.fromGraph(new ControlledInner(inner.ref))) {
+          (_, _) => None
+        }
+      val (control, downstream) = Source.single(10)
+        .viaMat(retry)(Keep.right)
+        .toMat(TestSink[Int]())(Keep.both)
+        .withAttributes(ActorAttributes.fuzzingMode(false))
+        .run()
+      downstream.request(1)
+      inner.expectMsg(ResponseDemand)
+      control.invokeWithFeedback(Read).futureValue shouldBe Done
+      inner.expectMsg(10)
+      control.invokeWithFeedback(RespondAndFailInput(10)).futureValue shouldBe Done
+      // The failure may overtake the response, but must not become normal completion.
+      downstream.expectNextOrError() match {
+        case Left(cause)  => cause shouldBe failure
+        case Right(value) =>
+          value shouldBe 10
+          downstream.expectError(failure)
+      }
+    }
+
+    "propagate a queued input failure when the final response is emitted" in assertAllStagesStopped {
+      val bench = new Bench(attributes = ActorAttributes.fuzzingMode(false))
+      bench.startAttempt()
+      bench.send(Read)
+      bench.send(RespondAndFailInput(10))
+      // A failure can overtake a buffered result, but must never become normal completion.
+      bench.downstream.expectNextOrError() match {
+        case Left(cause)  => cause shouldBe failure
+        case Right(value) =>
+          value shouldBe 10
+          bench.downstream.expectError(failure)
+      }
+      bench.upstream.expectCancellationWithCause(failure)
+    }
+
+    "not request another input after delivering the last response from a prefetched wrapped flow" in
+    assertAllStagesStopped {
+      val outer = TestProbe()
+      val inner = Flow[Int].buffer(1, OverflowStrategy.backpressure).take(1)
+      val retry = RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 1, inner)((_, _) => None)
+      val (send, downstream) = Source.fromGraph(new ControlledUpstream(outer.ref, () => ()))
+        .via(retry)
+        .toMat(TestSink[Int]())(Keep.both)
+        .withAttributes(ActorAttributes.fuzzingMode(false))
+        .run()
+
+      downstream.request(2)
+      outer.expectMsg(InputDemand)
+      send.invoke(10)
+      downstream.expectNext(10).expectComplete()
+      outer.expectMsg(InputCancelled)
+    }
+
+    "emit the result of take even when it would otherwise be retried" in assertAllStagesStopped {
+      val retry = RetryFlow.withBackoff(Duration.Zero, 1.second, 0d, 1, Flow[Int].take(1)) { (in, _) =>
+        Some(in + 1)
+      }
+      Source(1 to 3).via(retry).runWith(Sink.seq).futureValue shouldBe Seq(1)
+    }
+  }
 }

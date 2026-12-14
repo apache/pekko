@@ -58,17 +58,18 @@ object StreamConverters {
   }
 
   /**
-   * Creates a Source which when materialized will return an [[OutputStream]] which it is possible
-   * to write the ByteStrings to the stream this Source is attached to.
+   * Creates a source that materializes a blocking [[java.io.OutputStream]]. Use `Attributes.inputBuffer`
+   * to configure buffering.
    *
-   * This Source is intended for inter-operation with legacy APIs since it is inherently blocking.
+   * A write can block the calling thread waiting for buffer space and stage feedback. Closing the output
+   * can also wait for the stage. The source inherits the stream dispatcher by default; changing it does not
+   * move either call. After materialization, use a separate executor suited to blocking work, not a callback
+   * needed for stream progress.
    *
-   * You can configure the internal buffer size by using [[pekko.stream.ActorAttributes]].
+   * A successful write does not confirm downstream processing. Closing the output completes the source
+   * after buffered data is emitted. Downstream cancellation stops further writes.
    *
-   * The created [[OutputStream]] will be closed when the [[Source]] is cancelled, and closing the [[OutputStream]]
-   * will complete this [[Source]].
-   *
-   * @param writeTimeout the max time the write operation on the materialized OutputStream should block, defaults to 5 seconds
+   * @param writeTimeout timeout for each wait for buffer space or stage feedback, default 5 seconds
    */
   def asOutputStream(writeTimeout: FiniteDuration = 5.seconds): Source[ByteString, OutputStream] =
     Source.fromGraph(new OutputStreamSourceStage(writeTimeout))
@@ -90,17 +91,17 @@ object StreamConverters {
     Sink.fromGraph(new OutputStreamGraphStage(out, autoFlush))
 
   /**
-   * Creates a Sink which when materialized will return an [[InputStream]] which it is possible
-   * to read the values produced by the stream this Sink is attached to.
+   * Creates a sink that materializes a blocking [[java.io.InputStream]]. It can pull and buffer data
+   * before the first read. Use `Attributes.inputBuffer` to configure buffering.
    *
-   * This Sink is intended for inter-operation with legacy APIs since it is inherently blocking.
+   * A read can block the calling thread until initialization or data arrives. The sink inherits the stream
+   * dispatcher by default; changing it does not move the read. After materialization, use a separate
+   * executor suited to blocking work, not a callback needed for stream progress.
    *
-   * You can configure the internal buffer size by using [[pekko.stream.ActorAttributes]].
+   * After normal completion, reads reach end of input once buffered data is drained.
+   * Closing the input cancels a running sink.
    *
-   * The [[InputStream]] will be closed when the stream flowing into this [[Sink]] completes, and
-   * closing the [[InputStream]] will cancel this [[Sink]].
-   *
-   * @param readTimeout the max time the read operation on the materialized InputStream should block
+   * @param readTimeout timeout for each wait for initialization or data, default 5 seconds
    */
   def asInputStream(readTimeout: FiniteDuration = 5.seconds): Sink[ByteString, InputStream] =
     Sink.fromGraph(new InputStreamSinkStage(readTimeout))

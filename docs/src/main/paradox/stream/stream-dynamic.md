@@ -25,30 +25,32 @@ To use Pekko Streams, add the module to your project:
 <a id="kill-switch"></a>
 ## Controlling stream completion with KillSwitch
 
-A @apidoc[stream.KillSwitch] allows the completion of operators of @apidoc[stream.FlowShape] from the outside. It consists of a flow element that
-can be linked to an operator of `FlowShape` needing completion control.
-The `KillSwitch` @scala[trait] @java[interface] allows to:
- 
- * complete the stream(s) via @apidoc[shutdown()](stream.KillSwitch) {scala="#shutdown():Unit" java="#shutdown()"}
- * fail the stream(s) via @apidoc[abort(Throwable error)](stream.KillSwitch) {scala="#abort(ex:Throwable):Unit" java="#abort(java.lang.Throwable)"}
+A @apidoc[stream.KillSwitch] lets you stop a stream from the outside. For each stage controlled by the switch:
 
+ * @apidoc[shutdown()](stream.KillSwitch) {scala="#shutdown():Unit" java="#shutdown()"}
+   cancels its open inputs and completes its open outputs normally.
+ * @apidoc[abort(error)](stream.KillSwitch) {scala="#abort(ex:Throwable):Unit" java="#abort(java.lang.Throwable)"}
+   cancels its open inputs and fails its open outputs with the supplied error.
+
+Only the first termination request takes effect.
 
 Scala
 :   @@snip [KillSwitch.scala](/stream/src/main/scala/org/apache/pekko/stream/KillSwitch.scala) { #kill-switch }
 
-After the first call to either `shutdown` or `abort`, all subsequent calls to any of these methods will be ignored.
-Stream completion is performed by both
-
- * cancelling its upstream.
- * completing (in case of `shutdown`) or failing (in case of `abort`) its downstream
-
-A `KillSwitch` can control the completion of one or multiple streams, and therefore comes in two different flavours.
-
 <a id="unique-kill-switch"></a>
 ### UniqueKillSwitch
 
-@apidoc[stream.UniqueKillSwitch] allows to control the completion of **one** materialized @apidoc[stream.Graph] of @apidoc[stream.FlowShape]. Refer to the
-below for usage examples.
+The following factories return graphs that materialize to a new, independent @apidoc[stream.UniqueKillSwitch] on each run:
+
+ * `KillSwitches.single` controls one flow (@apidoc[stream.FlowShape]).
+ * `KillSwitches.singleBidi` controls both directions of one bidirectional stage (@apidoc[stream.BidiShape]).
+   You cannot use the switch to stop just one direction.
+
+Ordinary stream signals are different. The bidirectional stage forwards completion or failure from one
+upstream to its matching downstream, and cancellation in the reverse direction. Other operators in the
+graph can still couple the two directions.
+
+The following examples use `KillSwitches.single`.
 
  * **Shutdown**
 
@@ -179,9 +181,8 @@ Java
 
 We now wrap the @apidoc[stream.*.Sink] and @apidoc[stream.*.Source] in a @apidoc[stream.*.Flow] using @apidoc[Flow.fromSinkAndSource](stream.*.Flow$) {scala="#fromSinkAndSource[I,O](sink:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SinkShape[I],_],source:org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[O],_]):org.apache.pekko.stream.scaladsl.Flow[I,O,org.apache.pekko.NotUsed]" java="#fromSinkAndSource(org.apache.pekko.stream.Graph,org.apache.pekko.stream.Graph)"}. This bundles
 up the two sides of the channel into one and forces users of it to always define a publisher and subscriber side
-(even if the subscriber side is dropping). It also allows us to attach a @apidoc[stream.KillSwitch] as
-a bidirectional operator (with `BidiShape`, created by `KillSwitches.singleBidi`) which in turn makes it possible to close both the original `Sink` and `Source` at the
-same time.
+(even if the subscriber side is dropping). We attach `KillSwitches.singleBidi` so that one command
+stops both publishing and receiving for that registration. Other registrations have their own switches.
 Finally, we add `backpressureTimeout` on the consumer side to ensure that subscribers that block the channel for more
 than 3 seconds are forcefully removed (and their stream failed).
 
@@ -208,9 +209,8 @@ Java
 A @apidoc[stream.*.PartitionHub$] can be used to route elements from a common producer to a dynamic set of consumers.
 The selection of consumer is done with a function. Each element can be routed to only one consumer. 
 
-The rate of the producer will be automatically adapted to the slowest consumer. In this case, the hub is a @apidoc[stream.*.Sink]
-to which the single producer must be attached first. Consumers can only be attached once the `Sink` has
-been materialized (i.e. the producer has been started). One example of using the `PartitionHub`:
+Attach the producer to the hub's @apidoc[stream.*.Sink] first. Each materialization of the resulting
+@apidoc[stream.*.Source] attaches a new consumer. For example:
 
 Scala
 :   @@snip [HubsDocSpec.scala](/docs/src/test/scala/docs/stream/HubsDocSpec.scala) { #partition-hub }
@@ -218,21 +218,31 @@ Scala
 Java
 :   @@snip [HubDocTest.java](/docs/src/test/java/jdocs/stream/HubDocTest.java) { #partition-hub }
 
-The `partitioner` function takes two parameters; the first is the number of active consumers and the second
-is the stream element. The function should return the index of the selected consumer for the given element, 
-i.e. `int` greater than or equal to 0 and less than number of consumers.
+The `partitioner` receives the number of active consumers (`size`) and the element. Return an index
+from `0` to `size - 1` to select one consumer, or `-1` to drop the element without selecting a consumer.
 
-The resulting @apidoc[stream.*.Source] can be materialized any number of times, each materialization effectively attaching
-a new consumer. If there are no consumers attached to this hub then it will not drop any elements but instead
-backpressure the upstream producer until consumers arrive. This behavior can be tweaked by using an operator,
-for example @apidoc[.buffer](stream.*.Source) {scala="#buffer(size:Int,overflowStrategy:org.apache.pekko.stream.OverflowStrategy):FlowOps.this.Repr[Out]" java="#buffer(int,org.apache.pekko.stream.OverflowStrategy)"} with a drop strategy, or attaching a consumer that drops all messages. If there
-are no other consumers, this will ensure that the producer is kept drained (dropping all elements) and once a new
-consumer arrives and messages are routed to the new consumer it will adaptively slow down, ensuring no more messages
-are dropped.
+The example sets `startAfterNrOfConsumers` to two. The hub waits for two consumers before it starts
+routing elements. This threshold applies only at startup, not when a consumer later disconnects.
+With no consumers attached, a running hub keeps any incoming jobs pending instead of dropping them.
+It never calls the partitioner with `size == 0`.
 
-It is possible to define how many initial consumers that are required before it starts emitting any messages
-to the attached consumers. While not enough consumers have been attached messages are buffered and when the
-buffer is full the upstream producer is backpressured. No messages are dropped.
+Pending jobs and jobs queued for all consumers count towards the same `bufferSize` limit. When this
+shared buffer fills, the hub backpressures the producer. A backlog of jobs routed to one slow consumer
+can fill it even if other consumers are ready.
+
+Once the hub has processed upstream completion, a new consumer completes without receiving any jobs,
+even if existing consumers are still draining their queues.
+
+Unlike `BroadcastHub`, which gives each active subscriber a copy, `PartitionHub` routes an element
+to at most one consumer. A drain such as `Sink.ignore` counts towards the startup threshold and remains
+eligible for routing when a worker joins. For example, with just a drain and a worker connected,
+routing consecutive non-negative job numbers by `job % size` sends the even jobs to one and the odd
+jobs to the other. The drain discards its share.
+
+If every job should go to a worker, do not leave a drain among the eligible consumers. Backpressure
+does not change the partitioner's choice. Adding
+@apidoc[.buffer](stream.*.Source) {scala="#buffer(size:Int,overflowStrategy:org.apache.pekko.stream.OverflowStrategy):FlowOps.this.Repr[Out]" java="#buffer(int,org.apache.pekko.stream.OverflowStrategy)"}
+with a dropping overflow strategy can also discard jobs.
 
 The above example illustrates a stateless partition function. For more advanced stateful routing the @java[@javadoc[ofStateful](pekko.stream.javadsl.PartitionHub$#ofStateful(java.lang.Class,org.apache.pekko.japi.function.Creator,int))]
 @scala[@scaladoc[statefulSink](pekko.stream.scaladsl.PartitionHub$#statefulSink[T](partitioner:()=%3E(org.apache.pekko.stream.scaladsl.PartitionHub.ConsumerInfo,T)=%3ELong,startAfterNrOfConsumers:Int,bufferSize:Int):org.apache.pekko.stream.scaladsl.Sink[T,org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.NotUsed]])] can be used. Here is an example of a stateful round-robin function:

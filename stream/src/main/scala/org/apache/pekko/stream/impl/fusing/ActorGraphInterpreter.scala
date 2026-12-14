@@ -578,7 +578,7 @@ import org.reactivestreams.Subscription
           // TODO: add interpreter name back
           if (GraphInterpreter.Debug) println(s" subscribe subscriber=$sub")
         } else
-          rejectAdditionalSubscriber(subscriber, s"${Logging.simpleName(this)}")
+          rejectAdditionalSubscriber(sub, s"${Logging.simpleName(this)}")
       }
 
     def requestMore(elements: Long): Unit = {
@@ -1005,7 +1005,7 @@ import org.reactivestreams.Subscription
     // Release reference to initial shell to avoid keeping it alive after it is shut down
     // when the actor is still alive hosting other subfused interpreters
     _initial = null
-    if (activeInterpreters.isEmpty) context.stop(self)
+    if (activeInterpreters.isEmpty && newShells.isEmpty) context.stop(self)
     else if (shortCircuitBuffer ne null) shortCircuitBatch()
   }
 

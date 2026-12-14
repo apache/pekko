@@ -161,21 +161,33 @@ private[fusing] object InflightSources {
   private[fusing] final class InflightPendingFutureSource[T](cb: InflightSource[T] => Unit)
       extends InflightSource[T]
       with (Try[T] => Unit) {
-    private var result: Try[T] = MapAsync.NotYetThere
-    private var consumed = false
+    // FlattenConcat can inspect the queued source before handling the completion callback.
+    @volatile private var result: Try[T] = MapAsync.NotYetThere
+    private var consumed = false // Only accessed on the interpreter thread.
+
     override def apply(result: Try[T]): Unit = {
       this.result = result
       cb(this)
     }
-    override def hasNext: Boolean = (result ne MapAsync.NotYetThere) && !consumed && hasFutureElement(result)
+    override def hasNext: Boolean = !consumed && hasFutureElement(result)
     override def next(): T =
       if (!consumed) {
         consumed = true
         result.get
       } else throw new NoSuchElementException("next called after completion")
-    override def hasFailed: Boolean = (result ne MapAsync.NotYetThere) && result.isFailure
-    override def failure: Option[Throwable] = if (result eq MapAsync.NotYetThere) None else result.failed.toOption
-    override def isClosed: Boolean = consumed || hasFailed ||
-      ((result ne MapAsync.NotYetThere) && !hasFutureElement(result))
+    override def hasFailed: Boolean = {
+      val current = result
+      (current ne MapAsync.NotYetThere) && current.isFailure
+    }
+    override def failure: Option[Throwable] = {
+      val current = result
+      if (current eq MapAsync.NotYetThere) None else current.failed.toOption
+    }
+    override def isClosed: Boolean =
+      if (consumed) true
+      else {
+        val current = result
+        (current ne MapAsync.NotYetThere) && !hasFutureElement(current)
+      }
   }
 }

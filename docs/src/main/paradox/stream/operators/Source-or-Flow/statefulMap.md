@@ -76,11 +76,11 @@ Java
 
 @@@div { .callout }
 
-**emits** the mapping function returns an element and downstream is ready to consume it
+**emits** a mapped element or an element returned by `onComplete` when downstream has demand
 
 **backpressures** downstream backpressures
 
-**completes** upstream completes
+**completes** upstream completes and any final element has been emitted
 
 **cancels** downstream cancels
 

@@ -9,7 +9,7 @@
 
 # wireTap
 
-Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements that pass through will also be sent to the wire-tap `Sink`, without the latter affecting the mainline flow.
+Lets a side `Sink` observe elements without backpressuring the main stream.
 
 @ref[Fan-out operators](../index.md#fan-out-operators)
 
@@ -23,22 +23,32 @@ Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements th
 
 ## Description
 
-Attaches the given `Sink` to this `Flow` as a wire tap, meaning that elements that pass
-through will also be sent to the wire-tap `Sink`, without the latter affecting the mainline flow.
-If the wire-tap `Sink` backpressures, elements that would've been sent to it will be dropped instead.
+With the `Sink` overload, each element goes to the main output. If the tap outlet has demand, it also
+receives the element. Otherwise the junction keeps the latest element for the tap, replacing any previous
+pending element.
+
+The function overload `wireTap(f)` uses `Sink.foreach(f)` as the tap, so the same rule applies:
+`f` is not guaranteed to see every element.
+
+For example, suppose the main output receives `1`, `2` and `3` before the tap requests anything. The tap can
+then receive `3` without waiting for the main output to request `4`.
+
+The junction keeps at most one pending element for the tap. Buffers or asynchronous boundaries further
+down the tap branch can hold additional elements. The stream can end without delivering the pending element.
+
+Use @ref[alsoTo](alsoTo.md) if the side `Sink` should backpressure the main stream.
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** element is available and demand exists from the downstream; the element will
-also be sent to the wire-tap `Sink` if there is demand.
+**emits** to the main output when an element is available and the main output has demand
 
-**backpressures** downstream backpressures
+**backpressures** when the main output backpressures
 
-**completes** upstream completes
+**completes** when upstream completes
 
-**cancels** downstream cancels
+**cancels** when the main output cancels
 
 @@@
 

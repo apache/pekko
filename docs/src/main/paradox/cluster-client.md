@@ -297,7 +297,7 @@ transport.
 ##### Single request-reply
 
 For request-reply interactions when there is only one reply message for each request
-it is more efficient to use the `ClusterClient.AskSend` message instead of
+it is more efficient to use the `ClusterClient.SendAsk` message instead of
 `ClusterClient.Send` as illustrated in the example. Then it doesn't have to
 setup a full bidirectional gRPC stream for each request but can use the @scala[`Future`]@java[`CompletionStage`]
 based API.

@@ -40,10 +40,13 @@ that has to be added explicitly:
 
 ## Description
 
-Creates a flow that zstd-compresses a stream of ByteStrings. Note that the compressor
-will SYNC_FLUSH after every @apidoc[util.ByteString] so that it is guaranteed that every @apidoc[util.ByteString]
-coming out of the flow can be fully decompressed without waiting for additional data. This may
-come at a compression performance cost for very small chunks.
+By default, the compressor flushes after each input @apidoc[util.ByteString] so a streaming decoder
+can read the data so far without waiting for the next element. Set `withAutoFlush(false)` to allow
+buffering across elements.
+
+Flushing does not end the zstd frame. The compressor finishes the frame when upstream completes
+normally. Feed the output chunks in order to a single decoder rather than decoding each
+@apidoc[util.ByteString] independently. The decoded chunks need not match the input element boundaries.
 
 Use the `zstd(level, dictionary)` overload to control the compression level and, optionally, to compress with a
 dictionary. Output compressed with a dictionary can only be decompressed with the same dictionary, see

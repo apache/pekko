@@ -327,11 +327,14 @@ object WireTap {
  *
  * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
  *
- * '''Emits when''' all of the outputs stops backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and the output selected by the partitioner has demand.
+ * Demand from any output can trigger a pull from upstream when no element is pending.
  *
- * '''Backpressures when''' one of the outputs backpressure
+ * '''Backpressures when''' the selected output is open but has no demand. The stage holds the element
+ * instead of pulling another one, even if other outputs have demand.
  *
- * '''Completes when''' upstream completes
+ * '''Completes when''' upstream completes normally and no element is pending. If the outputs stay open,
+ * the stage emits any pending element to its selected output before completing.
  *
  * '''Cancels when'''
  *   when any (eagerCancel=true) or all (eagerCancel=false) of the downstreams cancel

@@ -200,28 +200,49 @@ sent for all matching keys, also new keys added later.
 
 ### Delete
 
-A data entry can be deleted by sending a `Replicator.Delete` message to the local
-`Replicator`. As reply of the `Delete` a `Replicator.DeleteSuccess` is sent to
-the `replyTo` of the `Delete` if the value was successfully deleted according to the supplied
-consistency level within the supplied timeout. Otherwise a `Replicator.DeleteFailure`
-is sent. Note that `DeleteFailure` does not mean that the delete completely failed or
-was rolled back. It may still have been replicated to some nodes, and may eventually be replicated
-to all nodes.
+Send `Replicator.Delete` to the local `Replicator` to delete an entry. For a new deletion,
+the replicator sends `Replicator.DeleteSuccess` to `replyTo` if the requested consistency level is met
+within the timeout. A `Replicator.DeleteFailure` does not roll back the deletion: other replicas may
+already have seen it or may receive it later. For durable entries the store can also report a
+`Replicator.StoreFailure`.
 
-A deleted key cannot be reused again, but it is still recommended to delete unused
-data entries because that reduces the replication overhead when new nodes join the cluster.
-Subsequent `Delete`, `Update` and `Get` requests will be replied with `Replicator.DataDeleted`.
-Subscribers will receive `Replicator.Deleted`.
- 
+`Delete` leaves a marker (a *tombstone*) so that an older replica cannot bring back the
+deleted value. While the marker is present, the key cannot be reused. A subsequent `Delete` returns
+`Replicator.DataDeleted`, an `Update` returns `Replicator.UpdateDataDeleted` and a `Get` returns
+`Replicator.GetDataDeleted`. Subscribers can receive `Replicator.Deleted`.
+
 @@@ warning
 
-As deleted keys continue to be included in the stored data on each node as well as in gossip
-messages, a continuous series of updates and deletes of top-level entities will result in
-growing memory usage until an ActorSystem runs out of memory. To use Pekko Distributed Data
-where frequent adds and removes are required, you should use a fixed number of top-level data
-types that support both updates and removals, for example `ORMap` or `ORSet`.
+Tombstones take up space on each replica and participate in gossip. If you frequently add and remove
+items, consider storing them in an `ORMap` or `ORSet` under a fixed number of top-level keys. For data
+that can be discarded after inactivity, see @ref:[Expiry](#expiry).
 
 @@@
+
+### Expiry
+
+Expiry is off by default. To remove inactive entries, configure an exact key ID or a prefix ending in
+`*`. For example:
+
+```hocon
+pekko.cluster.distributed-data.expire-keys-after-inactivity {
+  "recent-searches" = 1 hour
+  "session-*" = 30 minutes
+}
+```
+
+An exact match takes precedence over a prefix. Use `"*"` to match every key.
+
+A `Get` refreshes the inactivity period of an existing entry, even a tombstone. Applying an `Update`
+or creating a tombstone also counts as activity. Replicas check for expiry periodically, not at a
+precise deadline.
+
+Unlike @ref:[Delete](#delete), expiry removes the entry without leaving a tombstone. It can also remove
+a tombstone left by `Delete`. The key can then be used again, but replicas may expire it at different
+times. Do not rely on expiry to prevent an older value from being replicated back.
+
+An existing subscriber receives `Replicator.Expired` if the entry is still absent when the notification
+is sent. A new subscription does not replay earlier expirations.
 
 ### Consistency
 

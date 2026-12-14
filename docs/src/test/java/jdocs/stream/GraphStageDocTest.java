@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import jdocs.AbstractJavaTest;
 import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
+import org.apache.pekko.actor.ActorRef;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.function.Function;
@@ -606,6 +607,70 @@ public class GraphStageDocTest extends AbstractJavaTest {
     assertEquals(Integer.valueOf(1), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
+  // #stage-actor
+  public static final class OneMessageSource extends GraphStage<SourceShape<String>> {
+    private final ActorRef listener;
+    private final Outlet<String> out = Outlet.create("OneMessageSource.out");
+    private final SourceShape<String> shape = SourceShape.of(out);
+
+    public OneMessageSource(ActorRef listener) {
+      this.listener = listener;
+    }
+
+    @Override
+    public SourceShape<String> shape() {
+      return shape;
+    }
+
+    @Override
+    public GraphStageLogic createLogic(Attributes attributes) {
+      return new GraphStageLogic(shape) {
+        {
+          setHandler(
+              out,
+              new AbstractOutHandler() {
+                @Override
+                public void onPull() {
+                  // Wait for the message.
+                }
+              });
+        }
+
+        @Override
+        public void preStart() {
+          GraphStageLogic.StageActor actor =
+              getStageActor(
+                  incoming -> {
+                    ActorRef sender = incoming._1();
+                    Object message = incoming._2();
+                    if (message instanceof String text) {
+                      sender.tell("received: " + text, stageActor().ref());
+                      emit(out, text, this::completeStage);
+                    }
+                    return scala.runtime.BoxedUnit.UNIT;
+                  });
+          listener.tell(actor.ref(), ActorRef.noSender());
+        }
+      };
+    }
+  }
+
+  // #stage-actor
+
+  @Test
+  public void demonstrateStageActor() throws Exception {
+    TestKit listener = new TestKit(system);
+    TestKit sender = new TestKit(system);
+    CompletionStage<List<String>> result =
+        Source.fromGraph(new OneMessageSource(listener.getRef())).runWith(Sink.seq(), system);
+
+    ActorRef address = listener.expectMsgClass(ActorRef.class);
+    sender.send(address, "hello");
+    sender.expectMsgEquals("received: hello");
+    assertEquals(address, sender.getLastSender());
+    assertEquals(List.of("hello"), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
   // #materialized
   public class FirstValue<A>
       extends AbstractGraphStageWithMaterializedValue<FlowShape<A, A>, CompletionStage<A>> {
@@ -666,6 +731,7 @@ public class GraphStageDocTest extends AbstractJavaTest {
 
   // #materialized
 
+  @Test
   public void demonstrateACustomMaterializedValue() throws Exception {
     // tests:
     RunnableGraph<CompletionStage<Integer>> flow =

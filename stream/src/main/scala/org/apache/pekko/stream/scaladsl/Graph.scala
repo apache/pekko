@@ -767,12 +767,10 @@ object WireTap {
 }
 
 /**
- * Fan-out the stream to two output streams - a 'main' and a 'tap' one. Each incoming element is emitted
- * to the 'main' output; elements are also emitted to the 'tap' output if there is demand;
- * otherwise they are dropped.
+ * Sends each incoming element to the main output and, if it has demand, to the tap output.
+ * While the tap has no demand, the junction keeps only the latest element for a later pull.
  *
- * '''Emits when''' element is available and demand exists from the 'main' output; the element will
- * also be sent to the 'tap' output if there is demand.
+ * '''Emits when''' an element is available and the main output has demand
  *
  * '''Backpressures when''' the 'main' output backpressures
  *
@@ -959,7 +957,7 @@ final class Partition[T](val outputPorts: Int, val partitioner: T => Int, val ea
                   else if (outPendingElem != null && idx == outPendingIdx) {
                     outPendingElem = null
                     if (isClosed(in))
-                      cancelStage(cause)
+                      completeStage()
                     else if (!hasBeenPulled(in))
                       pull(in)
                   }
@@ -1712,11 +1710,17 @@ object GraphDSL extends GraphApply {
       } catch {
         case NonFatal(ex) =>
           if (!traversalBuilderInProgress.isUnwired(from))
-            throw new IllegalArgumentException(s"[${from.s}] is already connected")
+            throw unavailablePort(from.s)
           else if (!traversalBuilderInProgress.isUnwired(to))
-            throw new IllegalArgumentException(s"[${to.s}] is already connected")
+            throw unavailablePort(to.s)
           else throw ex
       }
+
+    // The traversal tracks free ports, not whether a missing port was ever added to this builder.
+    private def unavailablePort(name: String): IllegalArgumentException =
+      new IllegalArgumentException(
+        s"[$name] is already connected or does not belong to this builder. " +
+        "Wire each port once, using the shape returned by builder.add(...) or supplied by the graph factory.")
 
     /**
      * Import a graph into this module, performing a deep copy, discarding its

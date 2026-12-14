@@ -20,14 +20,24 @@ Defers creation and materialization of a `Sink` until there is a first element.
 
 ## Description
 
-When the first element comes from upstream the `Future[Sink]` is created. When that completes successfully with a sink
-that is materialized and inserted in the stream.
-The internal `Sink` will not be created if the stream completes or fails before any element got through.
+When the first element arrives, `lazyFutureSink` calls the factory to get a `Future` of a sink.
+If the nested sink is materialized, the outer `Future[M]` provides its materialized value `M`.
+If `M` is itself a `Future`, the outer future does not wait for it to complete.
 
-The materialized value of the `Sink` will be the materialized value of the created internal sink if it is materialized
-and failed with a `org.apache.pekko.stream.NeverMaterializedException` if the stream fails or completes without the sink being materialized.
+If upstream ends before the first element, the factory is not called:
 
-Can be combined with @ref:[prefixAndTail](../Source-or-Flow/prefixAndTail.md) to base the sink on the first element.
+* If upstream completes normally, the outer future fails with `NeverMaterializedException`.
+* If upstream fails, the outer future fails with the upstream error.
+
+If the factory throws a non-fatal exception or returns a failed future,
+the outer future reports the factory error unless it has already failed. An upstream failure
+can still fail the outer future before the factory result is processed. In that case, the nested
+sink is not materialized.
+
+The first element triggers the factory call. The factory takes no arguments.
+On a normal run, the nested sink receives that element on its first pull.
+If the first element determines which sink to use, inspect the prefix returned by
+@ref:[`prefixAndTail(1)`](../Source-or-Flow/prefixAndTail.md) outside the factory.
 
 If you need empty streams to complete normally, use @ref:[eagerFutureSink](eagerFutureSink.md).
 
@@ -37,7 +47,7 @@ See also @ref:[lazySink](lazySink.md), @ref:[futureSink](futureSink.md).
 
 @@@div { .callout }
 
-**cancels** if the future fails or if the created sink cancels 
+**cancels** if the factory fails or the nested sink cancels
 
 **backpressures** when initialized and when created sink backpressures
 

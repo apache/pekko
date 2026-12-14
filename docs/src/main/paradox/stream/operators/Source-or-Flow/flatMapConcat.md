@@ -29,7 +29,18 @@ concatenation. This means each source is fully consumed before consumption of th
 Since 1.2.0, an overload accepting a `parallelism` parameter can be used to configure the maximum number of in-flight
 sources that are materialized at the same time. The elements are still emitted in order, one source after the other.
 
-With parallelism greater than one, `Source.fromJavaStream` can open a Java stream before its turn to emit.
+If the mapping function throws a non-fatal exception before returning a `Source`, the
+@ref:[supervision strategy](../../stream-error.md#supervision-strategies) applies. The default `Stop` fails
+the stream. With `Resume`, the operator skips that input and continues.
+
+In the example below, configuring `Resume` would skip a customer if `lookupCustomerEvents` throws.
+If the returned `Source` instead signals a failure to `flatMapConcat`, the stream fails even with `Resume`.
+With `parallelism` greater than one, a later source's failure may surface only when its turn to emit arrives.
+
+To keep processing other customers, handle expected failures inside the returned `Source`.
+This does not undo events already delivered.
+
+With `parallelism` greater than one, `Source.fromJavaStream` can open a Java stream before its turn to emit.
 If the current substream signals a failure, `flatMapConcat` closes the Java streams it has already opened for later sources.
 
 See also: @ref:[flatMapMerge](flatMapMerge.md), @ref:[mapConcat](mapConcat.md)

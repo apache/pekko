@@ -15,32 +15,53 @@ package docs.stream.operators.flow
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.actor.ActorSystem
 import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
+import pekko.testkit.PekkoSpec
 
 import scala.concurrent.Future
+import scala.concurrent.Promise
 
-class FutureFlow {
-
-  implicit val system: ActorSystem = ???
+class FutureFlow extends PekkoSpec {
   import system.dispatcher
 
-  def compileOnlyBaseOnFirst(): Unit = {
-    // #base-on-first-element
-    def processingFlow(id: Int): Future[Flow[Int, String, NotUsed]] =
-      Future {
-        Flow[Int].map(n => s"id: $id, value: $n")
+  // #base-on-first-element
+  // For input 1 to 10, look up the label for id 1 and apply it to values 2 to 10.
+  def process(input: Source[Int, NotUsed])(loadLabel: Int => Future[String]): Source[String, NotUsed] =
+    input.prefixAndTail(1).flatMapConcat { case (prefix, tail) =>
+      prefix.headOption match {
+        case Some(id) =>
+          val processingFlow = loadLabel(id).map(label => Flow[Int].map(n => s"$label, value: $n"))
+          tail.via(Flow.futureFlow(processingFlow))
+        case None => Source.empty
       }
+    }
+  // #base-on-first-element
 
-    val source: Source[String, NotUsed] =
-      Source(1 to 10).prefixAndTail(1).flatMapConcat {
-        case (List(id: Int), tail) =>
-          // base the Future flow creation on the first element
-          tail.via(Flow.futureFlow(processingFlow(id)))
-        case _ => throw new RuntimeException() // compiler exhaustiveness check pleaser
+  "Flow.futureFlow" must {
+    "configure the tail using the first element" in {
+      val requestedId = Promise[Int]()
+      val label = Promise[String]()
+      val source = process(Source(1 to 10)) { id =>
+        requestedId.success(id)
+        label.future
       }
-    // #base-on-first-element
+      val result = source.runWith(Sink.seq)
+
+      requestedId.future.futureValue shouldBe 1
+      result.isCompleted shouldBe false
+      label.success("id: 1")
+      result.futureValue shouldBe (2 to 10).map(n => s"id: 1, value: $n")
+    }
+
+    "complete without a lookup for empty input" in {
+      process(Source.empty[Int])(_ => fail("unexpected lookup")).runWith(Sink.seq).futureValue shouldBe empty
+    }
+
+    "propagate a failed lookup" in {
+      val cause = new RuntimeException("lookup failed")
+      process(Source(1 to 2))(_ => Future.failed(cause)).runWith(Sink.seq).failed.futureValue shouldBe cause
+    }
   }
-
 }

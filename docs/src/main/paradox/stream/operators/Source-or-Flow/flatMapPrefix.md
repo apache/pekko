@@ -25,6 +25,25 @@ Take up to *n* elements from the stream (less than *n* only if the upstream comp
 then apply *f* on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
 This method returns a flow consuming the rest of the stream producing the materialized flow's output.
 
+## Example
+
+Use `flatMapPrefix(1)` to choose a flow based on the first element. The factory sees the prefix,
+but the flow it returns receives only the remaining elements. If the input completes without
+emitting an element, the factory receives an empty prefix.
+
+In this example, a first element of `1` selects a flow that multiplies by ten.
+Any other first element selects a flow that passes its input through unchanged.
+
+Scala
+:   @@snip [FlowDocSpec.scala](/docs/src/test/scala/docs/stream/FlowDocSpec.scala) { #flatMapPrefix }
+
+Java
+:   @@snip [FlowDocTest.java](/docs/src/test/java/jdocs/stream/FlowDocTest.java) { #flatMapPrefix }
+
+For input `[1, 2, 3]`, `scale(false)` treats the first element as a header and emits `[20, 30]`.
+With `scale(true)`, @ref:[`prepend`](prepend.md) puts the first element back before the transformation,
+so the output is `[10, 20, 30]`. Both versions emit nothing for empty input.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

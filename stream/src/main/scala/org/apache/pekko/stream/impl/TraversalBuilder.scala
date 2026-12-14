@@ -797,16 +797,18 @@ import pekko.util.OptionVal
       graphStage: GraphStageWithMaterializedValue[? <: Shape, ?]): LinearTraversalBuilder = {
     val builder = graphStage.traversalBuilder
     val attributes = builder.attributes
-    val linear = builder match {
-      case atomic: AtomicTraversalBuilder =>
-        LinearTraversalBuilder.fromModule(atomic.module, Attributes.none)
+    builder match {
+      case atomic: AtomicTraversalBuilder => fromModule(atomic.module, attributes)
+      case _ if attributes.isAsync        =>
+        // The generic builder already wraps this single stage in an island. Give the linear builder its own
+        // island without importing the generic one as well.
+        fromModule(GraphStageModule(graphStage.shape, attributes, graphStage), attributes).makeIsland(GraphStageTag)
       case _ =>
         val builderWithoutAttributes =
           if (attributes eq Attributes.none) builder else builder.setAttributes(Attributes.none)
-        fromBuilder(builderWithoutAttributes, graphStage.shape, Keep.right)
+        val linear = fromBuilder(builderWithoutAttributes, graphStage.shape, Keep.right)
+        if (attributes eq Attributes.none) linear else linear.setAttributes(attributes)
     }
-
-    if (attributes eq Attributes.none) linear else linear.setAttributes(attributes)
   }
 }
 
@@ -891,10 +893,9 @@ import pekko.util.OptionVal
           copy(
             inPort = OptionVal.None,
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder
-                .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
-                .concat(traversalSoFar)),
+            traversalSoFar = beforeBuilder
+              .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
+              .concat(traversalSoFar),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
@@ -932,8 +933,9 @@ import pekko.util.OptionVal
         case OptionVal.Some(composite) =>
           copy(
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar))),
+            // The completed traversal wraps this builder's scope exactly once.
+            traversalSoFar =
+              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar)),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
@@ -958,7 +960,17 @@ import pekko.util.OptionVal
   def append(toAppend: LinearTraversalBuilder, matCompose: AnyFunction2): LinearTraversalBuilder = {
 
     if (toAppend.isEmpty) {
-      copy(traversalSoFar = PushNotUsed.concat(LinearTraversalBuilder.addMatCompose(traversalSoFar, matCompose)))
+      if (pendingBuilder.isEmpty) {
+        copy(traversalSoFar = PushNotUsed.concat(LinearTraversalBuilder.addMatCompose(traversalSoFar, matCompose)))
+      } else if (matCompose eq Keep.left) {
+        this
+      } else {
+        // The pending composite and the existing tail produce the left value before the empty right value.
+        val composed =
+          if ((matCompose eq Keep.right) || (matCompose eq Keep.none)) traversalSoFar.concat(Pop).concat(PushNotUsed)
+          else traversalSoFar.concat(PushNotUsed).concat(Compose(matCompose))
+        copy(traversalSoFar = composed)
+      }
     } else if (this.isEmpty) {
       toAppend.copy(
         traversalSoFar = toAppend.traversalSoFar.concat(LinearTraversalBuilder.addMatCompose(traversal, matCompose)))

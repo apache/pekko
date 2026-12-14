@@ -17,6 +17,7 @@
 
 package org.apache.pekko.stream.impl.fusing
 
+import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.concurrent.Future
 import scala.util.{ Failure, Try }
@@ -31,6 +32,15 @@ import pekko.stream.scaladsl.Source
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.{ Attributes, FlowShape, Graph, Inlet, Outlet, SourceShape, SubscriptionWithCancelException }
 import pekko.util.OptionVal
+
+/**
+ * INTERNAL API
+ */
+@InternalApi
+private[pekko] object FlattenConcat {
+  // Only check inlets: probing an iterator could run user code, and a pending future may still be publishing its result.
+  private sealed trait MaterializedSource[T] extends InflightSource[T]
+}
 
 /**
  * INTERNAL API
@@ -220,8 +230,17 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
         queue.enqueue(inflightSource)
       }
 
+      @tailrec
+      private def discardDrainedInlets(): Unit = queue.peek() match {
+        case src: FlattenConcat.MaterializedSource[?] if src.isClosed && !src.hasNext && !src.hasFailed =>
+          queue.dropHead()
+          if (queue.nonEmpty) discardDrainedInlets()
+          else if (isClosed(in)) completeStage()
+        case _ =>
+      }
+
       private def attachAndMaterializeSource(source: Graph[SourceShape[T], M]): Unit = {
-        object inflightSource extends InflightSource[T] { self =>
+        object inflightSource extends FlattenConcat.MaterializedSource[T] { self =>
           private val sinkIn = new SubSinkInlet[T]("FlattenConcatSink")
           private var upstreamFailure = Option.empty[Throwable]
           sinkIn.setHandler(new InHandler {
@@ -248,7 +267,12 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
           final override def isClosed: Boolean = sinkIn.isClosed
           final override def failure: Option[Throwable] = upstreamFailure
           final override def next(): T = sinkIn.grab()
-          final override def tryPull(): Unit = if (!sinkIn.isClosed && !sinkIn.hasBeenPulled) sinkIn.pull()
+          final override def tryPull(): Unit = {
+            // An empty inlet may have finished behind the old head. Its completion is
+            // not sent again, even if the old head consumed the last downstream demand.
+            if (sinkIn.isClosed) discardDrainedInlets()
+            else if (!sinkIn.hasBeenPulled) sinkIn.pull()
+          }
         }
         if (isAvailable(out) && queue.isEmpty) {
           // this is the first one, pull

@@ -75,6 +75,44 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       probe.expectComplete()
     }
 
+    for ((name, buffer, off, len) <- Seq(
+        ("negative offset", Array[Byte](6, 7, 8), -1, 1),
+        ("negative length", Array[Byte](6, 7, 8), 0, -1),
+        ("slice exceeds the array", Array[Byte](6, 7, 8), 2, 2),
+        ("empty slice starts past the array", Array[Byte](6, 7, 8), 4, 0),
+        ("nonempty slice of an empty array", Array.emptyByteArray, 0, 1))) {
+      s"reject invalid bulk writes without emitting data ($name)" in {
+        val (out, chunks) = StreamConverters.asOutputStream().toMat(Sink.seq[ByteString])(Keep.both).run()
+        try {
+          intercept[IndexOutOfBoundsException] {
+            out.write(buffer, off, len)
+          }
+          out.write(9)
+        } finally {
+          out.close()
+        }
+
+        chunks.futureValue shouldBe Seq(ByteString(9))
+      }
+    }
+
+    "reject null arrays before checking bulk write bounds" in {
+      val (out, chunks) = StreamConverters.asOutputStream().toMat(Sink.seq[ByteString])(Keep.both).run()
+      try {
+        intercept[NullPointerException] {
+          out.write(null, 0, 0)
+        }
+        intercept[NullPointerException] {
+          out.write(null, -1, 1)
+        }
+        out.write(9)
+      } finally {
+        out.close()
+      }
+
+      chunks.futureValue shouldBe Seq(ByteString(9))
+    }
+
     // https://github.com/akka/akka/issues/25983
     "not truncate the stream on close" in {
       for (_ <- 1 to 10) {
@@ -87,6 +125,35 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         outputStream.close()
         result.futureValue should be(ByteString(bytesArray))
       }
+    }
+
+    for ((kind, bytes) <- List("empty" -> ByteString.empty, "nonempty" -> ByteString(1, 2, 3))) {
+      s"ignore another close after normal completion with $kind output" in {
+        val (outputStream, received) =
+          StreamConverters.asOutputStream().toMat(Sink.seq[ByteString])(Keep.both).run()
+        if (bytes.nonEmpty) outputStream.write(bytes.toArray)
+
+        outputStream.close()
+        received.futureValue.foldLeft(ByteString.empty)(_ ++ _) shouldBe bytes
+        outputStream.close()
+      }
+    }
+
+    "drain pending bytes after another close before the first request" in {
+      val (outputStream, probe) = StreamConverters
+        .asOutputStream(timeout)
+        .addAttributes(inputBuffer(2, 2))
+        .toMat(TestSink[ByteString]())(Keep.both)
+        .run()
+      val subscription = probe.expectSubscription()
+      try {
+        outputStream.write(Array[Byte](1, 2, 3))
+        outputStream.close()
+        outputStream.close()
+
+        subscription.request(1)
+        probe.expectNext(ByteString(1, 2, 3)).expectComplete()
+      } finally subscription.cancel()
     }
 
     "not block flushes when buffer is empty" in {
@@ -140,6 +207,7 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       outputStream.close()
       probe.expectComplete()
       the[Exception] thrownBy outputStream.write(bytesArray) shouldBe a[IOException]
+      the[Exception] thrownBy outputStream.write(bytesArray, bytesArray.length, 0) shouldBe a[IOException]
     }
 
     "throw IOException when writing to the stream after the subscriber has cancelled the reactive stream" in {

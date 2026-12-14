@@ -290,9 +290,13 @@ end up on the same node.
 
 ### Custom shard allocation
 
-An optional custom shard allocation strategy can be passed into the optional parameter when initializing an entity type 
-or explicitly using the @apidoc[withAllocationStrategy](typed.*.Entity) {scala="#withAllocationStrategy(newAllocationStrategy:org.apache.pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy):org.apache.pekko.cluster.sharding.typed.scaladsl.Entity[M,E]" java="#withAllocationStrategy(org.apache.pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy)"} function.
-See the API documentation of @scala[@scaladoc[ShardAllocationStrategy](pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy)]@java[@javadoc[AbstractShardAllocationStrategy](pekko.cluster.sharding.ShardCoordinator.AbstractShardAllocationStrategy)] for details of how to implement a custom `ShardAllocationStrategy`.
+To customize shard allocation, @scala[implement @scaladoc[ShardAllocationStrategy](pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy)]@java[extend @javadoc[AbstractShardAllocationStrategy](pekko.cluster.sharding.ShardCoordinator.AbstractShardAllocationStrategy)]
+and override `allocateShard` and `rebalance`.
+@java[Both callbacks take Java collections and return a `CompletionStage`.]
+
+Call @apidoc[withAllocationStrategy](typed.*.Entity) {scala="#withAllocationStrategy(newAllocationStrategy:org.apache.pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy):org.apache.pekko.cluster.sharding.typed.scaladsl.Entity[M,E]" java="#withAllocationStrategy(org.apache.pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy)"}
+on your `Entity`, then pass the returned `Entity` to `ClusterSharding.init`:
+`sharding.init(entity.withAllocationStrategy(strategy))`. The original `Entity` is unchanged.
 
 ## How it works
 
@@ -798,7 +802,7 @@ See also additional information about how to make @ref:[smooth rolling updates](
 Two requests to inspect the cluster state are available:
 
 @apidoc[cluster.sharding.typed.GetShardRegionState] which will reply with a 
-@apidoc[ShardRegion.CurrentShardRegionState] that contains the identifiers of the shards running in
+@scaladoc[ShardRegion.CurrentShardRegionState](pekko.cluster.sharding.ShardRegion$$CurrentShardRegionState) that contains the identifiers of the shards running in
 a Region and what entities are alive for each of them.
 
 Scala
@@ -808,7 +812,7 @@ Java
 :  @@snip [ShardingCompileOnlyTest.java](/cluster-sharding-typed/src/test/java/jdocs/org/apache/pekko/cluster/sharding/typed/ShardingCompileOnlyTest.java) { #get-shard-region-state }
 
 @apidoc[cluster.sharding.typed.GetClusterShardingStats] which will query all the regions in the cluster and reply with a
-@apidoc[ShardRegion.ClusterShardingStats] containing the identifiers of the shards running in each region and a count
+@scaladoc[ShardRegion.ClusterShardingStats](pekko.cluster.sharding.ShardRegion$$ClusterShardingStats) containing the identifiers of the shards running in each region and a count
 of entities that are alive in each shard.
 
 Scala

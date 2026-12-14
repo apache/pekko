@@ -27,6 +27,9 @@ source can emit further elements or complete without emitting any.
 
 Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
 
+If the alternative comes from @ref[`fromJavaStream`](../Source/fromJavaStream.md), its Java stream is closed when the
+alternative source stops, including on failure or cancellation.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

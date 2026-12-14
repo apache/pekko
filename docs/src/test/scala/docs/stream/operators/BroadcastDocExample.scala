@@ -14,57 +14,59 @@
 package docs.stream.operators
 
 import org.apache.pekko
-import pekko.actor.ActorSystem
-import pekko.stream.scaladsl.Broadcast
+import pekko.testkit.PekkoSpec
 
-import java.util.concurrent.ThreadLocalRandom
-import scala.concurrent.Future
+class BroadcastDocExample extends PekkoSpec {
 
-object BroadcastDocExample {
+  "Broadcast the same input to three sinks with and without async boundaries" in {
+    // #broadcast
+    import scala.concurrent.Future
+    import org.apache.pekko
+    import pekko.NotUsed
+    import pekko.stream.ClosedShape
+    import pekko.stream.scaladsl.{ Broadcast, GraphDSL, RunnableGraph, Sink, Source }
 
-  implicit val system: ActorSystem = ActorSystem("BroadcastDocExample")
+    val source: Source[Int, NotUsed] = Source(1 to 10)
 
-  // #broadcast
-  import org.apache.pekko
-  import pekko.NotUsed
-  import pekko.stream.ClosedShape
-  import pekko.stream.scaladsl.GraphDSL
-  import pekko.stream.scaladsl.RunnableGraph
-  import pekko.stream.scaladsl.Sink
-  import pekko.stream.scaladsl.Source
+    val countSink: Sink[Int, Future[Int]] = Sink.fold(0)((acc, _) => acc + 1)
+    val minSink: Sink[Int, Future[Int]] = Sink.reduce[Int](math.min)
+    val maxSink: Sink[Int, Future[Int]] = Sink.reduce[Int](math.max)
 
-  val source: Source[Int, NotUsed] =
-    Source.fromIterator(() => Iterator.continually(ThreadLocalRandom.current().nextInt(100))).take(100)
+    val (count, min, max) =
+      RunnableGraph
+        .fromGraph(GraphDSL.createGraph(countSink, minSink, maxSink)(Tuple3.apply) {
+          implicit builder => (countS, minS, maxS) =>
+            import GraphDSL.Implicits._
+            val broadcast = builder.add(Broadcast[Int](3))
+            source           ~> broadcast
+            broadcast.out(0) ~> countS
+            broadcast.out(1) ~> minS
+            broadcast.out(2) ~> maxS
+            ClosedShape
+        })
+        .run()
+    // #broadcast
+    count.futureValue shouldBe 10
+    min.futureValue shouldBe 1
+    max.futureValue shouldBe 10
 
-  val countSink: Sink[Int, Future[Int]] = Sink.fold(0)((acc, elem) => acc + 1)
-  val minSink: Sink[Int, Future[Int]] = Sink.fold(0)((acc, elem) => math.min(acc, elem))
-  val maxSink: Sink[Int, Future[Int]] = Sink.fold(0)((acc, elem) => math.max(acc, elem))
-
-  val (count: Future[Int], min: Future[Int], max: Future[Int]) =
-    RunnableGraph
-      .fromGraph(GraphDSL.createGraph(countSink, minSink, maxSink)(Tuple3.apply) {
-        implicit builder => (countS, minS, maxS) =>
-          import GraphDSL.Implicits._
-          val broadcast = builder.add(Broadcast[Int](3))
-          source           ~> broadcast
-          broadcast.out(0) ~> countS
-          broadcast.out(1) ~> minS
-          broadcast.out(2) ~> maxS
-          ClosedShape
-      })
-      .run()
-  // #broadcast
-
-  // #broadcast-async
-  RunnableGraph.fromGraph(GraphDSL.createGraph(countSink.async, minSink.async, maxSink.async)(Tuple3.apply) {
-    implicit builder => (countS, minS, maxS) =>
-      import GraphDSL.Implicits._
-      val broadcast = builder.add(Broadcast[Int](3))
-      source           ~> broadcast
-      broadcast.out(0) ~> countS
-      broadcast.out(1) ~> minS
-      broadcast.out(2) ~> maxS
-      ClosedShape
-  })
-  // #broadcast-async
+    // #broadcast-async
+    val (asyncCount, asyncMin, asyncMax) =
+      RunnableGraph
+        .fromGraph(GraphDSL.createGraph(countSink.async, minSink.async, maxSink.async)(Tuple3.apply) {
+          implicit builder => (countS, minS, maxS) =>
+            import GraphDSL.Implicits._
+            val broadcast = builder.add(Broadcast[Int](3))
+            source           ~> broadcast
+            broadcast.out(0) ~> countS
+            broadcast.out(1) ~> minS
+            broadcast.out(2) ~> maxS
+            ClosedShape
+        })
+        .run()
+    // #broadcast-async
+    asyncCount.futureValue shouldBe 10
+    asyncMin.futureValue shouldBe 1
+    asyncMax.futureValue shouldBe 10
+  }
 }

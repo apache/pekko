@@ -9,7 +9,7 @@
 
 # StreamConverters.asInputStream
 
-Create a sink which materializes into an `InputStream` that can be read to trigger demand through the sink.
+Create a sink that exposes the stream's bytes through a blocking `InputStream`.
 
 @ref[Additional Sink and Source converters](../index.md#additional-sink-and-source-converters)
 
@@ -20,22 +20,36 @@ Create a sink which materializes into an `InputStream` that can be read to trigg
 
 ## Description
 
-Create a sink which materializes into an `InputStream` that can be read to trigger demand through the sink.
-Bytes emitted through the stream will be available for reading through the `InputStream`
+The sink starts pulling when the stream starts, even before the first read. It can buffer
+`ByteString` elements while it has room. Use `Attributes.inputBuffer` to configure this buffer.
 
-The `InputStream` will be ended when the stream flowing into this `Sink` completes, and closing the
-`InputStream` will cancel the inflow of this `Sink`.
+A read can block the **calling thread** while waiting for initialization or data. The sink inherits the
+stream dispatcher by default. Changing it does not move the call to `read`. Run the stream first,
+then read on an application executor suited to blocking work, not in `mapMaterializedValue` or a
+callback needed for stream progress.
+If a read is interrupted while waiting for the stream, it throws an `IOException` with the interruption as its cause.
+
+A valid zero-length read returns `0` immediately, even for an empty destination array. Invalid destination
+ranges throw `IndexOutOfBoundsException` without consuming bytes.
+
+After normal completion, the reader can drain buffered data before seeing end of input.
+Closing the `InputStream` cancels the sink if it is still running.
+
+If the upstream stream fails, the read that observes the failure throws an `IOException` with the upstream failure as its
+cause. Further non-empty reads return `-1` while the `InputStream` remains open.
 
 ## Reactive Streams semantics
 
 @@@div { .callout }
 **cancels** when the `InputStream` is closed
 
-**backpressures** when no read is pending on the `InputStream`
+**backpressures** when the input buffer has no room for more data
 @@@
 
 ## Example
-Here is an example of a @apidoc[Sink] that reads the contents from the source, converts it into uppercase and materializes into a @javadoc[java.io.InputStream](java.io.InputStream)
+
+Read one byte and then the end-of-input marker on `blockingIo`, an application-managed
+@scala[`ExecutionContext`]@java[`ExecutorService`] independent of the stream callbacks.
 
 Scala
 :   @@snip [ToFromJavaIOStreams.scala](/docs/src/test/scala/docs/stream/operators/converters/ToFromJavaIOStreams.scala) { #asJavaInputStream }
