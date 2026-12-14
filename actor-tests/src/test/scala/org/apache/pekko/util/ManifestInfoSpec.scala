@@ -14,6 +14,7 @@
 package org.apache.pekko.util
 
 import org.apache.pekko
+import pekko.actor.ActorSystemImpl
 import pekko.testkit.PekkoSpec
 
 class ManifestInfoSpec extends PekkoSpec {
@@ -30,6 +31,17 @@ class ManifestInfoSpec extends PekkoSpec {
         "You can solve this by adding an explicit dependency on version 1.0.2 of the [pekko-persistence, pekko-cluster] artifacts to your project. " +
         "Here's a complete collection of detected artifacts: (1.0.1, [pekko-cluster, pekko-persistence]), (1.0.2, [pekko-actor]). " +
         "See also: https://pekko.apache.org/docs/pekko/current/common/binary-compatibility-rules.html#mixed-versioning-is-not-allowed")
+    }
+
+    "check the version of pekko-serialization-jackson3" in {
+      val allModules = system.asInstanceOf[ActorSystemImpl].allModules
+      allModules should contain("pekko-serialization-jackson")
+      allModules should contain("pekko-serialization-jackson3")
+    }
+
+    "not list a module twice in the modules checked by the ActorSystem" in {
+      val allModules = system.asInstanceOf[ActorSystemImpl].allModules
+      allModules.diff(allModules.distinct) shouldBe empty
     }
 
     "support dynver" in {

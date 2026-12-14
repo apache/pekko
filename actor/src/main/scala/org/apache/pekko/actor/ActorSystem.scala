@@ -1041,8 +1041,13 @@ private[pekko] class ActorSystemImpl(
 
   override def classicSystem: ActorSystem = this
 
-  // Used for ManifestInfo.checkSameVersion
-  private def allModules: List[String] =
+  /**
+   * INTERNAL API
+   *
+   * Used for ManifestInfo.checkSameVersion
+   */
+  @InternalApi
+  private[pekko] def allModules: List[String] =
     List(
       "pekko-actor",
       "pekko-actor-testkit-typed",
@@ -1069,11 +1074,11 @@ private[pekko] class ActorSystemImpl(
       "pekko-protobuf-v3",
       "pekko-remote",
       "pekko-serialization-jackson",
+      "pekko-serialization-jackson3",
       "pekko-slf4j",
       "pekko-stream",
       "pekko-stream-testkit",
-      "pekko-stream-typed",
-      "pekko-stream-testkit")
+      "pekko-stream-typed")
 
   @volatile private var _initialized = false
 
