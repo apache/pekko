@@ -19,23 +19,16 @@ import scala.concurrent.duration._
 import org.apache.pekko
 import pekko.actor.RootActorPath
 import pekko.actor._
-import pekko.remote.RARP
+import pekko.remote.{ RARP, RemoteScope }
 import pekko.testkit.SocketUtil
 import pekko.testkit._
 
 import com.typesafe.config.ConfigFactory
 
 object RemoteDeathWatchSpec {
-  val otherPort = ArteryMultiNodeSpec.freePort(ConfigFactory.load())
-
-  val config = ConfigFactory.parseString(s"""
+  val config = ConfigFactory.parseString("""
     pekko {
-        actor {
-            provider = remote
-            deployment {
-                /watchers.remote = "pekko://other@localhost:$otherPort"
-            }
-        }
+        actor.provider = remote
         test.filter-leeway = 10s
         remote.use-unsafe-remote-features-outside-cluster = on
         remote.watch-failure-detector.acceptable-heartbeat-pause = 2s
@@ -58,14 +51,23 @@ class RemoteDeathWatchSpec
     with ImplicitSender
     with DefaultTimeout
     with DeathWatchSpec {
-  import RemoteDeathWatchSpec._
 
   system.eventStream.publish(TestEvent.Mute(EventFilter[io.aeron.exceptions.RegistrationException]()))
 
   val other =
-    newRemoteSystem(name = Some("other"), extraConfig = Some(s"pekko.remote.artery.canonical.port=$otherPort"))
+    newRemoteSystem(name = Some("other"), extraConfig = Some("pekko.remote.artery.canonical.port=0"))
+
+  // DeathWatchSpec creates its supervisor lazily, so we can use the address published after startup.
+  RARP(system).provider.deployer.deploy(Deploy("/watchers", scope = RemoteScope(address(other))))
 
   override def expectedTestDuration: FiniteDuration = 120.seconds
+
+  "point the watcher supervisor reference at the other system's advertised address" in {
+    other.settings.config.getInt("pekko.remote.artery.canonical.port") shouldBe 0
+    val watcherAddress = supervisor.path.address
+    watcherAddress.port.exists(_ > 0) shouldBe true
+    watcherAddress should ===(address(other))
+  }
 
   "receive Terminated when system of de-serialized ActorRef is not running" in {
     val probe = TestProbe()
