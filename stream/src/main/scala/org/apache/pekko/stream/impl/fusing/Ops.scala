@@ -2372,6 +2372,15 @@ private[pekko] object TakeWithin {
   override def createLogic(attr: Attributes) =
     new GraphStageLogic(shape) with InHandler with OutHandler {
       var attempt = 0
+      private var javaRecoveryStream: java.util.stream.BaseStream[T, ?] = _
+
+      override def postStop(): Unit = {
+        val stream = javaRecoveryStream
+        if (stream ne null) {
+          javaRecoveryStream = null
+          stream.close()
+        }
+      }
 
       override def onPush(): Unit = push(out, grab(in))
       override def onUpstreamFailure(ex: Throwable): Unit = onFailure(ex)
@@ -2412,7 +2421,9 @@ private[pekko] object TakeWithin {
                     case repeatSource: RepeatSource[T @unchecked] =>
                       emitMultiple(out, Iterator.continually(repeatSource.elem), () => completeStage())
                     case javaStreamSource: JavaStreamSource[T @unchecked, ?] =>
-                      emitMultiple(out, javaStreamSource.open().spliterator(), () => completeStage())
+                      // Without materializing JavaStreamSource, this stage owns its Java stream.
+                      javaRecoveryStream = javaStreamSource.open()
+                      emitMultiple(out, javaRecoveryStream.spliterator(), () => completeStage())
                     case _ =>
                       attempt += 1
                       switchTo(source)
