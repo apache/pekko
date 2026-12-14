@@ -173,8 +173,8 @@ object TestPublisher {
     }
 
     /**
-     * Expect no messages.
-     * Waits for the default period configured as `pekko.actor.testkit.expect-no-message-default`.
+     * Expect no messages for the default duration configured by `pekko.test.expect-no-message-default`,
+     * scaled by `pekko.test.timefactor`. The separate wait for subscription setup is not part of this duration.
      */
     def expectNoMessage(): this.type = {
       executeAfterSubscription {
@@ -184,7 +184,8 @@ object TestPublisher {
     }
 
     /**
-     * Expect no messages for a given duration.
+     * Expect no messages for `max` without scaling it by `pekko.test.timefactor`.
+     * The separate wait for subscription setup is not part of `max`.
      */
     def expectNoMessage(max: FiniteDuration): this.type = {
       executeAfterSubscription {
@@ -196,7 +197,8 @@ object TestPublisher {
     /**
      * JAVA API
      *
-     * Expect no messages for a given duration.
+     * Expect no messages for `max` without scaling it by `pekko.test.timefactor`.
+     * The separate wait for subscription setup is not part of `max`.
      * @since 1.1.0
      */
     def expectNoMessage(max: java.time.Duration): this.type = expectNoMessage(max.toScala)
