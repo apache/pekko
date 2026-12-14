@@ -16,7 +16,6 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.{ CompletionStage, TimeUnit }
 
 import scala.annotation.nowarn
-import scala.concurrent.Promise
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
@@ -401,6 +400,7 @@ class AttributesSpec
   }
 
   "attributes on a Flow" must {
+    import scala.concurrent.Promise
 
     "make the attributes on fromGraph(flow-stage) Flow behave the same as the stage itself" in {
       val attributes =
