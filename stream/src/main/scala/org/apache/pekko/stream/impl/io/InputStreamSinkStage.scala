@@ -248,8 +248,10 @@ private[stream] object InputStreamSinkStage {
           case Finished =>
             isStageAlive = false
             None
-          case Failed(e) => throw new IOException(e)
-          case _         => None
+          case Failed(e) =>
+            isStageAlive = false
+            throw new IOException(e)
+          case _ => None
         }
       case Some(_) => detachedChunk
     }

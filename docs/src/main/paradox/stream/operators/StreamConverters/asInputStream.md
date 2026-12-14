@@ -35,6 +35,9 @@ ranges throw `IndexOutOfBoundsException` without consuming bytes.
 After normal completion, the reader can drain buffered data before seeing end of input.
 Closing the `InputStream` cancels the sink if it is still running.
 
+If the upstream stream fails, the read that observes the failure throws an `IOException` with the upstream failure as its
+cause. Further non-empty reads return `-1` while the `InputStream` remains open.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
