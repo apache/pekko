@@ -147,7 +147,11 @@ private[pekko] trait FaultHandling { this: ActorCell =>
       // done always to keep that suspend counter balanced
       // must happen “atomically”
       try resumeNonRecursive()
-      finally if (causedByFailure ne null) clearFailed()
+      finally if (causedByFailure ne null) {
+          clearFailed()
+          // Retire only the child failure retained by handleFailure, not an ordinary user envelope.
+          if ((currentMessage ne null) && currentMessage.message.isInstanceOf[Failed]) currentMessage = null
+        }
       resumeChildren(causedByFailure, perp)
     }
   }
@@ -322,6 +326,8 @@ private[pekko] trait FaultHandling { this: ActorCell =>
         publish(
           Debug(self.path.toString, clazz(actor), "dropping Failed(" + f.cause + ") from unknown child " + f.child))
     }
+    // Clear only on normal return. On escalation handleInvokeFailure still needs the failing child's identity.
+    currentMessage = null
   }
 
   final protected def handleChildTerminated(child: ActorRef): Unit = {

@@ -89,6 +89,8 @@ If the strategy is declared inside the supervising actor (as opposed to
 @scala[within a companion object]@java[a separate class]) its decider has access to all internal state of
 the actor in a thread-safe fashion, including obtaining a reference to the
 currently failed child (available as the @scala[`sender`]@java[`getSender()`] of the failure message).
+After the supervisor handles the failure without escalating it, the child is no longer its current sender.
+The same is true if the supervisor escalates the failure and is then resumed for that failure.
 
 @@@
 
