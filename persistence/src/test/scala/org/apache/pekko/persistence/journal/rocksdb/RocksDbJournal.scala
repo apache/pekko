@@ -133,6 +133,8 @@ private[pekko] final class RocksDbJournal(config: Config) extends AsyncWriteJour
     Future.fromTry(Try {
       withDb { db =>
         val batch = new WriteBatch()
+        // The highest sequence number must never decrease, also when an older write arrives late.
+        var highestSequenceNrs = Map.empty[String, Long]
         try {
           val results = messages.map { atomicWrite =>
             // Serialize all the events first, so that an AtomicWrite is rejected as a whole.
@@ -140,7 +142,13 @@ private[pekko] final class RocksDbJournal(config: Config) extends AsyncWriteJour
               case Success(events) =>
                 val prefix = eventKeyPrefix(atomicWrite.persistenceId)
                 events.foreach { case (sequenceNr, bytes) => batch.put(eventKey(prefix, sequenceNr), bytes) }
-                batch.put(highestSequenceNrKey(atomicWrite.persistenceId), longToBytes(atomicWrite.highestSequenceNr))
+                val persistenceId = atomicWrite.persistenceId
+                val highestSequenceNr =
+                  highestSequenceNrs.getOrElse(persistenceId, readHighestSequenceNr(db, persistenceId))
+                if (atomicWrite.highestSequenceNr > highestSequenceNr) {
+                  highestSequenceNrs = highestSequenceNrs.updated(persistenceId, atomicWrite.highestSequenceNr)
+                  batch.put(highestSequenceNrKey(persistenceId), longToBytes(atomicWrite.highestSequenceNr))
+                }
                 Success(())
               case Failure(e) => Failure(e)
             }
@@ -185,6 +193,8 @@ private[pekko] final class RocksDbJournal(config: Config) extends AsyncWriteJour
                 iterator.next()
               } else inRange = false
             }
+            // the iterator does not throw on a read error, it only becomes invalid
+            iterator.status()
           } finally iterator.close()
         }
     })
