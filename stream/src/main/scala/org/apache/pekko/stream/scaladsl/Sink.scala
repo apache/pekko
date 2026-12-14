@@ -581,14 +581,14 @@ object Sink {
             override def onPull(): Unit = pull(in)
 
             override def onUpstreamFailure(cause: Throwable): Unit = {
-              callback(Failure(cause))
               completionSignalled = true
+              callback(Failure(cause))
               failStage(cause)
             }
 
             override def onUpstreamFinish(): Unit = {
-              callback(Success(Done))
               completionSignalled = true
+              callback(Success(Done))
               completeStage()
             }
 

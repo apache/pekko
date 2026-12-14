@@ -13,24 +13,73 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.ConcurrentLinkedQueue
+
+import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 import scala.util.Failure
 import scala.util.Success
+import scala.util.Try
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.{ Attributes, Materializer, Outlet, SourceShape }
+import pekko.stream.{ AbruptStageTerminationException, Attributes, Materializer, Outlet, SourceShape }
+import pekko.stream.impl.PhasedFusingActorMaterializer
 import pekko.stream.impl.fusing.GraphInterpreter
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
 import pekko.stream.testkit._
-import pekko.testkit.TestProbe
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
+import pekko.testkit.{ EventFilter, TestProbe }
 
 class FlowOnCompleteSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
   """) with ScriptedTest {
 
+  private def checkThrowingCallback(input: Source[Int, ?], expected: Try[Done]): Unit = {
+    val results = new ConcurrentLinkedQueue[Try[Done]]
+    EventFilter[IllegalStateException](occurrences = 1).intercept {
+      assertAllStagesStopped {
+        input.runWith(Sink.onComplete[Int] { result =>
+          results.add(result)
+          throw new IllegalStateException("callback failed") with NoStackTrace
+        })
+      }
+      results.asScala.toList shouldBe List(expected)
+    }
+  }
+
   "A Flow with onComplete" must {
+
+    "not retry a callback that throws on completion" in {
+      checkThrowingCallback(Source.single(42), Success(Done))
+    }
+
+    "not retry a callback that throws on upstream failure" in {
+      val cause = new RuntimeException("upstream failed") with NoStackTrace
+      checkThrowingCallback(Source.failed[Int](cause), Failure(cause))
+    }
+
+    "notify the callback once if stopped before any terminal signal" in {
+      val mat = Materializer(system)
+      val observer = TestProbe()
+      val supervisor = mat.asInstanceOf[PhasedFusingActorMaterializer].supervisor
+      observer.watch(supervisor)
+      val results = new ConcurrentLinkedQueue[Try[Done]]
+      try {
+        // A fused source with no publisher boundary to inject an upstream failure on shutdown.
+        Source.unfoldAsync[Done, Int](Done) { _ =>
+          observer.ref ! Done
+          Future.never
+        }.runWith(Sink.onComplete[Int](result => results.add(result)))(mat)
+        observer.expectMsg(Done)
+      } finally mat.shutdown()
+
+      observer.expectTerminated(supervisor)
+      results.size() shouldBe 1
+      results.remove().failed.get shouldBe an[AbruptStageTerminationException]
+    }
 
     "invoke callback on normal completion" in {
       val onCompleteProbe = TestProbe()

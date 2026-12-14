@@ -22,6 +22,10 @@ Invoke a callback when the stream has completed or failed.
 
 Invoke a callback when the stream has completed or failed.
 
+If the callback throws, the sink does not call it again for that materialization.
+If the stage stops abruptly before it can report completion or failure, it invokes the callback
+with a `Failure` containing an `AbruptStageTerminationException`.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
