@@ -317,7 +317,7 @@ class PersistentActorReplayBatchingSpec extends PekkoSpec(PersistentActorReplayB
     "discard an unpaired batching request when its requester terminates" in {
       val probe = TestProbe()
       val persistenceId = "terminated-batching-requester"
-      val journal = SteppingInmemJournal.getRef(JournalId)
+      val journal = Persistence(system).journalFor("")
 
       val persisting = system.actorOf(Props(classOf[TestActor], persistenceId, Long.MaxValue, probe.ref))
       SteppingInmemJournal.step(journal)
@@ -331,24 +331,28 @@ class PersistentActorReplayBatchingSpec extends PekkoSpec(PersistentActorReplayB
 
       val shortLivedRequester = TestProbe()
       journal.tell(ReplayMessagesWithBatching(actorInstanceId = 23), shortLivedRequester.ref)
-      journal.tell(Identify("batching-request-registered"), testActor)
-      expectMsg(ActorIdentity("batching-request-registered", Some(journal)))
-      watch(shortLivedRequester.ref)
-      system.stop(shortLivedRequester.ref)
-      expectTerminated(shortLivedRequester.ref)
-      journal.tell(Identify("batching-request-removed"), testActor)
-      expectMsg(ActorIdentity("batching-request-removed", Some(journal)))
+      journal.tell(Identify("batching-request-registered"), shortLivedRequester.ref)
+      shortLivedRequester.expectMsg(ActorIdentity("batching-request-registered", Some(journal)))
+
+      // DeathWatch notifies each watcher independently. Wait for the journal itself to process Terminated.
+      val processed = SteppingInmemJournal.TerminationProcessed(journal, shortLivedRequester.ref)
+      system.eventStream.subscribe(probe.ref, classOf[SteppingInmemJournal.TerminationProcessed])
+      try {
+        system.stop(shortLivedRequester.ref)
+        probe.fishForMessage() { case event => event == processed }
+      } finally system.eventStream.unsubscribe(probe.ref)
 
       val published = TestProbe()
       system.eventStream.subscribe(published.ref, classOf[ReplayMessages])
-      journal.tell(
-        ReplayMessages(1L, Long.MaxValue, Long.MaxValue, persistenceId, shortLivedRequester.ref),
-        shortLivedRequester.ref)
-      published.expectNoMessage(100.millis)
-      SteppingInmemJournal.step(journal)
-      SteppingInmemJournal.step(journal)
-      published.expectMsgType[ReplayMessages].persistenceId shouldBe persistenceId
-      system.eventStream.unsubscribe(published.ref)
+      try {
+        journal.tell(
+          ReplayMessages(1L, Long.MaxValue, Long.MaxValue, persistenceId, shortLivedRequester.ref),
+          shortLivedRequester.ref)
+        published.expectNoMessage(100.millis)
+        SteppingInmemJournal.step(journal)
+        SteppingInmemJournal.step(journal)
+        published.expectMsgType[ReplayMessages].persistenceId shouldBe persistenceId
+      } finally system.eventStream.unsubscribe(published.ref)
     }
 
     "ignore a replay completion from an earlier journal actor incarnation" in {

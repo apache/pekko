@@ -18,7 +18,7 @@ import scala.concurrent.{ Await, Future, Promise }
 import scala.util.Try
 
 import org.apache.pekko
-import pekko.actor.{ ActorRef, ActorSystem }
+import pekko.actor.{ ActorRef, ActorSystem, Terminated }
 import pekko.pattern.ask
 import pekko.persistence.journal.inmem.InmemJournal
 import pekko.persistence.{ AtomicWrite, PersistentRepr }
@@ -32,6 +32,7 @@ object SteppingInmemJournal {
   /** allow the journal to do one operation */
   case object Token
   case object TokenConsumed
+  private[persistence] final case class TerminationProcessed(journal: ActorRef, subject: ActorRef)
 
   /**
    * Allow the journal to do one operation, will block until that completes
@@ -84,6 +85,14 @@ final class SteppingInmemJournal(config: Config) extends InmemJournal {
 
   var queuedOps: Seq[() => Future[Unit]] = Seq.empty
   var queuedTokenRecipients = List.empty[ActorRef]
+
+  override protected[pekko] def aroundReceive(receive: Receive, msg: Any): Unit = {
+    super.aroundReceive(receive, msg)
+    msg match {
+      case Terminated(subject) => context.system.eventStream.publish(TerminationProcessed(self, subject))
+      case _                   =>
+    }
+  }
 
   override def receivePluginInternal = super.receivePluginInternal.orElse {
     case Token if queuedOps.isEmpty => queuedTokenRecipients = queuedTokenRecipients :+ sender()
