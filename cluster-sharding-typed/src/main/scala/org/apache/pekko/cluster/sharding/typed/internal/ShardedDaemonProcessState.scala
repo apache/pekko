@@ -151,10 +151,13 @@ private[pekko] object ShardedDaemonProcessState {
                   sdpContext.revision)
                 Behaviors.stopped
               }
-            case RevisionRead(_) =>
+            case RevisionRead(outcome) =>
               // An inconclusive read is not an empty key. Let a later keep-alive retry.
-              context.log.warn2("{}: Could not confirm scale state for worker [{}]", sdpContext.name,
-                sdpContext.processNumber)
+              context.log.warnN(
+                "{}: Could not confirm scale state for worker [{}] ({})",
+                sdpContext.name,
+                sdpContext.processNumber,
+                outcome)
               Behaviors.stopped
             case message if stopMessage.contains(message) =>
               // Sharding may request a graceful stop before the user behavior exists.

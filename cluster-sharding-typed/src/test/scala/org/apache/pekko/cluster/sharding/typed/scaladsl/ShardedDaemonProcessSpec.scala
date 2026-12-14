@@ -13,6 +13,7 @@
 
 package org.apache.pekko.cluster.sharding.typed.scaladsl
 
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
@@ -24,6 +25,7 @@ import pekko.actor.typed.ActorRef
 import pekko.actor.typed.Behavior
 import pekko.actor.typed.scaladsl.Behaviors
 import pekko.cluster.MemberStatus
+import pekko.cluster.ddata.{ Replicator => ClassicReplicator }
 import pekko.cluster.ddata.Replicator.ReadAll
 import pekko.cluster.ddata.Replicator.ReadMajorityPlus
 import pekko.cluster.ddata.typed.scaladsl.DistributedData
@@ -194,6 +196,50 @@ class ShardedDaemonProcessSpec
       check(2, ReadMajorityPlus(timeout, 2, 7))
       check(Int.MaxValue, ReadAll(timeout))
       check(2, ReadMajorityPlus(timeout, 2, 7), stopBeforeStart = true)
+
+      def checkRejected(label: String,
+          response: ShardedDaemonProcessStateKey => Replicator.GetResponse[ShardedDaemonProcessState]): Unit = {
+        val invocations = new AtomicInteger()
+        val process = new ShardedDaemonProcessContext {
+          override val name = s"worker-rejected-$label"
+          override val processNumber = 0
+          override val totalProcesses = 1
+          override val revision = 0L
+        }
+        val factory = ShardedDaemonProcessState.verifyRevisionBeforeStarting[MyActor.Command](
+          context => {
+            invocations.incrementAndGet()
+            MyActor(context.processNumber, started.ref)
+          },
+          ShardedDaemonProcessCoordinator.readConsistency(system, settings),
+          requests.ref,
+          Some(MyActor.Stop))
+        val worker = spawn(factory(process))
+        val read = requests.expectMessageType[Replicator.Get[ShardedDaemonProcessState]]
+        val key = ShardedDaemonProcessStateKey(process.name)
+        read.key should ===(key)
+        read.replyTo ! response(key)
+        started.expectTerminated(worker)
+        invocations.get() should ===(0)
+      }
+
+      checkRejected("get-failure", key => ClassicReplicator.GetFailure(key, None))
+      checkRejected(
+        "incomplete",
+        key =>
+          ClassicReplicator.GetSuccess(key, None)(
+            ShardedDaemonProcessState(revision = 0L, numberOfProcesses = 1, completed = false,
+              started = Instant.now())))
+      checkRejected(
+        "size-mismatch",
+        key =>
+          ClassicReplicator.GetSuccess(key, None)(
+            ShardedDaemonProcessState(revision = 0L, numberOfProcesses = 2, completed = true, started = Instant.now())))
+      checkRejected(
+        "revision-mismatch",
+        key =>
+          ClassicReplicator.GetSuccess(key, None)(
+            ShardedDaemonProcessState(revision = 1L, numberOfProcesses = 1, completed = true, started = Instant.now())))
     }
 
     "restart actors if they stop" in {

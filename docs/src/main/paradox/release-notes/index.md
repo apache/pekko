@@ -29,6 +29,13 @@
   For example, `Source.iterate(0)(_ < 2, _ + 1)` now emits `0, 1` instead of `0, 1, 2`.
   If the seed is rejected, the source is empty. The unbounded Java DSL overload is unchanged.
   ([PR3918](https://github.com/apache/pekko/pull/3918))
+* Cluster Sharding Typed: Dynamic `ShardedDaemonProcess` worker startup (`initWithContext`/rescaling)
+  now confirms the scale state using the coordinator's Distributed Data read consistency
+  (`ReadMajorityPlus`/`ReadAll` with `waiting-for-state-timeout`) instead of `ReadLocal`, and requires
+  a completed state matching the revision and worker count. With the default `read-majority-plus = 5`,
+  clusters of roughly ten nodes or fewer cannot start dynamic workers while any node is unreachable
+  until downed; failed read attempts stop and are retried only on the next `keep-alive-interval`.
+  ([PR4347](https://github.com/apache/pekko/pull/4347))
 
 @@@ index
 

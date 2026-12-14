@@ -66,6 +66,13 @@ to with a failure response.
 A rolling upgrade switching from a static number of workers to a dynamic number is possible. 
 It is not safe to do a rolling upgrade from dynamic number of workers to static without a full cluster shutdown.
 
+Before starting a dynamically scaled worker, Pekko confirms the current scale state in Distributed Data using the
+same read consistency as the sharded daemon coordinator (`pekko.cluster.sharding.coordinator-state.read-majority-plus`
+with `pekko.cluster.sharding.waiting-for-state-timeout`, or `ReadAll` when configured to `all`). With the default
+`read-majority-plus = 5`, clusters of roughly ten nodes or fewer effectively require every node to respond. While a
+node is unreachable and not yet downed, dynamic worker startup attempts time out, stop without invoking the worker
+factory, and are retried only on the next `pekko.cluster.sharded-daemon-process.keep-alive-interval`.
+
 ### Colocate processes
 
 When using the default shard allocation strategy the processes for different names are allocated independent of
