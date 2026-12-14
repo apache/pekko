@@ -22,7 +22,7 @@ import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.switch
-import scala.concurrent.Future
+import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration.DurationInt
 import scala.util.control.NoStackTrace
 
@@ -194,6 +194,35 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
         .flatMapConcat(parallelism = 4, identity)
         .runWith(toIntegerSeq)
         .futureValue should ===(Seq[Integer](42))
+    }
+
+    "complete without another request after queued materialized sources finish empty" in {
+      import pekko.stream.testkit.scaladsl.TestSource
+
+      val head = Promise[Int]()
+      val first = Promise[pekko.Done]()
+      val second = Promise[pekko.Done]()
+      def empty(done: Promise[pekko.Done]) = Source.empty[Int].watchTermination { (_, terminated) =>
+        val _ = done.completeWith(terminated)
+        NotUsed
+      }
+
+      val ((in, outerDone), out) = TestSource[Source[Int, NotUsed]]()
+        .watchTermination(Keep.both)
+        .flatMapConcat(3, identity)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      out.request(1)
+      in.sendNext(Source.future(head.future))
+      in.sendNext(empty(first))
+      in.sendNext(empty(second))
+      Await.result(first.future, remainingOrDefault) shouldBe pekko.Done
+      Await.result(second.future, remainingOrDefault) shouldBe pekko.Done
+      in.sendComplete()
+      Await.result(outerDone, remainingOrDefault) shouldBe pekko.Done
+      head.success(73)
+      out.expectNext(73).expectComplete()
     }
 
     "work with value presented sources when demands slow" in {
