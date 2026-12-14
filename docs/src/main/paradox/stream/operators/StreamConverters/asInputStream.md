@@ -29,6 +29,9 @@ then read on an application executor suited to blocking work, not in `mapMateria
 callback needed for stream progress.
 If a read is interrupted while waiting for the stream, it throws an `IOException` with the interruption as its cause.
 
+A valid zero-length read returns `0` immediately, even for an empty destination array. Invalid destination
+ranges throw `IndexOutOfBoundsException` without consuming bytes.
+
 After normal completion, the reader can drain buffered data before seeing end of input.
 Closing the `InputStream` cancels the sink if it is still running.
 
