@@ -25,6 +25,9 @@ Emit its current value, which starts at `zero`, and then apply the current and n
 emitting the next current value. This means that `scan` emits one element downstream before, and upstream elements
 will not be requested until, the second element is required from downstream.
 
+If the function throws or returns `null` and supervision resumes, the element is dropped.
+The next element is processed with the last successfully emitted accumulator.
+
 @@@ warning
 
 Note that the `zero` value must be immutable, because otherwise
