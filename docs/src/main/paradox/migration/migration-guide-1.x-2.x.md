@@ -166,6 +166,34 @@ that value or the helper's return type as `ReplyEffectWithStop` instead.
 still available as `envelope.sequenceNr`. These queries also now accept a `TimestampOffset` to resume from.
 ([PR3615](https://github.com/apache/pekko/pull/3615))
 
+Scala 2.13 may reject a two-argument lambda passed directly to the Java DSL's overloaded
+`onCommand` method after [PR3720](https://github.com/apache/pekko/pull/3720) widened the parameter types.
+Give the handler a concrete `BiFunction` type first. For example, inside `commandHandler` of a Java DSL
+`EventSourcedBehavior[Command, Added, State]` where `Add` is a `Command`:
+
+```scala
+import java.util.function.BiFunction
+import org.apache.pekko.persistence.typed.javadsl.Effect
+
+val add: BiFunction[State, Add, Effect[Added, State]] =
+  (_, cmd) => Effect.persist(Added(cmd.amount))
+newCommandHandlerBuilder().forAnyState().onCommand(classOf[Add], add).build()
+```
+
+In the same behavior's `eventHandler`, Scala 2.13 can accept a two-argument lambda with
+explicit parameter types (`(state: State, event: Added) => ...`) in `onEvent(classOf[Added], ...)`
+but reject the same lambda in `onEvent[Added](classOf[Added], ...)`.
+To keep the explicit type argument, give the handler a `BiFunction` type first. For a counter
+with `case class State(total: Int)`:
+
+```scala
+import java.util.function.BiFunction
+
+val applyAdded: BiFunction[State, Added, State] =
+  (state, event) => State(state.total + event.amount)
+newEventHandlerBuilder().forAnyState().onEvent[Added](classOf[Added], applyAdded).build()
+```
+
 ## Dependency Changes in Pekko 2.x
 
 * Java 17 is the minimum supported Java version and Scala 2.12 is no longer supported. Pekko 2.x is published for
