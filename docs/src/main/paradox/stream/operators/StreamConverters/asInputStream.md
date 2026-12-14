@@ -27,6 +27,7 @@ A read can block the **calling thread** while waiting for initialization or data
 stream dispatcher by default. Changing it does not move the call to `read`. Run the stream first,
 then read on an application executor suited to blocking work, not in `mapMaterializedValue` or a
 callback needed for stream progress.
+If a read is interrupted while waiting for the stream, it throws an `IOException` with the interruption as its cause.
 
 After normal completion, the reader can drain buffered data before seeing end of input.
 Closing the `InputStream` cancels the sink if it is still running.
