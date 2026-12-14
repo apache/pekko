@@ -15,11 +15,15 @@ package org.apache.pekko.stream.scaladsl
 
 import scala.concurrent.Await
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
+
+import com.typesafe.config.ConfigFactory
 
 import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
+import pekko.actor.ActorSystem
 import pekko.stream.Supervision.Decider
 import pekko.stream._
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -27,6 +31,7 @@ import pekko.stream.impl.fusing.Split
 import pekko.stream.testkit.Utils._
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestKit }
 
 import org.reactivestreams.Publisher
 
@@ -371,6 +376,50 @@ class FlowSplitWhenSpec extends StreamSpec("""
       upstreamSubscription.sendComplete()
       subscriber.expectComplete()
       substreamPuppet2.expectComplete()
+    }
+
+    "complete after a child cancels before pulling and no later element matches" in {
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 3))
+        .via(Split.when[Int](_ == 2))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      master.expectComplete()
+    }
+
+    "not let a cancelled child's subscription timer expire a pending successor" in {
+      val config = ConfigFactory
+        .parseString("pekko.scheduler.implementation = org.apache.pekko.testkit.ExplicitlyTriggeredScheduler")
+        .withFallback(system.settings.config)
+      val clockSystem = ActorSystem("split-when-subscription-clock", config)
+      val timeout = 1.second
+      try {
+        val boundary = Promise[Unit]()
+        val split = Split.when[Int] { elem =>
+          if (elem == 2) {
+            val _ = boundary.trySuccess(())
+          }
+          elem == 2
+        }
+        val master = TestSubscriber.probe[Source[Int, NotUsed]]()(clockSystem)
+        Source(List(1, 2, 3))
+          .via(split)
+          .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider) and
+            ActorAttributes.streamSubscriptionTimeout(timeout, StreamSubscriptionTimeoutTerminationMode.cancel))
+          .runWith(Sink.fromSubscriber(master))(Materializer(clockSystem))
+
+        master.request(1)
+        master.expectNext().runWith(Sink.cancelled)(Materializer(clockSystem))
+        Await.result(boundary.future, remainingOrDefault)
+        clockSystem.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(timeout)
+        master.request(1)
+        val next = master.expectNext()
+        Await.result(next.runWith(Sink.seq)(Materializer(clockSystem)), remainingOrDefault) shouldBe Seq(2, 3)
+        master.expectComplete()
+      } finally TestKit.shutdownActorSystem(clockSystem)
     }
 
     "pass along early cancellation" in {

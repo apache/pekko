@@ -16,6 +16,7 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.Await
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -24,6 +25,7 @@ import pekko.stream.StreamSubscriptionTimeoutTerminationMode
 import pekko.stream.Supervision.{ Decider, resumingDecider }
 import pekko.stream._
 import pekko.stream.impl.SubscriptionTimeoutException
+import pekko.stream.impl.fusing.Split
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
@@ -144,6 +146,83 @@ class FlowSplitAfterSpec extends StreamSpec("""
           .grouped(10)
           .runWith(Sink.head),
         3.second) should ===(1 to 10)
+    }
+
+    "keep consecutive split elements in nonempty ordered substreams" in {
+      val groups = Source(List(1, 2, 4, 5))
+        .splitAfter(_ % 2 == 0)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      Await.result(groups, 3.seconds) shouldBe Seq(Seq(1, 2), Seq(4), Seq(5))
+    }
+
+    "finish the first group without evaluating another element after the master takes one group" in {
+      val evaluated = new AtomicInteger
+      val (terminated, first) = Source(List(1, 2, 3, 4))
+        .watchTermination(Keep.right)
+        .via(Split.after[Int] { elem =>
+          val _ = evaluated.incrementAndGet()
+          elem % 2 == 0
+        })
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      val group = Await.result(first, remainingOrDefault)
+      Await.result(group.runWith(Sink.seq), remainingOrDefault) shouldBe Seq(1, 2)
+      // Wait for the upstream side of Split to terminate before checking the predicate calls.
+      Await.result(terminated, remainingOrDefault) shouldBe pekko.Done
+      evaluated.get() shouldBe 2
+    }
+
+    "not start an empty substream when completion follows a single split element" in {
+      val groups = Source.unfold(false) {
+        case false => Some((true, 2))
+        case true  => None
+      }.splitAfter(_ => true)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      Await.result(groups, 3.seconds) shouldBe Seq(Seq(2))
+    }
+
+    "allow the next group after a substream cancels without pulling" in {
+      val boundary = Promise[Unit]()
+      val timeout = 150.millis
+      val split = Split.after[Int] { elem =>
+        if (elem == 2) {
+          val _ = boundary.trySuccess(())
+        }
+        elem == 2
+      }
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 2, 3))
+        .via(split)
+        .withAttributes(ActorAttributes.supervisionStrategy(resumingDecider) and
+          ActorAttributes.streamSubscriptionTimeout(timeout, StreamSubscriptionTimeoutTerminationMode.cancel))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      Await.result(boundary.future, 3.seconds)
+      master.expectNoMessage(timeout * 3)
+      master.request(1)
+      Await.result(master.expectNext().runWith(Sink.seq), 3.seconds) shouldBe Seq(3)
+      master.expectComplete()
+    }
+
+    "complete after a child cancels before pulling and no later element matches" in {
+      val master = TestSubscriber.probe[Source[Int, NotUsed]]()
+      Source(List(1, 3))
+        .via(Split.after[Int](_ == 2))
+        .withAttributes(ActorAttributes.supervisionStrategy(resumingDecider))
+        .runWith(Sink.fromSubscriber(master))
+
+      master.request(1)
+      master.expectNext().runWith(Sink.cancelled)
+      master.expectComplete()
     }
 
     "support cancelling substreams" in {
