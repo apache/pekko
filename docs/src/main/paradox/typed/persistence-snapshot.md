@@ -104,11 +104,12 @@ Scala
 Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #retentionCriteria #snapshottingPredicate }
 
-Snapshot deletion is triggered after successfully saving a new snapshot.
+The example saves a snapshot every 100 events. For a store that keeps multiple snapshots, the deletion
+cutoff is the saved snapshot's sequence number minus `keepNSnapshots * numberOfEvents`. A cutoff of
+zero or less does not trigger deletion.
 
-The above example will save snapshots automatically every `numberOfEvents = 100`. Snapshots that have sequence
-number less than the sequence number of the saved snapshot minus `keepNSnapshots * numberOfEvents` (`100 * 2`) are automatically
-deleted.
+By default, Pekko keeps all events. After saving a retention snapshot at sequence number 300, Pekko
+requests deletion of snapshots **up to and including 100** (`300 - 2 * 100`).
 
 In addition, it will also save a snapshot when the persisted event is `BookingCompleted`. Automatic snapshotting
 based on `numberOfEvents` can be used without specifying @scala[`snapshotWhen`]@java[`shouldSnapshot`]. Snapshots
@@ -130,10 +131,7 @@ Deleting events in Event Sourcing based applications is typically either not use
 By deleting events you will lose the history of how the system changed before it reached current state, which is
 one of the main reasons for using Event Sourcing in the first place.
 
-If snapshot-based retention is enabled, after a snapshot has been successfully stored, a delete of the events
-(journaled by a single event sourced actor) up until the sequence number of the data held by that snapshot can be issued.
-
-To elect to use this, enable `withDeleteEventsOnSnapshot` of the `RetentionCriteria` which is disabled by default.
+Event deletion is disabled by default. Enable it with `withDeleteEventsOnSnapshot`:
 
 Scala
 :  @@snip [BasicPersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorCompileOnly.scala) { #snapshotAndEventDeletes }
@@ -141,7 +139,14 @@ Scala
 Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #snapshotAndEventDeletes }
 
-Event deletion is triggered after saving a new snapshot. Old events would be deleted prior to old snapshots being deleted.
+With the same settings and a retention snapshot at 300, Pekko now asks the journal to delete events
+**up to and including 100**. Only after the journal confirms deletion does Pekko request deletion of
+snapshots **strictly before 100**. A snapshot at 100, if present, can still be used to replay events
+starting at 101.
+
+If the store is configured with `only-one-snapshot = true`, Pekko ignores `keepNSnapshots` and sends no
+snapshot deletion request. With event deletion enabled, the journal is asked to delete events through
+the saved snapshot's sequence number.
 
 On async deletion, either a `DeleteEventsCompleted` or `DeleteEventsFailed` signal is emitted.
 You can react to signal outcomes by using @scala[with `receiveSignal` handler] @java[by overriding `receiveSignal`].
