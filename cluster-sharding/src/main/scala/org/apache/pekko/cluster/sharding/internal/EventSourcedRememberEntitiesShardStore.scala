@@ -136,14 +136,25 @@ private[pekko] final class EventSourcedRememberEntitiesShardStore(
 
         val stopRemainder = stopped.size % maxUpdatesPerWrite
 
+        // Advance with hasNext/next only: an iterator must not be reused after take.
+        def nextIds(ids: Iterator[EntityId], max: Int): Set[EntityId] = {
+          val batch = Set.newBuilder[EntityId]
+          var taken = 0
+          while (taken < max && ids.hasNext) {
+            batch += ids.next()
+            taken += 1
+          }
+          batch.result()
+        }
+
         // Only combine the two remainders if they fit, keeping all starts before all stops.
         // Wait for each write to finish so the journal cannot coalesce the batches.
         def writeNext(): Unit = {
-          val add = starts.take(maxUpdatesPerWrite).toSet
+          val add = nextIds(starts, maxUpdatesPerWrite)
           val remove =
-            if (add.isEmpty) stops.take(maxUpdatesPerWrite).toSet
+            if (add.isEmpty) nextIds(stops, maxUpdatesPerWrite)
             else if (stopRemainder > 0 && add.size <= maxUpdatesPerWrite - stopRemainder)
-              stops.take(stopRemainder).toSet
+              nextIds(stops, stopRemainder)
             else Set.empty[EntityId]
           writeBatch(add, remove) {
             if (starts.hasNext || stops.hasNext) writeNext()
