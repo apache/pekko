@@ -20,6 +20,8 @@ When the first element arrives, `lazyCompletionStageSink` calls the factory to g
 of a sink. If the nested sink is materialized, the outer `CompletionStage<M>` provides its materialized
 value `M`. If `M` is itself a `CompletionStage`, the outer stage does not wait for it to complete.
 
+![Sink.lazyCompletionStageSink marble diagram](../../../images/operators/Sink/lazyCompletionStageSink.svg)
+
 If upstream ends before the first element, the factory is not called:
 
 * If upstream completes normally, the outer stage completes exceptionally with `NeverMaterializedException`.

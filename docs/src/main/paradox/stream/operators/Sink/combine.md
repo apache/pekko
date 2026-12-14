@@ -25,6 +25,8 @@ The combined sink has one inlet and no outlets. The fan-out strategy determines 
 each sink receives. For example, @ref[Broadcast](../Broadcast.md) sends each element to all sinks,
 whereas @ref[Balance](../Balance.md) sends it to one available sink.
 
+![Sink.combine marble diagram](../../../images/operators/Sink/combine.svg)
+
 The overload determines which materialized values you get back.
 
 ## Examples

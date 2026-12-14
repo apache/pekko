@@ -31,6 +31,8 @@ Counts all incoming elements until upstream terminates.
 Counts values emitted from the stream, the count is available through a @scala[`Future`] @java[`CompletionStage`]
 which completes when the stream completes. 
 
+![Sink.count marble diagram](../../../images/operators/Sink/count.svg)
+
 ## Example
 
 Given a stream of numbers we can count the numbers with the `count` operator

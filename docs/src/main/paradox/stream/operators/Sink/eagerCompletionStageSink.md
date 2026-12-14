@@ -27,6 +27,8 @@ Materializes the inner sink when the future completes, even if no elements have 
 Turn a `CompletionStage<Sink>` into a Sink that will consume the values of the source when the future completes
 successfully. If the `CompletionStage` is completed with a failure the stream is failed.
 
+![Sink.eagerCompletionStageSink marble diagram](../../../images/operators/Sink/eagerCompletionStageSink.svg)
+
 Unlike @ref:[completionStageSink](completionStageSink.md) and @ref:[lazyCompletionStageSink](lazyCompletionStageSink.md), this operator materializes the inner sink as soon as the future
 completes, even if no elements have arrived yet. This means empty streams complete normally rather than failing
 with `NeverMaterializedException`. At most one element is prefetched before the inner sink requests it.

@@ -26,6 +26,8 @@ of elements taken at that point.
 While the stream is running, the @scala[`Future`] @java[`CompletionStage`] remains pending.
 If there is a failure signaled in the stream the @scala[`Future`] @java[`CompletionStage`] will be completed with failure.
 
+![Sink.takeLast marble diagram](../../../images/operators/Sink/takeLast.svg)
+
 If the stage stops abruptly before receiving an upstream completion or failure, the materialized result fails with an `AbruptStageTerminationException`.
 
 ## Example

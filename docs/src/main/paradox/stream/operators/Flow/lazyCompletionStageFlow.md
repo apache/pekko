@@ -20,6 +20,8 @@ When the first element comes from upstream the actual `CompletionStage<Flow>` is
 and inserted in the stream.
 The internal `Flow` will not be created if there are no elements on completion or failure of up or downstream.
 
+![Flow.lazyCompletionStageFlow marble diagram](../../../images/operators/Flow/lazyCompletionStageFlow.svg)
+
 The materialized value of the `Flow` will be the materialized value of the created internal flow if it is materialized
 and failed with a `org.apache.pekko.stream.NeverMaterializedException` if the stream fails or completes without the flow being materialized.
 

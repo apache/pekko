@@ -22,6 +22,8 @@ Invoke a given procedure asynchronously for each element received.
 
 Invoke a given procedure asynchronously for each element received. Note that if shared state is mutated from the procedure that must be done in a thread-safe way.
 
+![Sink.foreachAsync marble diagram](../../../images/operators/Sink/foreachAsync.svg)
+
 The sink materializes into a  @scala[`Future[Done]`] @java[`CompletionStage<Done>`] which completes when the
 stream completes, or fails if the stream fails.
 

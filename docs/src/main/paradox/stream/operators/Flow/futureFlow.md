@@ -23,6 +23,8 @@ Streams the elements through the given future flow once it successfully complete
 Streams the elements through the given future flow once it successfully completes. 
 If the future fails the stream is failed.
 
+![Flow.futureFlow marble diagram](../../../images/operators/Flow/futureFlow.svg)
+
 ## Examples
 
 A deferred creation of the stream based on the initial element can be achieved by combining `futureFlow`

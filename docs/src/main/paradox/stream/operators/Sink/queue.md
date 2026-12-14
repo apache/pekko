@@ -23,6 +23,8 @@ Materialize a `SinkQueue` that can be pulled to trigger demand through the sink.
 Materialize a `SinkQueue` that can be pulled to trigger demand through the sink. The queue contains
 a buffer in case stream emitting elements faster than queue pulling them.
 
+![Sink.queue marble diagram](../../../images/operators/Sink/queue.svg)
+
 
 ## Reactive Streams semantics
 

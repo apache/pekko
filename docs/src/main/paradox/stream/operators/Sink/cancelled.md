@@ -22,6 +22,8 @@ Immediately cancel the stream
 
 Immediately cancel the stream
 
+![Sink.cancelled marble diagram](../../../images/operators/Sink/cancelled.svg)
+
 ## Example
 
 In this example, we have a source that generates numbers from 1 to 5 but as we have used cancelled we get `NotUsed` as materialized value and stream cancels.

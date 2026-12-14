@@ -29,6 +29,8 @@ Transform this Flow by applying a function to each *incoming* upstream element b
 
 Transform this Flow by applying a function to each *incoming* upstream element before it is passed to the Flow.
 
+![Flow.contramap marble diagram](../../../images/operators/Flow/contramap.svg)
+
 ## Examples
 
 Scala

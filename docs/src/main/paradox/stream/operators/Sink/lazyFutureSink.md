@@ -24,6 +24,8 @@ When the first element arrives, `lazyFutureSink` calls the factory to get a `Fut
 If the nested sink is materialized, the outer `Future[M]` provides its materialized value `M`.
 If `M` is itself a `Future`, the outer future does not wait for it to complete.
 
+![Sink.lazyFutureSink marble diagram](../../../images/operators/Sink/lazyFutureSink.svg)
+
 If upstream ends before the first element, the factory is not called:
 
 * If upstream completes normally, the outer future fails with `NeverMaterializedException`.

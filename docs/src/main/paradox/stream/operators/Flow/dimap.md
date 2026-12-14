@@ -30,6 +30,8 @@ Transform this Flow by applying a function `f` to each *incoming* upstream eleme
 Transform this Flow by applying a function `f` to each *incoming* upstream element before it is passed to the Flow,
 and a function `g` to each *outgoing* downstream element.
 
+![Flow.dimap marble diagram](../../../images/operators/Flow/dimap.svg)
+
 ## Examples
 
 Scala

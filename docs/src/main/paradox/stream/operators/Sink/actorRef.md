@@ -21,6 +21,8 @@ Send the elements from the stream to an `ActorRef` of the classic actors API.
 
 Send the elements from the stream to an `ActorRef`. No backpressure so care must be taken to not overflow the inbox.
 
+![Sink.actorRef marble diagram](../../../images/operators/Sink/actorRef.svg)
+
 See also:
 
 * @ref[`Sink.actorRefWithBackpressure`](../Sink/actorRefWithBackpressure.md) Send elements to an actor with backpressure support

@@ -23,6 +23,8 @@ Apply a reduction function on the incoming elements and pass the result to the n
 Apply a reduction function on the incoming elements and pass the result to the next invocation. The first invocation
 receives the two first elements of the flow.
 
+![Sink.reduce marble diagram](../../../images/operators/Sink/reduce.svg)
+
 Materializes into a @scala[`Future`] @java[`CompletionStage`] that will be completed by the last result of the reduction function.
 
 ## Example

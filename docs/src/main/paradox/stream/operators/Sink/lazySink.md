@@ -25,6 +25,8 @@ the outer @scala[`Future[M]`]@java[`CompletionStage<M>`] provides its materializ
 For example, with @ref[Sink.head](head.md), `M` is itself a @scala[`Future`]@java[`CompletionStage`]
 for the first element. The outer result does not wait for that inner result to complete.
 
+![Sink.lazySink marble diagram](../../../images/operators/Sink/lazySink.svg)
+
 If upstream ends before the first element, the factory is not called:
 
 * If upstream completes normally, the outer result fails with `NeverMaterializedException`.

@@ -28,6 +28,8 @@ A `Sink` that will test the given predicate `p` for every received element and c
 ## Description
 forall applies a predicate function to assert each element received, it returns true if all elements satisfy the assertion, otherwise it returns false.
 
+![Sink.forall marble diagram](../../../images/operators/Sink/forall.svg)
+
 It materializes into a `Future` (in Scala) or a `CompletionStage` (in Java) that completes with the last state when the stream has finished.
 
 Note that if source is empty, it will return true

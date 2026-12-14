@@ -23,6 +23,8 @@ Streams the elements to the given future sink once it successfully completes.
 Streams the elements through the given future sink once it successfully completes. 
 If the future fails the stream is failed.
 
+![Sink.futureSink marble diagram](../../../images/operators/Sink/futureSink.svg)
+
 `futureSink` uses the same lazy materialization semantics as @ref:[lazyFutureSink](lazyFutureSink.md): the nested sink
 is not materialized until the first upstream element arrives. If the stream completes before the first element, the
 materialized value fails with `org.apache.pekko.stream.NeverMaterializedException`.
