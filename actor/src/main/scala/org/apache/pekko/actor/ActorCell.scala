@@ -661,6 +661,22 @@ private[pekko] class ActorCell(
   protected def create(failure: Option[ActorInitializationException]): Unit = {
     def failActor(): Unit =
       if (_actor ne null) {
+        // A failed create bypasses both timer lifecycle hooks. Keep the original failure
+        // for supervision and do not run arbitrary postStop code on a partially started actor.
+        actor match {
+          case owner: Timers =>
+            def reportTimerFailure(e: Throwable): Unit =
+              publish(Error(e, self.path.toString, clazz(owner), "timer cleanup failed during actor creation"))
+
+            try owner.timers.cancelAll()
+            catch {
+              case e: InterruptedException =>
+                Thread.currentThread().interrupt()
+                reportTimerFailure(e)
+              case NonFatal(e) => reportTimerFailure(e)
+            }
+          case _ =>
+        }
         clearActorFields(actor, recreate = false)
         _actor = null // ensure that we know that we failed during creation
       }
