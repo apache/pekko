@@ -852,6 +852,10 @@ private[pekko] class Shard(
       rememberUpdate(remove = movedEntityIds)
   }
 
+  // An earlier activation supersedes the backoff timer, even if a new stop follows immediately.
+  private def cancelPendingRestart(entityId: EntityId, previous: EntityState): Unit =
+    if (previous == WaitingForRestart) timers.cancel(RestartTerminatedEntity(entityId))
+
   // this could be because of a start message or due to a new message for the entity
   // if it is a start entity then start entity ack is sent after it is created
   private def startEntity(entityId: EntityId, ackTo: Option[ActorRef]): Unit = {
@@ -867,6 +871,7 @@ private[pekko] class Shard(
         // this is the normal path for initially remembered entities getting started
         log.debug("{}: Request to start entity [{}] (in state [{}])", typeName, entityId, state)
         getOrCreateEntity(entityId)
+        cancelPendingRestart(entityId, state)
         ackTo.foreach(_ ! ShardRegion.StartEntityAck(entityId, shardId))
       case Passivating(_) =>
         // since StartEntity is handled in deliverMsg we can buffer a StartEntity to handle when
@@ -1182,7 +1187,9 @@ private[pekko] class Shard(
           if (entities.pendingRememberedEntitiesExist()) {
             if (verboseDebug)
               log.debug("{}: StartEntity({}) from [{}], adding to batch", typeName, start.entityId, snd)
+            val previous = entities.entityState(entityId)
             entities.rememberingStart(entityId, ackTo = Some(snd))
+            cancelPendingRestart(entityId, previous)
           } else {
             if (verboseDebug)
               log.debug("{}: StartEntity({}) from [{}], starting", typeName, start.entityId, snd)
@@ -1206,7 +1213,9 @@ private[pekko] class Shard(
                   payload.getClass.getName,
                   entityId,
                   state)
-              getOrCreateEntity(entityId).tell(payload, snd)
+              val ref = getOrCreateEntity(entityId)
+              cancelPendingRestart(entityId, state)
+              ref.tell(payload, snd)
             case NoState =>
               if (!rememberEntities) {
                 // don't buffer if remember entities not enabled
