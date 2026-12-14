@@ -94,24 +94,24 @@ class EventSourcedBehaviorRecoverySequenceSpec
         (state, command) => {
           entries.ref ! s"$command:$seq"
           command match {
-            case "seed" => Effect.persist("a", "b", "c").thenRun(_ => entries.ref ! s"seeded:$seq")
-            case "tail" => Effect.persist("d", "e").thenRun(_ => entries.ref ! s"seeded:$seq")
+            case "seed"  => Effect.persist("a", "b", "c").thenRun(_ => entries.ref ! s"seeded:$seq")
+            case "tail"  => Effect.persist("d", "e").thenRun(_ => entries.ref ! s"seeded:$seq")
             case "write" =>
               Effect.persist[String, Int](Seq("f", "g"))
                 .thenRun(_ => entries.ref ! s"done:$seq")
                 .thenReply(entries.ref)(_ => s"replied:$seq")
             case "defer" if state == 7 => Effect.stash()
-            case "release" => Effect.persist("h", "i").thenUnstashAll()
-            case _ => Effect.none
+            case "release"             => Effect.persist("h", "i").thenUnstashAll()
+            case _                     => Effect.none
           }
         },
         (state, event) => {
           entries.ref ! s"$event:$seq"
           state + 1
         }).snapshotWhen((_, _, n) => n == snapshotAt).receiveSignal {
-        case (state, RecoveryCompleted) => entries.ref ! s"recovered:$state:$seq"
+        case (state, RecoveryCompleted)       => entries.ref ! s"recovered:$state:$seq"
         case (_, SnapshotCompleted(metadata)) => entries.ref ! s"saved:${metadata.sequenceNr}:$seq"
-        case (_, PostStop) => entries.ref ! s"stopped:$seq"
+        case (_, PostStop)                    => entries.ref ! s"stopped:$seq"
       }
       if (phase == "events") behavior.withJournalPluginId("paused-journal") else behavior
     }
