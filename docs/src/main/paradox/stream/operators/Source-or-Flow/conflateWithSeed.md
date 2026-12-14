@@ -25,6 +25,8 @@ Allow for a slower downstream by passing incoming elements and a summary into an
 is backpressure. When backpressure starts or there is no backpressure element is passed into a `seed` function to
 transform it to the summary type.
 
+![conflateWithSeed marble diagram](../../../images/operators/conflateWithSeed.svg)
+
 ## Example
 
 Scala

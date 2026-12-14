@@ -24,6 +24,8 @@ Filter the incoming elements using a predicate.
 Filter the incoming elements using a predicate. If the predicate returns false the element is passed downstream, if
 it returns true the element is discarded.
 
+![filterNot marble diagram](../../../images/operators/filterNot.svg)
+
 See also @ref:[`filter`](filter.md).
 
 ## Example

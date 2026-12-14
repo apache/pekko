@@ -32,6 +32,8 @@ Transform this stream by applying the given partial function to each of the elem
 Transform this stream by applying the given partial function to each of the elements on which the function is defined 
 as they pass through this processing step, and cancel the upstream publisher after the partial function is not applied.
 
+![collectWhile marble diagram](../../../images/operators/collectWhile.svg)
+
 ## Example
 
 Scala

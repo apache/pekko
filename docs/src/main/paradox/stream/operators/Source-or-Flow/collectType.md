@@ -23,6 +23,8 @@ Transform this stream by testing the type of each of the elements on which the e
 
 Filter elements that are of a given type.
 
+![collectType marble diagram](../../../images/operators/collectType.svg)
+
 ## Example
 
 Given stream element classes `Message`, `Ping`, and `Pong`, where `Ping` extends `Message` and `Pong` is an

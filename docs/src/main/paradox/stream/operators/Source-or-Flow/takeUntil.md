@@ -30,6 +30,8 @@ Pass elements downstream until the predicate function returns true. The first el
 
 Pass elements downstream until the predicate function returns true. The first element for which the predicate returns true is also emitted before the stream completes.
 
+![takeUntil marble diagram](../../../images/operators/takeUntil.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

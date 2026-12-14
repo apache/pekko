@@ -24,6 +24,8 @@ If the primary source completes without emitting any elements, the elements from
 If the primary source completes without emitting any elements, the elements from the secondary source
 are emitted. If the primary source emits any elements the secondary source is cancelled.
 
+![orElse marble diagram](../../../images/operators/orElse.svg)
+
 Note that both sources are materialized directly and the secondary source is backpressured until it becomes
 the source of elements or is cancelled.
 

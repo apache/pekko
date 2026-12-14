@@ -25,6 +25,8 @@ Transform a matching upstream failure into another failure, not a fallback eleme
 downstream receives the exception returned by the mapper. Otherwise, the original failure passes
 through unchanged. Use @ref[`recover`](recover.md) to emit a final element and complete normally instead.
 
+![mapError marble diagram](../../../images/operators/mapError.svg)
+
 Return the mapped exception rather than throwing it. Returning it does not log a stage error.
 A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
 

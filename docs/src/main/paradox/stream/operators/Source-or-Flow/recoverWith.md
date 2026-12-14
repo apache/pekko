@@ -25,6 +25,8 @@ When the recovery function matches a failure and returns an alternative source, 
 switches to that source. Matching a failure does not guarantee successful completion. The replacement
 source can emit further elements or complete without emitting any.
 
+![recoverWith marble diagram](../../../images/operators/recoverWith.svg)
+
 Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
 
 If the alternative comes from @ref[`fromJavaStream`](../Source/fromJavaStream.md), its Java stream is closed when the

@@ -32,6 +32,8 @@ Allows completing the stream when an upstream error occurs.
 
 Allows to complete the stream when an upstream error occurs.
 
+![onErrorComplete marble diagram](../../../images/operators/onErrorComplete.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

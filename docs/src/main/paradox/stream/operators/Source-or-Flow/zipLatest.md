@@ -23,6 +23,8 @@ Combines elements from each of multiple sources into @scala[tuples] @java[*Pair*
 
 Combines elements from each of multiple sources into @scala[tuples] @java[*Pair*] and passes the @scala[tuples] @java[pairs] downstream, picking always the latest element of each.
 
+![zipLatest marble diagram](../../../images/operators/zipLatest.svg)
+
 No element is emitted until at least one element from each Source becomes available.
  
 ## Reactive Streams semantics

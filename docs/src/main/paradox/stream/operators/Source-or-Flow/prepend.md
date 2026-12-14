@@ -23,6 +23,8 @@ Prepends the given source to the flow, consuming it until completion before the 
 
 Prepends the given source to the flow, consuming it until completion before the original source is consumed.
 
+![prepend marble diagram](../../../images/operators/prepend.svg)
+
 If materialized values needs to be collected `prependMat` is available.
 
 @@@ note

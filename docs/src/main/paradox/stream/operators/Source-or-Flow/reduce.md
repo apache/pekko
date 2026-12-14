@@ -24,6 +24,8 @@ Start with first element and then apply the current and next value to the given 
 Start with first element and then apply the current and next value to the given function, when upstream
 complete the current value is emitted downstream. Similar to `fold`.
 
+![reduce marble diagram](../../../images/operators/reduce.svg)
+
 ## Example
 
 `reduce` will take a function and apply it on the incoming elements in the Stream and only emits its result when upstream completes.

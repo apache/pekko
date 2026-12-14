@@ -23,6 +23,8 @@ Drop elements as long as a predicate function returns true for the element
 
 Drop elements as long as a predicate function returns true for the element
 
+![dropWhile marble diagram](../../../images/operators/dropWhile.svg)
+
 ## Example
 
 Given a `Source` of ordered numbers we can drop all the negative ones with the `dropWhile` operator. 

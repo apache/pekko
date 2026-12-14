@@ -23,6 +23,8 @@ Attaches the given `Sink` to this `Flow`, meaning that elements that pass throug
 
 Attaches the given `Sink` to this `Flow`, meaning that elements that pass through this `Flow` will also be sent to the `Sink`.
 
+![alsoTo marble diagram](../../../images/operators/alsoTo.svg)
+
 By default, cancellation or failure of the attached `Sink` cancels the main stream. The `alsoTo` overload with
 `propagateCancellation = false` can be used when the attached `Sink` is a best-effort side sink, such as logging or
 metrics, and its cancellation or failure should not terminate the main stream. In that mode, the operator still

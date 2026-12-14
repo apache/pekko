@@ -23,6 +23,8 @@ Emits a specifiable number of elements from the original source, then from the p
 
 Emits a specifiable number of elements from the original source, then from the provided source and repeats.
 
+![interleave marble diagram](../../../images/operators/interleave.svg)
+
 If one upstream completes and `eagerClose` is `false` (the default), the other upstream continues. If `eagerClose`
 is `true`, the operator completes and cancels the other upstream.
 

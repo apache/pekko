@@ -32,6 +32,8 @@ Transform this stream by applying the given partial function to the first elemen
 Transform this stream by applying the given partial function to the first element on which the function is defined as 
 it pass through this processing step, and cancel the upstream publisher after the first element is emitted.
 
+![collectFirst marble diagram](../../../images/operators/collectFirst.svg)
+
 ## Example
 
 Scala

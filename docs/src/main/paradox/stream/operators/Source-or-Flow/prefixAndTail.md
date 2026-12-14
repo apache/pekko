@@ -25,6 +25,8 @@ The outer stream emits one pair: a prefix of up to *n* elements and a source for
 If upstream completes early, the pair contains the available prefix and an empty tail.
 For zero or negative *n*, the prefix is empty and the tail contains the entire input.
 
+![prefixAndTail marble diagram](../../../images/operators/prefixAndTail.svg)
+
 For example, if the first element of a record is its header, `prefixAndTail(1)` emits a pair containing
 that header and a source for the body. The outer stream then completes. This does not mean that the body has been processed.
 To find out whether processing succeeded, observe the result of the tail consumer.

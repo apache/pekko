@@ -23,6 +23,8 @@ Delays the initial element by the specified duration.
 
 Delays the initial element by the specified duration.
 
+![initialDelay marble diagram](../../../images/operators/initialDelay.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
