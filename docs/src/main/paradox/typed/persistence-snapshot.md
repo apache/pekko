@@ -39,7 +39,9 @@ Java
 
 In Pekko 2.1, `snapshotWhen` (Scala) and `shouldSnapshot` (Java) see the state **after** applying
 the event, whether it is persisted alone or in a batch. In Pekko 2.0.0, a batch passed the state
-**before** the event. Check state-dependent predicates when upgrading.
+**before** the event. When upgrading from 2.0 to 2.1, remove any workaround that applies the event
+again inside a batch predicate. For example, if a counter should snapshot when the updated total is 5,
+check `total == 5` rather than `total + delta == 5`. Single-event writes already use the updated state.
 
 For example, adding 2, 3 and 4 to a total of zero in one batch gives the predicate totals of 2 and 5
 if it requests a snapshot at 5. No further checks are needed for that batch. Once all three events

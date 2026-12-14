@@ -30,6 +30,8 @@ import pekko.actor.typed.scaladsl.ActorContext
 import pekko.actor.typed.scaladsl.Behaviors
 import pekko.persistence.testkit.PersistenceTestKitPlugin
 import pekko.persistence.testkit.PersistenceTestKitSnapshotPlugin
+import pekko.persistence.testkit.scaladsl.PersistenceTestKit
+import pekko.persistence.testkit.scaladsl.SnapshotTestKit
 import pekko.persistence.typed.DeleteEventsCompleted
 import pekko.persistence.typed.DeleteSnapshotsCompleted
 import pekko.persistence.typed.DeleteSnapshotsFailed
@@ -270,6 +272,44 @@ class EventSourcedBehaviorRetentionSpec
       probeC2.expectNoMessage()
       c2 ! GetValue(replyProbe.ref)
       replyProbe.expectMessage(State(3, Vector(0, 1, 2)))
+    }
+
+    "recover from a batch snapshot at the event deletion cutoff" in {
+      val pid = nextPid()
+      val snapshots = TestProbe[WrappedSignal]()
+      val deletions = TestProbe[Try[EventSourcedSignal]]()
+      val writer = spawn(Behaviors.setup[Command](ctx =>
+        counter(ctx, pid, snapshotSignalProbe = Some(snapshots.ref), eventSignalProbe = Some(deletions.ref))
+          .snapshotWhen((state, _, _) => state.value == 5)
+          .withRetention(
+            RetentionCriteria.snapshotEvery(numberOfEvents = 3, keepNSnapshots = 1).withDeleteEventsOnSnapshot)))
+
+      writer ! IncrementWithPersistAll(3)
+      snapshots.expectSnapshotCompleted(3)
+      writer ! IncrementWithPersistAll(3)
+      // The predicate matches at 5, so the snapshot at 6 does not initiate retention.
+      snapshots.expectSnapshotCompleted(6)
+      writer ! IncrementWithPersistAll(3)
+      deletions.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldBe 6L
+      snapshots.expectSnapshotCompleted(9)
+      snapshots.expectDeleteSnapshotCompleted(5L)
+      testKit.stop(writer)
+
+      PersistenceTestKit(system).persistedInStorage(pid.id) shouldBe List.fill(3)(Incremented(1))
+      SnapshotTestKit(system).persistedInStorage(pid.id).map(_._1.sequenceNr).sorted shouldBe List(6L, 9L)
+
+      // Exclude snapshot 9 so recovery must use snapshot 6 and replay events 7 to 9.
+      val replayed = TestProbe[(State, Event)]()
+      val recovered = TestProbe[(State, Long)]()
+      val reader = spawn(Behaviors.setup[Command](ctx =>
+        counter(ctx, pid, Some(replayed.ref))
+          .withRecovery(Recovery.withSnapshotSelectionCriteria(SnapshotSelectionCriteria.latest.withMaxSequenceNr(6L)))
+          .receiveSignal {
+            case (state, RecoveryCompleted) => recovered.ref ! ((state, EventSourcedBehavior.lastSequenceNumber(ctx)))
+          }))
+      recovered.expectMessage((State(9, (0 until 9).toVector), 9L))
+      replayed.receiveMessages(3).map(_._1.value) shouldBe List(6, 7, 8)
+      testKit.stop(reader)
     }
 
     "delete snapshots automatically, based on criteria" in {
