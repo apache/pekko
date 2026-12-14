@@ -23,6 +23,8 @@ Never emit any elements, never complete and never fail.
 
 Create a source which never emits any elements, never completes and never fails. Useful for tests.
 
+![Source.never marble diagram](../../../images/operators/Source/never.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

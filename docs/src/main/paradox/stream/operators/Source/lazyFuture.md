@@ -23,6 +23,8 @@ Invokes the user supplied factory when the first downstream demand arrives. When
 successfully the value is emitted downstream as a single stream element. If the future or the factory fails the 
 stream is failed.
 
+![Source.lazyFuture marble diagram](../../../images/operators/Source/lazyFuture.svg)
+
 Note that asynchronous boundaries (and other operators) in the stream may do pre-fetching which counter acts
 the laziness and will trigger the factory immediately.
 

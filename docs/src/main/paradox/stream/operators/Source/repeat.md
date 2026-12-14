@@ -21,6 +21,8 @@ Stream a single object repeatedly.
 
 This source emits a single element repeatedly. It never completes, if you want the stream to be finite you will need to limit it by combining with another operator
 
+![Source.repeat marble diagram](../../../images/operators/Source/repeat.svg)
+
 See also:
 
 * @ref:[`single`](single.md) Stream a single object once.

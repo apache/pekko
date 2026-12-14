@@ -23,6 +23,8 @@ Just like `unfold` but the fold function returns a @scala[`Future`] @java[`Compl
 Just like `unfold` but the fold function returns a @scala[`Future`] @java[`CompletionStage`] which will cause the source to
 complete or emit when it completes.
 
+![Source.unfoldAsync marble diagram](../../../images/operators/Source/unfoldAsync.svg)
+
 Can be used to implement many stateful sources without having to touch the more low level @ref[`GraphStage`](../../stream-customize.md) API.
 
 ## Examples

@@ -21,6 +21,8 @@ Combine the elements of multiple streams into a stream of sequences using a comb
 
 Combine the elements of multiple streams into a stream of sequences using a combiner function.
 
+![Source.zipWithN marble diagram](../../../images/operators/Source/zipWithN.svg)
+
 This operator is essentially the same as using @ref:[zipN](zipN.md) followed by @ref[map](../Source-or-Flow/map.md)
 to turn the zipped sequence into an arbitrary object to emit downstream.
 

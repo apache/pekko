@@ -23,6 +23,8 @@ Stream the values from an `Iterator`, requesting the next value when there is de
 Stream the values from an `Iterator`, requesting the next value when there is demand. The iterator will be created anew
 for each materialization, which is the reason the @scala[`method`] @java[`factory`] takes a @scala[`function`] @java[`Creator`] rather than an `Iterator` directly.
 
+![Source.fromIterator marble diagram](../../../images/operators/Source/fromIterator.svg)
+
 If the iterator perform blocking operations, make sure to run it on a separate dispatcher.
 
 ## Example

@@ -25,6 +25,8 @@ Complete right away without ever emitting any elements.
 Complete right away without ever emitting any elements. Useful when you have to provide a source to
 an API but there are no elements to emit.
 
+![Source.empty marble diagram](../../../images/operators/Source/empty.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

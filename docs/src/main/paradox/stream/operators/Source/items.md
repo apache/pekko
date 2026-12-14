@@ -31,6 +31,8 @@ Create a `Source` from the given items.
 `Source.items(1, 2, 3)` emits three integers in order. To emit the list as one element instead,
 use @scala[`Source.single(List(1, 2, 3))`]@java[`Source.single(List.of(1, 2, 3))`].
 
+![Source.items marble diagram](../../../images/operators/Source/items.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

@@ -23,6 +23,8 @@ Defers creation and materialization of a `Source` until there is demand.
 Defers creation and materialization of a `Source` until there is demand, then emits the elements from the source
 downstream just like if it had been created up front. If the stream fails or cancels before there is demand the factory will not be invoked.
 
+![Source.lazySource marble diagram](../../../images/operators/Source/lazySource.svg)
+
 Note that asynchronous boundaries and many other operators in the stream may do pre-fetching or trigger demand earlier
 than you would expect.
 

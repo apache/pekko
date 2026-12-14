@@ -29,6 +29,8 @@ Emit each integer in a range, with an option to take bigger steps than 1.
 
 Emit each integer in a range, with an option to take bigger steps than 1. @scala[In Scala, use the `apply` method to generate a sequence of integers.]
 
+![Source.range marble diagram](../../../images/operators/Source/range.svg)
+
 ## Examples
 
 Define the range of integers.

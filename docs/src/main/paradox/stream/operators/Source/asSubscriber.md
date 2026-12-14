@@ -27,6 +27,8 @@ This `org.reactivestreams.Subscriber` can be attached to a
 [Reactive Streams](https://www.reactive-streams.org/) `org.reactivestreams.Publisher`
 to populate it.
 
+![Source.asSubscriber marble diagram](../../../images/operators/Source/asSubscriber.svg)
+
 If the API you want to consume elements from provides a `org.reactivestreams.Publisher` instead of accepting a `org.reactivestreams.Subscriber`, see @ref[fromPublisher](fromPublisher.md).
 
 In Java 9, the Reactive Stream API was included in the JDK, and `Subscriber` is available through [Flow.Subscriber](https://docs.oracle.com/javase/9/docs/api/java/util/concurrent/Flow.Subscriber.html).

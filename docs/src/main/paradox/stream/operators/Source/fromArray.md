@@ -29,6 +29,8 @@ Stream the values of an `array`.
 
 Stream the values of a Java `array`. 
 
+![Source.fromArray marble diagram](../../../images/operators/Source/fromArray.svg)
+
 ## Examples
 
 Java

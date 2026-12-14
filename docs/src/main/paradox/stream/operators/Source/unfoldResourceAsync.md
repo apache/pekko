@@ -22,6 +22,8 @@ Wrap any resource that can be opened, queried for next element and closed in an 
 
 Wrap any resource that can be opened, queried for next element and closed in an asynchronous way with three distinct functions into a source. This operator is the equivalent of @ref[unfoldResource](unfoldResource.md) but for resources with asynchronous APIs.
 
+![Source.unfoldResourceAsync marble diagram](../../../images/operators/Source/unfoldResourceAsync.svg)
+
 `Source.unfoldResourceAsync` allows us to safely extract stream elements from a resource with an async API by providing it with 
 three functions that all return a @scala[`Future`]@java[`CompletionStage`]: 
 

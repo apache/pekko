@@ -25,6 +25,8 @@ When this source runs as its own stage, it advances the Java stream on demand at
 Other operators or asynchronous boundaries may prefetch.
 For the optimized case of appending this source directly, see @ref:[`concatLazy`](../Source-or-Flow/concatLazy.md).
 
+![Source.fromJavaStream marble diagram](../../../images/operators/Source/fromJavaStream.svg)
+
 In the optimized Java-stream path of @ref[flatMapConcat](../Source-or-Flow/flatMapConcat.md)
 and @ref[flatMapMerge](../Source-or-Flow/flatMapMerge.md), an exact initial size lets the operator
 detect exhaustion after the last value without reading another one. This path may still read ahead

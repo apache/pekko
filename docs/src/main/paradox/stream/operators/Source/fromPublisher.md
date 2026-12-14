@@ -25,6 +25,8 @@ If you want to create a @apidoc[Source] that gets its elements from another libr
 This source will produce the elements from the `org.reactivestreams.Publisher`,
 and coordinate backpressure as needed.
 
+![Source.fromPublisher marble diagram](../../../images/operators/Source/fromPublisher.svg)
+
 If the API you want to consume elements from accepts a `org.reactivestreams.Subscriber` instead of providing a `org.reactivestreams.Publisher`, see @ref[asSubscriber](asSubscriber.md).
 
 In Java 9, the Reactive Stream API was included in the JDK, and `Publisher` is available through [Flow.Publisher](https://docs.oracle.com/javase/9/docs/api/java/util/concurrent/Flow.Publisher.html).
