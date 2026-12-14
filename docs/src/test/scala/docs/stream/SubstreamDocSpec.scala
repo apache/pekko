@@ -13,8 +13,12 @@
 
 package docs.stream
 
+import scala.concurrent.{ ExecutionContext, Future }
+
 import org.apache.pekko
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.{ Done, NotUsed }
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import pekko.stream.testkit.scaladsl.TestSource
 import pekko.testkit.PekkoSpec
 
 class SubstreamDocSpec extends PekkoSpec {
@@ -70,6 +74,44 @@ class SubstreamDocSpec extends PekkoSpec {
       .to(Sink.foreach(println))
       .run()
     // #wordCount
+  }
+
+  // #segmentSink
+  private def runPerSegment[T](sink: Sink[String, Future[T]]): Flow[String, T, NotUsed] =
+    Flow[String]
+      .splitAfter(_.isEmpty)
+      .prefixAndTail(0)
+      .map(_._2)
+      .concatSubstreams
+      .mapAsync(1)(segment => segment.filterNot(_.isEmpty).runWith(sink))
+  // #segmentSink
+
+  "observe a sink result for each segment" in {
+    // #segmentResults
+    val sum = Sink.fold[Long, String](0L)((total, line) => total + line.toLong)
+    val lines = Source(List("2", "3", "", "7", "", "", "11"))
+    val printed = lines.via(runPerSegment(sum)).runForeach(println)
+    // #segmentResults
+
+    printed.futureValue shouldBe Done
+    lines.via(runPerSegment(sum)).runWith(Sink.seq).futureValue shouldBe Seq(5L, 7L, 0L, 11L)
+    Source.empty[String].via(runPerSegment(sum)).runWith(Sink.seq).futureValue shouldBe empty
+    Source(List("3", "")).via(runPerSegment(sum)).runWith(Sink.seq).futureValue shouldBe Seq(3L)
+
+    val failure = new IllegalStateException("last segment")
+    val failing = sum.mapMaterializedValue(_.map { total =>
+      if (total == 11L) throw failure
+      total
+    }(ExecutionContext.parasitic))
+    lines.via(runPerSegment(failing)).runWith(Sink.ignore).failed.futureValue shouldBe failure
+  }
+
+  "cancel the input when downstream stops after the first segment" in {
+    val sum = Sink.fold[Long, String](0L)((total, line) => total + line.toLong)
+    val (input, first) = TestSource[String]().via(runPerSegment(sum)).toMat(Sink.head)(Keep.both).run()
+    input.sendNext("3").sendNext("")
+    first.futureValue shouldBe 3L
+    input.expectCancellation()
   }
 
   "generate substreams by flatMapConcat and flatMapMerge" in {

@@ -13,9 +13,19 @@
 
 package jdocs.stream;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
 import java.util.List;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import jdocs.AbstractJavaTest;
+import org.apache.pekko.Done;
+import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.testkit.javadsl.TestKit;
@@ -106,6 +116,60 @@ public class SubstreamDocTest extends AbstractJavaTest {
         .run(system);
     // #wordCount
     Thread.sleep(1000);
+  }
+
+  // #segmentSink
+  private static <T> Flow<String, T, NotUsed> runPerSegment(Sink<String, CompletionStage<T>> sink) {
+    return Flow.of(String.class)
+        .splitAfter(String::isEmpty)
+        .prefixAndTail(0)
+        .map(pair -> pair.second())
+        .concatSubstreams()
+        .mapAsync(1, segment -> segment.filterNot(String::isEmpty).runWith(sink, system));
+  }
+
+  // #segmentSink
+
+  @Test
+  public void observeSegmentResults() throws Exception {
+    // #segmentResults
+    Sink<String, CompletionStage<Long>> sum =
+        Sink.fold(0L, (total, line) -> total + Long.parseLong(line));
+    Source<String, NotUsed> lines = Source.from(List.of("2", "3", "", "7", "", "", "11"));
+    CompletionStage<Done> printed =
+        lines.via(runPerSegment(sum)).runForeach(System.out::println, system);
+    // #segmentResults
+
+    printed.toCompletableFuture().get(3, TimeUnit.SECONDS);
+    assertEquals(
+        List.of(5L, 7L, 0L, 11L),
+        lines
+            .via(runPerSegment(sum))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(),
+        Source.<String>empty()
+            .via(runPerSegment(sum))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+
+    IllegalStateException failure = new IllegalStateException("last segment");
+    Sink<String, CompletionStage<Long>> failing =
+        sum.mapMaterializedValue(
+            result ->
+                result.thenApply(
+                    total -> {
+                      if (total == 11L) throw failure;
+                      return total;
+                    }));
+    CompletionStage<Done> done = lines.via(runPerSegment(failing)).runWith(Sink.ignore(), system);
+    ExecutionException error =
+        assertThrows(
+            ExecutionException.class, () -> done.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertSame(failure, error.getCause());
   }
 
   @Test

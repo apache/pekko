@@ -143,6 +143,42 @@ This prints out the following output.
 
 ![stream-substream-splitWhen-splitAfter.png](../images/stream-substream-splitWhen-splitAfter.png)
 
+#### A sink result for each segment
+
+Suppose an empty line ends a batch of numbers. A simple sum only needs a `fold` on each substream.
+If you already have a sink that produces a result when it finishes, you can instead emit each result
+as an element of the outer stream.
+
+`prefixAndTail(0)` takes no elements, so each tail is a live `Source` for the entire segment.
+`concatSubstreams` puts these sources in input order. For each source, `mapAsync(1)` runs the sink and
+waits for its materialized `Future` or `CompletionStage` before starting the next sink.
+Use a non-null result for each segment: `mapAsync` skips `null`. For a completion signal in Java,
+convert a `CompletionStage<Void>` to a `CompletionStage<Done>` with `stage.thenApply(ignored -> Done.getInstance())`.
+The examples use an actor system named `system` (implicit in Scala).
+
+Scala
+:   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #segmentSink }
+
+Java
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #segmentSink }
+
+`splitAfter` includes the empty line in the segment it ends. Filtering it out **after** splitting means
+two consecutive empty lines give the sink an empty batch. The last batch ends when the input completes.
+
+Scala
+:   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #segmentResults }
+
+Java
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #segmentResults }
+
+This prints `5`, `7`, `0` and `11` in order. With the default supervision strategy, a failed sink result fails
+the outer stream, even for the last segment.
+
+Subscribe to each tail once and promptly. If a sink takes a long time to report its result after consuming
+a segment, the next tail may time out before it is used. Cancelling the outer stream does not automatically
+cancel an already running sink. Do not apply this serial pattern to `groupBy`: a waiting key can backpressure
+the input that the active key needs to finish.
+
 ## Flattening operators
 
 ### flatMapConcat
