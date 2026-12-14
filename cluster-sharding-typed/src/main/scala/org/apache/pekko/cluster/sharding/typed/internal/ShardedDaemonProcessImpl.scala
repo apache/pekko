@@ -173,13 +173,21 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
         shardingBaseSettings.leaseSettings)
     }
 
+    // Compute the scale-state read policy once per daemon, not on each keep-alive.
+    val startWorker =
+      if (supportsRescale)
+        verifyRevisionBeforeStarting(
+          behaviorFactory,
+          ShardedDaemonProcessCoordinator.readConsistency(system, shardingSettings),
+          DistributedData(system).replicator,
+          stopMessage)
+      else behaviorFactory
+
     val entity = Entity(entityTypeKey) { ctx =>
       val decodedId = decodeEntityId(ctx.entityId, initialNumberOfProcesses = numberOfInstances)
       val sdContext =
         ShardedDaemonProcessContextImpl(decodedId.processNumber, decodedId.totalCount, name, decodedId.revision)
-      if (supportsRescale) verifyRevisionBeforeStarting(behaviorFactory)(sdContext)
-      else
-        behaviorFactory(sdContext)
+      startWorker(sdContext)
     }.withSettings(shardingSettings).withMessageExtractor(new MessageExtractor())
 
     val entityWithStop = stopMessage match {
