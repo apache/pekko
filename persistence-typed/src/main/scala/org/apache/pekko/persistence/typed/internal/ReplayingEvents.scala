@@ -93,6 +93,10 @@ private[pekko] final class ReplayingEvents[C, E, S](
   import InternalProtocol._
   import ReplayingEvents.ReplayingState
 
+  // The actor still exposes this behaviour during the initial unstash, including any
+  // read-only commands that lead to another command in the same turn.
+  private var unstashing: WithSeqNrAccessible = _
+
   replayEvents(state.seqNr + 1L, state.toSeqNr)
   onRecoveryStart(setup.context)
 
@@ -326,7 +330,10 @@ private[pekko] final class ReplayingEvents[C, E, S](
             internalSaveSnapshot(initialRunningState)
             new running.StoringSnapshot(initialRunningState, Seq.empty, SnapshotWithoutRetention)
           case _ =>
-            tryUnstashOne(new running.HandlingCommands(initialRunningState))
+            val commands = new running.HandlingCommands(initialRunningState)
+            unstashing = commands
+            try tryUnstashOne(commands)
+            finally unstashing = null
         }
       }
     } finally {
@@ -334,5 +341,5 @@ private[pekko] final class ReplayingEvents[C, E, S](
     }
 
   override def currentSequenceNumber: Long =
-    state.seqNr
+    if (unstashing eq null) state.seqNr else unstashing.currentSequenceNumber
 }
