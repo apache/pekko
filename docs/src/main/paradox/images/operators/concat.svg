@@ -17,7 +17,7 @@
 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 251" width="640" height="251" role="img" aria-labelledby="title desc">
 <title id="title">concat marble diagram</title>
-<desc id="desc">This stream emits 1, 2 and completes. Only then are the elements a, b of the other source emitted, so the output is 1, 2, a, b.</desc>
+<desc id="desc">This stream emits 1, 2 and completes. Only then are the elements 3, 4 of the other source emitted, so the output is 1, 2, 3, 4.</desc>
 <rect x="0.5" y="0.5" width="639" height="250" rx="8" fill="#ffffff" stroke="#d5dce2"/>
 <line x1="28" y1="35" x2="245" y2="35" stroke="#1d2b36" stroke-width="2"/>
 <line x1="245" y1="21" x2="245" y2="49" stroke="#1d2b36" stroke-width="3" stroke-linecap="round"/>
@@ -34,11 +34,11 @@
 <line x1="460" y1="79" x2="460" y2="107" stroke="#1d2b36" stroke-width="3" stroke-linecap="round"/>
 <g>
 <rect x="295" y="78" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
-<text x="310" y="97.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">a</text>
+<text x="310" y="97.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">3</text>
 </g>
 <g>
 <rect x="370" y="78" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
-<text x="385" y="97.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">b</text>
+<text x="385" y="97.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">4</text>
 </g>
 <rect x="28" y="128" width="578" height="53" rx="6" fill="#eef3f7" stroke="#1d2b36" stroke-width="1.5"/>
 <text x="320" y="151" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" fill="#1d2b36">concat(that)</text>
@@ -55,10 +55,10 @@
 </g>
 <g>
 <rect x="295" y="201" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
-<text x="310" y="220.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">a</text>
+<text x="310" y="220.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">3</text>
 </g>
 <g>
 <rect x="370" y="201" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
-<text x="385" y="220.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">b</text>
+<text x="385" y="220.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">4</text>
 </g>
 </svg>
