@@ -23,6 +23,8 @@ Delay every element passed through with a specific duration.
 
 Delay every element passed through with a specific duration.
 
+![delay marble diagram](../../../images/operators/delay.svg)
+
 In Scala, `delay(duration)` defaults to `DelayOverflowStrategy.dropTail`. In Java, pass the strategy
 explicitly: `delay(duration, DelayOverflowStrategy.dropTail())`. When the buffer is full, this strategy
 drops the newest buffered element to make room for the incoming one.

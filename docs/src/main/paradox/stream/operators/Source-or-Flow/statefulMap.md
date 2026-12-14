@@ -21,6 +21,8 @@ Transform each stream element with the help of a state.
 
 Transform each stream element with the help of a state. 
 
+![statefulMap marble diagram](../../../images/operators/statefulMap.svg)
+
 The state creation function is invoked once when the stream is materialized and the returned state is passed to the mapping function for mapping the first element. 
 
 The mapping function returns a mapped element to emit downstream and a state to pass to the next mapping function. The state can be the same for each mapping return, be a new immutable state but it is also safe to use a mutable state.

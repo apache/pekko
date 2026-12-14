@@ -25,6 +25,8 @@ The idle period starts when the operator starts and restarts when it receives an
 keep-alive element. Receiving an upstream element restarts the period even if that element must wait for
 downstream demand. The period does not set a minimum gap between elements received downstream.
 
+![keepAlive marble diagram](../../../images/operators/keepAlive.svg)
+
 Available upstream elements take precedence. Without downstream demand, the operator does not generate or queue
 keep-alive elements.
 

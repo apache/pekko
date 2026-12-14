@@ -25,6 +25,8 @@ Allow for a slower downstream by passing incoming elements and a summary into an
 there is backpressure. The summary value must be of the same type as the incoming elements, for example the sum or
 average of incoming numbers, if aggregation should lead to a different type `conflateWithSeed` can be used:
 
+![conflate marble diagram](../../../images/operators/conflate.svg)
+
 ## Example
 
 Scala

@@ -24,6 +24,8 @@ If the first element has not passed through this operator before the provided ti
 If the first element has not passed through this operator before the provided timeout, the stream is failed
 with a `TimeoutException`.
 
+![initialTimeout marble diagram](../../../images/operators/initialTimeout.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

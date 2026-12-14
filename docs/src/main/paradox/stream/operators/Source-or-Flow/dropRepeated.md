@@ -33,6 +33,8 @@ Only pass on those elements that are distinct from the previous element.
 
 Only pass on those elements that are distinct from the previous element.
 
+![dropRepeated marble diagram](../../../images/operators/dropRepeated.svg)
+
 By default elements are compared using equality. An overload accepting a predicate `p` can be used instead,
 in which case an element is dropped when `p` returns `true` for the previous element and the current element.
 

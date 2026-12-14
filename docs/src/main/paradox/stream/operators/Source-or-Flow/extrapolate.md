@@ -23,6 +23,8 @@ Allow for a faster downstream by expanding the last emitted element to an `Itera
 Allow for a faster downstream by expanding the last emitted element to an `Iterator`. For example, an
 `Iterator.continually(element)` will cause `extrapolate` to keep repeating the last emitted element. 
 
+![extrapolate marble diagram](../../../images/operators/extrapolate.svg)
+
 All original elements are always emitted unchanged - the `Iterator` is only used whenever there is downstream
  demand before upstream emits a new element.
 

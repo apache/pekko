@@ -25,6 +25,8 @@ The stage waits for downstream demand before pulling the first element of each g
 until the cumulative weight reaches or exceeds `minWeight`. With a minimum of `5`, weights `2, 3`
 fill one group, as do `2, 4`. The element that crosses the threshold belongs to that group.
 
+![groupedWeighted marble diagram](../../../images/operators/groupedWeighted.svg)
+
 The stage does not start collecting the next group without demand for it. An asynchronous boundary
 may prefetch independently.
 

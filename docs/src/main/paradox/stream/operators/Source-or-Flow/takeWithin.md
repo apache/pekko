@@ -23,6 +23,8 @@ Pass elements downstream within a timeout and then complete.
 
 Pass elements downstream within a timeout and then complete.
 
+![takeWithin marble diagram](../../../images/operators/takeWithin.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

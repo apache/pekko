@@ -24,6 +24,8 @@ Combines elements from two sources into @scala[tuples] @java[*Pair*] handling ea
 Combines elements from two sources into @scala[tuples] @java[*Pair*] and passes downstream.
 If either source completes, a default value is combined with each value from the other source until it completes.
 
+![zipAll marble diagram](../../../images/operators/zipAll.svg)
+
 See also:
 
  * @ref:[zip](zip.md)

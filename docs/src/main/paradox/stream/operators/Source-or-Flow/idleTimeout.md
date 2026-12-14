@@ -24,6 +24,8 @@ If the time between two processed elements exceeds the provided timeout, the str
 with a `TimeoutException`. Checks run periodically. The timeout sets the threshold, not the
 check interval; detection can occur after the threshold is reached.
 
+![idleTimeout marble diagram](../../../images/operators/idleTimeout.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

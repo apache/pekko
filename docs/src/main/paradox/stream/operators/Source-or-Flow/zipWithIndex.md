@@ -22,6 +22,8 @@ Zips elements of current flow with its indices.
 
 Zips elements of current flow with its indices.
 
+![zipWithIndex marble diagram](../../../images/operators/zipWithIndex.svg)
+
 See also:
 
  * @ref:[zip](zip.md)

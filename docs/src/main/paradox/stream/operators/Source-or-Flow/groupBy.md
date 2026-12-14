@@ -24,6 +24,8 @@ Demultiplex the incoming stream into separate output streams.
 The grouping function computes a key for each element. A new key opens a substream if there is room.
 Elements for an active key go to its existing substream, even at the `maxSubstreams` limit.
 
+![groupBy marble diagram](../../../images/operators/groupBy.svg)
+
 By default, both active keys and remembered closed keys count towards `maxSubstreams`. Elements for a
 remembered closed key are skipped without trying to open a new group. With `allowClosedSubstreamRecreation`
 enabled, only active keys count. Once `groupBy` has processed a closure, it can open a new substream for

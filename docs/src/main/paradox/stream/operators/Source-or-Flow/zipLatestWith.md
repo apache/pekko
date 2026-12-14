@@ -25,6 +25,8 @@ Combines elements from multiple sources through a `combine` function and passes 
 
 Combines elements from each of multiple sources through a `combine` function and passes the returned value downstream, picking always the latest element of each.
 
+![zipLatestWith marble diagram](../../../images/operators/zipLatestWith.svg)
+
 No element is emitted until every input has supplied at least one value. For each output, the `combine` function
 receives the latest value from each input.
 

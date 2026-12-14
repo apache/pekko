@@ -30,6 +30,8 @@ End the current substream whenever a predicate returns `true`, starting a new su
 
 End the current substream whenever a predicate returns `true`, starting a new substream for the next element.
 
+![splitAfter marble diagram](../../../images/operators/splitAfter.svg)
+
 ## Example
 
 Given some time series data source we would like to split the stream into sub-streams for each second.

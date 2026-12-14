@@ -24,6 +24,8 @@ If the completion of the stream does not happen until the provided timeout, the 
 If the completion of the stream does not happen until the provided timeout, the stream is failed
 with a `TimeoutException`.
 
+![completionTimeout marble diagram](../../../images/operators/completionTimeout.svg)
+
 ## Example
 
 This example reads the numbers from a source and do some calculation in the flow with a completion timeout of 10 milliseconds. It will fail the stream, leading to failing the materialized @scala[`Future`] @java[`CompletionStage`] if the stream has not completed mapping the numbers from the source when the timeout hits.

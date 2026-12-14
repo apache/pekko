@@ -23,6 +23,8 @@ Until every input has emitted, the operator keeps the latest value from each inp
 It then emits one list for each update it accepts, with values in input order.
 Updates from different inputs can arrive in either order.
 
+![mergeLatest marble diagram](../../../images/operators/mergeLatest.svg)
+
 If downstream pauses, each input can have at most one list waiting to be emitted.
 For example, if two updates arrive after the first list, downstream receives both
 lists in the order the operator accepted the updates, not just the most recent list.

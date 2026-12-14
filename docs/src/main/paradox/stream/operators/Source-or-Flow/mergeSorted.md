@@ -24,6 +24,8 @@ Merge multiple sources.
 Merge multiple sources. Waits for one element to be ready from each input stream and emits the
 smallest element.
 
+![mergeSorted marble diagram](../../../images/operators/mergeSorted.svg)
+
 ## Example
 Scala
 :   @@snip [FlowMergeSpec.scala](/stream-tests/src/test/scala/org/apache/pekko/stream/scaladsl/FlowMergeSpec.scala) { #merge-sorted }

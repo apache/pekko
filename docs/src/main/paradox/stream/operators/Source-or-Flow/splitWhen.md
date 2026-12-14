@@ -22,6 +22,8 @@ Split off elements into a new substream whenever a predicate function returns `t
 
 Split off elements into a new substream whenever a predicate function returns `true`.
 
+![splitWhen marble diagram](../../../images/operators/splitWhen.svg)
+
 `splitWhen` uses the configured `ActorAttributes.SupervisionStrategy` in two cases:
 
 * If the predicate throws a non-fatal exception while a substream is active, `Resume` drops the element

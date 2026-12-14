@@ -32,6 +32,8 @@ new input element is received at which point the current (now previous) substrea
 from the input element is subscribed to and flattened into the output stream. So effectively, only the "latest" `Source`
 is flattened into the output stream (which is why this operator is sometimes also called "flatMapLatest").
 
+![switchMap marble diagram](../../../images/operators/switchMap.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

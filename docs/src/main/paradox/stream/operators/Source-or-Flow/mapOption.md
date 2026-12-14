@@ -31,6 +31,8 @@ Transform each element in the stream by calling a mapping function with it and e
 The mapping function returns an @scala[`Option`]@java[`Optional`] for each input.
 `mapOption` emits the value if present and skips the input otherwise.
 
+![mapOption marble diagram](../../../images/operators/mapOption.svg)
+
 ## Examples
 
 @java[To use a lookup that can return `null`, wrap its result with `Optional.ofNullable` inside the mapping function.
