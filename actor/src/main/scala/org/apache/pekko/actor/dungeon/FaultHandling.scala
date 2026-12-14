@@ -287,6 +287,9 @@ private[pekko] trait FaultHandling { this: ActorCell =>
 
       freshActor.aroundPostRestart(cause)
       checkReceiveTimeout(reschedule = true) // user may have set a receive timeout in preStart which is called from postRestart
+      // A failed replacement must skip preRestart, but that marker belongs to the old instance.
+      // Retire it only after the new instance's postRestart and receive-timeout setup both completed.
+      if (isFailedFatally) _failed = NoFailedInfo
       if (system.settings.DebugLifecycle) publish(Debug(self.path.toString, clazz(freshActor), "restarted"))
 
       // only after parent is up and running again do restart the children which were not stopped

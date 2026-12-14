@@ -108,6 +108,14 @@ exceptions are handled by default:
 If the exception escalates all the way up to the root guardian it will handle it
 in the same way as the default strategy defined above.
 
+@@@ note
+
+Once a restart completes successfully, later message failures follow the supervision strategy normally:
+even if an earlier restart attempt failed, `Resume` keeps the recovered instance and
+`Restart` calls its `preRestart` hook before creating another replacement.
+
+@@@
+
 @@@ div { .group-scala }
 
 You can combine your own strategy with the default strategy:
