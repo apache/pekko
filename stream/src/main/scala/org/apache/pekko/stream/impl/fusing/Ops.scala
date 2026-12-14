@@ -1925,16 +1925,8 @@ private[stream] object Collect {
       private var builder: VectorBuilder[T] = new VectorBuilder
       private var pending: T = null.asInstanceOf[T]
       private var pendingWeight: Long = 0L
-      // True if:
-      // - buf is nonEmpty
-      //       AND
-      // - (timer fired
-      //        OR
-      //    totalWeight >= maxWeight
-      //        OR
-      //    pending != null
-      //        OR
-      //    upstream completed)
+      // A non-empty group is ready on the next pull if the timer fired, either limit was reached,
+      // the next element did not fit, or upstream completed.
       private var pushEagerly = false
       private var groupEmitted = true
       private var finished = false
@@ -2052,12 +2044,13 @@ private[stream] object Collect {
           builder += pending
           pending = null.asInstanceOf[T]
           groupEmitted = false
+          pushEagerly = totalWeight >= maxWeight || totalNumber >= maxNumber
         } else {
           totalWeight = 0L
           totalNumber = 0
           hasElements = false
+          pushEagerly = false
         }
-        pushEagerly = false
         if (isAvailable(in)) nextElement(grab(in))
         else if (!hasBeenPulled(in)) pull(in)
       }
