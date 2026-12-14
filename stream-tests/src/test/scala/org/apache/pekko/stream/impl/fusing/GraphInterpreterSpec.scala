@@ -14,7 +14,8 @@
 package org.apache.pekko.stream.impl.fusing
 
 import org.apache.pekko
-import pekko.stream.scaladsl.{ Balance, Broadcast, Merge, Zip }
+import pekko.stream.SubscriptionWithCancelException.{ NoMoreElementsNeeded, StageWasCompleted }
+import pekko.stream.scaladsl.{ Balance, Broadcast, Merge, MergeLatest, Zip }
 import pekko.stream.testkit.StreamSpec
 
 class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
@@ -224,6 +225,122 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       source1.onNext(4)
       lastEvents() should ===(Set(OnNext(sink, 4), RequestOne(source1)))
 
+    }
+
+    abstract class MergeLatestSetup(eagerComplete: Boolean = false) extends TestSetup {
+      val left = new UpstreamProbe[Int]("left")
+      val right = new UpstreamProbe[Int]("right")
+      val sink = new DownstreamProbe[List[Int]]("sink")
+      val latest = MergeLatest[Int](2, eagerComplete)
+
+      builder(latest)
+        .connect(left, latest.shape.in(0))
+        .connect(right, latest.shape.in(1))
+        .connect(latest.shape.out, sink)
+        .init()
+      stepAll()
+      lastEvents() should ===(Set(RequestOne(left), RequestOne(right)))
+    }
+
+    "pull a MergeLatest input again only after emitting its pending list" in new MergeLatestSetup() {
+      // Before both inputs have emitted, only the latest value from the left matters.
+      left.onNext(1)
+      lastEvents() should ===(Set(RequestOne(left)))
+      left.onNext(2)
+      lastEvents() should ===(Set(RequestOne(left)))
+
+      right.onNext(10)
+      left.onNext(3)
+      lastEvents() should ===(Set.empty[TestEvent])
+
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(2, 10)), RequestOne(right)))
+      right.onNext(20)
+      lastEvents() should ===(Set.empty[TestEvent])
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(3, 10)), RequestOne(left)))
+      left.onComplete()
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(3, 20)), RequestOne(right)))
+
+      right.onNext(30)
+      right.onComplete()
+      lastEvents() should ===(Set.empty[TestEvent])
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(3, 30)), OnComplete(sink)))
+    }
+
+    "build each MergeLatest result when the update arrives, not when downstream pulls" in new TestSetup {
+      val left = new UpstreamProbe[AnyRef]("left")
+      val right = new UpstreamProbe[AnyRef]("right")
+      val sink = new DownstreamProbe[String]("sink")
+      var calls = 0
+      val latest = new MergeLatest[AnyRef, String](2, false)(values => {
+        calls += 1
+        values.mkString(":")
+      })
+
+      builder(latest).connect(left, latest.in(0)).connect(right, latest.in(1)).connect(latest.out, sink).init()
+      stepAll()
+      lastEvents() should ===(Set(RequestOne(left), RequestOne(right)))
+      left.onNext("a")
+      calls should ===(0)
+      lastEvents() should ===(Set(RequestOne(left)))
+      right.onNext("b")
+      calls should ===(1)
+      left.onNext("c")
+      calls should ===(2)
+      left.onComplete()
+      right.onComplete()
+      lastEvents() should ===(Set.empty[TestEvent])
+
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, "a:b")))
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, "c:b"), OnComplete(sink)))
+      calls should ===(2)
+    }
+
+    "drain a completed MergeLatest input's pending list and keep pulling the other input" in new MergeLatestSetup() {
+      left.onNext(1)
+      lastEvents() should ===(Set(RequestOne(left)))
+      right.onNext(10)
+      left.onNext(2)
+      right.onComplete()
+      lastEvents() should ===(Set.empty[TestEvent])
+
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(1, 10))))
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(2, 10)), RequestOne(left)))
+
+      left.onNext(3)
+      left.onComplete()
+      lastEvents() should ===(Set.empty[TestEvent])
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(3, 10)), OnComplete(sink)))
+    }
+
+    "drain accepted MergeLatest updates on eager completion without pulling again" in new MergeLatestSetup(true) {
+      left.onNext(1)
+      lastEvents() should ===(Set(RequestOne(left)))
+      right.onNext(10)
+      left.onNext(2)
+      right.onComplete()
+      lastEvents() should ===(Set(Cancel(left, StageWasCompleted)))
+
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(1, 10))))
+      sink.requestOne()
+      lastEvents() should ===(Set(OnNext(sink, List(2, 10)), OnComplete(sink)))
+    }
+
+    "cancel both MergeLatest inputs with a list pending" in new MergeLatestSetup() {
+      left.onNext(1)
+      lastEvents() should ===(Set(RequestOne(left)))
+      right.onNext(10)
+      sink.cancel()
+      lastEvents() should ===(Set(Cancel(left, NoMoreElementsNeeded), Cancel(right, NoMoreElementsNeeded)))
     }
 
     "implement balance" in new TestSetup {

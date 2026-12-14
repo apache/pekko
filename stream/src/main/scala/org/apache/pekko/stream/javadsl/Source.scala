@@ -1812,7 +1812,10 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * '''Emits when''' an element is available from some input and each input emits at least one element from stream start
    *
-   * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
+   * '''Backpressures when''' an input has a list waiting for demand. That input is not pulled again until its list is emitted.
+   *
+   * '''Completes when''' all upstreams complete (eagerComplete=false) or one upstream completes (eagerComplete=true),
+   * after emitting any pending lists
    */
   def mergeLatest[M](
       that: Graph[? <: SourceShape[? <: Out], M],

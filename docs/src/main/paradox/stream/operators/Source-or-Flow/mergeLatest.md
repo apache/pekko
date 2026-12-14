@@ -19,12 +19,13 @@ Merge multiple sources.
 
 ## Description
 
-MergeLatest joins elements from N input streams into stream of lists of size N.
-The i-th element in list is the latest emitted element from i-th input stream.
-MergeLatest emits list for each element emitted from some input stream,
-but only after each input stream emitted at least one element
-If `eagerComplete` is set to true then it completes as soon as the first upstream
-completes otherwise when all upstreams complete.
+Until every input has emitted, the operator keeps the latest value from each input.
+It then emits one list for each update it accepts, with values in input order.
+Updates from different inputs can arrive in either order.
+
+If downstream pauses, each input can have at most one list waiting to be emitted.
+For example, if two updates arrive after the first list, downstream receives both
+lists in the order the operator accepted the updates, not just the most recent list.
 
 ## Example
 
@@ -44,6 +45,11 @@ Java
 
 **emits** when element is available from some input and each input emits at least one element from stream start
 
-**completes** when all upstreams complete (`eagerComplete=false`) or one upstream completes (`eagerComplete=true`)
+**backpressures** each input while the list produced by its last update is waiting for downstream demand
+
+**completes** after all upstreams complete (`eagerComplete=false`, the default) or one upstream completes
+(`eagerComplete=true`), once any pending lists have been emitted
+
+**cancels** when downstream cancels
 @@@
 
