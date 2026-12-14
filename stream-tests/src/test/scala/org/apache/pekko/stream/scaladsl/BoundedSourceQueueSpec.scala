@@ -208,7 +208,7 @@ class BoundedSourceQueueSpec extends StreamSpec("""pekko.loglevel = debug
           if (sendQueue.offer(round * 1000 + n) != QueueOfferResult.Enqueued)
             fail(s"offer failed at round $round message $n")
         }
-        downstream.expectNext(30.seconds.dilated, (1 to burstSize).map(_ + round * 1000).toList)
+        downstream.expectNext(30.seconds, (1 to burstSize).map(_ + round * 1000).toList)
         downstream.request(1)
       }
 
