@@ -23,6 +23,8 @@ Merge multiple sources.
 
 Merge emits available elements from its inputs. The relative order of elements from different inputs is not guaranteed.
 
+![merge marble diagram](../../../images/operators/merge.svg)
+
 ## Example
 Scala
 :   @@snip [FlowMergeSpec.scala](/stream-tests/src/test/scala/org/apache/pekko/stream/scaladsl/FlowMergeSpec.scala) { #merge }

@@ -22,6 +22,8 @@ Combines elements from each of multiple sources into @scala[tuples] @java[*Pair*
 
 Combines elements from each of multiple sources into @scala[tuples] @java[*Pair*] and passes the @scala[tuples] @java[pairs] downstream.
 
+![zip marble diagram](../../../images/operators/zip.svg)
+
 See also:
 
  * @ref:[zipAll](zipAll.md)

@@ -22,6 +22,8 @@ Transform each element in the stream by calling a mapping function with it and p
 
 Transform each element in the stream by calling a mapping function with it and passing the returned value downstream.
 
+![map marble diagram](../../../images/operators/map.svg)
+
 ## Examples
 
 Scala

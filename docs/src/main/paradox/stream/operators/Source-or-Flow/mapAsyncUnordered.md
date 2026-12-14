@@ -24,6 +24,8 @@ Like `mapAsync` but @scala[`Future`] @java[`CompletionStage`] results are passed
 Like `mapAsync` but @scala[`Future`] @java[`CompletionStage`] results are passed downstream as they arrive regardless of the order of the elements
 that triggered them.
 
+![mapAsyncUnordered marble diagram](../../../images/operators/mapAsyncUnordered.svg)
+
 If a @scala[`Future`] @java[`CompletionStage`] completes with `null`, element is not passed downstream.
 If the function returns `null` instead of a @scala[`Future`] @java[`CompletionStage`], the invocation
 fails with `NullPointerException` and the supervision strategy applies. This is distinct from a

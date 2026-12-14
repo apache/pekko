@@ -23,6 +23,8 @@ Drop `n` elements and then pass any subsequent element downstream.
 
 Drop `n` elements and then pass any subsequent element downstream.
 
+![drop marble diagram](../../../images/operators/drop.svg)
+
 ## Example
 
 Given a `Source` of numbers we can drop the first 3 elements with the `drop` operator: 

@@ -25,6 +25,8 @@ Allow sending of one last element downstream when a failure has happened upstrea
 Deciding which exceptions should be recovered is done through a `PartialFunction`. If an exception
 does not have a @scala[matching case] @java[match defined] the stream is failed. 
 
+![recover marble diagram](../../../images/operators/recover.svg)
+
 Recovering can be useful if you want to gracefully complete a stream on failure while letting 
 downstream know that there was a failure.
 

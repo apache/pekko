@@ -23,6 +23,8 @@ Start with current value `zero` and then apply the current and next value to the
 Start with current value `zero` and then apply the current and next value to the given function. When upstream
 completes, the current value is emitted downstream.
 
+![fold marble diagram](../../../images/operators/fold.svg)
+
 @@@ warning
 
 Note that the `zero` value must be immutable, because otherwise

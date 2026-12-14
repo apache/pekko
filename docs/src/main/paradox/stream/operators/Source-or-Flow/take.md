@@ -23,6 +23,8 @@ Pass `n` incoming elements downstream and then complete
 
 Pass `n` incoming elements downstream and then complete
 
+![take marble diagram](../../../images/operators/take.svg)
+
 ## Example
 
 Scala

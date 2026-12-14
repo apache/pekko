@@ -22,6 +22,8 @@ Provide a sliding window over the incoming stream and pass the windows as groups
 
 Provide a sliding window over the incoming stream and pass the windows as groups of elements downstream.
 
+![sliding marble diagram](../../../images/operators/sliding.svg)
+
 The `step` is the distance between the starts of consecutive windows. If it is larger than the window
 size, elements between windows are skipped. The last window can be shorter if upstream completes
 before filling it. If upstream ends in a gap between windows, no additional window is emitted.

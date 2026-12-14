@@ -27,6 +27,8 @@ Pass elements downstream as long as a predicate function returns true and then c
 The element for which the predicate returns false is not emitted, unless the overload with `inclusive` set to `true`
 is used, in which case that first failing element is also emitted before completing.
 
+![takeWhile marble diagram](../../../images/operators/takeWhile.svg)
+
 ## Example
 
 Scala

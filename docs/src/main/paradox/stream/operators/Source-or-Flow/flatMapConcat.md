@@ -26,6 +26,8 @@ Transform each input element into a `Source` whose elements are then flattened i
 Transform each input element into a `Source` whose elements are then flattened into the output stream through
 concatenation. This means each source is fully consumed before consumption of the next source starts. 
 
+![flatMapConcat marble diagram](../../../images/operators/flatMapConcat.svg)
+
 Since 1.2.0, an overload accepting a `parallelism` parameter can be used to configure the maximum number of in-flight
 sources that are materialized at the same time. The elements are still emitted in order, one source after the other.
 

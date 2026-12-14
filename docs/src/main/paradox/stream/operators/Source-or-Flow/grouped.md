@@ -26,6 +26,8 @@ if downstream requests one group from `grouped(3)`, the stage pulls up to three 
 It does not start collecting the next group without demand for it. An asynchronous boundary may
 prefetch independently.
 
+![grouped marble diagram](../../../images/operators/grouped.svg)
+
 See also:
 
 * @ref[groupedWeighted](groupedWeighted.md) for a variant that groups based on element weight
