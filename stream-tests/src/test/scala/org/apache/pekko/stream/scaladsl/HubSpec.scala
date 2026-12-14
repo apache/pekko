@@ -667,6 +667,60 @@ class HubSpec extends StreamSpec {
       }
     }
 
+    def checkConsumerRelease(stopOwnerBeforeDrain: Boolean): Unit = {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new BroadcastHub[Int](2, 8) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
+      val owner = Materializer(system)
+      val monitor = pekko.testkit.TestProbe()
+      val supervisor = owner.supervisor
+      monitor.watch(supervisor)
+
+      def consume(): Source[Int, pekko.NotUsed] = {
+        val source = Source.single(7).runWith(Sink.fromGraph(hub))(owner)
+        val slow = source.runWith(TestSink[Int]()).request(1)
+        val fast = source.runWith(TestSink[Int]()).request(2)
+        // The hub has published the completion marker, but the slow consumer has no demand left.
+        fast.expectNext(7).expectComplete()
+        slow.expectNext(7)
+        if (stopOwnerBeforeDrain) owner.shutdown() else slow.request(1)
+        slow.expectComplete()
+        source
+      }
+
+      try {
+        val source = assertAllStagesStopped {
+          if (stopOwnerBeforeDrain) consume()
+          else assertAllStagesStopped { consume() }(owner)
+        }
+        if (!stopOwnerBeforeDrain) owner.shutdown()
+        monitor.expectTerminated(supervisor)
+        assertAllStagesStopped {
+          source.runWith(TestSink[Int]()).request(1).expectComplete()
+        }
+
+        // Inspect the wheel only after the owner and the consumers have stopped.
+        val logic = materializedLogic.future.futureValue
+        val field = logic.getClass.getDeclaredField("consumerWheel")
+        field.setAccessible(true)
+        val wheel = field.get(logic).asInstanceOf[Array[scala.collection.mutable.LongMap[?]]]
+        wheel.iterator.filter(_ ne null).flatMap(_.keysIterator).toList shouldBe empty
+      } finally if (!owner.isShutdown) owner.shutdown()
+    }
+
+    "release registrations after both consumers drain" in {
+      checkConsumerRelease(stopOwnerBeforeDrain = false)
+    }
+
+    "release registrations when the owner stops after upstream completion" in {
+      checkConsumerRelease(stopOwnerBeforeDrain = true)
+    }
+
     "notify consumers when hub materializer is shut down" in {
       val hubMat = Materializer(system)
       val upstream = TestPublisher.probe[Int]()
