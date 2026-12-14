@@ -483,17 +483,35 @@ class HubSpec extends StreamSpec {
       Await.result(resultTwo, 3.seconds.dilated) should be(1 to 10)
     }
 
-    "broadcast all elements to all consumers with hot upstream even some subscriber unsubscribe" in {
-      val broadcast = Source(1 to 10).runWith(BroadcastHub.sink[Int](2, 256))
-      val sub = broadcast.runWith(TestSink.apply())
-      sub.request(1)
-      Thread.sleep(1000)
-      sub.cancel()
-      val resultOne = broadcast.runWith(Sink.seq) // nothing happening yet
-      val resultTwo = broadcast.runWith(Sink.seq) // nothing happening yet
+    "wait for two live consumers after an earlier consumer cancels" in {
+      import pekko.stream.ActorAttributes
+      import pekko.testkit.CallingThreadDispatcher
 
-      Await.result(resultOne, 3.seconds.dilated) should be(1 to 10)
-      Await.result(resultTwo, 3.seconds.dilated) should be(1 to 10)
+      // Use one calling-thread materializer for the hub and all consumers. This lets
+      // cancellation reach the hub before the next consumer registers.
+      val mat = Materializer(system, ActorAttributes.dispatcher(CallingThreadDispatcher.Id))
+      try {
+        // A fused map observes the hot source only when the hub pulls.
+        val firstElement = Promise[Int]()
+        val broadcast = Source(1 to 10)
+          .map { n =>
+            firstElement.trySuccess(n)
+            n
+          }
+          .runWith(BroadcastHub.sink[Int](2, 256))(mat)
+
+        val sub = broadcast.runWith(TestSink[Int]())(mat)
+        sub.request(1)
+        sub.cancel()
+
+        val resultOne = broadcast.runWith(Sink.seq)(mat)
+        firstElement.isCompleted shouldBe false
+
+        val resultTwo = broadcast.runWith(Sink.seq)(mat)
+        Await.result(resultOne, 3.seconds.dilated) should be(1 to 10)
+        Await.result(resultTwo, 3.seconds.dilated) should be(1 to 10)
+        firstElement.isCompleted shouldBe true
+      } finally mat.shutdown()
     }
 
     "send the same prefix to consumers attaching around the same time if one cancels earlier" in {
