@@ -38,19 +38,17 @@ import pekko.testkit.TestActors.EchoActor
 import pekko.testkit.WithLogCapturing
 
 object RemoveInternalClusterShardingDataSpec {
-  val config = """
+  def config(journal: String): String = s"""
     pekko.loglevel = DEBUG
     pekko.loggers = ["org.apache.pekko.testkit.SilenceAllTestEventListener"]
     pekko.actor.provider = "cluster"
     pekko.remote.classic.netty.tcp.port = 0
     pekko.remote.artery.canonical.port = 0
-    pekko.persistence.journal.plugin = "pekko.persistence.journal.leveldb"
-    pekko.persistence.journal.leveldb {
-      native = off
-      dir = "target/journal-RemoveInternalClusterShardingDataSpec"
-    }
+    pekko.persistence.journal.plugin = "pekko.persistence.journal.$journal"
+    pekko.persistence.journal.leveldb.native = off
+    pekko.persistence.journal.$journal.dir = "target/journal-RemoveInternalClusterShardingDataSpec-$journal"
     pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
-    pekko.persistence.snapshot-store.local.dir = "target/snapshots-RemoveInternalClusterShardingDataSpec"
+    pekko.persistence.snapshot-store.local.dir = "target/snapshots-RemoveInternalClusterShardingDataSpec-$journal"
     pekko.cluster.sharding.snapshot-after = 5
     pekko.cluster.sharding.state-store-mode = persistence
     pekko.cluster.sharding.keep-nr-of-batches = 0
@@ -107,14 +105,19 @@ object RemoveInternalClusterShardingDataSpec {
 
 }
 
-class RemoveInternalClusterShardingDataSpec
-    extends PekkoSpec(RemoveInternalClusterShardingDataSpec.config)
+class RemoveInternalClusterShardingDataSpec extends RemoveInternalClusterShardingDataSpecBase("rocksdb-test")
+
+// The LevelDB journal is deprecated but still supported, so it keeps its own run of this spec.
+class LeveldbRemoveInternalClusterShardingDataSpec extends RemoveInternalClusterShardingDataSpecBase("leveldb")
+
+abstract class RemoveInternalClusterShardingDataSpecBase(journal: String)
+    extends PekkoSpec(RemoveInternalClusterShardingDataSpec.config(journal))
     with ImplicitSender
     with WithLogCapturing {
   import RemoveInternalClusterShardingDataSpec._
 
   val storageLocations =
-    List("pekko.persistence.journal.leveldb.dir", "pekko.persistence.snapshot-store.local.dir").map(s =>
+    List(s"pekko.persistence.journal.$journal.dir", "pekko.persistence.snapshot-store.local.dir").map(s =>
       new File(system.settings.config.getString(s)))
 
   override protected def atStartup(): Unit = {

@@ -21,13 +21,14 @@ import pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy
 import pekko.cluster.sharding.ShardRegion.{ ClusterShardingStats, GetClusterShardingStats }
 import pekko.testkit._
 
-abstract class ClusterShardingMinMembersSpecConfig(mode: String)
+abstract class ClusterShardingMinMembersSpecConfig(mode: String, sharedLeveldbJournal: Boolean = false)
     extends MultiNodeClusterShardingConfig(
       mode,
       additionalConfig = s"""
         pekko.cluster.sharding.rebalance-interval = 120s #disable rebalance
         pekko.cluster.min-nr-of-members = 3
-        """) {
+        """,
+      sharedLeveldbJournal = sharedLeveldbJournal) {
 
   val first = role("first")
   val second = role("second")
@@ -37,16 +38,27 @@ abstract class ClusterShardingMinMembersSpecConfig(mode: String)
 
 object PersistentClusterShardingMinMembersSpecConfig
     extends ClusterShardingMinMembersSpecConfig(ClusterShardingSettings.StateStoreModePersistence)
+// The shared LevelDB journal is deprecated but still supported, so it keeps its own run of this spec.
+object PersistentLeveldbClusterShardingMinMembersSpecConfig
+    extends ClusterShardingMinMembersSpecConfig(
+      ClusterShardingSettings.StateStoreModePersistence,
+      sharedLeveldbJournal = true)
 object DDataClusterShardingMinMembersSpecConfig
     extends ClusterShardingMinMembersSpecConfig(ClusterShardingSettings.StateStoreModeDData)
 
 class PersistentClusterShardingMinMembersSpec
     extends ClusterShardingMinMembersSpec(PersistentClusterShardingMinMembersSpecConfig)
+class PersistentLeveldbClusterShardingMinMembersSpec
+    extends ClusterShardingMinMembersSpec(PersistentLeveldbClusterShardingMinMembersSpecConfig)
 class DDataClusterShardingMinMembersSpec extends ClusterShardingMinMembersSpec(DDataClusterShardingMinMembersSpecConfig)
 
 class PersistentClusterShardingMinMembersMultiJvmNode1 extends PersistentClusterShardingMinMembersSpec
 class PersistentClusterShardingMinMembersMultiJvmNode2 extends PersistentClusterShardingMinMembersSpec
 class PersistentClusterShardingMinMembersMultiJvmNode3 extends PersistentClusterShardingMinMembersSpec
+
+class PersistentLeveldbClusterShardingMinMembersMultiJvmNode1 extends PersistentLeveldbClusterShardingMinMembersSpec
+class PersistentLeveldbClusterShardingMinMembersMultiJvmNode2 extends PersistentLeveldbClusterShardingMinMembersSpec
+class PersistentLeveldbClusterShardingMinMembersMultiJvmNode3 extends PersistentLeveldbClusterShardingMinMembersSpec
 
 class DDataClusterShardingMinMembersMultiJvmNode1 extends DDataClusterShardingMinMembersSpec
 class DDataClusterShardingMinMembersMultiJvmNode2 extends DDataClusterShardingMinMembersSpec

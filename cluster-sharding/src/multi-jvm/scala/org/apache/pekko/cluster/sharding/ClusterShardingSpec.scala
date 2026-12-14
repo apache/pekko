@@ -26,8 +26,7 @@ import pekko.cluster.sharding.ShardRegion.{ CurrentRegions, GetCurrentRegions, P
 import pekko.cluster.sharding.internal.{ DDataRememberEntitiesProvider, EventSourcedRememberEntitiesProvider }
 import pekko.cluster.singleton.{ ClusterSingletonManager, ClusterSingletonManagerSettings }
 import pekko.pattern.BackoffOpts
-import pekko.persistence.journal.leveldb.{ SharedLeveldbJournal, SharedLeveldbStore }
-import pekko.persistence.{ Persistence, PersistentActor }
+import pekko.persistence.PersistentActor
 import pekko.remote.testconductor.RoleName
 import pekko.testkit.TestEvent.Mute
 import pekko.testkit._
@@ -150,7 +149,6 @@ abstract class ClusterShardingSpecConfig(
     
     pekko.cluster.roles = ["backend"]
     pekko.cluster.distributed-data.gossip-interval = 1s
-    pekko.persistence.journal.leveldb-shared.timeout = 10s #the original default, base test uses 5s
     pekko.cluster.sharding {
       retry-interval = 1 s
       handoff-timeout = 10 s
@@ -414,20 +412,7 @@ abstract class ClusterShardingSpec(multiNodeConfig: ClusterShardingSpecConfig)
 
     // must be done also in ddata mode since Counter is PersistentActor
     "setup shared journal" in {
-      // start the Persistence extension
-      Persistence(system)
-      runOn(controller) {
-        system.actorOf(Props[SharedLeveldbStore](), "store")
-      }
-      enterBarrier("peristence-started")
-
-      runOn(first, second, third, fourth, fifth, sixth) {
-        system.actorSelection(node(controller) / "user" / "store") ! Identify(None)
-        val sharedStore = expectMsgType[ActorIdentity](10.seconds).ref.get
-        SharedLeveldbJournal.setStore(sharedStore, system)
-      }
-
-      enterBarrier("after-1")
+      startPersistence(startOn = controller, setStoreOn = Seq(first, second, third, fourth, fifth, sixth))
     }
 
     "work in single node cluster" in within(20.seconds) {
