@@ -25,14 +25,19 @@ import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.Using
 
-import org.apache.pekko.actor.{ ActorSystem, Props }
+import org.apache.pekko.actor.{ ActorRef, ActorSystem, Props }
 import org.apache.pekko.persistence.{
+  DeleteMessagesFailure,
+  DeleteMessagesSuccess,
+  Persistence,
   PersistentActor,
   RecoveryCompleted,
   SaveSnapshotFailure,
   SaveSnapshotSuccess,
   SnapshotOffer
 }
+import org.apache.pekko.persistence.JournalProtocol.{ RecoverySuccess, ReplayMessages, ReplayedMessage }
+import org.apache.pekko.testkit.TestProbe
 
 import com.typesafe.config.{ Config, ConfigFactory, ConfigValueFactory }
 import org.scalatest.wordspec.AnyWordSpec
@@ -48,6 +53,14 @@ private[journal] abstract class LocalFileRecoverySpec(plugin: String, isDirector
           assert(paths.iterator().asScala.exists(p => Files.isRegularFile(p) && Files.size(p) > 0))
         }
         runInFreshJvm("read", root, "state=ABCD sequence=4 replay=[snapshot:2:AB,event:3:C]")
+      }
+    }
+
+    "continue at the next sequence number after deleting all events and reopening without a snapshot" in {
+      implicit val cleanup: Using.Releasable[Path] = root => LocalFileRecoverySpec.clean(root)
+      Using.resource(Files.createTempDirectory("pekko-journal-delete-")) { root =>
+        runInFreshJvm("delete", root, "deleted=3")
+        runInFreshJvm("read-deleted", root, "recovered=3 replayed=0 appended=D@4")
       }
     }
   }
@@ -138,14 +151,79 @@ private[journal] object LocalFileRecoverySpec {
     }
   }
 
+  private val DeletionId = "local-deletion"
+  private final case class Recovered(highest: Long, replayed: Int)
+  private final case class Written(event: String, sequence: Long)
+
+  private final class DeletionLedger(observer: ActorRef) extends PersistentActor {
+    override val persistenceId = DeletionId
+    private var replayed = 0
+
+    override def receiveRecover: Receive = {
+      case RecoveryCompleted => observer ! Recovered(lastSequenceNr, replayed)
+      case _                 => replayed += 1 // Count every event or snapshot offer.
+    }
+
+    override def receiveCommand: Receive = {
+      case "write"                       => persistAll(List("A", "B", "C"))(written)
+      case "delete"                      => deleteMessages(3L)
+      case done: DeleteMessagesSuccess   => observer ! done
+      case failed: DeleteMessagesFailure => observer ! failed
+      case "append"                      => persist("D")(written)
+    }
+
+    private def written(event: String): Unit = observer ! Written(event, lastSequenceNr)
+  }
+
+  private def verifyDeletion(system: ActorSystem, deleting: Boolean): Unit = {
+    val observer = TestProbe()(system)
+    val ledger = system.actorOf(Props(new DeletionLedger(observer.ref)))
+
+    // Read the full range, including the deleted prefix. The terminal reply also checks empty replays.
+    def expectReplay(highest: Long, expected: List[Written]): Unit = {
+      val probe = TestProbe()(system)
+      Persistence(system).journalFor("") ! ReplayMessages(1L, Long.MaxValue, Long.MaxValue, DeletionId, probe.ref)
+      expected.foreach { entry =>
+        val record = probe.expectMsgType[ReplayedMessage].persistent
+        require(
+          record.persistenceId == DeletionId && record.sequenceNr == entry.sequence && record.payload == entry.event,
+          s"Expected $entry for $DeletionId, got ${record.payload}@${record.sequenceNr} for ${record.persistenceId}")
+      }
+      probe.expectMsg(RecoverySuccess(highest))
+    }
+
+    if (deleting) {
+      observer.expectMsg(Recovered(0L, 0))
+      ledger ! "write"
+      val original = List(Written("A", 1L), Written("B", 2L), Written("C", 3L))
+      original.foreach(entry => observer.expectMsg(entry))
+      expectReplay(3L, original)
+      ledger ! "delete"
+      val ack = observer.expectMsg(DeleteMessagesSuccess(3L))
+      println(s"deleted=${ack.toSequenceNr}")
+    } else {
+      val recovered = observer.expectMsg(Recovered(3L, 0))
+      expectReplay(3L, Nil)
+      ledger ! "append"
+      val written = observer.expectMsg(Written("D", 4L))
+      expectReplay(4L, List(Written("D", 4L)))
+      println(
+        s"recovered=${recovered.highest} replayed=${recovered.replayed} appended=${written.event}@${written.sequence}")
+    }
+  }
+
   def main(args: Array[String]): Unit = {
     val writing = args(0) == "write"
     val config = settings(Paths.get(args(1)), args(2), args(3).toBoolean)
     Using.resource(ActorSystem("JournalReopen", config)) { system =>
-      val observation = Promise[(Vector[String], String, Long)]()
-      system.actorOf(Props(new Ledger(writing, observation)))
-      val (replay, state, sequence) = Await.result(observation.future, 20.seconds)
-      println(s"state=$state sequence=$sequence replay=${replay.mkString("[", ",", "]")}")
+      args(0) match {
+        case "delete" | "read-deleted" => verifyDeletion(system, deleting = args(0) == "delete")
+        case "write" | "read"          =>
+          val observation = Promise[(Vector[String], String, Long)]()
+          system.actorOf(Props(new Ledger(writing, observation)))
+          val (replay, state, sequence) = Await.result(observation.future, 20.seconds)
+          println(s"state=$state sequence=$sequence replay=${replay.mkString("[", ",", "]")}")
+      }
     }
   }
 }
