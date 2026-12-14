@@ -303,7 +303,7 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
       strategy match {
         case _: Restart =>
           // if unlimited restarts then don't restart if starting fails as it would likely be an infinite restart loop
-          if (strategy.unlimitedRestarts() || ((restartCount + 1) >= strategy.maxRestarts && deadlineHasTimeLeft)) {
+          if (strategy.unlimitedRestarts() || (restartCount >= strategy.maxRestarts && deadlineHasTimeLeft)) {
             // don't log here as it'll be logged as ActorInitializationException
             throw t
           } else {

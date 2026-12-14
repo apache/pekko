@@ -1149,6 +1149,30 @@ class SupervisionSpec extends ScalaTestWithActorTestKit("""
       }
     }
 
+    "allow one retry of a failing deferred factory with a restart limit of one" in new FailingDeferredTestSetup(
+      failCount = 1,
+      strategy = SupervisorStrategy.restart.withLimit(1, 1.minute)) {
+
+      LoggingTestKit.error[TestException].expect {
+        spawn(behv)
+        probe.expectMessage(StartFailed)
+        probe.expectMessage(Started)
+      }
+    }
+
+    Seq(0, 1).foreach { limit =>
+      s"stop a failing deferred factory after $limit allowed retries" in new FailingDeferredTestSetup(
+        failCount = 2,
+        strategy = SupervisorStrategy.restart.withLimit(limit, 1.minute).withLoggingEnabled(false)) {
+
+        LoggingTestKit.error[ActorInitializationException].expect {
+          val ref = spawn(behv)
+          probe.expectTerminated(ref)
+          failCounter.get() shouldBe (limit + 1)
+        }
+      }
+    }
+
     "restart.withLimit when deferred factory throws" in new FailingDeferredTestSetup(
       failCount = 1,
       strategy = SupervisorStrategy.restart.withLimit(3, 1.second)) {
