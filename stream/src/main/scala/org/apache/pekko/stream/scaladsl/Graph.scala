@@ -1710,11 +1710,17 @@ object GraphDSL extends GraphApply {
       } catch {
         case NonFatal(ex) =>
           if (!traversalBuilderInProgress.isUnwired(from))
-            throw new IllegalArgumentException(s"[${from.s}] is already connected")
+            throw unavailablePort(from.s)
           else if (!traversalBuilderInProgress.isUnwired(to))
-            throw new IllegalArgumentException(s"[${to.s}] is already connected")
+            throw unavailablePort(to.s)
           else throw ex
       }
+
+    // The traversal tracks free ports, not whether a missing port was ever added to this builder.
+    private def unavailablePort(name: String): IllegalArgumentException =
+      new IllegalArgumentException(
+        s"[$name] is already connected or does not belong to this builder. " +
+        "Wire each port once, using the shape returned by builder.add(...) or supplied by the graph factory.")
 
     /**
      * Import a graph into this module, performing a deep copy, discarding its
