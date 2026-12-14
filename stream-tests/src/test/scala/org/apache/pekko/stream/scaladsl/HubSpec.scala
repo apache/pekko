@@ -1178,6 +1178,62 @@ class HubSpec extends StreamSpec {
       result2.futureValue should ===((1 to 9 by 2).filterNot(_ == 3))
     }
 
+    "release a waiting consumer after notifying it on hub shutdown" in assertAllStagesStopped {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val waiting = Promise[Done]()
+      val hub = new PartitionHub[Int](() => (info, _) => info.consumerIdByIdx(0), 1, 8) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+
+        override def createQueue() = new PartitionHub.Internal.PartitionQueueImpl {
+          private var offered = false
+
+          override def offer(id: Long, elem: Any): Unit = {
+            super.offer(id, elem)
+            offered = true
+          }
+
+          override def nonEmpty(id: Long): Boolean = {
+            val result = super.nonEmpty(id)
+            // Both queue checks and postStop run on the hub thread.
+            if (offered && !result) waiting.trySuccess(Done)
+            result
+          }
+        }
+      }
+
+      val hubMat = Materializer(system)
+      val supervisor = watch(hubMat.supervisor)
+      try {
+        val upstream = TestPublisher.probe[Int]()
+        val source = Source.fromPublisher(upstream).runWith(Sink.fromGraph(hub))(hubMat)
+        val downstream = source.runWith(TestSink[Int]()).request(4)
+        upstream.sendNext(23)
+        downstream.expectNext(23)
+        Await.result(waiting.future, 3.seconds.dilated)
+
+        hubMat.shutdown()
+        val cause = downstream.expectError()
+        expectTerminated(supervisor)
+        source.runWith(TestSink[Int]()).expectSubscriptionAndError(cause)
+
+        val logic = materializedLogic.future.futureValue
+        def read(name: String): AnyRef = {
+          val field = logic.getClass.getDeclaredField(name)
+          field.setAccessible(true)
+          field.get(logic)
+        }
+        val routing = read("consumerInfo").asInstanceOf[PartitionHub.ConsumerInfo]
+        val wakeups = read("needWakeup").asInstanceOf[scala.collection.mutable.LongMap[?]]
+        (routing.size, wakeups.size) should ===((0, 0))
+      } finally {
+        if (!hubMat.isShutdown) hubMat.shutdown()
+      }
+    }
+
     "notify consumers when hub materializer is shut down" in {
       val hubMat = Materializer(system)
       val upstream = TestPublisher.probe[Int]()
