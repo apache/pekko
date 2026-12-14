@@ -1031,14 +1031,28 @@ object TestSubscriber {
 
   /**
    * Single subscription tracking for [[ManualProbe]].
+   * The request and cancellation helpers reuse a subscription observed with `expectSubscription()`.
+   * Each explicit `expectSubscription()` still expects an event.
    */
   class Probe[T] private[TestSubscriber] ()(implicit system: ActorSystem) extends ManualProbe[T] {
 
-    private lazy val subscription = expectSubscription()
+    private var firstSubscription: Subscription = _
+
+    override def expectSubscription(): Subscription = {
+      val observed = super.expectSubscription()
+      if (firstSubscription eq null) firstSubscription = observed
+      observed
+    }
+
+    private def subscription: Subscription = {
+      // Keep the first result even when a subclass overrides expectSubscription().
+      if (firstSubscription eq null) firstSubscription = expectSubscription()
+      firstSubscription
+    }
 
     /** Asserts that a subscription has been received or will be received */
     def ensureSubscription(): this.type = {
-      subscription // initializes lazy val
+      subscription
       this
     }
 
