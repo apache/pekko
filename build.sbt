@@ -312,6 +312,7 @@ lazy val persistence = pekkoModule("persistence")
   .settings(OSGi.persistence)
   .settings(Protobuf.settings)
   .settings(Test / fork := true)
+  .settings(NativeJournalTestIsolation.settings)
   .enablePlugins(SbtOsgi)
 
 lazy val persistenceQuery = pekkoModule("persistence-query")
@@ -344,6 +345,7 @@ lazy val persistenceTck = pekkoModule("persistence-tck")
   .settings(AutomaticModuleName.settings("pekko.persistence.tck"))
   // .settings(OSGi.persistenceTck) TODO: we do need to export this as OSGi bundle too?
   .settings(Test / fork := true)
+  .settings(NativeJournalTestIsolation.settings)
 
 lazy val persistenceTestkit = pekkoModule("persistence-testkit")
   .dependsOn(
