@@ -27,6 +27,8 @@ import pekko.stream.testkit.scaladsl.TestSource
 
 class FlowMonitorSpec extends StreamSpec {
 
+  override protected def checkAllStagesStoppedAfterTest: Boolean = true
+
   "A FlowMonitor" must {
     "return Finished when stream is completed" in {
       val ((source, monitor), sink) =
@@ -104,7 +106,8 @@ class FlowMonitorSpec extends StreamSpec {
         TestSource[Any]().monitorMat(Keep.both).toMat(TestSink[Any]())(Keep.both).run()
       awaitAssert(monitor.state shouldBe Initialized, 3.seconds)
       source.expectRequest()
-      sink.expectSubscription()
+      sink.expectSubscription().cancel()
+      source.expectCancellation()
     }
 
     "return Received after receiving a message" in {
@@ -114,6 +117,8 @@ class FlowMonitorSpec extends StreamSpec {
       source.sendNext(msg)
       sink.requestNext(msg)
       awaitAssert(monitor.state shouldBe Received(msg), 3.seconds)
+      sink.cancel()
+      source.expectCancellation()
     }
 
     // Check a stream that processes StreamState messages specifically, to make sure the optimization in FlowMonitorImpl
@@ -125,6 +130,8 @@ class FlowMonitorSpec extends StreamSpec {
       source.sendNext(msg)
       sink.requestNext(msg)
       awaitAssert(monitor.state shouldBe Received(msg), 3.seconds)
+      sink.cancel()
+      source.expectCancellation()
     }
 
     "return Failed when stream is abruptly terminated" in {
