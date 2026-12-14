@@ -845,6 +845,8 @@ private[pekko] class BroadcastHub[T](startAfterNrOfConsumers: Int, bufferSize: I
               try itr.next().callback.invoke(message)
               catch { case NonFatal(_) => }
             }
+            // The reusable Source can outlive this hub. Do not retain consumers after notifying them.
+            consumerWheel(idx) = null
           }
           idx += 1
         }
