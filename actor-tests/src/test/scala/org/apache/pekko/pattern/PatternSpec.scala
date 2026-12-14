@@ -58,8 +58,8 @@ class PatternSpec extends PekkoSpec {
   }
 
   "pattern.after" must {
+    // Qualify both calls because ScalaTest also defines `after`.
     "be completed successfully eventually" in {
-      // TODO after is unfortunately shadowed by ScalaTest, fix as part of #3759
       val f = pekko.pattern.after(1.second, using = system.scheduler)(Future.successful(5))
 
       val r = Future.firstCompletedOf(Seq(Promise[Int]().future, f))
@@ -67,7 +67,6 @@ class PatternSpec extends PekkoSpec {
     }
 
     "be completed abnormally eventually" in {
-      // TODO after is unfortunately shadowed by ScalaTest, fix as part of #3759
       val f =
         pekko.pattern.after(1.second, using = system.scheduler)(Future.failed(new IllegalStateException("Mexico")))
 

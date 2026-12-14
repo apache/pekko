@@ -39,12 +39,9 @@ abstract class AeronStreamMultiNodeSpec(config: MultiNodeConfig) extends MultiNo
 
   def channel(roleName: RoleName) = {
     val n = node(roleName)
-    val port = MultiNodeSpec.udpPort match {
-      case None =>
-        system.actorSelection(n / "user" / "updPort").tell(UdpPortActor.GetUdpPort, testActor)
-        expectMsgType[Int]
-      case Some(p) => p
-    }
+    // An explicit port belongs to the receiving node, not to the node asking for its channel.
+    system.actorSelection(n / "user" / "updPort").tell(UdpPortActor.GetUdpPort, testActor)
+    val port = expectMsgType[Int]
     s"aeron:udp?endpoint=${n.address.host.get}:$port"
   }
 }

@@ -23,12 +23,13 @@ Create a `Source` from the given items.
 
 ## Signature
 
-@apidoc[Source.items](Source$) { scala="#items[T](items:T*):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.NotUsed]" java="#items[T](T)" }
+@apidoc[Source.items](Source$) { scala="#items[T](items:T*):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.NotUsed]" java="#items(java.lang.Object...)" }
 
 
 ## Description
 
-Create a `Source` from the given items.
+`Source.items(1, 2, 3)` emits three integers in order. To emit the list as one element instead,
+use @scala[`Source.single(List(1, 2, 3))`]@java[`Source.single(List.of(1, 2, 3))`].
 
 ## Reactive Streams semantics
 

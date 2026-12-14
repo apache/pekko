@@ -216,7 +216,10 @@ import pekko.stream.{ Shape, _ }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
           super.onDownstreamFinish(cause)
-          monitor.set(Finished)
+          cause match {
+            case _: SubscriptionWithCancelException.NonFailureCancellation => monitor.set(Finished)
+            case ex                                                        => monitor.set(Failed(ex))
+          }
         }
 
         override def postStop(): Unit = {
@@ -451,7 +454,10 @@ import pekko.stream.{ Shape, _ }
       val logic = new GraphStageLogic(shape) with InHandler {
 
         override def preStart(): Unit = pull(in)
-        override def onPush(): Unit = pull(in)
+        override def onPush(): Unit = {
+          val _ = grab(in)
+          pull(in)
+        }
 
         override def onUpstreamFinish(): Unit = {
           super.onUpstreamFinish()

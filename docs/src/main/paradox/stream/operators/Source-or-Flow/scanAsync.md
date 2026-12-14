@@ -21,7 +21,10 @@ Just like @ref[`scan`](./scan.md) but receives a function that results in a @sca
 
 ## Description
 
-Just like `scan` but receives a function that results in a @scala[`Future`] @java[`CompletionStage`] to the next value.
+Like `scan`, `scanAsync` emits the initial value `zero` on first demand.
+If the input completes normally without emitting any elements, the only output is `zero`.
+For each input element, the function takes the current value and the element and returns a
+@scala[`Future`]@java[`CompletionStage`]. The stream emits the resolved value and uses it as the next accumulator.
 
 @@@ warning
 
@@ -33,7 +36,7 @@ when running the stream more than once.
 
 ## Example
 
-Below example demonstrates how `scanAsync` is similar to `fold`, but it keeps value from every iteration.
+The example emits `0` first, then the running sums `1`, `3`, `6`, `10` and `15`.
 
 Scala
 :  @@snip [ScanAsync.scala](/docs/src/test/scala/docs/stream/operators/sourceorflow/ScanAsync.scala) { #scan-async }
@@ -52,10 +55,10 @@ In an actual application the future would probably involve some external API tha
 
 @@@div { .callout }
 
-**emits** when the @scala[`Future`] @java[`CompletionStage`] resulting from the function scanning the element resolves to the next value
+**emits** `zero` on first demand, then each new value when the corresponding @scala[`Future`]@java[`CompletionStage`] completes successfully
 
 **backpressures** when downstream backpressures
 
-**completes** when upstream completes and the last @scala[`Future`] @java[`CompletionStage`] is resolved
+**completes** when upstream has completed and the operator has emitted `zero` and any pending result
 
 @@@

@@ -13,11 +13,17 @@
 
 package jdocs.stream.io;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import jdocs.AbstractJavaTest;
 import jdocs.stream.SilenceSystemOut;
 import org.apache.pekko.Done;
@@ -65,16 +71,22 @@ public class StreamFileDocTest extends AbstractJavaTest {
   }
 
   @Test
-  public void demonstrateMaterializingBytesWritten() throws IOException {
+  public void demonstrateFileIOReading() throws Exception {
     final Path file = Files.createTempFile(getClass().getName(), ".tmp");
 
     try {
+      Files.write(file, new byte[] {0x61, 0x62, 0x63});
+
       // #file-source
       Sink<ByteString, CompletionStage<Done>> printlnSink =
           Sink.<ByteString>foreach(chunk -> System.out.println(chunk.utf8String()));
 
       CompletionStage<IOResult> ioResult = FileIO.fromPath(file).to(printlnSink).run(system);
       // #file-source
+
+      IOResult result = ioResult.toCompletableFuture().get(3, TimeUnit.SECONDS);
+      assertTrue(result.wasSuccessful(), result::toString);
+      assertEquals(3L, result.getCount());
     } finally {
       Files.delete(file);
     }
@@ -96,7 +108,7 @@ public class StreamFileDocTest extends AbstractJavaTest {
   }
 
   @Test
-  public void demontrateFileIOWriting() throws IOException {
+  public void demonstrateFileIOWriting() throws Exception {
     final Path file = Files.createTempFile(getClass().getName(), ".tmp");
 
     try {
@@ -107,6 +119,12 @@ public class StreamFileDocTest extends AbstractJavaTest {
       CompletionStage<IOResult> ioResult =
           textSource.map(ByteString::fromString).runWith(fileSink, system);
       // #file-sink
+
+      IOResult result = ioResult.toCompletableFuture().get(3, TimeUnit.SECONDS);
+      assertTrue(result.wasSuccessful(), result::toString);
+      assertEquals(19L, result.getCount());
+      assertArrayEquals(
+          "Hello Pekko Stream!".getBytes(StandardCharsets.UTF_8), Files.readAllBytes(file));
     } finally {
       Files.delete(file);
     }

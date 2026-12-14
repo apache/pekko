@@ -46,6 +46,7 @@ final private[pekko] class ActorRefSinkStage[T](
       override def preStart(): Unit = {
         getStageActor {
           case (_, Terminated(`ref`)) =>
+            completionSignalled = true
             completeStage()
           case msg =>
             log.error("Unexpected message to stage actor {}", msg.getClass)

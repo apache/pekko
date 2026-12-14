@@ -180,8 +180,11 @@ object DispatcherSelector {
   def defaultDispatcher(): DispatcherSelector = default()
 
   /**
-   *  Run the actor on the default blocking dispatcher that is
-   *  configured under default-blocking-io-dispatcher
+   * Run the actor on the blocking dispatcher configured at `pekko.actor.default-blocking-io-dispatcher`.
+   *
+   * The reference configuration sets `thread-pool-executor.fixed-pool-size = 16` under that path.
+   * Changing this setting affects all users of that dispatcher in the same actor system.
+   * To give one workload its own pool, configure a separate dispatcher and select it with `fromConfig(path)`.
    */
   def blocking(): DispatcherSelector = fromConfig("pekko.actor.default-blocking-io-dispatcher")
 

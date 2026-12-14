@@ -127,17 +127,14 @@ to recover, and it avoids using needless resources on the client side.
 The various restart shapes mentioned all expect an @apidoc[stream.RestartSettings] which configures the restart behavior.
 Configurable parameters are:
 
-* `minBackoff` is the initial duration until the underlying stream is restarted
-* `maxBackoff` caps the exponential backoff
-* `randomFactor` allows addition of a random delay following backoff calculation
-* `maxRestarts` caps the total number of restarts
-* `maxRestartsWithin` sets a timeframe during which restarts are counted towards the same total for `maxRestarts`
+* `minBackoff` is the initial base delay before a restart.
+* `maxBackoff` caps the base delay as it doubles with each successive restart.
+* `randomFactor` adds jitter to the base delay after the cap is applied.
+* `maxRestarts` limits the number of restarts between counter resets. The initial run does not count as a restart.
+* `maxRestartsWithin` sets how long a run must last for the counter to reset at the next restart decision.
 
-The following snippet shows how to create a backoff supervisor using @apidoc[stream.*.RestartSource$] 
-which will supervise the given @apidoc[stream.*.Source]. The `Source` in this case is a 
-stream of Server Sent Events, produced by pekko-http. If the stream fails or completes at any point, the request will
-be made again, in increasing intervals of 3, 6, 12, 24 and finally 30 seconds (at which point it will remain capped due
-to the `maxBackoff` parameter):
+In this example, @apidoc[stream.*.RestartSource$] wraps a stream of server-sent events from Pekko HTTP.
+`RestartSource.withBackoff` makes a new request when the wrapped source completes or fails, subject to the restart limit:
 
 Scala
 :   @@snip [RestartDocSpec.scala](/docs/src/test/scala/docs/stream/RestartDocSpec.scala) { #restart-with-backoff-source }
@@ -145,15 +142,18 @@ Scala
 Java
 :   @@snip [RestartDocTest.java](/docs/src/test/java/jdocs/stream/RestartDocTest.java) { #restart-with-backoff-source }
 
-Using a `randomFactor` to add a little bit of additional variance to the backoff intervals
-is highly recommended, in order to avoid multiple streams re-start at the exact same point in time,
-for example because they were stopped due to a shared resource such as the same server going down
-and re-starting after the same configured interval. By adding additional randomness to the
-re-start intervals the streams will start in slightly different points in time, thus avoiding
-large spikes of traffic hitting the recovering server or other resource that they all need to contact.
+The example allows 20 restarts in addition to the initial run. After 20 restarts, if the wrapped source
+completes or fails again without a reset, `RestartSource` passes that completion or failure downstream.
+If a run lasts more than five minutes, the counter resets when that run ends and the next restart
+uses the initial base delay again.
+The limit is not a sliding count of restarts in the last five minutes.
 
-The above `RestartSource` will never terminate unless the @apidoc[stream.*.Sink] it's fed into cancels. It will often be handy to use
-it in combination with a @ref:[`KillSwitch`](stream-dynamic.md#kill-switch), so that you can terminate it when needed:
+The base delays are 3, 6, 12, 24 and then 30 seconds until the counter resets. With `randomFactor = 0.2`,
+jitter adds up to 20% to each base delay. The requested delay can therefore approach 36 seconds even though
+`maxBackoff` is 30 seconds. This is not a deadline for the next request. Jitter helps spread out requests
+when many streams reconnect to the same server.
+
+Downstream cancellation also stops restarts. To stop the stream explicitly, use a @ref:[`KillSwitch`](stream-dynamic.md#kill-switch):
 
 Scala
 :   @@snip [RestartDocSpec.scala](/docs/src/test/scala/docs/stream/RestartDocSpec.scala) { #with-kill-switch }

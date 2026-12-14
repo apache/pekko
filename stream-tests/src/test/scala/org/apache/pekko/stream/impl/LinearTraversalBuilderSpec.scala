@@ -13,6 +13,8 @@
 
 package org.apache.pekko.stream.impl
 
+import java.io.{ ByteArrayInputStream, ByteArrayOutputStream }
+
 import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 
@@ -20,8 +22,9 @@ import org.apache.pekko
 import pekko.{ Done, NotUsed }
 import pekko.stream._
 import pekko.stream.impl.TraversalTestUtils._
-import pekko.stream.scaladsl.{ Flow, GenericGraph, GraphDSL, Keep, RunnableGraph, Sink, Source }
+import pekko.stream.scaladsl.{ Flow, GenericGraph, GraphDSL, Keep, RunnableGraph, Sink, Source, StreamConverters }
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
+import pekko.util.ByteString
 import pekko.testkit.PekkoSpec
 
 class LinearTraversalBuilderSpec extends PekkoSpec {
@@ -55,6 +58,30 @@ class LinearTraversalBuilderSpec extends PekkoSpec {
 
       mat.outlets(0) should ===(source.out)
       mat.inlets(0) should ===(sink.in)
+    }
+
+    "create one island per async graph stage converted to a linear graph" in {
+      def countIslands(traversal: Traversal): Int = traversal match {
+        case EnterIsland(GraphStageTag) => 1
+        case Concat(first, next)        => countIslands(first) + countIslands(next)
+        case _                          => 0
+      }
+
+      val bytes = ByteString("abc")
+      val output = new ByteArrayOutputStream
+      val inputStage = StreamConverters.fromInputStream(() => new ByteArrayInputStream(bytes.toArray))
+      val outputStage = StreamConverters.fromOutputStream(() => output)
+      val graph = inputStage.toMat(outputStage)(Keep.both)
+
+      countIslands(Source.single(bytes).to(Sink.ignore).traversalBuilder.traversal) shouldBe 0
+      countIslands(inputStage.to(Sink.ignore).traversalBuilder.traversal) shouldBe 1
+      countIslands(Source.single(bytes).to(outputStage).traversalBuilder.traversal) shouldBe 1
+      countIslands(graph.traversalBuilder.traversal) shouldBe 2
+
+      val (read, written) = graph.run()(SystemMaterializer(system).materializer)
+      read.futureValue.count shouldBe 3L
+      written.futureValue.count shouldBe 3L
+      ByteString(output.toByteArray) shouldBe bytes
     }
 
     "work with two Flows" in {
