@@ -40,10 +40,13 @@ that has to be added explicitly:
 
 ## Description
 
-Creates a flow that zstd-compresses a stream of ByteStrings. Note that the compressor
-will SYNC_FLUSH after every @apidoc[util.ByteString] so that it is guaranteed that every @apidoc[util.ByteString]
-coming out of the flow can be fully decompressed without waiting for additional data. This may
-come at a compression performance cost for very small chunks.
+By default, the compressor flushes after each input @apidoc[util.ByteString] so a streaming decoder
+can read the data so far without waiting for the next element. Set `withAutoFlush(false)` to allow
+buffering across elements.
+
+Flushing does not end the zstd frame. The compressor finishes the frame when upstream completes
+normally. Feed the output chunks in order to a single decoder rather than decoding each
+@apidoc[util.ByteString] independently. The decoded chunks need not match the input element boundaries.
 
 Use the `zstd(level, dictionary)` overload to control the compression level and, optionally, to compress with a
 dictionary. Output compressed with a dictionary can only be decompressed with the same dictionary, see
@@ -68,6 +71,18 @@ The `zstd(settings)` overload takes a @apidoc[ZstdCompressionSettings](stream.Zs
   which is 128 MiB (`windowLog` 27) for the highest levels. Set `windowLog` when the output is decompressed by a peer
   that limits the window, for example to 23 (8 MiB) for the HTTP `zstd` content-coding, as required by
   [RFC 9659](https://www.rfc-editor.org/rfc/rfc9659). The default of 0 uses the default of the compression level.
+
+### Dictionary from an array slice
+
+If the dictionary is stored in a larger byte array, pass a valid `offset` and `length` to
+`ByteString.fromArray(bytes, offset, length)`. It copies only the selected range. Use the same
+`ZstdDictionary` for both settings, without specifying another range or a dictionary-specific level.
+
+Scala
+:   @@snip [ZstdDictionaryDocSpec.scala](/docs/src/test/scala/docs/stream/operators/compression/ZstdDictionaryDocSpec.scala) { #zstd-dictionary-slice }
+
+Java
+:   @@snip [ZstdDictionaryDocTest.java](/docs/src/test/java/jdocs/stream/operators/compression/ZstdDictionaryDocTest.java) { #zstd-dictionary-imports #zstd-dictionary-slice }
 
 ## Reactive Streams semantics
 

@@ -688,15 +688,19 @@ object Flow {
   // format: ON
 
   /**
-   * Turn a `Future[Flow]` into a flow that will consume the values of the source when the future completes successfully.
-   * If the `Future` is completed with a failure the stream is failed.
+   * Pass elements through the nested flow once the supplied future completes successfully.
+   * The materialized `Future[M]` completes with the nested flow's materialized value.
    *
-   * The materialized future value is completed with the materialized value of the future flow or failed with a
-   * [[NeverMaterializedException]] if upstream fails or downstream cancels before the future has completed.
+   * An upstream failure while the supplied future is pending does not prevent materialization.
+   * Once the nested flow materializes, it receives the upstream failure and can recover from it.
    *
-   * The operator's default behavior in case of downstream cancellation before nested flow materialization (future completion) is to cancel immediately.
-   *  This behavior can be controlled by setting the [[pekko.stream.Attributes.NestedMaterializationCancellationPolicy.PropagateToNested]] attribute,
-   * this will delay downstream cancellation until nested flow's materialization which is then immediately cancelled (with the original cancellation cause).
+   * If the supplied future itself fails, the stream fails with that error and the materialized future
+   * fails with a [[NeverMaterializedException]] whose cause is that error.
+   *
+   * By default, if downstream cancels while the operator is waiting, the operator cancels upstream without
+   * materializing the nested flow. The materialized future fails with a [[NeverMaterializedException]]. With
+   * [[pekko.stream.Attributes.NestedMaterializationCancellationPolicy.PropagateToNested]], the operator
+   * instead waits for the nested flow to materialize and then cancels it with the original cause.
    */
   def futureFlow[I, O, M](flow: Future[Flow[I, O, M]]): Flow[I, O, Future[M]] =
     Flow.fromGraph(new FutureFlow(flow))
@@ -913,12 +917,11 @@ trait FlowOps[+Out, +Mat] {
    *
    * It will keep trying to recover indefinitely, if you want to limit the number of attempts, use `recoverWithRetries`.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
@@ -938,12 +941,11 @@ trait FlowOps[+Out, +Mat] {
    *
    * Throwing an exception inside `recoverWithRetries` _will_ be logged on ERROR level automatically.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1059,20 +1061,22 @@ trait FlowOps[+Out, +Mat] {
   }
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use [[recover]] to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If `pf` matches, downstream receives the exception returned by `pf`.
+   * Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -1115,22 +1119,19 @@ trait FlowOps[+Out, +Mat] {
     map(f).collect { case Some(value) => value }.addAttributes(DefaultAttributes.mapOption)
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple function.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
+   * The stream can end without delivering it. Do not rely on `f` being called for every element.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   * It is similar to `alsoTo` which does backpressure instead of dropping elements.
-   *
-   * This operation is useful for inspecting the passed through element, usually by means of side-effecting
-   * operations (such as `println`, or emitting metrics), for each element without having to modify it.
+   * Use this to inspect elements without changing them, for example to record metrics.
+   * Use `alsoTo` if the side sink should backpressure the main stream.
    *
    * For logging signals (elements, completion, error) consider using the [[log]] operator instead,
    * along with appropriate `ActorAttributes.logLevels`.
    *
-   * '''Emits when''' upstream emits an element; the same element will be passed to the attached function,
-   *                  as well as to the downstream operator
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
@@ -1169,16 +1170,17 @@ trait FlowOps[+Out, +Mat] {
    *
    * For stateless variant see [[FlowOps.map]].
    *
-   * The `onComplete` function is called only once when the upstream or downstream finished, You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * `onComplete` closes the current state once, whether upstream completes or fails, or downstream cancels.
+   * The stage waits for demand to emit any final element from `onComplete` before signaling completion or failure.
+   * Downstream cancellation discards any pending final element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' downstream has demand for a mapped element or an element returned by `onComplete`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes and any final element has been emitted
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1225,12 +1227,7 @@ trait FlowOps[+Out, +Mat] {
    * @since 1.1.0
    */
   def mapWithResource[R, T](create: () => R)(f: (R, Out) => T, close: R => Option[T]): Repr[T] =
-    via(
-      new StatefulMap[R, Out, T](
-        create,
-        (resource, out) => (resource, f(resource, out)),
-        resource => close(resource))
-    ).withAttributes(DefaultAttributes.mapWithResource)
+    ResourceMapper[Out, Mat, R, T](this)(create, f, close, f)
 
   /**
    * Transform each stream element with the help of an `AutoCloseable` resource and close it when the stream finishes or fails.
@@ -1668,39 +1665,36 @@ trait FlowOps[+Out, +Mat] {
   def dropRepeated(p: (Out, Out) => Boolean): Repr[Out] = via(new DropRepeated(p))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. Complete without emitting the first element for which
+   * `p` returns `false`. If this is the first element, the result is empty.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * Input buffering may have requested more elements than this stage processes.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive`) or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    *
    * See also [[FlowOps.limit]], [[FlowOps.limitWeighted]]
    */
   def takeWhile(p: Out => Boolean): Repr[Out] = takeWhile(p, inclusive = false)
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns true for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements up to and including the first element for which `p` returns `true`, then complete.
+   * If the first element matches, emit just that element.
    *
-   * '''Emits when''' the predicate is false or the first time the predicate is true
+   * Input buffering may have requested more elements than this stage processes.
+   *
+   * '''Emits when''' `p` returns `false` or first returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' after predicate returned true or upstream completes
+   * '''Completes when''' `p` first returns `true` or upstream completes
    *
-   * '''Cancels when''' after predicate returned true or downstream cancels
+   * '''Cancels when''' `p` first returns `true` or downstream cancels
    *
    * See also [[FlowOps.limit]], [[FlowOps.limitWeighted]], `FlowOps.takeWhile`
    * @since 1.2.0
@@ -1708,23 +1702,21 @@ trait FlowOps[+Out, +Mat] {
   def takeUntil(p: Out => Boolean): Repr[Out] = takeWhile(!p(_), inclusive = true)
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time, including the first failed element iff inclusive is true
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. When `p` first returns `false`, emit that element
+   * only if `inclusive` is `true`, then complete without waiting for another element.
+   * This also applies to the first element.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * Input buffering may have requested more elements than this stage processes.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`, or when it first returns `false` and `inclusive` is `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive` or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    *
    * See also [[FlowOps.limit]], [[FlowOps.limitWeighted]]
    */
@@ -1828,9 +1820,11 @@ trait FlowOps[+Out, +Mat] {
    *
    * `n` must be positive, otherwise IllegalArgumentException is thrown.
    *
-   * '''Emits when''' the specified number of elements have been accumulated or upstream completed
+   * '''Emits when''' the group contains `n` elements, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a group has been assembled and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
@@ -1847,9 +1841,11 @@ trait FlowOps[+Out, +Mat] {
    * `costFn` must return a non-negative result for all inputs, otherwise the stage will fail
    * with an IllegalArgumentException.
    *
-   * '''Emits when''' the cumulative weight of elements is greater than or equal to the `minWeight` or upstream completed
+   * '''Emits when''' the cumulative weight reaches or exceeds `minWeight`, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a buffered group weighs more than `minWeight` and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
@@ -1890,7 +1886,9 @@ trait FlowOps[+Out, +Mat] {
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute (applied to both the key and cost functions). On `Supervision.Resume` the offending element is skipped; on `Supervision.Restart` the current group is dropped.
    *
-   * '''Emits when''' the delimiter function returns a different value than the previous element's result, or exceeds the `maxWeight`.
+   * '''Emits when''' the grouping key changes or the configured weight limit requires a split
+   * based on the accumulated weight.
+   * On normal upstream completion, the final nonempty chunk is emitted when downstream has demand.
    *
    * '''Backpressures when''' a chunk has been assembled and downstream backpressures
    *
@@ -1927,10 +1925,10 @@ trait FlowOps[+Out, +Mat] {
   def limit(max: Long): Repr[Out] = limitWeighted(max)(_ => 1)
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitReachedException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `max`.
+   * A zero-cost element can still pass after the total reaches `max`.
+   * If the next element would put the total over `max`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -1938,13 +1936,13 @@ trait FlowOps[+Out, +Mat] {
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' upstream emits and the accumulated cost has not reached max
+   * '''Emits when''' upstream emits and the total cost including that element is at most `max`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the accumulated cost has not reached max
+   * '''Completes when''' upstream completes normally, even if the total cost equals `max`
    *
-   * '''Errors when''' the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds `max`
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1996,10 +1994,10 @@ trait FlowOps[+Out, +Mat] {
   def scan[T](zero: T)(f: (T, Out) => T): Repr[T] = via(Scan(zero, f))
 
   /**
-   * Similar to `scan` but with an asynchronous function,
-   * emits its current value which starts at `zero` and then
-   * applies the current and next value to the given function `f`,
-   * emitting a `Future` that resolves to the next current value.
+   * Like `scan`, this operator emits `zero` on first demand, even if the
+   * input completes normally without an element. For each input element,
+   * `f` takes the current value and the element and returns a `Future`.
+   * The operator emits the resolved value and uses it as the next accumulator.
    *
    * If the function `f` throws an exception and the supervision decision is
    * [[pekko.stream.Supervision.Restart]] current value starts at `zero` again
@@ -2013,11 +2011,11 @@ trait FlowOps[+Out, +Mat] {
    *
    * Note that the `zero` value must be immutable.
    *
-   * '''Emits when''' the future returned by `f` completes
+   * '''Emits when''' downstream first requests an element (`zero`), then when each `Future` completes successfully
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the last future returned by `f` completes
+   * '''Completes when''' upstream has completed and the operator has emitted `zero` and any pending result
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2216,6 +2214,9 @@ trait FlowOps[+Out, +Mat] {
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
+   *
    * `maxWeight` must be positive, and `d` must be greater than 0 seconds, otherwise
    * IllegalArgumentException is thrown.
    *
@@ -2240,6 +2241,9 @@ trait FlowOps[+Out, +Mat] {
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
    *
    * `maxWeight` must be positive, `maxNumber` must be positive, and `d` must be greater than 0 seconds,
    * otherwise IllegalArgumentException is thrown.
@@ -2574,7 +2578,8 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * '''Completes when''' upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2615,25 +2620,26 @@ trait FlowOps[+Out, +Mat] {
   def buffer(size: Int, overflowStrategy: OverflowStrategy): Repr[Out] = via(fusing.Buffer(size, overflowStrategy))
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements)
-   * and returns a pair containing a strict sequence of the taken element
-   * and a stream representing the remaining elements. If ''n'' is zero or negative, then this will return a pair
-   * of an empty collection and a stream containing the whole upstream unchanged.
+   * Emits one pair: a prefix of up to `n` elements
+   * and a source for the remaining elements.
+   * If upstream completes early, the pair contains the available prefix and an empty tail.
+   * If `n` is zero or negative, the prefix is empty and the tail contains the entire input.
    *
-   * In case of an upstream error, depending on the current state
-   *  - the master stream signals the error if less than `n` elements has been seen, and therefore the substream
-   *    has not yet been emitted
-   *  - the tail substream signals the error after the prefix and tail has been emitted by the main stream
-   *    (at that point the main stream has already completed)
+   * An upstream failure before the pair is emitted fails the output of this operator. A later upstream
+   * failure is signalled on the still-open tail instead.
    *
-   * '''Emits when''' the configured number of prefix elements are available. Emits this prefix, and the rest
-   * as a substream
+   * Materialize a live tail promptly, even if only to cancel it. The subscription timeout
+   * (`pekko.stream.materializer.subscription-timeout.timeout`, default `5s`) is not a deadline for
+   * consuming the tail. Observe the tail consumer's result to check whether processing succeeded.
    *
-   * '''Backpressures when''' downstream backpressures or substream backpressures
+   * '''Emits when''' there is demand and either the prefix is ready or upstream has completed normally
    *
-   * '''Completes when''' prefix elements have been consumed and substream has been consumed
+   * '''Backpressures when''' downstream has not requested the pair or the live tail backpressures
    *
-   * '''Cancels when''' downstream cancels or substream cancels
+   * '''Completes when''' the pair has been emitted, without waiting for the tail to be consumed
+   *
+   * '''Cancels when''' downstream cancels before the pair is emitted, the live tail is cancelled,
+   * or an unmaterialized tail times out in `cancel` mode (the default)
    */
   def prefixAndTail[U >: Out](n: Int): Repr[(Seq[Out], Source[U, NotUsed])] =
     via(new PrefixAndTail[Out](n))
@@ -2667,9 +2673,8 @@ trait FlowOps[+Out, +Mat] {
   /**
    * This operation demultiplexes the incoming stream into separate output
    * streams, one for each element key. The key is computed for each element
-   * using the given function. When a new key is encountered for the first time
-   * a new substream is opened and subsequently fed with all elements belonging to
-   * that key.
+   * using the given function. A new key opens a substream if there is room.
+   * Elements for an active key go to its existing substream even at the limit.
    *
    * WARNING: If `allowClosedSubstreamRecreation` is set to `false` (default behavior) the operator
    * keeps track of all keys of streams that have already been closed. If you expect an infinite
@@ -2680,12 +2685,9 @@ trait FlowOps[+Out, +Mat] {
    * elements are subject to race-conditions. If elements arrive for a stream that is in the process
    * of closing these elements might get lost.
    *
-   * The object returned from this method is not a normal [[Source]] or [[Flow]],
-   * it is a [[SubFlow]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubFlow]] for more information.
+   * This method returns a [[SubFlow]]. Subsequent operators apply to each substream.
+   * Call [[SubFlow#mergeSubstreams mergeSubstreams]] to merge the substreams into a single stream.
+   * To attach a [[Sink]] to each substream instead, use [[SubFlow#to to(sink)]].
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `groupBy`
@@ -2704,8 +2706,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' an element for which the grouping function returns a group that has not yet been created.
-   * Emits the new group
+   * '''Emits when''' a new substream is opened for a key. Emits that substream.
    *
    * '''Backpressures when''' there is an element pending for a group whose substream backpressures
    *
@@ -2713,8 +2714,10 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels and all substreams cancel
    *
-   * @param maxSubstreams configures the maximum number of substreams (keys)
-   *        that are supported; if more distinct keys are encountered then the stream fails
+   * @param maxSubstreams maximum number of active and remembered closed keys combined.
+   *        With recreation enabled, only active keys count. If a new substream would exceed the limit,
+   *        the supervision decider receives `TooManySubstreamsOpenException`. The default `Stop` fails
+   *        the stream and active substreams. `Resume` drops that element and keeps the existing groups.
    * @param f computes the key for each element
    * @param allowClosedSubstreamRecreation enables recreation of already closed substreams if elements with their
    *        corresponding keys arrive after completion
@@ -2738,14 +2741,17 @@ trait FlowOps[+Out, +Mat] {
   /**
    * This operation demultiplexes the incoming stream into separate output
    * streams, one for each element key. The key is computed for each element
-   * using the given function. When a new key is encountered for the first time
-   * a new substream is opened and subsequently fed with all elements belonging to
-   * that key.
+   * using the given function. A new key opens a substream if there is room.
+   * Elements for an active key go to its existing substream even at the limit.
    *
    * WARNING: The operator keeps track of all keys of streams that have already been closed.
    * If you expect an infinite number of keys this can cause memory issues. Elements belonging
    * to those keys are drained directly and not send to the substream.
    *
+   * @param maxSubstreams maximum number of active and remembered closed keys combined.
+   *        If a new substream would exceed the limit, the supervision decider receives
+   *        `TooManySubstreamsOpenException`. The default `Stop` fails the stream and active substreams.
+   *        `Resume` drops that element and keeps the existing groups.
    * @see `groupBy`
    */
   def groupBy[K](maxSubstreams: Int, f: Out => K): SubFlow[Out, Mat, Repr, Closed] = groupBy(maxSubstreams, f, false)
@@ -2774,6 +2780,14 @@ trait FlowOps[+Out, +Mat] {
    * emits them to a stream of output streams. It *ends* the current substream when the
    * predicate is true.
    *
+   * If the predicate throws a non-fatal exception, [[pekko.stream.Supervision.Resume]] drops that element
+   * without treating it as a split point. [[pekko.stream.Supervision.Stop]] and
+   * [[pekko.stream.Supervision.Restart]] fail the stream.
+   *
+   * If downstream cancels the current substream before it reaches a split, [[pekko.stream.Supervision.Stop]]
+   * propagates the cancellation to the outer stream. [[pekko.stream.Supervision.Resume]] and
+   * [[pekko.stream.Supervision.Restart]] drain the rest of that substream and continue at the next split.
+   *
    * @see `splitAfter`
    */
   def splitAfter(p: Out => Boolean): SubFlow[Out, Mat, Repr, Closed] = {
@@ -2791,6 +2805,10 @@ trait FlowOps[+Out, +Mat] {
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
    *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
+   *
    * '''Emits when''' a currently consumed substream has an element available
    *
    * '''Backpressures when''' downstream backpressures
@@ -2806,6 +2824,11 @@ trait FlowOps[+Out, +Mat] {
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
    * `parallelism` can be used to config the max inflight sources, which will be materialized at the same time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
+   * A later source's failure may be delayed until it is that source's turn to emit.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2849,6 +2872,10 @@ trait FlowOps[+Out, +Mat] {
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by merging, where at most `breadth`
    * substreams are being consumed at any given time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2957,15 +2984,13 @@ trait FlowOps[+Out, +Mat] {
   def backpressureTimeout(timeout: FiniteDuration): Repr[Out] = via(new Timers.BackpressureTimeout[Out](timeout))
 
   /**
-   * Injects additional elements if upstream does not emit for a configured amount of time. In other words, this
-   * operator attempts to maintains a base rate of emitted elements towards the downstream.
+   * Injects additional elements when upstream is idle for `maxIdle`. The idle period restarts when the operator
+   * receives an upstream element or injects one, not when it delivers a buffered upstream element downstream.
+   * `maxIdle` is not a minimum gap between downstream elements.
    *
-   * If the downstream backpressures then no element is injected until downstream demand arrives. Injected elements
-   * do not accumulate during this period.
+   * Available upstream elements take precedence. No keep-alive elements are generated or queued without downstream demand.
    *
-   * Upstream elements are always preferred over injected elements.
-   *
-   * '''Emits when''' upstream emits an element or if the upstream was idle for the configured period
+   * '''Emits when''' there is downstream demand and either an upstream element is available or the idle period has elapsed
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -3334,7 +3359,8 @@ trait FlowOps[+Out, +Mat] {
    *
    *   '''Backpressures when''' downstream backpressures
    *
-   *   '''Completes when''' any of the upstreams completes
+   *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+   *   completion ends the stream. If a combination is pending, it is emitted before completion.
    *
    *   '''Cancels when''' downstream cancels
    */
@@ -3354,7 +3380,9 @@ trait FlowOps[+Out, +Mat] {
    *
    *   '''Backpressures when''' downstream backpressures
    *
-   *   '''Completes when''' any upstream completes if `eagerComplete` is enabled or wait for all upstreams to complete
+   *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+   *   completion ends the stream if `eagerComplete` is true, or the last if it is false.
+   *   If a combination is pending, it is emitted before completion.
    *
    *   '''Cancels when''' downstream cancels
    */
@@ -3430,7 +3458,7 @@ trait FlowOps[+Out, +Mat] {
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' both upstreams complete if `eagerClose` is `false`, otherwise when either completes.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -3483,8 +3511,8 @@ trait FlowOps[+Out, +Mat] {
   }
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3507,8 +3535,8 @@ trait FlowOps[+Out, +Mat] {
     }
 
   /**
-   * Merge the given [[Source]]s to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3539,7 +3567,10 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Emits when''' an element is available from some input and each input emits at least one element from stream start
    *
-   * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
+   * '''Backpressures when''' an input has a list waiting for demand. That input is not pulled again until its list is emitted.
+   *
+   * '''Completes when''' all upstreams complete (eagerComplete=false) or one upstream completes (eagerComplete=true),
+   * after emitting any pending lists
    */
   def mergeLatest[U >: Out, M](that: Graph[SourceShape[U], M], eagerComplete: Boolean = false): Repr[Seq[U]] =
     via(mergeLatestGraph(that, eagerComplete))
@@ -3556,7 +3587,8 @@ trait FlowOps[+Out, +Mat] {
   /**
    * Merge two sources. Prefer one source if both sources have elements ready.
    *
-   * '''emits''' when one of the inputs has an element available. If multiple have elements available, prefer the 'right' one when 'preferred' is 'true', or the 'left' one when 'preferred' is 'false'.
+   * '''emits''' when either input has an element available. When both do, `preferred = true` favors this
+   * stream (left) and `preferred = false` favors `that` (right).
    *
    * '''backpressures''' when downstream backpressures
    *
@@ -4014,20 +4046,20 @@ trait FlowOps[+Out, +Mat] {
     }
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to `alsoTo` which does backpressure instead of dropping elements.
+   * Use `alsoTo` if the side sink should backpressure the main stream.
    *
-   * '''Emits when''' element is available and demand exists from the downstream; the element will
-   * also be sent to the wire-tap Sink if there is demand.
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels
+   * '''Cancels when''' the main output cancels
    */
   def wireTap(that: Graph[SinkShape[Out], ?]): Repr[Out] = via(wireTapGraph(that))
 
@@ -4254,8 +4286,8 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
     viaMat(zipLatestWithGraph(that, eagerComplete)(combine))(matF)
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * @see [[#merge]].
    *
@@ -4510,11 +4542,12 @@ trait FlowOpsMat[+Out, +Mat] extends FlowOps[Out, Mat] {
     viaMat(divertToGraph(that, when))(matF)
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to `alsoToMat` which does backpressure instead of dropping elements.
+   * Use `alsoToMat` if the side sink should backpressure the main stream.
    *
    * @see `wireTap`
    *

@@ -229,13 +229,11 @@ class SourceOrFlow {
     Source<Integer, NotUsed> sourceA = Source.from(List.of(1, 2, 3, 4));
     Source<Integer, NotUsed> sourceB = Source.from(List.of(10, 20, 30, 40));
 
-    sourceA.mergePreferred(sourceB, false, false).runForeach(System.out::println, system);
-    // prints 1, 10, ... since both sources have their first element ready and the left source is
-    // preferred
-
+    // Prefer sourceA when both inputs have elements ready.
     sourceA.mergePreferred(sourceB, true, false).runForeach(System.out::println, system);
-    // prints 10, 1, ... since both sources have their first element ready and the right source is
-    // preferred
+
+    // Prefer sourceB when both inputs have elements ready.
+    sourceA.mergePreferred(sourceB, false, false).runForeach(System.out::println, system);
     // #mergePreferred
   }
 

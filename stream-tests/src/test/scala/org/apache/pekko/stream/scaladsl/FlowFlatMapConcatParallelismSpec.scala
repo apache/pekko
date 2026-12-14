@@ -22,8 +22,9 @@ import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.switch
-import scala.concurrent.Future
+import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration.DurationInt
+import scala.util.{ Failure, Success }
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
@@ -133,6 +134,30 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
       }
     }
 
+    for ((failHead, termination) <- List(false -> "downstream cancels", true -> "the head fails")) {
+      s"close a Java stream queued behind a single element when $termination" in {
+        val head = scala.concurrent.Promise[Int]()
+        val lifecycle = testActor
+        val tail = Source.fromJavaStream(() => {
+          val stream = Collections.singleton(3).stream().onClose(() => lifecycle ! "closed")
+          lifecycle ! "opened"
+          stream
+        })
+        val probe = Source(List(Source.future(head.future), Source.single(2), tail))
+          .flatMapConcat(3, identity)
+          .runWith(TestSink())
+
+        probe.request(1)
+        expectMsg("opened") // The pending head keeps both following sources queued.
+        if (failHead) {
+          val ex = new BoomException
+          head.failure(ex)
+          (probe.expectError() should be).theSameInstanceAs(ex)
+        } else probe.cancel()
+        expectMsg("closed")
+      }
+    }
+
     "work with value presented failed sources" in {
       val ex = new BoomException
       Source(
@@ -147,6 +172,43 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
         .onErrorComplete[BoomException]()
         .runWith(toSeq)
         .futureValue should ===(1 to 4)
+    }
+
+    for ((label, outcome) <- List(
+        "a value" -> Success[Integer](2),
+        "a null" -> Success[Integer](null),
+        "a failure" -> Failure(new BoomException))) {
+      s"preserve $label from a queued pending future before its callback is handled" in {
+        val head = Promise[Integer]()
+        val pending = Promise[Integer]()
+        val queued = Promise[Unit]()
+        val published = Promise[Unit]()
+        val timeout = remainingOrDefault
+        val output = Source(List(1, 2, 3))
+          .flatMapConcat(3,
+            {
+              case 1 => Source.future(head.future)
+              case 2 => Source.future(pending.future)
+              case n =>
+                // Both sources are registered. Hold this interpreter turn until the test thread
+                // posts both callbacks, so the head retires with demand before the tail callback.
+                queued.success(())
+                Await.result(published.future, timeout)
+                Source.single[Integer](n)
+            })
+          .runWith(Sink.seq)
+
+        try {
+          Await.result(queued.future, timeout)
+          head.success(null)
+          pending.complete(outcome)
+        } finally published.trySuccess(())
+        outcome match {
+          case Success(null)  => output.futureValue shouldBe Seq(3)
+          case Success(_)     => output.futureValue shouldBe Seq(2, 3)
+          case Failure(cause) => (output.failed.futureValue should be).theSameInstanceAs(cause)
+        }
+      }
     }
 
     "treat Success(null) future inner sources as completion-without-element" in {
@@ -194,6 +256,35 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
         .flatMapConcat(parallelism = 4, identity)
         .runWith(toIntegerSeq)
         .futureValue should ===(Seq[Integer](42))
+    }
+
+    "complete without another request after queued materialized sources finish empty" in {
+      import pekko.stream.testkit.scaladsl.TestSource
+
+      val head = Promise[Int]()
+      val first = Promise[pekko.Done]()
+      val second = Promise[pekko.Done]()
+      def empty(done: Promise[pekko.Done]) = Source.empty[Int].watchTermination { (_, terminated) =>
+        val _ = done.completeWith(terminated)
+        NotUsed
+      }
+
+      val ((in, outerDone), out) = TestSource[Source[Int, NotUsed]]()
+        .watchTermination(Keep.both)
+        .flatMapConcat(3, identity)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      out.request(1)
+      in.sendNext(Source.future(head.future))
+      in.sendNext(empty(first))
+      in.sendNext(empty(second))
+      Await.result(first.future, remainingOrDefault) shouldBe pekko.Done
+      Await.result(second.future, remainingOrDefault) shouldBe pekko.Done
+      in.sendComplete()
+      Await.result(outerDone, remainingOrDefault) shouldBe pekko.Done
+      head.success(73)
+      out.expectNext(73).expectComplete()
     }
 
     "work with value presented sources when demands slow" in {

@@ -46,6 +46,7 @@ import pekko.stream.impl.{
 }
 import pekko.stream.scaladsl.{
   DelayStrategy,
+  FlowOps,
   Source,
   StatefulMapConcatAccumulator,
   StatefulMapConcatAccumulatorFactory
@@ -307,7 +308,7 @@ private[stream] object Collect {
                 recovered = OptionVal.Some(result)
               }
             }
-            case _ => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
+            case null => failStage(ReactiveStreamsCompliance.elementMustNotBeNullException)
           }
         catch {
           case NonFatal(ex) => failStage(ex)
@@ -446,8 +447,9 @@ private[stream] object Collect {
 
       override def onPush(): Unit = {
         try {
-          aggregator = f(aggregator, grab(in))
-          push(out, aggregator)
+          val next = f(aggregator, grab(in))
+          push(out, next)
+          aggregator = next
         } catch {
           case NonFatal(ex) =>
             decider(ex) match {
@@ -1606,13 +1608,21 @@ private[stream] object Collect {
   override def initialAttributes = DefaultAttributes.watch
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    createWatchLogic(forAsk = false)
+
+  private def createWatchLogic(forAsk: Boolean): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
       override protected def logSource: Class[?] = classOf[Watch[?]]
 
       override def preStart(): Unit = {
         val self = getStageActor {
           case (_, Terminated(`targetRef`)) =>
-            failStage(new WatchedActorTerminatedException("Watch", targetRef))
+            val failure = new WatchedActorTerminatedException("Watch", targetRef)
+            if (forAsk) {
+              // Only the ask's own downstream diagnostic changes. Keep the upstream cancellation cause.
+              cancel(in, failure)
+              fail(out, new WatchedActorTerminatedException("ask()", targetRef))
+            } else failStage(failure)
           case (_, _) => // keep the compiler happy (stage actor receive is total)
         }
         self.watch(targetRef)
@@ -1626,6 +1636,25 @@ private[stream] object Collect {
 
       setHandlers(in, out, this)
     }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object Watch {
+  def forAsk[T](targetRef: ActorRef): GraphStage[FlowShape[T, T]] =
+    new AskWatch(Watch[T](targetRef))
+
+  private final class AskWatch[T](watch: Watch[T]) extends GraphStage[FlowShape[T, T]] {
+    override val shape: FlowShape[T, T] = watch.shape
+
+    override protected def initialAttributes: Attributes = watch.initialAttributes
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      watch.createWatchLogic(forAsk = true)
+
+    override def toString: String = watch.toString
+  }
 }
 
 /**
@@ -1896,16 +1925,8 @@ private[stream] object Collect {
       private var builder: VectorBuilder[T] = new VectorBuilder
       private var pending: T = null.asInstanceOf[T]
       private var pendingWeight: Long = 0L
-      // True if:
-      // - buf is nonEmpty
-      //       AND
-      // - (timer fired
-      //        OR
-      //    totalWeight >= maxWeight
-      //        OR
-      //    pending != null
-      //        OR
-      //    upstream completed)
+      // A non-empty group is ready on the next pull if the timer fired, either limit was reached,
+      // the next element did not fit, or upstream completed.
       private var pushEagerly = false
       private var groupEmitted = true
       private var finished = false
@@ -2023,12 +2044,13 @@ private[stream] object Collect {
           builder += pending
           pending = null.asInstanceOf[T]
           groupEmitted = false
+          pushEagerly = totalWeight >= maxWeight || totalNumber >= maxNumber
         } else {
           totalWeight = 0L
           totalNumber = 0
           hasElements = false
+          pushEagerly = false
         }
-        pushEagerly = false
         if (isAvailable(in)) nextElement(grab(in))
         else if (!hasBeenPulled(in)) pull(in)
       }
@@ -2106,17 +2128,18 @@ private[stream] object Collect {
         case _: DropHead =>
           () => {
             buffer.dropHead()
-            grabAndPull()
+            grabAfterHeadDrop()
           }
         case _: DropTail =>
           () => {
             buffer.dropTail()
-            grabAndPull()
+            if (size == 1) grabAfterHeadDrop()
+            else grabAndPull()
           }
         case _: DropBuffer =>
           () => {
             buffer.clear()
-            grabAndPull()
+            grabAfterHeadDrop()
           }
         case _: Fail =>
           () => {
@@ -2179,14 +2202,27 @@ private[stream] object Collect {
       override def onUpstreamFinish(): Unit =
         completeIfReady()
 
-      def onPull(): Unit = {
-        if (!isTimerActive(TimerName) && !buffer.isEmpty) {
-          val waitTime = nextElementWaitTime()
-          if (waitTime <= DelayPrecisionMS)
-            push(out, buffer.dequeue()._2)
-          else
-            scheduleOnce(TimerName, waitTime.millis)
+      private def grabAfterHeadDrop(): Unit = {
+        // The next head may already be buffered. Use its stored deadline, not the dropped element's timer.
+        cancelTimer(TimerName)
+        grabAndPull()
+        if (isAvailable(out) && !buffer.isEmpty) {
+          pushOrScheduleHead()
+          completeIfReady()
         }
+      }
+
+      private def pushOrScheduleHead(): Unit = {
+        val waitTime = nextElementWaitTime()
+        if (waitTime <= DelayPrecisionMS)
+          push(out, buffer.dequeue()._2)
+        else
+          scheduleOnce(TimerName, waitTime.millis)
+      }
+
+      def onPull(): Unit = {
+        if (!isTimerActive(TimerName) && !buffer.isEmpty)
+          pushOrScheduleHead()
 
         if (!isClosed(in) && !hasBeenPulled(in) && shouldPull)
           pull(in)
@@ -2357,6 +2393,15 @@ private[pekko] object TakeWithin {
   override def createLogic(attr: Attributes) =
     new GraphStageLogic(shape) with InHandler with OutHandler {
       var attempt = 0
+      private var javaRecoveryStream: java.util.stream.BaseStream[T, ?] = _
+
+      override def postStop(): Unit = {
+        val stream = javaRecoveryStream
+        if (stream ne null) {
+          javaRecoveryStream = null
+          stream.close()
+        }
+      }
 
       override def onPush(): Unit = push(out, grab(in))
       override def onUpstreamFailure(ex: Throwable): Unit = onFailure(ex)
@@ -2397,7 +2442,9 @@ private[pekko] object TakeWithin {
                     case repeatSource: RepeatSource[T @unchecked] =>
                       emitMultiple(out, Iterator.continually(repeatSource.elem), () => completeStage())
                     case javaStreamSource: JavaStreamSource[T @unchecked, ?] =>
-                      emitMultiple(out, javaStreamSource.open().spliterator(), () => completeStage())
+                      // Without materializing JavaStreamSource, this stage owns its Java stream.
+                      javaRecoveryStream = javaStreamSource.open()
+                      emitMultiple(out, javaRecoveryStream.spliterator(), () => completeStage())
                     case _ =>
                       attempt += 1
                       switchTo(source)
@@ -2438,10 +2485,34 @@ private[pekko] object TakeWithin {
 /**
  * INTERNAL API
  */
+@InternalApi private[stream] object ResourceMapper {
+  def apply[In, Mat, R, T](flow: FlowOps[In, Mat])(
+      create: () => R,
+      f: (R, In) => T,
+      close: R => Option[T],
+      locationHint: AnyRef): flow.Repr[T] =
+    flow
+      .via(new StatefulMap[R, In, T](
+        create,
+        (resource, in) => (resource, f(resource, in)),
+        resource => close(resource),
+        locationHint))
+      .withAttributes(DefaultAttributes.mapWithResource)
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi
-private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) => (S, Out),
-    onComplete: S => Option[Out])
+private[pekko] final class StatefulMap[S, In, Out](
+    create: () => S,
+    f: (S, In) => (S, Out),
+    onComplete: S => Option[Out],
+    locationHint: AnyRef)
     extends GraphStage[FlowShape[In, Out]] {
+  def this(create: () => S, f: (S, In) => (S, Out), onComplete: S => Option[Out]) =
+    this(create, f, onComplete, f)
+
   require(create != null, "create function should not be null")
   require(f != null, "f function should not be null")
   require(onComplete != null, "onComplete function should not be null")
@@ -2450,7 +2521,7 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
   private val out = Outlet[Out]("StatefulMap.out")
   override val shape: FlowShape[In, Out] = FlowShape(in, out)
 
-  override protected def initialAttributes: Attributes = Attributes(SourceLocation.forLambda(f))
+  override protected def initialAttributes: Attributes = Attributes(SourceLocation.forLambda(locationHint))
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler {

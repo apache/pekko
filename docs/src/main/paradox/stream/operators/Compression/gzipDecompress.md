@@ -22,6 +22,9 @@ Creates a flow that gzip-decompresses a stream of ByteStrings.
 Creates a flow that gzip-decompresses a stream of ByteStrings. If the input is truncated, uses invalid 
 compression method or is invalid (failed CRC checks) this operator fails with a `java.util.zip.ZipException`. 
 
+In Scala, `Compression.gzipDecompress()` uses a maximum output chunk size of 64 KiB.
+In Java, `Compression.gzipDecompress(64 * 1024)` uses the same size.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

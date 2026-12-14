@@ -245,6 +245,54 @@ class GraphDSLCompileSpec extends StreamSpec {
         .run()
     }
 
+    def expectUnavailable(port: String)(build: => Any): Unit = {
+      val message = intercept[IllegalArgumentException](build).getMessage
+      message should include(s"[$port] is already connected or does not belong to this builder")
+      message should include("builder.add")
+    }
+
+    "explain how to wire a junction that was not added" in {
+      expectUnavailable("UnzipWith2.in") {
+        GraphDSL.create() { implicit b =>
+          val unzip = UnzipWith[Int, Int, String](n => (n, n.toString))
+          Source.single(1) ~> unzip.in
+          ClosedShape
+        }
+      }
+    }
+
+    "reject a blueprint port even after the junction has been added" in {
+      expectUnavailable("UnzipWith2.in") {
+        GraphDSL.create() { implicit b =>
+          val unzip = UnzipWith[Int, Int, String](n => (n, n.toString))
+          b.add(unzip)
+          Source.single(1) ~> unzip.in
+          ClosedShape
+        }
+      }
+    }
+
+    "reject an outlet imported by another builder" in {
+      val other = GraphDSL.create() { b => b.add(UnzipWith[Int, Int, String](n => (n, n.toString))) }
+      expectUnavailable("UnzipWith2.out0") {
+        GraphDSL.create() { implicit b =>
+          other.shape.out0 ~> Sink.ignore
+          ClosedShape
+        }
+      }
+    }
+
+    "still report an inlet connected twice" in {
+      expectUnavailable("UnzipWith2.in") {
+        GraphDSL.create() { implicit b =>
+          val unzip = b.add(UnzipWith[Int, Int, String](n => (n, n.toString)))
+          Source.single(1) ~> unzip.in
+          Source.single(2) ~> unzip.in
+          ClosedShape
+        }
+      }
+    }
+
     "throw an error if some ports are not connected" in {
       intercept[IllegalStateException] {
         GraphDSL.create() { implicit b =>
@@ -293,14 +341,16 @@ class GraphDSLCompileSpec extends StreamSpec {
     "build with variance when indices are not specified" in {
       RunnableGraph.fromGraph(GraphDSL.create() { implicit b =>
         import GraphDSL.Implicits._
+        val fruits: Source[Fruit, NotUsed] = Source.fromIterator[Fruit](apples)
         val fruitMerge = b.add(Merge[Fruit](2))
-        Source.fromIterator[Fruit](apples) ~> fruitMerge
+        fruits                             ~> fruitMerge
         Source.fromIterator[Apple](apples) ~> fruitMerge
         fruitMerge                         ~> Sink.head[Fruit]
         "fruitMerge ~> Sink.head[Apple]" shouldNot compile
 
         val appleMerge = b.add(Merge[Apple](2))
-        "Source[Fruit](apples) ~> appleMerge" shouldNot compile
+        "fruits ~> fruitMerge" should compile
+        "fruits ~> appleMerge" shouldNot compile
         Source.empty[Apple]                ~> appleMerge
         Source.fromIterator[Apple](apples) ~> appleMerge
         appleMerge                         ~> Sink.head[Fruit]
@@ -317,7 +367,8 @@ class GraphDSLCompileSpec extends StreamSpec {
         "fruitBcast ~> Sink.head[Apple]" shouldNot compile
 
         val appleBcast = b.add(Broadcast[Apple](2))
-        "Source[Fruit](apples) ~> appleBcast" shouldNot compile
+        "fruits ~> fruitBcast" should compile
+        "fruits ~> appleBcast" shouldNot compile
         Source.fromIterator[Apple](apples) ~> appleBcast
         appleBcast                         ~> Sink.head[Fruit]
         appleBcast                         ~> Sink.head[Apple]

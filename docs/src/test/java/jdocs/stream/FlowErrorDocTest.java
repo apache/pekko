@@ -26,6 +26,7 @@ import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.japi.pf.PFBuilder;
 import org.apache.pekko.stream.ActorAttributes;
 import org.apache.pekko.stream.Supervision;
+import org.apache.pekko.stream.TooManySubstreamsOpenException;
 import org.apache.pekko.stream.javadsl.*;
 import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.AfterAll;
@@ -92,6 +93,27 @@ public class FlowErrorDocTest extends AbstractJavaTest {
     // #resume
 
     assertEquals(Integer.valueOf(228), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void resumeOnlyAtTheGroupBySubstreamLimit() throws Exception {
+    // #groupBy-limit
+    Function<Throwable, Supervision.Directive> decider =
+        error ->
+            error instanceof TooManySubstreamsOpenException
+                ? Supervision.resume()
+                : Supervision.stop();
+
+    var result =
+        Source.from(List.of("A1", "B1", "A2"))
+            .groupBy(1, value -> value.charAt(0))
+            .mergeSubstreams()
+            .withAttributes(ActorAttributes.withSupervisionStrategy(decider))
+            .runWith(Sink.seq(), system);
+    // #groupBy-limit
+
+    assertEquals(List.of("A1", "A2"), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Supervision.stop(), decider.apply(new IllegalArgumentException("invalid key")));
   }
 
   @Test

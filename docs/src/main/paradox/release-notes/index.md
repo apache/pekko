@@ -19,16 +19,21 @@
 
 @@toc { depth=1 }
 
-## 2.1.0 (Unreleased)
+## Unreleased
 
-* Streams: Once a `GraphStage` has cancelled an inlet, a later `failStage(ex)` no longer replaces the cancellation cause
+* Streams: Once a cancellation has closed a `GraphStage` inlet, a later `failStage(ex)` no longer replaces the cause
   sent upstream. For example, with the default `PropagateFailure` strategy, `cancel(in)` followed by `failStage(ex)`
   now causes normal cancellation upstream rather than propagating `ex` upstream. Open downstream outlets still
   receive the failure. ([PR3890](https://github.com/apache/pekko/pull/3890))
 
+* Stream TestKit: In 2.0.0, the `java.time.Duration` overload of `expectNextWithTimeoutPF` passed the `OnNext`
+  event to the matcher. It now passes the element. To keep matching `OnNext`, use `expectEventWithTimeoutPF`.
+  For that event matcher, use `TestSubscriber.SubscriberEvent` instead of `Object` as the Java `PFBuilder` input type.
+  ([PR4230](https://github.com/apache/pekko/pull/4230))
+
 @@@ index
 
-* [2.0 Milestone Releases](releases-2.0.md)
+* [2.0 Releases](releases-2.0.md)
 * [1.7 Releases](releases-1.7.md)
 * [1.6 Releases](releases-1.6.md)
 * [1.5 Releases](releases-1.5.md)

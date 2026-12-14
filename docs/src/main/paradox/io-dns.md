@@ -54,6 +54,12 @@ There are currently two implementations:
 
 `inet-address` is the default implementation as it pre-dates `async-dns`, `async-dns` may become the default in a future release.
 
+For both `/etc/resolv.conf` and `pekko.io.dns.async-dns.search-domains`, `async-dns` removes a single
+leading dot from search suffixes: `.example.org` is treated as `example.org`. The root marker `.`
+is ignored both before and after removing a leading dot. Identical entries after normalization
+are used once, in first-occurrence order. Explicitly empty entries and trailing dots in the
+remaining suffixes are preserved. The `ndots` setting is unchanged.
+
 DNS lookups can be done via the `DNS` extension:
 
 Scala

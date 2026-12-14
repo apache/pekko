@@ -640,16 +640,19 @@ import pekko.util.OptionVal
       }
 
       override def onPush(): Unit = {
-        val handler = new SubstreamHandler
         val elem = grab(in)
+        val splitHere =
+          try decision == SplitAfter && p(elem)
+          catch {
+            case NonFatal(ex) if decider(ex) == Supervision.Resume =>
+              // No substream has started for this element. Retry in the parent handler.
+              pull(in)
+              return
+          }
 
-        decision match {
-          case SplitAfter if p(elem) =>
-            push(out, Source.single(elem))
-          // Next pull will come from the next substream that we will open
-          case _ =>
-            handler.firstElem = elem
-        }
+        val handler = new SubstreamHandler
+        if (splitHere) push(out, Source.single(elem))
+        else handler.firstElem = elem
 
         handOver(handler)
       }

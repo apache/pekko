@@ -41,14 +41,13 @@ object RestartFlow {
    * Wrap the given [[Flow]] with a [[Flow]] that will restart it when it fails or complete using an exponential
    * backoff.
    *
-   * This [[Flow]] will not cancel, complete or emit a failure, until the opposite end of it has been cancelled or
-   * completed. Any termination by the [[Flow]] before that time will be handled by restarting it as long as maxRestarts
-   * is not reached. Any termination signals sent to this [[Flow]] however will terminate the wrapped [[Flow]], if it's
-   * running, and then the [[Flow]] will be allowed to terminate without being restarted.
+   * The wrapped [[Flow]] restarts when the restart settings allow it. Once termination of either end is
+   * propagated without a restart, the other end can still finish, but will not trigger a restart.
+   * Termination signals sent to this [[Flow]] are passed to the wrapped [[Flow]], if it is running,
+   * without restarting it.
    *
-   * The restart process is inherently lossy, since there is no coordination between cancelling and the sending of
-   * messages. A termination signal from either end of the wrapped [[Flow]] will cause the other end to be terminated,
-   * and any in transit messages will be lost. During backoff, this [[Flow]] will backpressure.
+   * When a restart is scheduled, both ends of the old wrapped [[Flow]] are terminated. In-flight elements may be
+   * lost because cancellation and element delivery are not coordinated. During backoff, this [[Flow]] backpressures.
    *
    * This uses the same exponential backoff algorithm as [[pekko.pattern.BackoffOpts]].
    *
@@ -62,15 +61,13 @@ object RestartFlow {
    * Wrap the given [[Flow]] with a [[Flow]] that will restart it when it fails using an exponential
    * backoff. Notice that this [[Flow]] will not restart on completion of the wrapped flow.
    *
-   * This [[Flow]] will not emit any failure
-   * The failures by the wrapped [[Flow]] will be handled by
-   * restarting the wrapping [[Flow]] as long as maxRestarts is not reached.
-   * Any termination signals sent to this [[Flow]] however will terminate the wrapped [[Flow]], if it's
-   * running, and then the [[Flow]] will be allowed to terminate without being restarted.
+   * The wrapped [[Flow]] restarts on an eligible failure while the restart budget remains.
+   * Once termination of either end is propagated without a restart, the other end can still finish,
+   * but will not trigger a restart. Termination signals sent to this [[Flow]] are passed to the wrapped
+   * [[Flow]], if it is running, without restarting it.
    *
-   * The restart process is inherently lossy, since there is no coordination between cancelling and the sending of
-   * messages. A termination signal from either end of the wrapped [[Flow]] will cause the other end to be terminated,
-   * and any in transit messages will be lost. During backoff, this [[Flow]] will backpressure.
+   * When a restart is scheduled, both ends of the old wrapped [[Flow]] are terminated. In-flight elements may be
+   * lost because cancellation and element delivery are not coordinated. During backoff, this [[Flow]] backpressures.
    *
    * This uses the same exponential backoff algorithm as [[pekko.pattern.BackoffOpts]].
    *
@@ -156,8 +153,8 @@ private abstract class RestartWithBackoffLogic[S <: Shape](
   var restartCount = 0
   var resetDeadline = maxRestartsWithin.fromNow
 
-  // This is effectively only used for flows, if either the main inlet or outlet of this stage finishes, then we
-  // don't want to restart the sub inlet when it finishes, we just finish normally.
+  // A flow can finish one permanent port while the other is still active. Once that happens, its
+  // subsequent substream termination must not start a new substream on a closed port.
   var finishing = false
 
   override protected def logSource: Class[?] = classOf[RestartWithBackoffLogic[?]]
@@ -184,6 +181,7 @@ private abstract class RestartWithBackoffLogic[S <: Shape](
 
       override def onUpstreamFinish() = {
         if (finishing || maxRestartsReached() || onlyOnFailures) {
+          finishing = true
           complete(out)
         } else {
           logIt(
@@ -199,6 +197,7 @@ private abstract class RestartWithBackoffLogic[S <: Shape](
        */
       override def onUpstreamFailure(ex: Throwable) = {
         if (finishing || maxRestartsReached() || !settings.restartOn(ex)) {
+          finishing = true
           fail(out, ex)
         } else {
           logIt(s"Restarting stream due to failure [${restartCount + 1}]: $ex", OptionVal.Some(ex))
@@ -276,6 +275,7 @@ private abstract class RestartWithBackoffLogic[S <: Shape](
        */
       override def onDownstreamFinish(cause: Throwable) = {
         if (finishing || maxRestartsReached() || onlyOnFailures || !settings.restartOn(cause)) {
+          finishing = true
           cancel(in, cause)
         } else {
           scheduleRestartTimer()

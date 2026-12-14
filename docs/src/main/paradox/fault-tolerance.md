@@ -66,6 +66,8 @@ failing one).
 In the above example, `10` and @scala[`1 minute`]@java[`Duration.ofMinutes(1)`] are passed to the `maxNrOfRetries`
 and `withinTimeRange` parameters respectively, which means that the strategy restarts a child up to 10 restarts per minute.
 The child actor is stopped if the restart count exceeds `maxNrOfRetries` during the `withinTimeRange` duration.
+Both classic strategies store restart windows in whole milliseconds. A positive `withinTimeRange` shorter than
+one millisecond uses a one-millisecond window. An explicit zero stays zero.
 
 Also, there are special values for these parameters. If you specify:
 

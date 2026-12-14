@@ -448,8 +448,8 @@ trait TestKitBase {
 
   /**
    * Receive one message from the test actor and assert that it equals the
-   * given object. Wait time is bounded by the given duration, with an
-   * AssertionFailure being thrown in case of timeout.
+   * given object, or fail with an AssertionError on timeout. Unlike `expectNoMessage(max)`,
+   * this method scales `max` by `pekko.test.timefactor`.
    *
    * @return the received object
    */
@@ -457,8 +457,8 @@ trait TestKitBase {
 
   /**
    * Receive one message from the test actor and assert that it equals the
-   * given object. Wait time is bounded by the given duration, with an
-   * AssertionFailure being thrown in case of timeout.
+   * given object, or fail with an AssertionError on timeout. Unlike `expectNoMessage(max)`,
+   * this method scales `max` by `pekko.test.timefactor`.
    *
    * @return the received object
    */
@@ -955,9 +955,8 @@ trait TestKitBase {
  *    constructor as shown above, which makes this a non-issue, otherwise take
  *    care not to run tests within a single test class instance in parallel.
  *
- * It should be noted that for CI servers and the like all maximum Durations
- * are scaled using their Duration.dilated method, which uses the
- * TestKitExtension.Settings.TestTimeFactor settable via pekko.conf entry "pekko.test.timefactor".
+ * `pekko.test.timefactor` scales the maximum in `within` and `expectMsg(max, obj)`,
+ * but not the explicit duration in `expectNoMessage(max)`.
  */
 @nowarn // 'early initializers' are deprecated on 2.13 and will be replaced with trait parameters on 2.14. https://github.com/akka/akka/issues/26753
 class TestKit(_system: ActorSystem) extends TestKitBase {
