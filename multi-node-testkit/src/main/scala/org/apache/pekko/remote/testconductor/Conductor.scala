@@ -69,21 +69,18 @@ trait Conductor { this: TestConductorExt =>
   }
 
   /**
-   * Start the `Controller`, which in turn will
-   * bind to a TCP port as specified in the `pekko.testconductor.port` config
-   * property, where 0 denotes automatic allocation. Since the latter is
-   * actually preferred, a `Future[Int]` is returned which will be completed
-   * with the port number actually chosen, so that this can then be communicated
-   * to the players for their proper start-up.
+   * Bind the controller to the TCP address in `controllerPort` and start the local player.
+   * A port of zero requests an automatically allocated port. In contrast, `MultiNodeSpec`
+   * requires a nonzero `multinode.server-port` (default 4711).
    *
-   * This method also invokes [[pekko.remote.testconductor.Player]].startClient,
-   * since it is expected that the conductor participates in barriers for
-   * overall coordination. The returned Future will only be completed once the
-   * client’s start-up finishes, which in fact waits for all other players to
-   * connect.
+   * The returned `Future[InetSocketAddress]` succeeds with the bound address after the
+   * local player's `startClient` completes. Startup waits for the expected participants
+   * to connect. If they need the address to do so, use [[sockAddr]] rather than waiting
+   * for this future.
    *
-   * @param participants gives the number of participants which shall connect
-   * before any of their startClient() operations complete.
+   * @param participants number of players required for initial startup, including the local player
+   * @param name role of the local player
+   * @param controllerPort address and port to bind
    */
   def startController(
       participants: Int,
@@ -99,9 +96,9 @@ trait Conductor { this: TestConductorExt =>
   }
 
   /**
-   * Obtain the port to which the controller’s socket is actually bound. This
-   * will deviate from the configuration in `pekko.testconductor.port` in case
-   * that was given as zero.
+   * Query the controller's bound TCP address after calling [[startController]].
+   * This query does not wait for the other players to connect. If the requested
+   * port was zero, the result includes the allocated port.
    */
   def sockAddr: Future[InetSocketAddress] = {
     import Settings.QueryTimeout
@@ -121,6 +118,11 @@ trait Conductor { this: TestConductorExt =>
    * determining how much to send, leading to the correct output rate, but with
    * increased latency.
    *
+   * Rates must fit the finite range of the wire format (a non-zero rate must not round to zero).
+   * Positive rates require the classic throttler on `node`. Artery test mode supports
+   * [[blackhole]] and [[passThrough]], but a positive rate fails the returned future
+   * with `UnsupportedOperationException` rather than simulating a rate limit.
+   *
    * ====Note====
    * To use this feature you must activate the failure injector and throttler
    * transport adapters by specifying `testTransport(on = true)` in your MultiNodeConfig.
@@ -133,7 +135,12 @@ trait Conductor { this: TestConductorExt =>
   def throttle(node: RoleName, target: RoleName, direction: Direction, rateMBit: Double): Future[Done] = {
     import Settings.QueryTimeout
     requireTestConductorTranport()
-    (controller ? Throttle(node, target, direction, rateMBit.toFloat)).mapTo(classTag[Done])
+    val rate = rateMBit.toFloat
+    // Zero is a control command, not a valid rounding of a non-zero rate.
+    if (!java.lang.Float.isFinite(rate) || (rate == 0f && rateMBit != 0d))
+      Future.failed(
+        new IllegalArgumentException("rateMBit must be representable as a finite rate without rounding to zero"))
+    else (controller ? Throttle(node, target, direction, rate)).mapTo(classTag[Done])
   }
 
   /**
@@ -515,7 +522,13 @@ private[pekko] class Controller(private var initialParticipants: Int, controller
       op match {
         case Throttle(node, target, direction, rateMBit) =>
           val t = nodes(target)
-          nodes(node).fsm.forward(ToClient(ThrottleMsg(t.addr, direction, rateMBit)))
+          val player = nodes(node)
+          // The player applying the command advertises its transport adapters at registration.
+          // Reject before forwarding: an unsupported command cannot be acknowledged by the player.
+          if (rateMBit > 0f && !player.addr.protocol.contains(".trttl."))
+            sender() ! Status.Failure(new UnsupportedOperationException(
+              s"Positive rates require the classic throttler on [$node]; use blackhole or passThrough with Artery"))
+          else player.fsm.forward(ToClient(ThrottleMsg(t.addr, direction, rateMBit)))
         case Disconnect(node, target, abort) =>
           val t = nodes(target)
           nodes(node).fsm.forward(ToClient(DisconnectMsg(t.addr, abort)))

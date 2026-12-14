@@ -21,13 +21,14 @@ import java.nio.file._
 
 import scala.annotation.nowarn
 import scala.collection.mutable.ListBuffer
-import scala.concurrent.Await
 import scala.concurrent.duration._
-import scala.util.Success
+import scala.concurrent.{ Await, Future }
+import scala.util.Using
 
 import com.google.common.jimfs.{ Configuration, Jimfs }
 
 import org.apache.pekko
+import pekko.actor.ActorRef
 import pekko.stream.SystemMaterializer
 import pekko.stream._
 import pekko.stream.impl.StreamSupervisor.Children
@@ -227,41 +228,18 @@ class FileSinkSpec extends StreamSpec(UnboundedMailboxConfig) with ScalaFutures 
     }
 
     "use dedicated blocking-io-dispatcher by default" in {
-      targetFile { f =>
-        val forever = Source.maybe.toMat(FileIO.toPath(f))(Keep.left).run()
-        try {
-          SystemMaterializer(system).materializer
-            .asInstanceOf[PhasedFusingActorMaterializer]
-            .supervisor
-            .tell(StreamSupervisor.GetChildren, testActor)
-          val children = expectMsgType[Children]
-          val ref = withClue(children) {
-            val fileSink = children.children.find(_.path.toString contains "fileSink")
-            fileSink shouldBe defined
-            fileSink.get
-          }
-          assertDispatcher(ref, ActorAttributes.IODispatcher.dispatcher)
-        } finally {
-          forever.complete(Success(None))
-        }
+      withFileSink(FileIO.toPath(_)) { ref =>
+        assertDispatcher(ref, ActorAttributes.IODispatcher.dispatcher)
       }
     }
 
     "allow overriding the dispatcher using Attributes" in {
-      targetFile { f =>
-        val forever = Source.maybe
-          .toMat(FileIO.toPath(f).addAttributes(ActorAttributes.dispatcher("pekko.actor.default-dispatcher")))(
-            Keep.left)
-          .run()
-        try {
-          SystemMaterializer(system).materializer
-            .asInstanceOf[PhasedFusingActorMaterializer]
-            .supervisor
-            .tell(StreamSupervisor.GetChildren, testActor)
-          val ref = expectMsgType[Children].children.find(_.path.toString contains "fileSink").get
-          assertDispatcher(ref, "pekko.actor.default-dispatcher")
-        } finally {
-          forever.complete(Success(None))
+      val dispatcher = "pekko.actor.default-dispatcher"
+      // Keep another file sink alive so the actor name alone cannot identify the new stream.
+      withFileSink(FileIO.toPath(_)) { existing =>
+        withFileSink(path => FileIO.toPath(path).addAttributes(ActorAttributes.dispatcher(dispatcher))) { ref =>
+          ref should not be existing
+          assertDispatcher(ref, dispatcher)
         }
       }
     }
@@ -290,6 +268,38 @@ class FileSinkSpec extends StreamSpec(UnboundedMailboxConfig) with ScalaFutures 
       completion.failed.futureValue.getCause shouldBe an[NoSuchFileException]
     }
   }
+
+  private def fileSinkChildren(): Set[ActorRef] = {
+    SystemMaterializer(system).materializer
+      .asInstanceOf[PhasedFusingActorMaterializer]
+      .supervisor
+      .tell(StreamSupervisor.GetChildren, testActor)
+    expectMsgType[Children].children.filter(_.path.toString contains "fileSink").toSet
+  }
+
+  private def withFileSink(create: Path => Sink[ByteString, Future[IOResult]])(check: ActorRef => Unit): Unit =
+    targetFile { path =>
+      val before = fileSinkChildren()
+      val stream = Source.maybe[ByteString].toMat(create(path))(Keep.both).run()
+      var watched = Option.empty[ActorRef]
+      // Preserve an assertion failure if waiting for the stream also fails.
+      Using.resource(stream) { _ =>
+        val ref = awaitAssert {
+          val added = fileSinkChildren().diff(before)
+          withClue(added) {
+            added.size shouldBe 1
+            added.head
+          }
+        }
+        watched = Some(watch(ref))
+        check(ref)
+      } { case (end, result) =>
+        end.trySuccess(None)
+        Using.resource(watched) { _ =>
+          Await.result(result, 3.seconds).count shouldBe 0L
+        } { _.foreach(ref => expectTerminated(ref)) }
+      }
+    }
 
   private def targetFile(block: Path => Unit, create: Boolean = true): Unit = {
     val targetFile = Files.createTempFile(fs.getPath("/"), "synchronous-file-sink", ".tmp")

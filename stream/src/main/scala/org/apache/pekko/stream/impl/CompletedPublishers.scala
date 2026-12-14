@@ -68,22 +68,8 @@ import org.reactivestreams.{ Publisher, Subscriber, Subscription }
  * INTERNAL API
  */
 @InternalApi private[pekko] final class CancellingSubscriber[T] extends Subscriber[T] {
-  override def onError(t: Throwable): Unit = ()
+  override def onError(t: Throwable): Unit = ReactiveStreamsCompliance.requireNonNullException(t)
   override def onSubscribe(s: Subscription): Unit = s.cancel()
   override def onComplete(): Unit = ()
-  override def onNext(t: T): Unit = ()
-}
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] case object RejectAdditionalSubscribers extends Publisher[Nothing] {
-  import ReactiveStreamsCompliance._
-  override def subscribe(subscriber: Subscriber[? >: Nothing]): Unit =
-    try rejectAdditionalSubscriber(subscriber, "Publisher")
-    catch {
-      case _: SpecViolation => // nothing we can do
-    }
-  def apply[T]: Publisher[T] = this.asInstanceOf[Publisher[T]]
-  override def toString: String = "already-subscribed-publisher"
+  override def onNext(t: T): Unit = ReactiveStreamsCompliance.requireNonNullElement(t)
 }

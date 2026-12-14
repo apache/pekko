@@ -14,7 +14,7 @@
 package org.apache.pekko.pattern
 
 import scala.annotation.nowarn
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 import scala.util.Failure
 
@@ -222,6 +222,26 @@ class AskSpec extends PekkoSpec("""
         Await.result(f, 1.seconds) should ===(ActorSelectionMessage("hi", Vector(SelectChildName("missing")), false))
       }
       deadListener.expectMsgClass(200.milliseconds, classOf[DeadLetter])
+    }
+
+    "preserve the reply address in dead letters between promise completion and stop" in {
+      val listener = TestProbe()
+      val provider = system.asInstanceOf[ExtendedActorSystem].provider
+      // Separate completion from stop without relying on a particular ordering of future callbacks.
+      val replyTo = new PromiseActorRef(provider, Promise[Any](), "request", "ask")
+      system.eventStream.subscribe(listener.ref, classOf[DeadLetter])
+      try {
+        replyTo.tell("first", testActor)
+        replyTo.tell("second", testActor)
+        listener.expectMsg(DeadLetter("second", testActor, replyTo))
+
+        replyTo.tell("third", Actor.noSender)
+        listener.expectMsg(DeadLetter("third", system.deadLetters, replyTo))
+        replyTo.result.future.futureValue shouldBe "first"
+      } finally {
+        system.eventStream.unsubscribe(listener.ref)
+        replyTo.stop()
+      }
     }
 
     "allow watching the promiseActor and send Terminated() when completes" in {

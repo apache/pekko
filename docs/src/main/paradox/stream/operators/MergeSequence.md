@@ -37,7 +37,11 @@ Scala
 :   @@snip [MergeSequenceDocExample.scala](/docs/src/test/scala/docs/stream/operators/MergeSequenceDocExample.scala) { #merge-sequence }
 
 Java
-:   @@snip [MergeSequenceDocExample.java](/docs/src/test/java/jdocs/stream/operators/MergeSequenceDocExample.java) { #import #merge-sequence }
+:   The Java example processes only `order-` messages. Both branches keep the original index so that
+    `MergeSequence` can restore the input order. For this finite example, `Sink.seq()` collects the messages
+    in the order they would be acknowledged.
+
+    @@snip [MergeSequenceDocExample.java](/docs/src/test/java/jdocs/stream/operators/MergeSequenceDocExample.java) { #import #merge-sequence }
 
 ## Reactive Streams semantics
 

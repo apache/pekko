@@ -87,6 +87,26 @@ class CompositionDocSpec extends PekkoSpec {
     // #reuse
   }
 
+  "transform a flow before running it" in {
+    // #flow-helper
+    def nonEmptyLengths[M](words: Flow[String, String, M]): Flow[String, Int, M] =
+      words.via(Flow[String].filter(_.nonEmpty).map(_.length))
+    // #flow-helper
+
+    // #flow-helper-use
+    val trimmed = Flow[String].map(_.trim)
+    val lengths = nonEmptyLengths(trimmed)
+    val result = Source(List(" red ", "  ", "blue")).via(lengths).runWith(Sink.seq)
+    // #flow-helper-use
+    result.futureValue shouldBe Seq(3, 4)
+
+    val marker = new Object
+    val marked = nonEmptyLengths(trimmed.mapMaterializedValue(_ => marker))
+    val (kept, values) = Source.single(" green ").viaMat(marked)(Keep.right).toMat(Sink.seq)(Keep.both).run()
+    assert(kept eq marker)
+    values.futureValue shouldBe Seq(5)
+  }
+
   "complex graph" in {
     // format: OFF
     //#complex-graph

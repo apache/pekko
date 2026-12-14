@@ -34,7 +34,8 @@ as the library does it transparently for you.
 ### Accepting connections: Echo Server
 
 In order to implement a simple EchoServer we `bind` to a given address, which returns a @scala[@apidoc[stream.*.Source]\[@apidoc[IncomingConnection](stream.*.Tcp.IncomingConnection), @scaladoc[Future](scala.concurrent.Future)\[@apidoc[ServerBinding](stream.*.Tcp.ServerBinding)\]]@java[@apidoc[stream.*.Source]<@apidoc[IncomingConnection](stream.*.Tcp.IncomingConnection), @javadoc[CompletionStage](java.util.concurrent.CompletionStage)<@apidoc[ServerBinding](stream.*.Tcp.ServerBinding)>>],
-which will emit an `IncomingConnection` element for each new connection that the Server should handle:
+which emits an `IncomingConnection` for each accepted client. Set `port` to 8888 for the command below,
+or to 0 to let the operating system assign one. Materializing the source starts an asynchronous bind:
 
 Scala
 :   @@snip [StreamTcpDocSpec.scala](/docs/src/test/scala/docs/stream/io/StreamTcpDocSpec.scala) { #echo-server-simple-bind }
@@ -51,7 +52,10 @@ helper Flow to chunk the inputs up into actual lines of text. The last argument 
 is required for the last message before the connection is closed: @scala[`allowTruncation = true` means that the last message
 is emitted even without a trailing line ending]@java[`FramingTruncation.DISALLOW` means that an explicit line ending is required
 even for the last message].
-In this example we add exclamation marks to each incoming text message and push it through the flow:
+Here `echo` adds exclamation marks to each line. If the application sets `atCapacity` (a
+`java.util.concurrent.atomic.AtomicBoolean`), the server instead accepts the connection and closes
+it without a reply. In either case, `to(Sink.foreach(...))` keeps the binding from the same run
+that installs the handler. Wait for `binding` to succeed before connecting a client.
 
 Scala
 :   @@snip [StreamTcpDocSpec.scala](/docs/src/test/scala/docs/stream/io/StreamTcpDocSpec.scala) { #echo-server-simple-handle }
@@ -61,20 +65,38 @@ Java
 
 ![tcp-stream-run.png](../images/tcp-stream-run.png)
 
-Notice that while most building blocks in Pekko Streams are reusable and freely shareable, this is *not* the case for the
-incoming connection Flow, since it directly corresponds to an existing, already accepted connection its handling can
-only ever be materialized *once*.
+**Close one connection.** Call `handleWith` only once per `IncomingConnection`. The
+`closeWithoutReply` handler cancels reads with `Sink.cancelled` and completes writes with
+`Source.empty`. It returns `NotUsed`, not a close acknowledgement. The listener can still accept
+other clients. To stop an existing handler, use its own stream rather than attaching another one.
 
-Closing connections is possible by cancelling the *incoming connection* @apidoc[stream.*.Flow] from your server logic (e.g. by
-connecting its downstream to a @apidoc[Sink.cancelled](stream.*.Sink$) {scala="#cancelled[T]:org.apache.pekko.stream.scaladsl.Sink[T,org.apache.pekko.NotUsed]" java="#cancelled()"} and its upstream to a @apidoc[Source.empty](stream.*.Source$) {scala="#empty[T]:org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.NotUsed]" java="#empty()"}.
-It is also possible to shut down the server's socket by cancelling the @apidoc[IncomingConnection](stream.*.Tcp.IncomingConnection) source `connections`.
+With the default `halfClose = false` for a plain server, completing writes requests a full close.
+When no write is in progress, cancelling reads alone also requests a full close.
+With `halfClose = true`, the server can keep reading after it finishes writing, and cancelling reads
+alone need not stop writes. The no-reply example has no pending writes.
 
-We can then test the TCP server by sending data to the TCP Socket using `netcat`:
+While the server is listening and `atCapacity` is false, connect and type a line ending in a newline:
 
 ```
-$ echo -n "Hello World" | netcat 127.0.0.1 8888
+$ netcat 127.0.0.1 8888
+Hello World
 Hello World!!!
 ```
+
+**Stop accepting connections.** When shutting down, use the binding you kept. Running `connections`
+again would attempt another bind. `runForeach` would give you the completion of the outer stream,
+not its `ServerBinding`.
+
+Scala
+:   @@snip [StreamTcpDocSpec.scala](/docs/src/test/scala/docs/stream/io/StreamTcpDocSpec.scala) { #echo-server-unbind }
+
+Java
+:   @@snip [StreamTcpDocTest.java](/docs/src/test/java/jdocs/stream/io/StreamTcpDocTest.java) { #echo-server-unbind }
+
+Wait for `unbound` to complete, or observe @scala[`whenUnbound`]@java[`whenUnbound()`] on the
+same `ServerBinding`. Cancelling the outer stream after binding also initiates unbinding.
+The listener can stop while accepted connections are still active. In this example an echo client
+can send another line on the same connection after unbinding.
 
 ### Connecting: REPL Client
 
@@ -145,6 +167,17 @@ An end-of-frame marker, e.g. end line `\n`, can do framing via @apidoc[Framing.d
 Or a length-field can be used to build a framing protocol.
 There is a bidi implementing this protocol provided by @apidoc[Framing.simpleFramingProtocol](stream.*.Framing$) {scala="#simpleFramingProtocol(maximumMessageLength:Int):org.apache.pekko.stream.scaladsl.BidiFlow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed]" java="#simpleFramingProtocol(int)"}.
 
+To write or read a one-way stream of length-prefixed messages, use the encoder or decoder on its own.
+Each frame starts with a four-byte, big-endian payload length. `maximumMessageLength` counts payload bytes, not the prefix.
+The decoder emits one payload per frame, even when the incoming byte chunks split or combine frames.
+
+Scala
+:   Use `Framing.simpleFramingProtocolEncoder(maximumMessageLength)` to encode messages and
+    `Framing.simpleFramingProtocolDecoder(maximumMessageLength)` to decode them.
+
+Java
+:   @@snip [FramingTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/FramingTest.java) { #one-way-framing }
+
 @scala[@scaladoc[JsonFraming](pekko.stream.scaladsl.JsonFraming$#objectScanner(maximumObjectLength:Int):org.apache.pekko.stream.scaladsl.Flow[org.apache.pekko.util.ByteString,org.apache.pekko.util.ByteString,org.apache.pekko.NotUsed])]@java[@javadoc[JsonFraming](pekko.stream.javadsl.JsonFraming#objectScanner(int))] separates valid JSON objects from incoming @apidoc[util.ByteString] objects:
 
 Scala
@@ -155,9 +188,12 @@ Java
 
 ### TLS
 
-Similar factories as shown above for raw TCP but where the data is encrypted using TLS are available from `Tcp`
-through `outgoingConnectionWithTls`, `bindWithTls` and `bindAndHandleWithTls`,
-see the @scala[@scaladoc[`Tcp Scaladoc`](pekko.stream.scaladsl.Tcp)]@java[@javadoc[`Tcp Javadoc`](pekko.stream.javadsl.Tcp)]  for details.
+`Tcp` provides `outgoingConnectionWithTls` and `bindWithTls` in both Scala and Java.
+@scala[Use `bindAndHandleWithTls` to run a handler flow for each accepted connection.]
+@java[To attach a handler and keep the server binding, use
+`connections.to(Sink.foreach(connection -> connection.handleWith(handler, system))).run(system)`,
+where `connections` is the source returned by `bindWithTls`.]
+See the @scala[@scaladoc[`Tcp Scaladoc`](pekko.stream.scaladsl.Tcp)]@java[@javadoc[`Tcp Javadoc`](pekko.stream.javadsl.Tcp)] for details.
 
 The TLS engine defaults to `legacy-actor`; `graph-stage` remains an opt-in alternative.
 Selection is process-wide and read once when the TLS factories are initialized, using application
@@ -208,9 +244,10 @@ a renegotiation request is discarded, and draining stops if a new handshake is r
 post-handshake message such as a KeyUpdate is not a new handshake, so the response is sent and draining
 continues; in TLS 1.2 any further handshake stops the drain. Cancellation
 during a handshake or a transport failure can still prevent delivery. The default `legacy-actor`
-engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy
-(`TLSClosing.ignoreCancel()` in Java) if the handler needs to continue producing a response after it
-stops reading.
+engine discards accepted plaintext on cancellation. Use the `IgnoreCancel` closing policy if the
+handler needs to continue producing a response after it stops reading.
+@java[In Java, `org.apache.pekko.stream.IgnoreCancel$.MODULE$` refers to the Scala singleton on the JVM.
+`ignoreCancel()` on a `TLSClosing` instance is a Boolean predicate, not a factory.]
 
 The GraphStage drain also applies when plaintext-output cancellation is observed before the peer's
 transport input completes. If transport-input completion is observed first, the existing inbound-close

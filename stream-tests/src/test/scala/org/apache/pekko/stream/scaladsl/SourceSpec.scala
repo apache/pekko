@@ -478,7 +478,48 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
     }
 
     "be able to generate an empty sequence" in {
-      Source.iterate[Int](0)(_ => false, _ + 1).runWith(Sink.seq).futureValue should ===(Seq())
+      Source.iterate[Int](0)(_ => false, _ => throw TE("unexpected step"))
+        .runWith(Sink.seq).futureValue should ===(Seq())
+    }
+
+    "test each candidate once and exclude the first rejected one" in {
+      val tested = Vector.newBuilder[Int]
+      val source = Source.iterate(0)(n => { tested += n; n < 2 }, _ + 1)
+
+      source.runWith(Sink.seq).futureValue should ===(Seq(0, 1))
+      tested.result() should ===(Seq(0, 1, 2))
+    }
+
+    "not advance beyond the last requested element" in {
+      val advanced = Vector.newBuilder[Int]
+      Source.iterate(0)(_ => true, n => { advanced += n; n + 1 })
+        .take(2).runWith(Sink.seq).futureValue should ===(Seq(0, 1))
+      advanced.result() should ===(Seq(0))
+    }
+
+    "resume with the same candidate or restart from the seed after a callback failure" in {
+      def run(decider: Supervision.Decider, failInStep: Boolean): Seq[Int] = {
+        var shouldFail = true
+        def failOnce(): Unit = if (shouldFail) {
+          shouldFail = false
+          throw TE("once")
+        }
+        def predicate(n: Int): Boolean = {
+          if (!failInStep && n == 1) failOnce()
+          n < 2
+        }
+        def step(n: Int): Int = {
+          if (failInStep && n == 0) failOnce()
+          n + 1
+        }
+        Source.iterate(0)(predicate, step)
+          .withAttributes(ActorAttributes.supervisionStrategy(decider))
+          .runWith(Sink.seq).futureValue
+      }
+      for (failInStep <- Seq(false, true)) {
+        run(Supervision.resumingDecider, failInStep) should ===(Seq(0, 1))
+        run(Supervision.restartingDecider, failInStep) should ===(Seq(0, 0, 1))
+      }
     }
   }
 
@@ -650,6 +691,61 @@ class SourceSpec extends StreamSpec with DefaultTimeout {
         // This will produce the Seq(1, 2, 3, 1, 2, 3, 1, 2, 3)
         // #cycle
         .futureValue should ===(expected)
+    }
+
+    "start from a fresh iterator when the same source is run again" in {
+      val source = Source.cycle(() => Iterator(11, 22, 33))
+      source.runWith(Sink.head).futureValue shouldBe 11
+      source.runWith(Sink.head).futureValue shouldBe 11
+    }
+
+    "isolate demand and cancellation between materializations" in {
+      val calls = new java.util.concurrent.atomic.AtomicInteger()
+      val source = Source.cycle { () =>
+        calls.incrementAndGet()
+        Iterator(11, 22, 33)
+      }
+      val continuing = source.runWith(TestSink[Int]()).ensureSubscription()
+      try {
+        val cancelled = source.runWith(TestSink[Int]()).ensureSubscription()
+        try {
+          calls.get() shouldBe 0
+          cancelled.requestNext(11)
+          continuing.requestNext(11)
+          cancelled.requestNext(22)
+        } finally cancelled.cancel()
+        continuing.requestNext(22).requestNext(33).requestNext(11)
+      } finally continuing.cancel()
+    }
+
+    "start fresh on rematerialization or restart but keep the iterator on resume after a failed next" in {
+      val failure = TE("next")
+      def source() = {
+        var failOnce = true
+        Source.cycle(() =>
+          Iterator(11, 22, 33).map { n =>
+            if (failOnce) {
+              failOnce = false
+              throw failure
+            }
+            n
+          })
+      }
+
+      val stopping = source()
+      (stopping.runWith(Sink.head).failed.futureValue should be).theSameInstanceAs(failure)
+      stopping.runWith(Sink.head).futureValue shouldBe 11
+
+      source().withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.head).futureValue shouldBe 22
+      source().withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
+        .runWith(Sink.head).futureValue shouldBe 11
+    }
+
+    "fail if a later iterator is empty" in {
+      val cycles = Iterator(Iterator(11, 22), Iterator.empty[Int])
+      val result = Source.cycle(() => cycles.next()).take(3).runWith(Sink.seq)
+      result.failed.futureValue shouldBe an[IllegalArgumentException]
     }
 
     "throw an exception in case of empty iterator" in {

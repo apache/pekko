@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.time.Duration;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -52,6 +53,37 @@ public class FlowDocTest extends AbstractJavaTest {
     system = null;
   }
 
+  // #flatMapPrefix
+  static Flow<Integer, Integer, NotUsed> scale(boolean keepFirst) {
+    return Flow.of(Integer.class)
+        .flatMapPrefix(
+            1,
+            prefix -> {
+              var data = Flow.of(Integer.class);
+              if (keepFirst) data = data.prepend(Source.from(prefix));
+              return !prefix.isEmpty() && prefix.get(0) == 1 ? data.map(n -> n * 10) : data;
+            });
+  }
+
+  // #flatMapPrefix
+
+  private static List<Integer> runScale(List<Integer> input, boolean keepFirst) throws Exception {
+    return Source.from(input)
+        .via(scale(keepFirst))
+        .runWith(Sink.seq(), system)
+        .toCompletableFuture()
+        .get(3, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void flatMapPrefixTreatsTheFirstElementAsAHeaderOrAsData() throws Exception {
+    assertEquals(List.of(20, 30), runScale(List.of(1, 2, 3), false));
+    assertEquals(List.of(10, 20, 30), runScale(List.of(1, 2, 3), true));
+    assertEquals(List.of(2, 1, 3), runScale(List.of(2, 1, 3), true));
+    assertEquals(List.of(), runScale(List.of(), false));
+    assertEquals(List.of(), runScale(List.of(), true));
+  }
+
   @Test
   public void sourceIsImmutable() throws Exception {
     // #source-immutable
@@ -67,6 +99,20 @@ public class FlowDocTest extends AbstractJavaTest {
 
     int result = zeroes.runWith(fold, system).toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(0, result);
+  }
+
+  @Test
+  public void mapOptionSkipsMissingLookups() throws Exception {
+    // #mapOption
+    final Map<Integer, String> names = Map.of(1, "Sam", 2, "Lin");
+    final Flow<Integer, String, NotUsed> lookup =
+        Flow.of(Integer.class).mapOption(id -> Optional.ofNullable(names.get(id)));
+    final CompletionStage<List<String>> result =
+        Source.from(List.of(2, 3, 2, 1)).via(lookup).runWith(Sink.seq(), system);
+    // #mapOption
+
+    assertEquals(
+        List.of("Lin", "Lin", "Sam"), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test
@@ -333,6 +379,7 @@ public class FlowDocTest extends AbstractJavaTest {
 
     private final Materializer materializer;
 
+    // The caller supplies the actor system's shared default materializer in this example.
     public RunForever(Materializer materializer) {
       this.materializer = materializer;
     }
@@ -354,12 +401,11 @@ public class FlowDocTest extends AbstractJavaTest {
           .match(
               String.class,
               p -> {
-                // will NOT terminate the stream (it's bound to the system!)
+                // This does not shut down the shared materializer.
                 context().stop(self());
               })
           .build();
     }
-    // #materializer-from-system-in-actor
-
   }
+  // #materializer-from-system-in-actor
 }

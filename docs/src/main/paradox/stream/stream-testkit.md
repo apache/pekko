@@ -154,6 +154,23 @@ Scala
 Java
 :   @@snip [StreamTestKitDocTest.java](/docs/src/test/java/jdocs/stream/StreamTestKitDocTest.java) { #test-source-and-sink }
 
+### Testing stream timeouts
+
+Calling `timePasses` on `ManualTime` advances the @ref:[test scheduler](../typed/testing-async.md#controlling-the-scheduler),
+not the JVM's `System.nanoTime()` clock. Advance the scheduler after the timer is registered.
+A stream timer notifies its stage asynchronously, so wait for an observable stream signal
+rather than assuming the stage has handled the timer when `timePasses` returns.
+
+For example, `initialTimeout` checks whether the first element has passed when it handles
+its one-shot timer. In contrast, `idleTimeout` periodically checks a deadline based on
+`System.nanoTime()`. `backpressureTimeout` checks such a deadline only while waiting for
+demand. Advancing the scheduler can trigger a check without making the deadline expire.
+
+To test `idleTimeout`, use the normal scheduler. Send one element, observe it at the
+downstream probe and leave the input open without sending more. Wait for
+`StreamIdleTimeoutException` with a bounded timeout instead of sleeping or asserting an
+exact delivery time.
+
 ## Fuzzing Mode
 
 For testing, it is possible to enable a special stream execution mode that exercises concurrent execution paths

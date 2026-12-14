@@ -24,7 +24,7 @@ import pekko.Done
 import pekko.stream._
 import pekko.stream.impl.ReactiveStreamsCompliance.SpecViolation
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
-import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
+import pekko.stream.impl.{ CancelledSubscription, PhasedFusingActorMaterializer, StreamSupervisor }
 import pekko.stream.scaladsl._
 import pekko.stream.stage.GraphStage
 import pekko.stream.stage.GraphStageLogic
@@ -42,6 +42,39 @@ import org.reactivestreams.Subscription
 
 class ActorGraphInterpreterSpec extends StreamSpec {
   "ActorGraphInterpreter" must {
+
+    "reject an additional subscriber at the uninitialized output boundary" in {
+      val shell = new GraphInterpreterShell(
+        Array.empty, Array.empty, Attributes.inputBuffer(1, 1),
+        Materializer(system).asInstanceOf[PhasedFusingActorMaterializer])
+      val boundary = new ActorGraphInterpreter.ActorOutputBoundary(shell, "test")
+
+      final class RecordingSubscriber extends Subscriber[Any] {
+        var signals = Vector.empty[Either[Subscription, Throwable]]
+        override def onSubscribe(subscription: Subscription): Unit = signals :+= Left(subscription)
+        override def onError(cause: Throwable): Unit = signals :+= Right(cause)
+        override def onNext(value: Any): Unit = fail(s"Unexpected element: $value")
+        override def onComplete(): Unit = fail("Unexpected completion")
+      }
+
+      val first = new RecordingSubscriber
+      val additional = new RecordingSubscriber
+      // Exercise the boundary directly, without scheduling or running an actor.
+      boundary.publisher.subscribe(first)
+      boundary.publisher.subscribe(additional)
+      boundary.subscribePending()
+
+      first.signals match {
+        case Vector(Left(subscription)) => (subscription ne CancelledSubscription) shouldBe true
+        case other                      => fail(s"Expected only the original subscription, got $other")
+      }
+      additional.signals match {
+        case Vector(Left(subscription), Right(error)) =>
+          (subscription eq CancelledSubscription) shouldBe true
+          error shouldBe an[IllegalStateException]
+        case other => fail(s"Expected a cancelled subscription then an error, got $other")
+      }
+    }
 
     "be able to interpret a simple identity graph stage" in {
       val identity = GraphStages.identity[Int]

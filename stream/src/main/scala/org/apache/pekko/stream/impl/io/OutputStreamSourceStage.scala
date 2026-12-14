@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl.io
 
 import java.io.{ IOException, OutputStream }
+import java.util.Objects
 import java.util.concurrent.{ Semaphore, TimeUnit }
 
 import scala.concurrent.Await
@@ -80,6 +81,8 @@ private[pekko] class OutputStreamAdapter(
     writeTimeout: FiniteDuration)
     extends OutputStream {
 
+  @volatile private var closeAcknowledged = false
+
   @scala.throws(classOf[IOException])
   private def sendData(data: ByteString): Unit = {
     if (!unfulfilledDemand.tryAcquire(writeTimeout.toMillis, TimeUnit.MILLISECONDS)) {
@@ -100,6 +103,7 @@ private[pekko] class OutputStreamAdapter(
 
   @scala.throws(classOf[IOException])
   override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+    Objects.checkFromIndexSize(off, len, b.length)
     if (b.nonEmpty) {
       sendData(ByteString.fromArray(b, off, len))
     }
@@ -113,11 +117,13 @@ private[pekko] class OutputStreamAdapter(
     ()
 
   @scala.throws(classOf[IOException])
-  override def close(): Unit = {
-    try {
-      Await.result(sendToStage.invokeWithFeedback(Close), writeTimeout)
-    } catch {
-      case NonFatal(e) => throw new IOException(e)
+  override def close(): Unit =
+    if (!closeAcknowledged) {
+      try {
+        Await.result(sendToStage.invokeWithFeedback(Close), writeTimeout)
+        closeAcknowledged = true
+      } catch {
+        case NonFatal(e) => throw new IOException(e)
+      }
     }
-  }
 }
