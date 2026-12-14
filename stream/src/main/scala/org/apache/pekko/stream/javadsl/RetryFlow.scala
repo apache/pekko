@@ -28,8 +28,8 @@ object RetryFlow {
    *
    * Allows retrying individual elements in the stream with an exponential backoff.
    *
-   * The retry condition is controlled by the `decideRetry` function. It takes the originally emitted
-   * element and the response emitted by `flow`, and may return a request to be retried.
+   * `decideRetry` receives the input to the current attempt and the response emitted by `flow`
+   * for that attempt. It can supply a new input for the next attempt.
    *
    * The implementation of the `RetryFlow` requires that `flow` follows one-in-one-out semantics,
    * the [[pekko.stream.javadsl.Flow Flow]] may not filter elements,
@@ -67,8 +67,8 @@ object RetryFlow {
    *
    * Allows retrying individual elements in the stream with an exponential backoff.
    *
-   * The retry condition is controlled by the `decideRetry` function. It takes the originally emitted
-   * element with its context, and the response emitted by `flow`, and may return a request to be retried.
+   * `decideRetry` receives the input and context of the current attempt, and the response and
+   * context emitted by `flow`. It can supply a new input and context for the next attempt.
    *
    * The implementation of the `RetryFlow` requires that `flow` follows one-in-one-out semantics,
    * the [[pekko.stream.javadsl.FlowWithContext FlowWithContext]] may not filter elements,
