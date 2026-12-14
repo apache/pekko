@@ -26,8 +26,7 @@ import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
-import pekko.stream.{ ActorAttributes, KillSwitches, Materializer }
-import pekko.testkit.CallingThreadDispatcher
+import pekko.stream.{ KillSwitches, Materializer }
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
 
@@ -473,6 +472,9 @@ class HubSpec extends StreamSpec {
     }
 
     "wait for two live consumers after an earlier consumer cancels" in {
+      import pekko.stream.ActorAttributes
+      import pekko.testkit.CallingThreadDispatcher
+
       // Use one calling-thread materializer for the hub and all consumers. This lets
       // cancellation reach the hub before the next consumer registers.
       val mat = Materializer(system, ActorAttributes.dispatcher(CallingThreadDispatcher.Id))
