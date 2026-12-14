@@ -75,6 +75,10 @@ Saving snapshots can either succeed or fail – this information is reported bac
 the `SnapshotCompleted` or `SnapshotFailed` signal. Snapshot failures are logged by default but do not cause
 the actor to stop or restart.
 
+If retention triggers a snapshot immediately after replay, `lastSequenceNumber` in the
+`SnapshotCompleted` handler reports the recovered sequence number. For the sequence number of a specific
+snapshot, use its metadata.
+
 If there is a problem with recovering the state of the actor from the journal when the actor is
 started, `RecoveryFailed` signal is emitted (logging the error by default), and the actor will be stopped.
 Note that failure to load snapshot is also treated like this, but you can disable loading of snapshots

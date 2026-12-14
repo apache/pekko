@@ -903,6 +903,8 @@ private[pekko] object Running {
       snapshotReason: SnapshotAfterPersist)
       extends AbstractBehavior[InternalProtocol](setup.context)
       with WithSeqNrAccessible {
+    // Recovery can enter this phase directly, without first constructing HandlingCommands.
+    _currentSequenceNumber = state.seqNr
     setup.setMdcPhase(PersistenceMdc.StoringSnapshot)
 
     def onCommand(cmd: IncomingCommand[C]): Behavior[InternalProtocol] = {
