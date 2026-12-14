@@ -2107,17 +2107,18 @@ private[stream] object Collect {
         case _: DropHead =>
           () => {
             buffer.dropHead()
-            grabAndPull()
+            grabAfterHeadDrop()
           }
         case _: DropTail =>
           () => {
             buffer.dropTail()
-            grabAndPull()
+            if (size == 1) grabAfterHeadDrop()
+            else grabAndPull()
           }
         case _: DropBuffer =>
           () => {
             buffer.clear()
-            grabAndPull()
+            grabAfterHeadDrop()
           }
         case _: Fail =>
           () => {
@@ -2180,14 +2181,27 @@ private[stream] object Collect {
       override def onUpstreamFinish(): Unit =
         completeIfReady()
 
-      def onPull(): Unit = {
-        if (!isTimerActive(TimerName) && !buffer.isEmpty) {
-          val waitTime = nextElementWaitTime()
-          if (waitTime <= DelayPrecisionMS)
-            push(out, buffer.dequeue()._2)
-          else
-            scheduleOnce(TimerName, waitTime.millis)
+      private def grabAfterHeadDrop(): Unit = {
+        // The next head may already be buffered. Use its stored deadline, not the dropped element's timer.
+        cancelTimer(TimerName)
+        grabAndPull()
+        if (isAvailable(out) && !buffer.isEmpty) {
+          pushOrScheduleHead()
+          completeIfReady()
         }
+      }
+
+      private def pushOrScheduleHead(): Unit = {
+        val waitTime = nextElementWaitTime()
+        if (waitTime <= DelayPrecisionMS)
+          push(out, buffer.dequeue()._2)
+        else
+          scheduleOnce(TimerName, waitTime.millis)
+      }
+
+      def onPull(): Unit = {
+        if (!isTimerActive(TimerName) && !buffer.isEmpty)
+          pushOrScheduleHead()
 
         if (!isClosed(in) && !hasBeenPulled(in) && shouldPull)
           pull(in)

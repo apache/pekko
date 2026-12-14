@@ -13,12 +13,14 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.Done
+import pekko.actor.{ ActorSystem, Cancellable }
+import pekko.event.LoggingAdapter
 import pekko.stream.Attributes._
 import pekko.stream.OverflowStrategies.EmitEarly
 import pekko.stream._
@@ -26,12 +28,13 @@ import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
-import pekko.testkit.TestDuration
-import pekko.testkit.TimingTest
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestDuration, TestKit, TimingTest }
 
 import org.scalatest.concurrent.PatienceConfiguration
 import org.scalatest.time.Milliseconds
 import org.scalatest.time.Span
+
+import com.typesafe.config.{ Config, ConfigValueFactory }
 
 class FlowDelaySpec extends StreamSpec {
 
@@ -133,6 +136,108 @@ class FlowDelaySpec extends StreamSpec {
           .grouped(100)
           .runWith(Sink.head),
         1200.millis) should ===(17 to 20)
+    }
+
+    "schedule the new head's own delay when overflow drops the current head" in {
+      val config = system.settings.config.withValue(
+        "pekko.scheduler.implementation",
+        ConfigValueFactory.fromAnyRef(classOf[DelayTestScheduler].getName))
+      val isolated = ActorSystem("DelayOverflow", config)
+      try {
+        val clock = isolated.scheduler.asInstanceOf[DelayTestScheduler]
+        val mat = SystemMaterializer(isolated).materializer
+
+        def check(strategy: DelayOverflowStrategy, size: Int, input: List[String], rearmOn: String,
+            expected: List[String]): Unit = withClue(s"$strategy, size $size: ") {
+          var calls = Vector.empty[String]
+          var first = Option.empty[Cancellable]
+          var replacement = Option.empty[Cancellable]
+          var firstCancelled = false
+          var acceptedB = 0L
+          var registeredWait = Duration.Zero
+          var deadlineFromB = Duration.Zero
+
+          // Never advance the scheduler. The last zero-delay elements must drain on their own.
+          val result = Source(input)
+            .delayWith(
+              () =>
+                (element: String) => {
+                  calls :+= element
+                  if (element == "B") acceptedB = System.nanoTime()
+                  if (element == "A") clock.observeNextTimer((_, task) => first = Some(task))
+                  else if (element == rearmOn)
+                    clock.observeNextTimer { (wait, task) =>
+                      firstCancelled = first.exists(_.isCancelled)
+                      replacement = Some(task)
+                      registeredWait = wait
+                      deadlineFromB = (System.nanoTime() - acceptedB).nanos + wait
+                    }
+                  element match {
+                    case "A" => 1.minute
+                    case "B" => 2.minutes
+                    case _   => Duration.Zero
+                  }
+                },
+              strategy)
+            .withAttributes(inputBuffer(size, size))
+            .map(elem => elem -> replacement.exists(_.isCancelled))
+            .runWith(Sink.seq)(mat)
+
+          Await.result(result, 5.seconds.dilated) shouldBe expected.map(_ -> true)
+          calls shouldBe input
+          firstCancelled shouldBe true
+          registeredWait should be <= 2.minutes
+          deadlineFromB should be >= (2.minutes - 10.millis)
+        }
+
+        List(DelayOverflowStrategy.dropHead, DelayOverflowStrategy.dropTail, DelayOverflowStrategy.dropBuffer)
+          .foreach(check(_, 1, List("A", "B", "C"), "B", List("C")))
+
+        // C displaces A, promoting the already buffered B. D then displaces B.
+        check(DelayOverflowStrategy.dropHead, 2, List("A", "B", "C", "D"), "C", List("C", "D"))
+
+        // The first pull only covers the seed. B replaces A before the next pull, without advancing the clock.
+        var pendingA = Option.empty[Cancellable]
+        val reachedB = Promise[Option[Cancellable]]()
+        val deferred = Source(List("seed", "A", "B"))
+          .delayWith(
+            () =>
+              (element: String) => {
+                if (element == "A") clock.observeNextTimer((_, task) => pendingA = Some(task))
+                if (element == "B") reachedB.success(pendingA)
+                if (element == "A") 1.minute else Duration.Zero
+              },
+            DelayOverflowStrategy.dropHead)
+          .withAttributes(inputBuffer(1, 1))
+          .runWith(TestSink[String]())(mat)
+        try {
+          deferred.request(1).expectNext("seed")
+          val previous = Await.result(reachedB.future, 5.seconds.dilated)
+          deferred.request(1).expectNext("B").expectComplete()
+          previous.exists(_.isCancelled) shouldBe true
+        } finally deferred.cancel()
+
+        // With two slots dropTail replaces B, not A. D arrives after C has been admitted.
+        var first = Option.empty[Cancellable]
+        val stillArmed = Promise[Boolean]()
+        val probe = Source(List("A", "B", "C", "D"))
+          .delayWith(
+            () =>
+              (element: String) => {
+                if (element == "A") clock.observeNextTimer((_, task) => first = Some(task))
+                if (element == "D") stillArmed.success(first.exists(!_.isCancelled))
+                1.minute
+              },
+            DelayOverflowStrategy.dropTail)
+          .withAttributes(inputBuffer(2, 2))
+          .runWith(TestSink[String]())(mat)
+        try {
+          probe.request(1)
+          Await.result(stillArmed.future, 5.seconds.dilated) shouldBe true
+        } finally probe.cancel()
+      } finally {
+        TestKit.shutdownActorSystem(isolated, verifySystemShutdown = true)
+      }
     }
 
     "pass elements with delay through normally in backpressured mode" in {
@@ -475,5 +580,23 @@ class FlowDelaySpec extends StreamSpec {
       upstream.sendComplete()
       downstream.expectComplete()
     }
+  }
+}
+
+// Only observe the next registration on the strategy's call stack, not unrelated actor-system timers.
+private final class DelayTestScheduler(config: Config, log: LoggingAdapter,
+    threadFactory: java.util.concurrent.ThreadFactory)
+    extends ExplicitlyTriggeredScheduler(config, log, threadFactory) {
+  private val nextTimer = new ThreadLocal[(FiniteDuration, Cancellable) => Unit]
+
+  def observeNextTimer(observer: (FiniteDuration, Cancellable) => Unit): Unit = nextTimer.set(observer)
+
+  override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(implicit
+      executor: scala.concurrent.ExecutionContext): Cancellable = {
+    val observer = nextTimer.get()
+    nextTimer.remove()
+    val task = super.scheduleOnce(delay, runnable)
+    if (observer ne null) observer(delay, task)
+    task
   }
 }
