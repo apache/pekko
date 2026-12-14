@@ -75,6 +75,44 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       probe.expectComplete()
     }
 
+    for ((name, buffer, off, len) <- Seq(
+        ("negative offset", Array[Byte](6, 7, 8), -1, 1),
+        ("negative length", Array[Byte](6, 7, 8), 0, -1),
+        ("slice exceeds the array", Array[Byte](6, 7, 8), 2, 2),
+        ("empty slice starts past the array", Array[Byte](6, 7, 8), 4, 0),
+        ("nonempty slice of an empty array", Array.emptyByteArray, 0, 1))) {
+      s"reject invalid bulk writes without emitting data ($name)" in {
+        val (out, chunks) = StreamConverters.asOutputStream().toMat(Sink.seq[ByteString])(Keep.both).run()
+        try {
+          intercept[IndexOutOfBoundsException] {
+            out.write(buffer, off, len)
+          }
+          out.write(9)
+        } finally {
+          out.close()
+        }
+
+        chunks.futureValue shouldBe Seq(ByteString(9))
+      }
+    }
+
+    "reject null arrays before checking bulk write bounds" in {
+      val (out, chunks) = StreamConverters.asOutputStream().toMat(Sink.seq[ByteString])(Keep.both).run()
+      try {
+        intercept[NullPointerException] {
+          out.write(null, 0, 0)
+        }
+        intercept[NullPointerException] {
+          out.write(null, -1, 1)
+        }
+        out.write(9)
+      } finally {
+        out.close()
+      }
+
+      chunks.futureValue shouldBe Seq(ByteString(9))
+    }
+
     // https://github.com/akka/akka/issues/25983
     "not truncate the stream on close" in {
       for (_ <- 1 to 10) {
@@ -140,6 +178,7 @@ class OutputStreamSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       outputStream.close()
       probe.expectComplete()
       the[Exception] thrownBy outputStream.write(bytesArray) shouldBe a[IOException]
+      the[Exception] thrownBy outputStream.write(bytesArray, bytesArray.length, 0) shouldBe a[IOException]
     }
 
     "throw IOException when writing to the stream after the subscriber has cancelled the reactive stream" in {

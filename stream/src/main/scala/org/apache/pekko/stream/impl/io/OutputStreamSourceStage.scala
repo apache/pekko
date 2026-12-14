@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl.io
 
 import java.io.{ IOException, OutputStream }
+import java.util.Objects
 import java.util.concurrent.{ Semaphore, TimeUnit }
 
 import scala.concurrent.Await
@@ -100,6 +101,7 @@ private[pekko] class OutputStreamAdapter(
 
   @scala.throws(classOf[IOException])
   override def write(b: Array[Byte], off: Int, len: Int): Unit = {
+    Objects.checkFromIndexSize(off, len, b.length)
     if (b.nonEmpty) {
       sendData(ByteString.fromArray(b, off, len))
     }
