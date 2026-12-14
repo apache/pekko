@@ -85,6 +85,8 @@ private[pekko] final class EventSourcedRememberEntitiesShardStore(
   private val maxUpdatesPerWrite = context.system.settings.config
     .getInt("pekko.cluster.sharding.event-sourced-remember-entities-store.max-updates-per-write")
 
+  require(maxUpdatesPerWrite > 0, "max-updates-per-write must be positive")
+
   log.debug("Starting up EventSourcedRememberEntitiesStore")
   private var state = State()
   override def persistenceId = s"/sharding/${typeName}Shard/$shardId"
@@ -102,30 +104,65 @@ private[pekko] final class EventSourcedRememberEntitiesShardStore(
   override def receiveCommand: Receive = {
 
     case RememberEntitiesShardStore.Update(started, stopped) =>
-      val events =
-        (if (started.nonEmpty) EntitiesStarted(started) :: Nil else Nil) :::
-        (if (stopped.nonEmpty) EntitiesStopped(stopped) :: Nil else Nil)
-      var left = events.size
+      val replyTo = sender()
       var saveSnap = false
-      def persistEventsAndHandleComplete(evts: List[StateChange]): Unit = {
-        persistAll(evts) { _ =>
-          left -= 1
+
+      def complete(): Unit = {
+        if (saveSnap) saveSnapshot()
+        replyTo ! RememberEntitiesShardStore.UpdateDone(started, stopped)
+      }
+
+      def writeBatch(starts: Set[EntityId], stops: Set[EntityId])(onComplete: => Unit): Unit = {
+        val events =
+          (if (starts.nonEmpty) EntitiesStarted(starts) :: Nil else Nil) :::
+          (if (stops.nonEmpty) EntitiesStopped(stops) :: Nil else Nil)
+        var left = events.size
+        persistAll(events) { _ =>
           saveSnap = saveSnap || isSnapshotNeeded
+          left -= 1
           if (left == 0) {
-            sender() ! RememberEntitiesShardStore.UpdateDone(started, stopped)
-            state = state.copy(state.entities.union(started).diff(stopped))
-            if (saveSnap) {
-              saveSnapshot()
-            }
+            state = state.copy(state.entities.union(starts).diff(stops))
+            onComplete
           }
         }
       }
-      if (left <= maxUpdatesPerWrite) {
-        // optimized when batches are small
-        persistEventsAndHandleComplete(events)
+
+      if (started.isEmpty && stopped.isEmpty) complete()
+      else if (started.size.toLong + stopped.size <= maxUpdatesPerWrite) {
+        writeBatch(started, stopped)(complete())
       } else {
-        // split up in several writes so we don't hit journal limit
-        events.grouped(maxUpdatesPerWrite).foreach(persistEventsAndHandleComplete)
+        val starts = started.iterator
+        val stops = stopped.iterator
+
+        val stopRemainder = stopped.size % maxUpdatesPerWrite
+
+        // Advance with hasNext/next only: an iterator must not be reused after take.
+        def nextIds(ids: Iterator[EntityId], max: Int): Set[EntityId] = {
+          val batch = Set.newBuilder[EntityId]
+          var taken = 0
+          while (taken < max && ids.hasNext) {
+            batch += ids.next()
+            taken += 1
+          }
+          batch.result()
+        }
+
+        // Only combine the two remainders if they fit, keeping all starts before all stops.
+        // Wait for each write to finish so the journal cannot coalesce the batches.
+        def writeNext(): Unit = {
+          val add = nextIds(starts, maxUpdatesPerWrite)
+          val remove =
+            if (add.isEmpty) nextIds(stops, maxUpdatesPerWrite)
+            else if (stopRemainder > 0 && add.size <= maxUpdatesPerWrite - stopRemainder)
+              nextIds(stops, stopRemainder)
+            else Set.empty[EntityId]
+          writeBatch(add, remove) {
+            if (starts.hasNext || stops.hasNext) writeNext()
+            else complete()
+          }
+        }
+
+        writeNext()
       }
 
     case RememberEntitiesShardStore.GetEntities =>
