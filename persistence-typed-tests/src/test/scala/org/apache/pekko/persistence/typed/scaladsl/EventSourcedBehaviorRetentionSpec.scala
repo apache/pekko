@@ -581,6 +581,41 @@ class EventSourcedBehaviorRetentionSpec
       snapshotSignalProbe.expectDeleteSnapshotCompleted(6)
     }
 
+    "expose the recovered sequence number while saving a missing snapshot" in {
+      val pid = nextPid()
+      val probe = TestProbe[(String, Long)]()
+      val seed = spawn(EventSourcedBehavior[List[String], String, String](pid, "",
+        (_, events) => Effect.persist[String, String](events).thenStop(), _ + _))
+      seed ! List("a", "b", "c", "d", "e")
+      probe.expectTerminated(seed)
+
+      val recovered = spawn(Behaviors.setup[List[String]] { ctx =>
+        def record(label: String): Unit = probe.ref ! ((label, EventSourcedBehavior.lastSequenceNumber(ctx)))
+
+        EventSourcedBehavior[List[String], String, String](pid, "",
+          (_, events) => Effect.persist[String, String](events).thenRun(state => record(state)),
+          (state, event) => {
+            record(event)
+            state + event
+          }).withRetention(RetentionCriteria.snapshotEvery(5, 1)).receiveSignal {
+          case (_, RecoveryCompleted) =>
+            record("recovered")
+            // Enqueue a write before the snapshot is requested so it is unstashed on completion.
+            ctx.self ! List("f", "g")
+          case (_, SnapshotCompleted(metadata)) =>
+            record(s"snapshot-${metadata.sequenceNr}")
+        }
+      })
+
+      probe.receiveMessages(5) shouldBe Seq("a" -> 1L, "b" -> 2L, "c" -> 3L, "d" -> 4L, "e" -> 5L)
+      probe.expectMessage("recovered" -> 5L)
+      probe.expectMessage("snapshot-5" -> 5L)
+      probe.expectMessage("f" -> 6L)
+      probe.expectMessage("g" -> 7L)
+      probe.expectMessage("abcdefg" -> 7L)
+      testKit.stop(recovered)
+    }
+
     "snapshot on recovery if expected snapshot is missing" in {
       val pid = nextPid()
       val snapshotSignalProbe = TestProbe[WrappedSignal]()
