@@ -32,7 +32,6 @@ import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.ImplicitSender
 import pekko.testkit.PekkoSpec
-import pekko.testkit.TestDuration
 import pekko.testkit.TestProbe
 
 object SendQueueSpec {
@@ -148,7 +147,7 @@ class SendQueueSpec extends PekkoSpec("""
           if (!sendQueue.offer(round * 1000 + n))
             fail(s"offer failed at round $round message $n")
         }
-        downstream.expectNext(30.seconds.dilated, (1 to burstSize).map(_ + round * 1000).toList)
+        downstream.expectNext(30.seconds, (1 to burstSize).map(_ + round * 1000).toList)
         downstream.request(1)
       }
 
@@ -197,14 +196,14 @@ class SendQueueSpec extends PekkoSpec("""
             Source.fromGraph(new SendQueue[String](sendToDeadLetters)).toMat(TestSink())(Keep.both).run()
 
           f(queue, sendQueue, downstream)
-          downstream.expectNext(15.seconds.dilated, "a")
+          downstream.expectNext(15.seconds, "a")
 
           sendQueue.offer("b")
-          downstream.expectNext(15.seconds.dilated, "b")
+          downstream.expectNext(15.seconds, "b")
           sendQueue.offer("c")
           sendQueue.offer("d")
-          downstream.expectNext(15.seconds.dilated, "c")
-          downstream.expectNext(15.seconds.dilated, "d")
+          downstream.expectNext(15.seconds, "c")
+          downstream.expectNext(15.seconds, "d")
           downstream.cancel()
         }
       }
