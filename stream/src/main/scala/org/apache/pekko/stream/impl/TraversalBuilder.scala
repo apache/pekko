@@ -797,16 +797,18 @@ import pekko.util.OptionVal
       graphStage: GraphStageWithMaterializedValue[? <: Shape, ?]): LinearTraversalBuilder = {
     val builder = graphStage.traversalBuilder
     val attributes = builder.attributes
-    val linear = builder match {
-      case atomic: AtomicTraversalBuilder =>
-        LinearTraversalBuilder.fromModule(atomic.module, Attributes.none)
+    builder match {
+      case atomic: AtomicTraversalBuilder => fromModule(atomic.module, attributes)
+      case _ if attributes.isAsync        =>
+        // The generic builder already wraps this single stage in an island. Give the linear builder its own
+        // island without importing the generic one as well.
+        fromModule(GraphStageModule(graphStage.shape, attributes, graphStage), attributes).makeIsland(GraphStageTag)
       case _ =>
         val builderWithoutAttributes =
           if (attributes eq Attributes.none) builder else builder.setAttributes(Attributes.none)
-        fromBuilder(builderWithoutAttributes, graphStage.shape, Keep.right)
+        val linear = fromBuilder(builderWithoutAttributes, graphStage.shape, Keep.right)
+        if (attributes eq Attributes.none) linear else linear.setAttributes(attributes)
     }
-
-    if (attributes eq Attributes.none) linear else linear.setAttributes(attributes)
   }
 }
 
