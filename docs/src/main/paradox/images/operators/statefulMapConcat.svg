@@ -35,7 +35,7 @@
 </g>
 <rect x="28" y="70" width="578" height="53" rx="6" fill="#eef3f7" stroke="#1d2b36" stroke-width="1.5"/>
 <text x="320" y="93" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" fill="#1d2b36">statefulMapConcat(() =&gt; repeatByPosition())</text>
-<text x="320" y="112" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5b6b78">the function created for each materialization keeps state: here the n-th element is emitted n times</text>
+<text x="320" y="112" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5b6b78">the function keeps state per materialization: here the n-th element is emitted n times</text>
 <line x1="28" y1="158" x2="500" y2="158" stroke="#1d2b36" stroke-width="2"/>
 <line x1="500" y1="144" x2="500" y2="172" stroke="#1d2b36" stroke-width="3" stroke-linecap="round"/>
 <g>
