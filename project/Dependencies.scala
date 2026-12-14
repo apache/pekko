@@ -133,6 +133,9 @@ object Dependencies {
     object TestDependencies {
       val commonsIo = "commons-io" % "commons-io" % "2.22.0" % Test
       val commonsCodec = "commons-codec" % "commons-codec" % "1.23.0" % Test
+      // Only for the RocksDB journal in the persistence test sources, which is not a supported feature.
+      // Dual licensed, used under the Apache License 2.0.
+      val rocksDb = "org.rocksdb" % "rocksdbjni" % "11.14.0" % Test
       val junit = "junit" % "junit" % junitVersion % Test
       val junit6 = "org.junit.jupiter" % "junit-jupiter-engine" % junit6Version % Test
       val junitPlatformLauncher = "org.junit.platform" % "junit-platform-launcher" % junit6Version % Test
@@ -315,7 +318,8 @@ object Dependencies {
     TestDependencies.scalatestJUnit,
     TestDependencies.junit,
     TestDependencies.commonsIo,
-    TestDependencies.commonsCodec)
+    TestDependencies.commonsCodec,
+    TestDependencies.rocksDb)
 
   lazy val persistenceQuery = l ++= Seq(
     jspecify,
