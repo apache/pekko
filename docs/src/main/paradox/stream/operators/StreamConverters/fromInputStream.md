@@ -32,7 +32,8 @@ It materializes a @java[`CompletionStage`]@scala[`Future`] of `IOResult` contain
 upon completion,  and a possible exception if IO operation was not completed successfully. Note that bytes having
 been read by the source does not give any guarantee that the bytes were seen by downstream stages.
 
-The created `InputStream` will be closed when the `Source` is cancelled.
+The source closes its `InputStream` when it handles cancellation. Cancellation does not
+guarantee that a blocking open or read returns immediately.
 
 See also @ref:[fromOutputStream](fromOutputStream.md)
 
@@ -48,3 +49,20 @@ Scala
 Java
 :   @@snip [ToFromJavaIOStreams.java](/docs/src/test/java/jdocs/stream/operators/converters/ToFromJavaIOStreams.java) { #tofromJavaIOStream }
 
+## Reading a named pipe
+
+A named pipe (FIFO) is a sequential byte stream, not a seekable file. If your file system
+provider supports opening a FIFO as an input stream, use `StreamConverters.fromInputStream`
+instead of @ref[FileIO.fromPath](../FileIO/fromPath.md). Given the `java.nio.file.Path` of
+an existing pipe in `path`, open it **inside** the factory so every materialization gets a
+fresh stream:
+
+Scala
+:   @@snip [ToFromJavaIOStreams.scala](/docs/src/test/scala/docs/stream/operators/converters/ToFromJavaIOStreams.scala) { #named-pipe }
+
+Java
+:   @@snip [ToFromJavaIOStreams.java](/docs/src/test/java/jdocs/stream/operators/converters/ToFromJavaIOStreams.java) { #named-pipe }
+
+Opening the pipe can block while waiting for a writer. Reading can block while a writer
+is connected but has not supplied data. Coordinate shutdown with the writer rather than
+relying on cancellation to interrupt either operation.

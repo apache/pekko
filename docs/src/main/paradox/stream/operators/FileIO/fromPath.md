@@ -27,6 +27,10 @@ completing the materialized result.
 Emitted elements have the configured `chunkSize` in bytes, except that the final element may be smaller.
 A short read that returns some bytes does not by itself end the stream.
 
+`FileIO.fromPath` uses positional reads and requires a seekable channel, even when reading
+from the start. For a named pipe (FIFO), see
+@ref[Reading a named pipe](../StreamConverters/fromInputStream.md#reading-a-named-pipe).
+
 ## Example
 
 Scala

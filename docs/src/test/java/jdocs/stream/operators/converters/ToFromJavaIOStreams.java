@@ -75,9 +75,8 @@ public class ToFromJavaIOStreams extends AbstractJavaTest {
                 });
 
     // #tofromJavaIOStream
-    java.io.InputStream inputStream = new ByteArrayInputStream(bytes);
     Source<ByteString, CompletionStage<IOResult>> source =
-        StreamConverters.fromInputStream(() -> inputStream);
+        StreamConverters.fromInputStream(() -> new ByteArrayInputStream(bytes));
 
     // Given a ByteString produces a ByteString with the upperCase representation
     // Removed from the sample for brevity.
@@ -96,6 +95,29 @@ public class ToFromJavaIOStreams extends AbstractJavaTest {
     assertEquals(
         "SOME RANDOM INPUT",
         new String(((ByteArrayOutputStream) outputStream).toByteArray(), charset));
+  }
+
+  @Test
+  public void openAFreshInputStreamForEachMaterialization() throws Exception {
+    final java.nio.file.Path path = java.nio.file.Files.createTempFile("input-stream", ".tmp");
+    try {
+      // #named-pipe
+      Source<ByteString, CompletionStage<IOResult>> input =
+          StreamConverters.fromInputStream(() -> java.nio.file.Files.newInputStream(path));
+      // #named-pipe
+
+      for (byte[] expected : new byte[][] {{1, 2}, {3, 4, 5}}) {
+        java.nio.file.Files.write(path, expected);
+        ByteString read =
+            input
+                .runFold(emptyByteString(), ByteString::concat, system)
+                .toCompletableFuture()
+                .get(5, TimeUnit.SECONDS);
+        assertArrayEquals(expected, read.toArray());
+      }
+    } finally {
+      java.nio.file.Files.delete(path);
+    }
   }
 
   @Test

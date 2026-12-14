@@ -36,10 +36,10 @@ class ToFromJavaIOStreams extends PekkoSpec with Futures {
 
     // #tofromJavaIOStream
     val bytes = "Some random input".getBytes
-    val inputStream = new ByteArrayInputStream(bytes)
     val outputStream = new ByteArrayOutputStream()
 
-    val source: Source[ByteString, Future[IOResult]] = StreamConverters.fromInputStream(() => inputStream)
+    val source: Source[ByteString, Future[IOResult]] =
+      StreamConverters.fromInputStream(() => new ByteArrayInputStream(bytes))
 
     val toUpperCase: Flow[ByteString, ByteString, NotUsed] = Flow[ByteString].map(_.map(_.toChar.toUpper.toByte))
 
@@ -52,6 +52,21 @@ class ToFromJavaIOStreams extends PekkoSpec with Futures {
       outputStream.toByteArray.map(_.toChar).mkString should be("SOME RANDOM INPUT")
     }
 
+  }
+
+  "open a fresh input stream for each materialization" in {
+    val path = java.nio.file.Files.createTempFile("input-stream", ".tmp")
+    try {
+      // #named-pipe
+      val input: Source[ByteString, Future[IOResult]] =
+        StreamConverters.fromInputStream(() => java.nio.file.Files.newInputStream(path))
+      // #named-pipe
+
+      for (expected <- List(ByteString("first"), ByteString("second"))) {
+        java.nio.file.Files.write(path, expected.toArray)
+        input.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expected
+      }
+    } finally java.nio.file.Files.delete(path)
   }
 
   "demonstrate usage as java.io.InputStream" in {
