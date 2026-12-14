@@ -37,6 +37,25 @@ Scala
 Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #snapshottingPredicate }
 
+In Pekko 2.1, `snapshotWhen` (Scala) and `shouldSnapshot` (Java) see the state **after** applying
+the event, whether it is persisted alone or in a batch. In Pekko 2.0.0, a batch passed the state
+**before** the event. Check state-dependent predicates when upgrading.
+
+For example, adding 2, 3 and 4 to a total of zero in one batch gives the predicate totals of 2 and 5
+if it requests a snapshot at 5. No further checks are needed for that batch. Once all three events
+have been persisted, the actor takes one snapshot of the final total, 9, at sequence number 3.
+
+If you also use count-based retention, the first matching event still selects the snapshot rule.
+The count rule wins a tie on the same event. A predicate that matches earlier in the batch prevents
+that batch from triggering retention, even if it ends on a count boundary.
+
+Consider a fresh actor starting at zero with `total == 5` and `snapshotEvery(3, 1)`. In a store that
+supports multiple snapshots, three batches of `[2, 3, -5]` can now leave snapshots 3, 6 and 9 instead
+of just 9. The reverse can happen too: with `[1, 1, 3]` followed by two batches of `[1, 1, -2]`,
+only 9 may remain instead of 3, 6 and 9. When the predicate never matches, as for `[1, 1, -2]` followed by
+`[1, 1, 1]`, only 6 remains in both cases after cleanup. Review cleanup timing before upgrading,
+especially if you also delete events.
+
 When a snapshot is triggered, incoming commands are stashed until the snapshot has been saved. This means that
 the state can safely be mutable although the serialization and storage of the state is performed asynchronously.
 The state instance will not be updated by new events until after the snapshot has been saved.

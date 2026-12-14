@@ -13,10 +13,12 @@
 
 package org.apache.pekko.persistence.typed.scaladsl
 
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.nowarn
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 import scala.util.Success
 import scala.util.Try
 
@@ -238,11 +240,13 @@ class EventSourcedBehaviorRetentionSpec
       replyProbe.expectMessage(State(2, Vector(0, 1)))
     }
 
-    "check all events for snapshot in PersistAll" in {
+    "check each resulting state until a match and snapshot the final state in PersistAll" in {
       val pid = nextPid()
       val snapshotSignalProbe = TestProbe[WrappedSignal]()
+      val checks = new ConcurrentLinkedQueue[(Int, Event, Long)]
       val snapshotAtTwo = Behaviors.setup[Command](ctx =>
-        counter(ctx, pid, snapshotSignalProbe = Some(snapshotSignalProbe.ref)).snapshotWhen { (s, _, _) =>
+        counter(ctx, pid, snapshotSignalProbe = Some(snapshotSignalProbe.ref)).snapshotWhen { (s, event, seqNr) =>
+          checks.add((s.value, event, seqNr))
           s.value == 2
         })
       val c: ActorRef[Command] = spawn(snapshotAtTwo)
@@ -258,6 +262,7 @@ class EventSourcedBehaviorRetentionSpec
       c ! StopIt
       val watchProbe = TestProbe()
       watchProbe.expectTerminated(c)
+      checks.asScala.toList shouldBe List((1, Incremented(1), 1L), (2, Incremented(1), 2L))
 
       val probeC2 = TestProbe[(State, Event)]()
       val c2 = spawn(Behaviors.setup[Command](ctx => counter(ctx, pid, Some(probeC2.ref))))

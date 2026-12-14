@@ -149,19 +149,16 @@ abstract class EventSourcedBehavior[Command, Event, State] private[pekko] (
   /**
    * Initiates a snapshot if the given predicate evaluates to true.
    *
-   * Decide to store a snapshot based on the State, Event and sequenceNr when the event has
-   * been successfully persisted.
+   * The predicate receives the state after applying the event, the event and its sequence number.
+   * Once a snapshot is requested, the remaining events in the batch need not be checked.
+   * The snapshot captures the final state after all events in the batch have been persisted.
    *
-   * When persisting multiple events at once the snapshot is triggered after all the events have
-   * been persisted.
-   *
-   * Snapshots triggered by `snapshotWhen` will not trigger deletes of old snapshots and events if
+   * Snapshots triggered by `shouldSnapshot` will not trigger deletes of old snapshots and events if
    * [[EventSourcedBehavior.retentionCriteria]] with `RetentionCriteria.snapshotEvery` is used together with
    * `shouldSnapshot`. Such deletes are only triggered by snapshots matching the `numberOfEvents` in the
    * [[RetentionCriteria]].
    *
-   * @return `true` if snapshot should be saved at the given `state`, `event` and `sequenceNr` when the event has
-   *         been successfully persisted
+   * @return `true` to request a snapshot after a successful write
    */
   def shouldSnapshot(@nowarn("msg=never used") state: State, @nowarn("msg=never used") event: Event,
       @nowarn("msg=never used") sequenceNr: Long): Boolean = false

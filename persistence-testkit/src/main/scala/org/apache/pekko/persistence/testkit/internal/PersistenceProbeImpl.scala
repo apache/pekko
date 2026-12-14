@@ -151,14 +151,14 @@ private[pekko] object PersistenceProbeImpl {
             sideEffect(sideEffects)
 
           case PersistAll(events) =>
-            // Match Running.handleEventPersistAll: test the snapshot before each event, then tag the updated state.
+            // As in Running.handleEventPersistAll, tag and check snapshots using the state after each event.
             // Stage the whole batch first, even for lazy inputs, so a failed handler publishes no partial effects.
             val pending = List.newBuilder[(Event, Long, Set[String])]
             events.foreach { event =>
               sequenceNr += 1
-              shouldSnapshot = shouldSnapshot || snapshotRequested(event)
               state = eventHandler(state, event)
               pending += ((event, sequenceNr, tagger(state, event)))
+              shouldSnapshot = shouldSnapshot || snapshotRequested(event)
             }
             pending.result().foreach(onEvent.tupled)
             sideEffect(sideEffects)
