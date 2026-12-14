@@ -362,10 +362,7 @@ object Source {
    * Note that asynchronous boundaries (and other operators) in the stream may do pre-fetching which counter acts
    * the laziness and will trigger the factory immediately.
    *
-   * The materialized future `Done` value is completed when the `create` function has successfully been invoked,
-   * if the function throws the future materialized value is failed with that exception.
-   * If downstream cancels or fails before the function is invoked the materialized value
-   * is failed with a [[pekko.stream.NeverMaterializedException]]
+   * This source materializes to `NotUsed`.
    */
   def lazySingle[T](create: Creator[? <: T]): Source[T, NotUsed] =
     new Source(scaladsl.Source.lazySingle(() => create.create()))
@@ -379,10 +376,7 @@ object Source {
    * Note that asynchronous boundaries (and other operators) in the stream may do pre-fetching which counter acts
    * the laziness and will trigger the factory immediately.
    *
-   * The materialized future `Done` value is completed when the `create` function has successfully been invoked and the future completes,
-   * if the function throws or the future fails the future materialized value is failed with that exception.
-   * If downstream cancels or fails before the function is invoked the materialized value
-   * is failed with a [[pekko.stream.NeverMaterializedException]]
+   * This source materializes to `NotUsed`. The `CompletionStage` returned by `create` supplies the element.
    */
   def lazyCompletionStage[T](create: Creator[? <: CompletionStage[? <: T]]): Source[T, NotUsed] =
     new Source(scaladsl.Source.lazyFuture(() => stageToScala(create.create())))
