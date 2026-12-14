@@ -101,8 +101,12 @@ from the given actor which means that it is ready to process elements. It also r
 message after each stream element to make back-pressure work.
 
 If the target actor terminates the stream will be cancelled. When the stream is completed successfully the
-given `onCompleteMessage` will be sent to the destination actor. When the stream is completed with
-failure a `org.apache.pekko.actor.Status.Failure` message will be sent to the destination actor.
+given `onCompleteMessage` will be sent to the destination actor.
+
+If upstream fails, the sink passes the exception to `onFailureMessage` and sends the returned message
+to the destination actor. In the examples below, the actor receives a `StreamFailure` containing the
+original exception. To receive `org.apache.pekko.actor.Status.Failure` instead, return it from
+`onFailureMessage`.
 
 Scala
 :   @@snip [IntegrationDocSpec.scala](/docs/src/test/scala/docs/stream/IntegrationDocSpec.scala) { #actorRefWithBackpressure }

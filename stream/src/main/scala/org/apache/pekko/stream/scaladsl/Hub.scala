@@ -356,10 +356,13 @@ private[pekko] class MergeHub[T](
         event = queue.poll()
       }
 
-      // Kill everyone else
-      val states = demands.valuesIterator
-      while (states.hasNext) {
-        states.next().close()
+      if (demands.nonEmpty) {
+        val states = demands.valuesIterator
+        while (states.hasNext) {
+          states.next().close()
+        }
+        // The reusable producer sink can outlive this stage. Do not retain the notified producers' callbacks.
+        demands.clear()
       }
     }
   }
@@ -501,9 +504,8 @@ object BroadcastHub {
    * materializations of the [[Source]] will see the same (failure or completion) state. [[Source]]s that are
    * cancelled are simply removed from the dynamic set of consumers.
    *
-   * @param startAfterNrOfConsumers Elements are buffered until this number of consumers have been connected.
-   *                                This is only used initially when the operator is starting up, i.e. it is not honored when consumers have
-   *                                been removed (canceled).
+   * @param startAfterNrOfConsumers The hub starts pulling from upstream once this many consumers are connected.
+   *                                Zero starts without waiting for consumers. This threshold only applies at startup.
    * @param bufferSize              Buffer size used by the producer. Gives an upper bound on how "far" from each other two
    *                                concurrent consumers can be in terms of element. If this buffer is full, the producer
    *                                is backpressured. Must be a power of two and less than 4096.
@@ -1371,6 +1373,8 @@ object PartitionHub {
       if (consumerInfo.consumers.isEmpty)
         completeStage()
       else {
+        // Only registered consumers have assigned elements to drain before their completion marker.
+        closeRegistration()
         consumerInfo.consumers.foreach(c => complete(c.id))
       }
     }
@@ -1389,8 +1393,9 @@ object PartitionHub {
       callbackCount += 1
       ev match {
         case NeedWakeup(consumer) =>
-          // Also check if the consumer is now unblocked since we published an element since it went asleep.
-          if (queue.nonEmpty(consumer.id))
+          // An element may have arrived while the consumer was going to sleep. After completion,
+          // registered queues have a marker and pending consumers were notified without a queue.
+          if (isClosed(in) || queue.nonEmpty(consumer.id))
             consumer.callback.invoke(Wakeup)
           else {
             needWakeup.update(consumer.id, consumer)
@@ -1399,6 +1404,8 @@ object PartitionHub {
 
         case TryPull =>
           tryPull()
+
+        case RegistrationPending if isClosed(in) => // Already handled by closeRegistration.
 
         case RegistrationPending =>
           state.getAndSet(noRegistrationsState).asInstanceOf[Open].registrations.foreach { consumer =>
@@ -1443,37 +1450,30 @@ object PartitionHub {
       failStage(ex)
     }
 
+    @tailrec private def closeRegistration(): Unit = state.get() match {
+      case Closed(_)  => // Already closed on upstream finish or failure.
+      case open: Open =>
+        if (state.compareAndSet(open, Closed(None))) {
+          val completedMessage = HubCompleted(None)
+          open.registrations.foreach { consumer =>
+            try consumer.callback.invoke(completedMessage)
+            catch { case NonFatal(_) => }
+          }
+        } else closeRegistration()
+    }
+
     override def postStop(): Unit = {
-      // Notify all consumers (pending and registered) when the stage stops.
-      // Registered consumers are notified here (not in onUpstreamFailure)
-      // so that materializer shutdown produces the correct signal.
+      closeRegistration()
 
-      @tailrec def tryClose(): Unit = state.get() match {
-        case Closed(_) => // Already closed by onUpstreamFailure — notify registered consumers here
-          notifyRegisteredConsumers()
-        case open: Open =>
-          if (state.compareAndSet(open, Closed(None))) {
-            val completedMessage = HubCompleted(None)
-            open.registrations.foreach { consumer =>
-              try consumer.callback.invoke(completedMessage)
-              catch { case NonFatal(_) => }
-            }
-            notifyRegisteredConsumers()
-          } else tryClose()
+      // Notify remaining registered consumers here so materializer shutdown produces the correct signal.
+      val message = state.get() match {
+        case Closed(Some(ex)) => HubCompleted(Some(ex))
+        case _                => HubCompleted(None)
       }
-
-      def notifyRegisteredConsumers(): Unit = {
-        val message = state.get() match {
-          case Closed(Some(ex)) => HubCompleted(Some(ex))
-          case _                => HubCompleted(None)
-        }
-        consumerInfo.consumers.foreach { consumer =>
-          try consumer.callback.invoke(message)
-          catch { case NonFatal(_) => }
-        }
+      consumerInfo.consumers.foreach { consumer =>
+        try consumer.callback.invoke(message)
+        catch { case NonFatal(_) => }
       }
-
-      tryClose()
     }
 
     // Consumer API

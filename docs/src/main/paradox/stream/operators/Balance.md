@@ -9,7 +9,7 @@
 
 # Balance
 
-Fan-out the stream to several streams.
+Fan out a stream to one or more outputs.
 
 @ref[Fan-out operators](index.md#fan-out-operators)
 
@@ -19,7 +19,11 @@ Fan-out the stream to several streams.
 
 ## Description
 
-Fan-out the stream to several streams. Each upstream element is emitted to the first available downstream consumer.
+Each upstream element is emitted to the first available downstream consumer. At least one output is required.
+
+The factory overloads that omit `eagerCancel` set it to `false`. To cancel upstream when any downstream cancels,
+use `new Balance[Int](2, waitForAllDownstreams = false, eagerCancel = true)` in Scala or
+`Balance.create(2, false, true)` in Java.
 
 ## Reactive Streams semantics
 

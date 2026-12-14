@@ -25,19 +25,21 @@ object RetryFlow {
    *
    * Allows retrying individual elements in the stream with an exponential backoff.
    *
-   * The retry condition is controlled by the `decideRetry` function. It takes the originally emitted
-   * element and the response emitted by `flow`, and may return a request to be retried.
+   * `decideRetry` receives the input to the current attempt and the response emitted by `flow`
+   * for that attempt. It can supply a new input for the next attempt.
    *
    * The implementation of the `RetryFlow` requires that `flow` follows strict first-in-first-out and
    * one-in-one-out semantics, i.e., the [[pekko.stream.scaladsl.Flow Flow]] may neither filter elements,
    * nor emit more than one element per incoming element. The `RetryFlow` will fail if two elements
-   * are emitted for one incoming element. Any sort of batching, grouping, or filtering
-   * will make it hang forever.
+   * are emitted for one incoming element, and waits if the wrapped flow stays open without a response.
    *
    * Just one element will be emitted into the `flow` at any time.
    * Let's say the flow is handling an element, either first-time executing some calculation, or retrying.
    * The next element won't be emitted into the flow until the current element has been finished processing.
    * The last result is emitted when `decideRetry` declines a retry or after using up `maxRetries` retries.
+   *
+   * A retry is sent only after the backoff and when the wrapped flow can accept input. If the
+   * wrapped flow stops accepting input normally, a final response, if present, is delivered without retrying.
    *
    * @param minBackoff minimum duration to backoff between issuing retries
    * @param maxBackoff maximum duration to backoff between issuing retries
@@ -64,18 +66,22 @@ object RetryFlow {
    *
    * Allows retrying individual elements in the stream with an exponential backoff.
    *
-   * The retry condition is controlled by the `decideRetry` function. It takes the originally emitted
-   * element with its context, and the response emitted by `flow`, and may return a request to be retried.
+   * `decideRetry` receives the input and context of the current attempt, and the response and
+   * context emitted by `flow`. It can supply a new input and context for the next attempt.
    *
    * The implementation of the `RetryFlow` requires that `flow` follows one-in-one-out semantics,
    * the [[pekko.stream.scaladsl.FlowWithContext FlowWithContext]] may not filter elements,
-   * nor emit more than one element per incoming element. The `RetryFlow` will fail if two elements are
-   * emitted from the `flow`, it will be stuck "forever" if nothing is emitted. Just one element will
-   * be emitted into the `flow` at any time. The `flow` needs to emit an element before the next
-   * will be emitted to it.
+   * nor emit more than one element per incoming element. The `RetryFlow` will fail if two elements
+   * are emitted for one incoming element, and waits if the wrapped flow stays open without a response.
+   *
+   * Just one element will be emitted into the `flow` at any time.
+   * The `flow` needs to emit an element before the next will be emitted to it.
    *
    * The wrapped `flow` and `decideRetry` take the additional context parameters which can be a context,
    * or used to control retrying with other information.
+   *
+   * A retry is sent only after the backoff and when the wrapped flow can accept input. If the
+   * wrapped flow stops accepting input normally, a final response, if present, is delivered without retrying.
    *
    * @param minBackoff minimum duration to backoff between issuing retries
    * @param maxBackoff maximum duration to backoff between issuing retries

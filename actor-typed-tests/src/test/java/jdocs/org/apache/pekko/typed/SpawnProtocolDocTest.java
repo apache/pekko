@@ -15,10 +15,10 @@ package jdocs.org.apache.pekko.typed;
 
 import jdocs.org.apache.pekko.typed.IntroTest.HelloWorld;
 
+// #imports1
 import java.time.Duration;
 import java.util.concurrent.CompletionStage;
 
-// #imports1
 import org.apache.pekko.actor.typed.Behavior;
 import org.apache.pekko.actor.typed.SpawnProtocol;
 import org.apache.pekko.actor.typed.javadsl.Behaviors;
@@ -48,6 +48,19 @@ public interface SpawnProtocolDocTest {
             return SpawnProtocol.create();
           });
     }
+
+    static <T> CompletionStage<ActorRef<T>> spawnAsync(
+        ActorSystem<SpawnProtocol.Command> system,
+        Behavior<T> behavior,
+        String name,
+        Props props,
+        Duration timeout) {
+      return AskPattern.ask(
+          system,
+          replyTo -> new SpawnProtocol.Spawn<>(behavior, name, props, replyTo),
+          timeout,
+          system.scheduler());
+    }
   }
 
   // #main
@@ -59,12 +72,7 @@ public interface SpawnProtocolDocTest {
     final Duration timeout = Duration.ofSeconds(3);
 
     CompletionStage<ActorRef<HelloWorld.Greet>> greeter =
-        AskPattern.ask(
-            system,
-            replyTo ->
-                new SpawnProtocol.Spawn<>(HelloWorld.create(), "greeter", Props.empty(), replyTo),
-            timeout,
-            system.scheduler());
+        HelloWorldMain.spawnAsync(system, HelloWorld.create(), "greeter", Props.empty(), timeout);
 
     Behavior<HelloWorld.Greeted> greetedBehavior =
         Behaviors.receive(
@@ -74,11 +82,7 @@ public interface SpawnProtocolDocTest {
             });
 
     CompletionStage<ActorRef<HelloWorld.Greeted>> greetedReplyTo =
-        AskPattern.ask(
-            system,
-            replyTo -> new SpawnProtocol.Spawn<>(greetedBehavior, "", Props.empty(), replyTo),
-            timeout,
-            system.scheduler());
+        HelloWorldMain.spawnAsync(system, greetedBehavior, "", Props.empty(), timeout);
 
     greeter.whenComplete(
         (greeterRef, exc) -> {

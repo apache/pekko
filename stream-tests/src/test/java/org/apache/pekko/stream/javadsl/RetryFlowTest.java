@@ -16,7 +16,15 @@ package org.apache.pekko.stream.javadsl;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.time.Duration;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.stream.StreamTestJupiter;
@@ -161,6 +169,33 @@ public class RetryFlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void withBackoffShouldEmitTheLastResultWhenTheFlowStops() {
+    final Flow<Integer, Integer, NotUsed> retryFlow =
+        RetryFlow.withBackoff(
+            Duration.ZERO,
+            Duration.ofSeconds(1),
+            0d,
+            1,
+            Flow.<Integer>create().take(1),
+            (in, out) -> Optional.of(in + 1));
+
+    final Pair<TestPublisher.Probe<Integer>, TestSubscriber.Probe<Integer>> probes =
+        TestSource.<Integer>create(system)
+            .via(retryFlow)
+            .toMat(TestSink.create(system), Keep.both())
+            .run(system);
+
+    final TestPublisher.Probe<Integer> source = probes.first();
+    final TestSubscriber.Probe<Integer> sink = probes.second();
+
+    sink.request(1);
+    source.sendNext(10);
+    assertEquals(10, sink.expectNext().intValue());
+    sink.expectComplete();
+    source.expectCancellation();
+  }
+
+  @Test
   public void withBackoffAndContextShouldRetry() {
     final Duration minBackoff = Duration.ofMillis(10);
     final Duration maxBackoff = Duration.ofSeconds(5);
@@ -218,6 +253,112 @@ public class RetryFlowTest extends StreamTestJupiter {
 
     source.sendComplete();
     sink.expectComplete();
+  }
+
+  // #lookup-outcome
+  sealed interface LookupResult {}
+
+  record Found(String value) implements LookupResult {}
+
+  record TimedOut(TimeoutException cause) implements LookupResult {}
+
+  // #lookup-outcome
+
+  private final class ScriptedLookup {
+    private final Iterator<CompletionStage<String>> remaining;
+    final List<String> calls = new CopyOnWriteArrayList<>();
+    final AtomicInteger decisions = new AtomicInteger();
+
+    ScriptedLookup(List<CompletionStage<String>> replies) {
+      remaining = replies.iterator();
+    }
+
+    private CompletionStage<String> lookup(String key) {
+      calls.add(key);
+      return remaining.next();
+    }
+
+    TestSubscriber.Probe<LookupResult> run(String... keys) {
+      // #async-lookup
+      Flow<String, LookupResult, NotUsed> attempt =
+          Flow.of(String.class)
+              .mapAsync(
+                  1,
+                  key ->
+                      lookup(key)
+                          .handle(
+                              (value, error) -> {
+                                if (error == null) return new Found(value);
+                                Throwable cause =
+                                    error instanceof CompletionException ? error.getCause() : error;
+                                if (cause instanceof TimeoutException timeout)
+                                  return new TimedOut(timeout);
+                                throw new CompletionException(error);
+                              }));
+
+      Flow<String, LookupResult, NotUsed> retrying =
+          RetryFlow.withBackoff(
+              Duration.ofMillis(10),
+              Duration.ofSeconds(1),
+              0d,
+              1,
+              attempt,
+              (key, result) -> {
+                // #async-lookup
+                decisions.incrementAndGet();
+                // #async-lookup
+                return result instanceof TimedOut ? Optional.of(key) : Optional.empty();
+              });
+      // #async-lookup
+
+      return Source.from(List.of(keys)).via(retrying).runWith(TestSink.create(system), system);
+    }
+  }
+
+  @Test
+  public void retryTimedOutLookupBeforeProcessingNextKey() {
+    ScriptedLookup script =
+        new ScriptedLookup(
+            List.of(
+                CompletableFuture.failedFuture(
+                    new CompletionException(new TimeoutException("first"))),
+                CompletableFuture.completedFuture("alpha"),
+                CompletableFuture.completedFuture("beta")));
+
+    script
+        .run("A", "B")
+        .request(2)
+        .expectNext(new Found("alpha"))
+        .expectNext(new Found("beta"))
+        .expectComplete();
+    assertEquals(List.of("A", "A", "B"), script.calls);
+    assertEquals(2, script.decisions.get());
+  }
+
+  @Test
+  public void emitLastLookupTimeoutWhenRetryBudgetIsExhausted() {
+    TimeoutException last = new TimeoutException("second");
+    ScriptedLookup script =
+        new ScriptedLookup(
+            List.of(
+                CompletableFuture.failedFuture(new TimeoutException("first")),
+                CompletableFuture.failedFuture(last)));
+
+    script.run("A").request(1).expectNext(new TimedOut(last)).expectComplete();
+    assertEquals(List.of("A", "A"), script.calls);
+    assertEquals(1, script.decisions.get());
+  }
+
+  @Test
+  public void failOnUnexpectedLookupErrorWithoutAskingForRetry() {
+    IllegalArgumentException cause = new IllegalArgumentException("invalid key");
+    ScriptedLookup script = new ScriptedLookup(List.of(CompletableFuture.failedFuture(cause)));
+
+    Throwable error = script.run("A").request(1).expectError();
+    while (error != cause && error.getCause() != null) error = error.getCause();
+    assertEquals(cause, error);
+    assertEquals(List.of("A"), script.calls);
+    assertEquals(0, script.decisions.get());
   }
 
   @Test

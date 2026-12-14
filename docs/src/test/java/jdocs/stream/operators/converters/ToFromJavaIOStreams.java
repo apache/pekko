@@ -22,8 +22,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import jdocs.AbstractJavaTest;
@@ -96,48 +100,54 @@ public class ToFromJavaIOStreams extends AbstractJavaTest {
 
   @Test
   public void demonstrateAsJavaInputStream() throws Exception {
+    ExecutorService blockingIo = Executors.newSingleThreadExecutor();
+    try {
+      // #asJavaInputStream
+      InputStream input =
+          Source.single(ByteString.fromString("A"))
+              .runWith(StreamConverters.asInputStream(), system);
 
-    // #asJavaInputStream
-    Charset charset = Charset.defaultCharset();
-    Flow<ByteString, ByteString, NotUsed> toUpperCase =
-        Flow.<ByteString>create()
-            .map(
-                bs -> {
-                  String str = bs.decodeString(charset).toUpperCase();
-                  return ByteString.fromString(str, charset);
-                });
+      Future<List<Integer>> firstAndEof =
+          blockingIo.submit(
+              () -> {
+                try (input) {
+                  return List.of(input.read(), input.read());
+                }
+              });
+      // #asJavaInputStream
 
-    final Sink<ByteString, InputStream> sink = StreamConverters.asInputStream();
-    final InputStream stream =
-        Source.single(ByteString.fromString("Some random input"))
-            .via(toUpperCase)
-            .runWith(sink, system);
-
-    // #asJavaInputStream
-    byte[] a = new byte[17];
-    stream.read(a);
-    assertArrayEquals("SOME RANDOM INPUT".getBytes(), a);
+      assertEquals(List.of(65, -1), firstAndEof.get(5, TimeUnit.SECONDS));
+    } finally {
+      blockingIo.shutdown();
+    }
   }
 
   @Test
   public void demonstrateAsJavaOutputStream() throws Exception {
+    ExecutorService blockingIo = Executors.newSingleThreadExecutor();
+    try {
+      // #asJavaOutputStream
+      Source<ByteString, OutputStream> source = StreamConverters.asOutputStream();
+      Sink<ByteString, CompletionStage<ByteString>> sink =
+          Sink.fold(emptyByteString(), ByteString::concat);
+      Pair<OutputStream, CompletionStage<ByteString>> output =
+          source.toMat(sink, Keep.both()).run(system);
 
-    // #asJavaOutputStream
-    final Source<ByteString, OutputStream> source = StreamConverters.asOutputStream();
-    final Sink<ByteString, CompletionStage<ByteString>> sink =
-        Sink.fold(emptyByteString(), (ByteString arg1, ByteString arg2) -> arg1.concat(arg2));
+      Future<Void> written =
+          blockingIo.submit(
+              () -> {
+                try (OutputStream out = output.first()) {
+                  out.write(new byte[] {0x41, 0x42});
+                }
+                return null;
+              });
+      // #asJavaOutputStream
 
-    final Pair<OutputStream, CompletionStage<ByteString>> output =
-        source.toMat(sink, Keep.both()).run(system);
-
-    // #asJavaOutputStream
-    byte[] bytesArray = new byte[3];
-    output.first().write(bytesArray);
-    output.first().close();
-
-    final byte[] expected =
-        output.second().toCompletableFuture().get(5, TimeUnit.SECONDS).toArray();
-
-    assertArrayEquals(expected, bytesArray);
+      written.get(5, TimeUnit.SECONDS);
+      ByteString result = output.second().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      assertArrayEquals(new byte[] {65, 66}, result.toArray());
+    } finally {
+      blockingIo.shutdown();
+    }
   }
 }

@@ -32,11 +32,20 @@ class SubstreamDocSpec extends PekkoSpec {
     Source(1 to 10).groupBy(3, _ % 3).mergeSubstreams.runWith(Sink.ignore)
     // #groupBy3
 
-    // #groupBy4
-    Source(1 to 10).groupBy(3, _ % 3).mergeSubstreamsWithParallelism(2).runWith(Sink.ignore)
+    // #boundedMerge
+    val result = Source(1 to 10).groupBy(3, _ % 3).mergeSubstreamsWithParallelism(3).runWith(Sink.seq)
+    // #boundedMerge
 
-    // concatSubstreams is equivalent to mergeSubstreamsWithParallelism(1)
-    Source(1 to 10).groupBy(3, _ % 3).concatSubstreams.runWith(Sink.ignore)
+    val elements = result.futureValue
+    elements.size shouldBe 10
+    Seq(Seq(1, 4, 7, 10), Seq(2, 5, 8), Seq(3, 6, 9)).foreach { expected =>
+      elements.filter(expected.contains(_)) shouldBe expected
+    }
+
+    // #groupBy4
+    val groups = Source(1 to 10).groupBy(3, _ % 3)
+    val twoSlots = groups.mergeSubstreamsWithParallelism(2)
+    val oneSlot = groups.concatSubstreams
     // #groupBy4
   }
 

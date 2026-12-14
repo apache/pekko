@@ -58,6 +58,12 @@ To assist in implementing the event handler the Replicated Event Sourcing detect
 
 ## API
 
+If replicas cannot read each other's databases, the
+[Pekko Projection gRPC development snapshot]($pekko.doc.dns$/docs/pekko-projection/snapshot/grpc-replicated-event-sourcing-transport.html)
+describes how separate clusters exchange events over gRPC. This transport is optional and its API is marked
+**May Change**. Check that your version of Pekko Projection includes it.
+The examples below use direct journal access.
+
 @scala[The same API as regular `EventSourcedBehavior`s]@java[A very similar API to the regular `EventSourcedBehavior`] is used to define the logic. 
 
 To enable an entity for Replicated Event Sourcing
@@ -423,3 +429,7 @@ The following plugins support Replicated Event Sourcing:
 
 * [Pekko Persistence Cassandra]($pekko.doc.dns$/docs/pekko-persistence-cassandra/current/index.html)
 * [Pekko Persistence JDBC]($pekko.doc.dns$/docs/pekko-persistence-jdbc/current/)
+* [Pekko Persistence R2DBC]($pekko.doc.dns$/docs/pekko-persistence-r2dbc/current/). Choose a
+  [plugin release]($pekko.doc.dns$/download.html#pekko-persistence-r2dbc) that supports your Pekko Core version.
+  Use that release's schema for your database, including the journal metadata columns. If you use the R2DBC
+  snapshot store, install its snapshot schema with metadata columns too.

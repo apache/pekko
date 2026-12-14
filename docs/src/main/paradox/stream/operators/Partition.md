@@ -41,7 +41,8 @@ Java
 
 **backpressures** when the chosen output backpressures
 
-**completes** when upstream completes and no output is pending
+**completes** when upstream completes and no output is pending. With `eagerCancel = false`, if upstream completes
+normally while the last element is waiting for its outlet, cancelling that outlet lets the other outlets complete normally.
 
 **cancels** depends on the `eagerCancel` flag. If it is true, when any downstream cancels, if false, when all downstreams cancel.
 

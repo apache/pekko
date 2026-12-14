@@ -20,7 +20,7 @@ Merge multiple sources.
 
 ## Description
 
-Merge multiple sources. Picks elements randomly if all sources has elements ready.
+Merge emits available elements from its inputs. The relative order of elements from different inputs is not guaranteed.
 
 ## Example
 Scala

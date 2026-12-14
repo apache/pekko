@@ -223,10 +223,10 @@ final class Source[+Out, +Mat](
     new Source(traversalBuilder.setAttributes(attr), shape)
 
   /**
-   * Add the given attributes to this Source. If the specific attribute was already on this source
-   * it will replace the previous value. If this Source is a composite
-   * of multiple graphs, the added attributes will be on the composite and therefore less specific than attributes
-   * set directly on the individual graphs of the composite.
+   * Add the given attributes to this [[Source]], retaining its existing attributes.
+   * An added attribute is more specific than an existing attribute of the same type on this Source.
+   * If this Source is a composite of multiple graphs, added attributes on the composite are less specific
+   * than attributes set directly on the individual graphs.
    */
   override def addAttributes(attr: Attributes): Repr[Out] = withAttributes(traversalBuilder.attributes and attr)
 
@@ -312,16 +312,21 @@ object Source {
     StreamConverters.fromJavaStream(stream)
 
   /**
-   * Creates [[Source]] that will continually produce given elements in specified order.
-   *
-   * Starts a new 'cycled' `Source` from the given elements. The producer stream of elements
-   * will continue infinitely by repeating the sequence of elements provided by function parameter.
+   * Each materialization calls `f` on its first pull and again whenever the iterator runs out.
+   * Return a fresh iterator on each call. The source emits its elements in order and may
+   * start the next cycle before another request arrives. With default supervision, an
+   * empty iterator fails the stream with `IllegalArgumentException`.
    */
   @inline def cycle[T](f: () => Iterator[T]): Source[T, NotUsed] = {
-    val iterator = Iterator.continually {
-      val i = f(); if (i.isEmpty) throw new IllegalArgumentException("empty iterator") else i
-    }.flatten
-    fromGraphStage(new IteratorSource[T](() => iterator, DefaultAttributes.cycledSource))
+    // Inlined Scala 2.13 clients link to the first two generated lambdas in this order:
+    // Function0 => Iterator and Iterator => Iterator. Keep the explicit identity below.
+    val nextIterator = () => {
+      val i = f()
+      if (i.isEmpty) throw new IllegalArgumentException("empty iterator") else i
+    }
+    val elements = (i: Iterator[T]) => i
+    val createIterator = () => Iterator.continually(nextIterator()).flatMap(elements)
+    fromGraphStage(new IteratorSource[T](createIterator, DefaultAttributes.cycledSource))
   }
 
   /**
@@ -915,9 +920,9 @@ object Source {
    * Elements in the buffer will be discarded if downstream is terminated.
    *
    * Pushed elements may be dropped if there is no space available in the buffer. Elements will also be dropped if the
-   * queue is failed through the materialized `BoundedQueueSource` or the `Source` is cancelled by the downstream.
+   * queue is failed through the materialized `BoundedSourceQueue` or the `Source` is cancelled by the downstream.
    * An element that was reported to be `enqueued` is not guaranteed to be processed by the rest of the stream. If the
-   * queue is failed by calling `BoundedQueueSource.fail` or the downstream cancels the stream, elements in the buffer
+   * queue is failed by calling `BoundedSourceQueue.fail` or the downstream cancels the stream, elements in the buffer
    * are discarded.
    *
    * Acknowledgement of pushed elements is immediate.
@@ -926,7 +931,7 @@ object Source {
    * `QueueOfferResult.Enqueued`       element was added to buffer, but may still be discarded later when the queue is
    *                                   failed or cancelled
    * `QueueOfferResult.Dropped`        element was dropped
-   * `QueueOfferResult.QueueComplete`  the queue was completed with [[pekko.stream.BoundedSourceQueue.complete]]
+   * `QueueOfferResult.QueueClosed`    the queue was completed with [[pekko.stream.BoundedSourceQueue.complete]]
    * `QueueOfferResult.Failure`        the queue was failed with [[pekko.stream.BoundedSourceQueue.fail]] or if
    *                                   the stream failed
    *
@@ -1035,8 +1040,8 @@ object Source {
    * `QueueOfferResult.Dropped` if element was dropped. Can also complete  with `QueueOfferResult.Failure` -
    * when stream failed or `QueueOfferResult.QueueClosed` when downstream is completed.
    *
-   * The strategy [[pekko.stream.OverflowStrategy.backpressure]] will not complete `maxConcurrentOffers` number of
-   * `offer():Future` call when buffer is full.
+   * With a positive `bufferSize`, [[pekko.stream.OverflowStrategy.backpressure]] lets up to
+   * `maxConcurrentOffers` offers wait for space in a full buffer.
    *
    * To drop the newest elements, it's recommended combining with `Source.queue(bufferSize)`
    * which returns a [[QueueOfferResult]] synchronously.
@@ -1044,15 +1049,15 @@ object Source {
    * You can watch accessibility of stream with [[pekko.stream.scaladsl.SourceQueueWithComplete.watchCompletion]].
    * It returns future that completes with success when the operator is completed or fails when the stream is failed.
    *
-   * The buffer can be disabled by using `bufferSize` of 0 and then received message will wait
-   * for downstream demand unless there is another message waiting for downstream demand, in that case
-   * offer result will be completed according to the overflow strategy.
+   * With `bufferSize = 0`, up to `maxConcurrentOffers` offers can wait for downstream demand
+   * under any overflow strategy. The strategy applies if an offer arrives with no downstream
+   * demand and no free pending slot.
    *
    * The materialized SourceQueue may be used by up to maxConcurrentOffers concurrent producers.
    *
    * @param bufferSize size of buffer in element count
    * @param overflowStrategy Strategy that is used when incoming elements cannot fit inside the buffer
-   * @param maxConcurrentOffers maximum number of pending offers when buffer is full, should be greater than 0.
+   * @param maxConcurrentOffers maximum number of offers waiting for space or demand. Must be positive.
    */
   @deprecated(
     "Prefer Source.queue[T](bufferSize) which materializes a BoundedSourceQueue with synchronous feedback " +
@@ -1114,8 +1119,8 @@ object Source {
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
    * @param create - function that is called on stream start and creates/opens resource.
-   * @param read - function that reads data from opened resource. It is called each time backpressure signal
-   *             is received. Stream calls close and completes when `Future` from read function returns None.
+   * @param read - reads from the opened resource on demand. If its `Future` yields `None`, the stream invokes
+   *             `close` and completes only after the close `Future` succeeds.
    * @param close - function that closes resource
    * @tparam T the element type
    * @tparam R the resource type

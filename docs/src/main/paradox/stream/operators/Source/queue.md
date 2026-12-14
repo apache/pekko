@@ -147,13 +147,17 @@ Scala
 Java
 :   @@snip [QueueMigrationDocTest.java](/docs/src/test/java/jdocs/stream/operators/source/QueueMigrationDocTest.java) { #backpressure-before }
 
-For a single imperative producer, @ref:[`Source.actorRefWithBackpressure`](actorRefWithBackpressure.md) combined with `ask` gives the same "wait for the offer to be accepted" shape. The ack is sent to the sender of each element, so the `ask` @scala[`Future`]@java[`CompletionStage`] completes once the element was emitted. Sending a new element before the previous one was acknowledged fails the stream, just like exceeding `maxConcurrentOffers` failed the offer before. With the typed actor API, use @ref:[`ActorSource.actorRefWithBackpressure`](../ActorSource/actorRefWithBackpressure.md) the same way.
+For a single producer using classic actors, combine @ref:[`Source.actorRefWithBackpressure`](actorRefWithBackpressure.md) with `ask`. After emitting an element, the source acknowledges the sender of that message, completing the corresponding `ask` @scala[`Future`]@java[`CompletionStage`]. Wait for that acknowledgement before sending the next element. If a second element arrives while the first is still pending, the stream fails.
 
 Scala
 :   @@snip [QueueMigrationDocSpec.scala](/docs/src/test/scala/docs/stream/operators/source/QueueMigrationDocSpec.scala) { #backpressure-single-producer }
 
 Java
 :   @@snip [QueueMigrationDocTest.java](/docs/src/test/java/jdocs/stream/operators/source/QueueMigrationDocTest.java) { #backpressure-single-producer }
+
+With typed actors, pass the producer's `ActorRef` as `ackTo` when calling @ref:[`ActorSource.actorRefWithBackpressure`](../ActorSource/actorRefWithBackpressure.md). Send one element to the materialized `ActorRef`, then wait for `ackMessage` before sending the next. The source sends each acknowledgement to the configured `ackTo`, not to a per-message `replyTo` supplied by `ask`.
+
+In both APIs, the acknowledgement means the source emitted the element, not that downstream processing has finished.
 
 For multiple producers, or when `maxConcurrentOffers` was greater than 1, use @ref:[`MergeHub.source`](../../stream-dynamic.md#using-the-mergehub). Each producer becomes a stream connected to the materialized `Sink` and is back-pressured on its own. If the elements already come from a stream (an iterator, a `Future`, another `Source`), connecting that stream directly is usually simpler than offering elements one at a time.
 

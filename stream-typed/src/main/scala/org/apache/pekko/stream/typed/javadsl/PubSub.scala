@@ -29,8 +29,10 @@ import pekko.stream.javadsl.Source
 object PubSub {
 
   /**
-   * Create a source that will subscribe to a topic and stream messages published to the topic. Can be materialized
-   * multiple times, each materialized stream will contain messages published after it was started.
+   * Create a source that subscribes to a topic and streams messages published to it. Each materialization starts a
+   * new subscription. The materialized `NotUsed` value does not acknowledge that the topic has registered the
+   * subscriber. The topic sends live publications to its currently known subscribers. New subscribers may also
+   * receive messages retained in the topic's startup replay buffer.
    *
    * Note that it is not possible to propagate the backpressure from the running stream to the pub sub topic,
    * if the stream is backpressuring published messages are buffered up to a limit and if the limit is hit

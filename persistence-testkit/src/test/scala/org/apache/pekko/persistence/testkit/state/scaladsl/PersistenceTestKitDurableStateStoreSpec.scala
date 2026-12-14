@@ -121,12 +121,46 @@ class PersistenceTestKitDurableStateStoreSpec
       currentStateChange.revision should be(1L)
       testSinkCurrentChanges.request(1).expectComplete()
 
-      val testSinkIllegalOffset =
+      val pastLastChange =
         stateStore
           .currentChanges(tag, Sequence(100L))
           .collect { case u: UpdatedDurableState[Record] => u }
           .runWith(TestSink[UpdatedDurableState[Record]]())
-      testSinkIllegalOffset.request(1).expectNoMessage()
+      pastLastChange.request(1).expectComplete()
+    }
+
+    "complete a current tag query even when the last write has another tag" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val record = Record(1, "name-1")
+      stateStore.upsertObject("Test|a", 1L, record, "blue").futureValue
+      stateStore.upsertObject("Test|b", 1L, record, "blue").futureValue
+      stateStore.deleteObject("Test|a", 2L).futureValue
+      stateStore.upsertObject("Test|c", 1L, record, "green").futureValue
+
+      val probe = stateStore.currentChanges("blue", NoOffset).runWith(TestSink[DurableStateChange[Record]]())
+      val update = probe.request(3).expectNext().asInstanceOf[UpdatedDurableState[Record]]
+      update.persistenceId shouldBe "Test|b"
+      val deletion = probe.expectNext().asInstanceOf[DeletedDurableState[Record]]
+      deletion.persistenceId shouldBe "Test|a"
+      deletion.revision shouldBe 2L
+      probe.expectComplete()
+
+      stateStore.currentChanges("blue", deletion.offset).runWith(Sink.seq).futureValue shouldBe empty
+    }
+
+    "take a fresh snapshot for each materialization of a current query" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val query = stateStore.currentChanges("blue", NoOffset)
+      query.runWith(Sink.seq).futureValue shouldBe empty
+
+      val record = Record(1, "name-1")
+      stateStore.upsertObject("Test|a", 1L, record, "blue").futureValue
+      val first = query.runWith(TestSink[DurableStateChange[Record]]())
+      stateStore.upsertObject("Test|a", 2L, record, "blue").futureValue
+
+      first.request(2).expectNext().offset shouldBe Sequence(1L)
+      first.expectComplete()
+      query.runWith(Sink.seq).futureValue.map(_.offset) shouldBe Seq(Sequence(2L))
     }
 
     "return current changes when there are no further changes" in {
@@ -195,12 +229,30 @@ class PersistenceTestKitDurableStateStoreSpec
       currentStateChange.revision should be(1L)
       testSinkCurrentChanges.request(1).expectComplete()
 
-      val testSinkIllegalOffset =
+      val pastLastChange =
         stateStore
           .currentChangesBySlices("Test", 0, maxSlice, Sequence(100L))
           .collect { case u: UpdatedDurableState[Record] => u }
           .runWith(TestSink[UpdatedDurableState[Record]]())
-      testSinkIllegalOffset.request(1).expectNoMessage()
+      pastLastChange.request(1).expectComplete()
+    }
+
+    "complete a current slice query even when the last write has another entity type" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val record = Record(1, "name-1")
+      stateStore.upsertObject("Test|a", 1L, record, "blue").futureValue
+      stateStore.upsertObject("Other|b", 1L, record, "blue").futureValue
+
+      val maxSlice = stateStore.sliceRanges(1).head.max
+      val probe = stateStore
+        .currentChangesBySlices("Test", 0, maxSlice, NoOffset)
+        .runWith(TestSink[DurableStateChange[Record]]())
+      val change = probe.request(2).expectNext()
+      change.persistenceId shouldBe "Test|a"
+      probe.expectComplete()
+
+      stateStore.currentChangesBySlices("Test", 0, maxSlice, change.offset).runWith(Sink.seq).futureValue shouldBe empty
+      stateStore.currentChangesBySlices("Missing", 0, maxSlice, NoOffset).runWith(Sink.seq).futureValue shouldBe empty
     }
 
     "return current changes by slice when there are no further changes" in {

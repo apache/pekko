@@ -31,7 +31,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 /**
@@ -166,22 +166,19 @@ final class SubSource[Out, Mat](
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
+   * The stream can end without delivering it. Do not rely on `f` being called for every element.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
-   *
-   * This operation is useful for inspecting the passed through element, usually by means of side-effecting
-   * operations (such as `println`, or emitting metrics), for each element without having to modify it.
+   * Use this to inspect elements without changing them, for example to record metrics.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
    * For logging signals (elements, completion, error) consider using the [[log]] operator instead,
    * along with appropriate `ActorAttributes.logLevels`.
    *
-   * '''Emits when''' upstream emits an element; the same element will be passed to the attached function,
-   *                  as well as to the downstream operator
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
@@ -227,16 +224,17 @@ final class SubSource[Out, Mat](
    *
    * For stateless variant see [[map]].
    *
-   * The `onComplete` function is called only once when the upstream or downstream finished, You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * `onComplete` closes the current state once, whether upstream completes or fails, or downstream cancels.
+   * The stage waits for demand to emit any final element from `onComplete` before signaling completion or failure.
+   * Downstream cancellation discards any pending final element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' downstream has demand for a mapped element or an element returned by `onComplete`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes and any final element has been emitted
    *
    * '''Cancels when''' downstream cancels
    *
@@ -292,9 +290,11 @@ final class SubSource[Out, Mat](
       f: function.Function2[? >: R, ? >: Out, ? <: T],
       close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.SubSource[T, Mat] =
     new SubSource(
-      delegate.mapWithResource(() => create.create())(
+      ResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => optionalToScala(close.apply(resource))))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.
@@ -700,9 +700,11 @@ final class SubSource[Out, Mat](
    *
    * `n` must be positive, otherwise IllegalArgumentException is thrown.
    *
-   * '''Emits when''' the specified number of elements has been accumulated or upstream completed
+   * '''Emits when''' the group contains `n` elements, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a group has been assembled and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
@@ -719,9 +721,11 @@ final class SubSource[Out, Mat](
    * `costFn` must return a non-negative result for all inputs, otherwise the stage will fail
    * with an IllegalArgumentException.
    *
-   * '''Emits when''' the cumulative weight of elements is greater than or equal to the `minWeight` or upstream completed
+   * '''Emits when''' the cumulative weight reaches or exceeds `minWeight`, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a buffered group weighs more than `minWeight` and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
@@ -764,7 +768,9 @@ final class SubSource[Out, Mat](
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute (applied to both the key and cost functions). On `Supervision.Resume` the offending element is skipped; on `Supervision.Restart` the current group is dropped.
    *
-   * '''Emits when''' the delimiter function returns a different value than the previous element's result, or exceeds the `maxWeight`.
+   * '''Emits when''' the grouping key changes or the configured weight limit requires a split
+   * based on the accumulated weight.
+   * On normal upstream completion, the final nonempty chunk is emitted when downstream has demand.
    *
    * '''Backpressures when''' a chunk has been assembled and downstream backpressures
    *
@@ -819,10 +825,10 @@ final class SubSource[Out, Mat](
   def limit(n: Int): javadsl.SubSource[Out, Mat] = new SubSource(delegate.limit(n))
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitReachedException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `n`.
+   * A zero-cost element can still pass after the total reaches `n`.
+   * If the next element would put the total over `n`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -830,13 +836,13 @@ final class SubSource[Out, Mat](
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' upstream emits and the accumulated cost has not reached max
+   * '''Emits when''' upstream emits and the total cost including that element is at most `n`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the accumulated cost has not reached max
+   * '''Completes when''' upstream completes normally, even if the total cost equals `n`
    *
-   * '''Errors when''' the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds `n`
    *
    * '''Cancels when''' downstream cancels
    *
@@ -875,10 +881,10 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.scan(zero)(f.apply))
 
   /**
-   * Similar to `scan` but with an asynchronous function,
-   * emits its current value which starts at `zero` and then
-   * applies the current and next value to the given function `f`,
-   * emitting a `Future` that resolves to the next current value.
+   * Each materialized substream emits `zero` on first demand, even if it
+   * completes normally without an input element. For each input element,
+   * `f` takes the current value and the element and returns a `CompletionStage`.
+   * The operator emits the resolved value and uses it as the next accumulator.
    *
    * If the function `f` throws an exception and the supervision decision is
    * [[pekko.stream.Supervision.Restart]] current value starts at `zero` again
@@ -892,11 +898,11 @@ final class SubSource[Out, Mat](
    *
    * Note that the `zero` value must be immutable.
    *
-   * '''Emits when''' the future returned by f` completes
+   * '''Emits when''' downstream first requests an element (`zero`), then when each `CompletionStage` completes successfully
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the last future returned by `f` completes
+   * '''Completes when''' upstream has completed and the operator has emitted `zero` and any pending result
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1089,6 +1095,9 @@ final class SubSource[Out, Mat](
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
+   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
    * group is dropped.
@@ -1116,6 +1125,9 @@ final class SubSource[Out, Mat](
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
@@ -1170,59 +1182,57 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.dropWithin(duration.toScala))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. Complete without emitting the first element for which
+   * `p` returns `false`. If this is the first element, the result is empty.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * The stopping condition applies separately to each substream.
+   * Input buffering may have requested more elements than this stage processes.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive` or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    */
   def takeWhile(p: function.Predicate[? >: Out]): SubSource[Out, Mat] = takeWhile(p, inclusive = false)
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time, including the first failed element iff inclusive is true
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. When `p` first returns `false`, emit that element
+   * only if `inclusive` is `true`, then complete without waiting for another element.
+   * This also applies to the first element.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * The stopping condition applies separately to each substream.
+   * Input buffering may have requested more elements than this stage processes.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`, or when it first returns `false` and `inclusive` is `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive`) or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    */
   def takeWhile(p: function.Predicate[? >: Out], inclusive: Boolean): SubSource[Out, Mat] =
     new SubSource(delegate.takeWhile(p.test, inclusive))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns true for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements up to and including the first element for which `p` returns `true`, then complete.
+   * If the first element matches, emit just that element.
    *
-   * '''Emits when''' the predicate is false or the first time the predicate is true
+   * The stopping condition applies separately to each substream.
+   * Input buffering may have requested more elements than this stage processes.
+   *
+   * '''Emits when''' `p` returns `false` or first returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' after predicate returned true or upstream completes
+   * '''Completes when''' `p` first returns `true` or upstream completes
    *
-   * '''Cancels when''' after predicate returned true or downstream cancels
+   * '''Cancels when''' `p` first returns `true` or downstream cancels
    *
    * See also [[SubSource.limit]], [[SubSource.limitWeighted]], [[SubSource.takeWhile]]
    * @since 1.2.0
@@ -1425,12 +1435,11 @@ final class SubSource[Out, Mat](
    *
    * It will keep trying to recover indefinitely, if you want to limit the number of attempts, use `recoverWithRetries`.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
@@ -1449,12 +1458,11 @@ final class SubSource[Out, Mat](
    * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
    * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
@@ -1671,20 +1679,22 @@ final class SubSource[Out, Mat](
     })
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use `recover` to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If `pf` matches, downstream receives the exception returned by `pf`.
+   * Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -1692,20 +1702,22 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.mapError(pf))
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use `recover` to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If the exception is an instance of `clazz` or a subclass, downstream
+   * receives the exception returned by `f`. Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -1937,7 +1949,8 @@ final class SubSource[Out, Mat](
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1972,7 +1985,8 @@ final class SubSource[Out, Mat](
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2011,49 +2025,53 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.buffer(size, overflowStrategy))
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements)
-   * and returns a pair containing a strict sequence of the taken element
-   * and a stream representing the remaining elements. If ''n'' is zero or negative, then this will return a pair
-   * of an empty collection and a stream containing the whole upstream unchanged.
+   * Within each substream, this operator emits one pair: a prefix of up to `n` elements
+   * and a source for the remaining elements.
+   * If upstream completes early, the pair contains the available prefix and an empty tail.
+   * If `n` is zero or negative, the prefix is empty and the tail contains the entire input.
    *
-   * In case of an upstream error, depending on the current state
-   *  - the master stream signals the error if less than `n` elements has been seen, and therefore the substream
-   *    has not yet been emitted
-   *  - the tail substream signals the error after the prefix and tail has been emitted by the main stream
-   *    (at that point the main stream has already completed)
+   * An upstream failure before the pair is emitted fails the output of this operator. A later upstream
+   * failure is signalled on the still-open tail instead.
    *
-   * '''Emits when''' the configured number of prefix elements are available. Emits this prefix, and the rest
-   * as a substream
+   * Materialize a live tail promptly, even if only to cancel it. The subscription timeout
+   * (`pekko.stream.materializer.subscription-timeout.timeout`, default `5s`) is not a deadline for
+   * consuming the tail. Observe the tail consumer's result to check whether processing succeeded.
    *
-   * '''Backpressures when''' downstream backpressures or substream backpressures
+   * '''Emits when''' there is demand and either the prefix is ready or upstream has completed normally
    *
-   * '''Completes when''' prefix elements has been consumed and substream has been consumed
+   * '''Backpressures when''' downstream has not requested the pair or the live tail backpressures
    *
-   * '''Cancels when''' downstream cancels or substream cancels
+   * '''Completes when''' the pair has been emitted, without waiting for the tail to be consumed
+   *
+   * '''Cancels when''' downstream cancels before the pair is emitted, the live tail is cancelled,
+   * or an unmaterialized tail times out in `cancel` mode (the default)
    */
   def prefixAndTail(n: Int): SubSource[
     pekko.japi.Pair[java.util.List[Out @uncheckedVariance], javadsl.Source[Out @uncheckedVariance, NotUsed]], Mat] =
     new SubSource(delegate.prefixAndTail(n).map { case (taken, tail) => pekko.japi.Pair(taken.asJava, tail.asJava) })
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements),
-   * then apply `f` on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
-   * This method returns a flow consuming the rest of the stream producing the materialized flow's output.
+   * Collects up to `n` elements and passes this prefix to `f` to select a nested flow. Only the remaining
+   * elements are sent to that flow. If upstream completes normally before emitting `n` elements,
+   * `f` receives the shorter prefix. The selected flow then sees completed input and can still emit elements.
    *
-   * '''Emits when''' the materialized flow emits.
-   *  Notice the first `n` elements are buffered internally before materializing the flow and connecting it to the rest of the upstream - producing elements at its own discretion (might 'swallow' or multiply elements).
+   * <strong>Emits when</strong> the nested flow emits and downstream has demand.
    *
-   * '''Backpressures when''' downstream backpressures
+   * <strong>Backpressures when</strong> the nested flow's input backpressures. For positive `n` on a live upstream,
+   * downstream demand normally starts prefix collection. The operator can collect the whole prefix
+   * without another downstream request. After materialization, the nested flow's input drives further pulls.
+   * A flow with independent input and output can keep consuming input after its output completes.
    *
-   * '''Completes when''' the materialized flow completes.
-   *  If upstream completes before producing `n` elements, `f` will be applied with the provided elements,
-   *  the resulting flow will be materialized and signalled for upstream completion, it can then complete or continue to emit elements at its own discretion.
+   * <strong>Completes when</strong> the nested flow's output completes.
    *
-   * '''Cancels when''' the materialized flow cancels.
-   *  Notice that when downstream cancels prior to prefix completion, the cancellation cause is stashed until prefix completion (or upstream completion) and then handed to the materialized flow.
+   * <strong>Cancels when</strong> the nested flow cancels its input. If downstream cancellation reaches this operator
+   * before the nested flow materializes, the default `EagerCancellation` policy cancels without calling `f`.
+   * The opt-in `PropagateToNested` policy, available through
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, lets the operator continue
+   * collecting the prefix. If the nested flow materializes, the operator cancels its output with the original cause.
    *
-   *  @param n the number of elements to accumulate before materializing the downstream flow.
-   *  @param f a function that produces the downstream flow based on the upstream's prefix.
+   * @param n the maximum number of elements to collect for the prefix
+   * @param f selects the nested flow from the prefix
    */
   def flatMapPrefix[Out2, Mat2](
       n: Int,
@@ -2067,6 +2085,10 @@ final class SubSource[Out, Mat](
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2084,6 +2106,11 @@ final class SubSource[Out, Mat](
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
    * `parallelism` can be used to config the max inflight sources, which will be materialized at the same time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
+   * A later source's failure may be delayed until it is that source's turn to emit.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2103,6 +2130,10 @@ final class SubSource[Out, Mat](
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by merging, where at most `breadth`
    * substreams are being consumed at any given time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2361,27 +2392,27 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.divertTo(sinkGraph(that), when.test))
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
-   * '''Emits when''' element is available and demand exists from the downstream; the element will
-   * also be sent to the wire-tap Sink if there is demand.
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels
+   * '''Cancels when''' the main output cancels
    */
   def wireTap(that: Graph[? <: SinkShape[? >: Out], ?]): SubSource[Out, Mat] =
     new SubSource(delegate.wireTap(sinkGraph(that)))
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -2395,8 +2426,8 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.merge(sourceGraph(that)))
 
   /**
-   * Merge the given [[Source]]s to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -2461,7 +2492,7 @@ final class SubSource[Out, Mat](
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' all upstreams complete if `eagerClose` is `false`, otherwise when any completes.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -2486,7 +2517,10 @@ final class SubSource[Out, Mat](
    *
    * '''Emits when''' an element is available from some input and each input emits at least one element from stream start
    *
-   * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
+   * '''Backpressures when''' an input has a list waiting for demand. That input is not pulled again until its list is emitted.
+   *
+   * '''Completes when''' all upstreams complete (eagerComplete=false) or one upstream completes (eagerComplete=true),
+   * after emitting any pending lists
    */
   def mergeLatest[M](
       that: Graph[? <: SourceShape[? <: Out], M],
@@ -2496,7 +2530,8 @@ final class SubSource[Out, Mat](
   /**
    * Merge two sources. Prefer one source if both sources have elements ready.
    *
-   * '''emits''' when one of the inputs has an element available. If multiple have elements available, prefer the 'right' one when 'preferred' is 'true', or the 'left' one when 'preferred' is 'false'.
+   * '''emits''' when either input has an element available. When both do, `preferred = true` favors this
+   * stream (left) and `preferred = false` favors `that` (right).
    *
    * '''backpressures''' when downstream backpressures
    *
@@ -2678,8 +2713,8 @@ final class SubSource[Out, Mat](
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -2694,8 +2729,8 @@ final class SubSource[Out, Mat](
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -2709,15 +2744,13 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.backpressureTimeout(timeout.toScala))
 
   /**
-   * Injects additional elements if upstream does not emit for a configured amount of time. In other words, this
-   * operator attempts to maintains a base rate of emitted elements towards the downstream.
+   * Injects additional elements when upstream is idle for `maxIdle`. The idle period restarts when the operator
+   * receives an upstream element or injects one, not when it delivers a buffered upstream element downstream.
+   * `maxIdle` is not a minimum gap between downstream elements.
    *
-   * If the downstream backpressures then no element is injected until downstream demand arrives. Injected elements
-   * do not accumulate during this period.
+   * Available upstream elements take precedence. No keep-alive elements are generated or queued without downstream demand.
    *
-   * Upstream elements are always preferred over injected elements.
-   *
-   * '''Emits when''' upstream emits an element or if the upstream was idle for the configured period
+   * '''Emits when''' there is downstream demand and either an upstream element is available or the idle period has elapsed
    *
    * '''Backpressures when''' downstream backpressures
    *

@@ -23,7 +23,13 @@ Emit each incoming element to each of `n` outputs.
 
 ## Example
 
-Here is an example that is using `Broadcast` to aggregate different values from a `Source` of integers.
+`Broadcast` sends the integers 1 through 10 to three sinks. The first counts the elements, the second
+finds the minimum and the third finds the maximum. Because the input is non-empty, the last two sinks
+can use `reduce` to start with the first element. Starting the minimum at zero would give a result
+that is not in the input.
+
+The graph materializes all three results. When the stream completes, the count is 10, the minimum is 1
+and the maximum is 10.
 
 Scala
 :   @@snip [BroadcastDocExample.scala](/docs/src/test/scala/docs/stream/operators/BroadcastDocExample.scala) { #broadcast }
@@ -31,7 +37,8 @@ Scala
 Java
 :   @@snip [BroadcastDocExample.java](/docs/src/test/java/jdocs/stream/operators/BroadcastDocExample.java) { #import #broadcast }
 
-Note that asynchronous boundary for the output streams must be added explicitly if it's desired to run them in parallel.
+The next graph uses the same source and sinks with an asynchronous boundary on each branch.
+The branches can now run in parallel, but they need not run at the same time. The results are the same.
 
 Scala
 :   @@snip [BroadcastDocExample.scala](/docs/src/test/scala/docs/stream/operators/BroadcastDocExample.scala) { #broadcast-async }

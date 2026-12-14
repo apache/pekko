@@ -613,6 +613,20 @@ class SupervisorSpec
     killExpectNoRestart(pingpong)
   }
 
+  "rounds only positive restart windows below one millisecond up to one millisecond" in {
+    import SupervisorStrategy.{ defaultDecider, withinTimeRangeOption }
+
+    val one = OneForOneStrategy(2, 500.microseconds)(defaultDecider)
+    val all = new AllForOneStrategy(2, java.time.Duration.ofNanos(900000), defaultDecider)
+
+    withinTimeRangeOption(one.withinTimeRange) should ===(Some(1.millisecond))
+    withinTimeRangeOption(all.withinTimeRange) should ===(Some(1.millisecond))
+    withinTimeRangeOption(Duration.Zero) should ===(Some(Duration.Zero))
+    withinTimeRangeOption(1.millisecond) should ===(Some(1.millisecond))
+    withinTimeRangeOption(1500.microseconds) should ===(Some(1500.microseconds))
+    withinTimeRangeOption(Duration.Inf) should ===(None)
+  }
+
   "respects maxNrOfRetries with withinTimeRange whose toMillis exceeds Int.MaxValue (OneForOneStrategy)" in {
     // 30 days = 2,592,000,000 ms which silently overflowed to a negative Int before the fix,
     // causing retriesInWindowOkay to always return true (unlimited restarts)

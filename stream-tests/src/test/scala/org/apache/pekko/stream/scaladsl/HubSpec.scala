@@ -20,13 +20,15 @@ import org.apache.pekko
 import pekko.Done
 import pekko.stream.ThrottleMode
 import pekko.stream.impl.ActorPublisher
+import pekko.stream.stage.GraphStageLogic
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
-import pekko.stream.{ KillSwitches, Materializer }
+import pekko.stream.{ Attributes, KillSwitches, Materializer }
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
 
@@ -83,20 +85,40 @@ class HubSpec extends StreamSpec {
       result.futureValue.sorted should ===(1 to 5)
     }
 
-    "notify new producers if consumer cancels after a few elements" in {
-      val (sink, result) = MergeHub.source[Int](16).take(5).toMat(Sink.seq)(Keep.both).run()
-      val upstream1 = TestPublisher.probe[Int]()
-      val upstream2 = TestPublisher.probe[Int]()
+    "notify new producers and release producer demand after consumer cancellation" in {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new MergeHub[Int](16) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
 
-      Source.fromPublisher(upstream1).runWith(sink)
-      for (i <- 1 to 5) upstream1.sendNext(i)
+      assertAllStagesStopped {
+        val ((sink, _), result) = Source.fromGraph(hub).take(5).toMat(Sink.seq)(Keep.both).run()
+        val first = TestPublisher.probe[Int]()
+        val second = TestPublisher.probe[Int]()
 
-      upstream1.expectCancellation()
-      result.futureValue.sorted should ===(1 to 5)
+        Source.fromPublisher(first).runWith(sink)
+        Source.fromPublisher(second).runWith(sink)
+        for (i <- 1 to 3) first.sendNext(i)
+        for (i <- 4 to 5) second.sendNext(i)
 
-      Source.fromPublisher(upstream2).runWith(sink)
+        result.futureValue.sorted should ===(1 to 5)
+        first.expectCancellation()
+        second.expectCancellation()
 
-      upstream2.expectCancellation()
+        val late = TestPublisher.probe[Int]()
+        Source.fromPublisher(late).runWith(sink)
+        late.expectCancellation()
+      }
+
+      // Inspect only after the actor has stopped, without adding an accessor to the stage.
+      val logic = materializedLogic.future.futureValue
+      val field = logic.getClass.getDeclaredField("demands")
+      field.setAccessible(true)
+      field.get(logic).asInstanceOf[scala.collection.mutable.LongMap[?]].nonEmpty shouldBe false
     }
 
     "respect buffer size" in {
@@ -152,101 +174,91 @@ class HubSpec extends StreamSpec {
       sub.cancel()
     }
 
-    "cancel new producers when maxTotalBufferSize is exceeded" in {
+    "apply maxTotalBufferSize only at admission" in pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
       val downstream = TestSubscriber.manualProbe[Int]()
-      // perProducerBufferSize=4, maxTotalBufferSize=3
-      val sink = Sink.fromSubscriber(downstream).runWith(MergeHub.source[Int](4, 3))
-
+      val sink = Sink.fromSubscriber(downstream).runWith(
+        MergeHub.source[Int](perProducerBufferSize = 5, maxTotalBufferSize = 3))
       val sub = downstream.expectSubscription()
+      val fourth = Promise[Option[(Int, Int)]]()
+      val fifth = Promise[Option[(Int, Int)]]()
 
-      // Producer connects and pushes 4 elements
-      val upstream1 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream1).runWith(sink)
-      for (i <- 1 to 4) upstream1.sendNext(i)
+      def expectRejected(): Unit = {
+        val producer = TestPublisher.probe[Int]()
+        Source.fromPublisher(producer).runWith(sink)
+        producer.expectCancellation()
+      }
 
-      // Consume 1 element: proves all 4 were enqueued (counter was 4, now 3 = threshold)
-      sub.request(1)
-      downstream.expectNext(1)
+      try {
+        // Keep the producer fused with the hub sink: it pulls again only after enqueueing the previous element.
+        Source.unfoldAsync[Int, Int](1) {
+          case 4 =>
+            testActor ! "ready for 4"
+            fourth.future
+          case 5 =>
+            testActor ! "ready for 5"
+            fifth.future
+          case n => Future.successful(Some((n + 1, n)))
+        }.runWith(sink)
 
-      // Buffer count (3) >= maxTotalBufferSize (3): new producer is rejected
-      val upstream2 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream2).runWith(sink)
-      upstream2.expectCancellation()
+        // With no downstream demand, three elements are buffered. The admitted producer still has credit.
+        expectMsg("ready for 4")
+        expectRejected()
+        fourth.success(Some((5, 4)))
+        expectMsg("ready for 5")
+        expectRejected() // four buffered
 
-      sub.cancel()
+        sub.request(1)
+        downstream.expectNext(1)
+        expectRejected() // back at the threshold
+        sub.request(1)
+        downstream.expectNext(2)
+
+        // A new producer can enqueue 99 while 3 and 4 are still buffered.
+        Source.unfold(false) {
+          case false => Some((true, 99))
+          case true  =>
+            testActor ! "accepted 99"
+            None
+        }.runWith(sink)
+        expectMsg("accepted 99")
+        fifth.success(None)
+
+        sub.request(3)
+        val remaining = downstream.expectNextN(3)
+        remaining should contain theSameElementsAs (List(3, 4, 99))
+        remaining.indexOf(3) should be < remaining.indexOf(4)
+      } finally {
+        sub.cancel()
+        fourth.trySuccess(None)
+        fifth.trySuccess(None)
+      }
     }
 
-    "allow new producers after elements are consumed from the aggregate buffer" in {
-      val downstream = TestSubscriber.manualProbe[Int]()
-      // perProducerBufferSize=4, maxTotalBufferSize=3
-      val sink = Sink.fromSubscriber(downstream).runWith(MergeHub.source[Int](4, 3))
+    "allow new and existing producers after draining the buffer" in {
+      pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+        val downstream = TestSubscriber.manualProbe[Int]()
+        val sink = Sink.fromSubscriber(downstream).runWith(MergeHub.source[Int](4, 3))
+        val sub = downstream.expectSubscription()
 
-      val sub = downstream.expectSubscription()
+        try {
+          val existing = TestPublisher.probe[Int]()
+          Source.fromPublisher(existing).runWith(sink)
+          for (i <- 1 to 4) existing.sendNext(i)
+          sub.request(4)
+          downstream.expectNext(1, 2, 3, 4)
 
-      // First producer connects and pushes 4 elements
-      val upstream1 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream1).runWith(sink)
-      for (i <- 1 to 4) upstream1.sendNext(i)
+          // The original producer needs replenished credit to deliver a fifth element.
+          existing.sendNext(5)
+          sub.request(1)
+          downstream.expectNext(5)
 
-      // Consume 1 to prove all 4 were enqueued (counter was 4, now 3 = threshold)
-      sub.request(1)
-      downstream.expectNext(1)
-
-      // Second producer is cancelled because buffer count (3) >= threshold (3)
-      val upstream2 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream2).runWith(sink)
-      upstream2.expectCancellation()
-
-      // Consume all remaining elements, freeing the buffer (counter drops to 0 < 3)
-      sub.request(3)
-      downstream.expectNext(2)
-      downstream.expectNext(3)
-      downstream.expectNext(4)
-
-      // Now a new producer should be accepted and its element delivered
-      val upstream3 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream3).runWith(sink)
-      upstream3.sendNext(5)
-      sub.request(1)
-      downstream.expectNext(5)
-
-      sub.cancel()
-    }
-
-    "allow already admitted producers to continue when buffer is full" in {
-      val downstream = TestSubscriber.manualProbe[Int]()
-      // perProducerBufferSize=4, maxTotalBufferSize=3
-      val sink = Sink.fromSubscriber(downstream).runWith(MergeHub.source[Int](4, 3))
-
-      val sub = downstream.expectSubscription()
-
-      // First producer connects and pushes 4 elements (counter = 4 > threshold 3)
-      val upstream1 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream1).runWith(sink)
-      for (i <- 1 to 4) upstream1.sendNext(i)
-
-      // Consume 1 to prove elements were enqueued (counter = 3 = threshold)
-      sub.request(1)
-      downstream.expectNext(1)
-
-      // New producer is rejected
-      val upstream2 = TestPublisher.probe[Int]()
-      Source.fromPublisher(upstream2).runWith(sink)
-      upstream2.expectCancellation()
-
-      // But the already admitted producer can still push (it has remaining demand)
-      // Consume all remaining to make room and generate demand signals
-      sub.request(3)
-      downstream.expectNext(2)
-      downstream.expectNext(3)
-      downstream.expectNext(4)
-
-      // First producer received demand signal and can push more
-      upstream1.sendNext(5)
-      sub.request(1)
-      downstream.expectNext(5)
-
-      sub.cancel()
+          val joining = TestPublisher.probe[Int]()
+          Source.fromPublisher(joining).runWith(sink)
+          joining.sendNext(6)
+          sub.request(1)
+          downstream.expectNext(6)
+        } finally sub.cancel()
+      }
     }
 
     "work with long streams" in {
@@ -813,6 +825,20 @@ class HubSpec extends StreamSpec {
       result2.futureValue should ===(1 to 9 by 2)
     }
 
+    "keep routing to a drain alongside a worker" in {
+      val source = Source(0 until 6)
+        .runWith(PartitionHub.sink((size, job) => job % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+      val discarded = Vector.newBuilder[Int]
+      val drain = source.map { job =>
+        discarded += job
+        job
+      }.runWith(Sink.ignore)
+      val worker = source.runWith(Sink.seq)
+
+      val (_, received) = Await.result(drain.zip(worker), 3.seconds.dilated)
+      Set(discarded.result(), received.toVector) should ===(Set(Vector(0, 2, 4), Vector(1, 3, 5)))
+    }
+
     "be able to use as round-robin router" in {
       val source = Source(0 until 10).runWith(PartitionHub.statefulSink(() => {
           var n = 0L
@@ -1019,6 +1045,22 @@ class HubSpec extends StreamSpec {
       Thread.sleep(10)
 
       source.runWith(Sink.seq).futureValue should ===(Nil)
+    }
+
+    "complete a late consumer while an earlier consumer drains its queue" in {
+      pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+        val hub = Source(0 to 3)
+          .runWith(PartitionHub.sink[Int]((size, elem) => elem % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+        val slow = hub.runWith(TestSink[Int]())
+        val fast = hub.runWith(TestSink[Int]())
+
+        slow.request(1).expectNext(0)
+        // Seeing completion proves the hub has processed upstream finish. The slow queue still holds 2.
+        fast.request(3).expectNext(1, 3).expectComplete()
+
+        hub.runWith(TestSink[Int]()).ensureSubscription().expectComplete()
+        slow.request(2).expectNext(2).expectComplete()
+      }
     }
 
     "remember completion for materialisations after completion" in {

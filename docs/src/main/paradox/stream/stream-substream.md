@@ -78,8 +78,22 @@ Java
 
 ![stream-substream-groupBy3.png](../images/stream-substream-groupBy3.png)
 
-You can limit the number of active substreams running and being merged at a time,
+You can limit how many substreams the merge consumes at a time
 with either the @apidoc[mergeSubstreamsWithParallelism](stream.*.SubFlow) {scala="#mergeSubstreamsWithParallelism(parallelism:Int):F[Out]" java="#mergeSubstreamsWithParallelism(int)"} or @apidoc[concatSubstreams](stream.*.SubFlow) {scala="#concatSubstreams:F[Out]" java="#concatSubstreams()"} method.
+
+Here, `groupBy` allows three keys. The input contains all three remainders, and each group stays open
+until the input ends. Giving the merge three slots lets it consume all three groups at once. This bound
+fits this example, not every use of `groupBy`. The result contains all ten numbers in order within
+each group, but the groups can interleave.
+
+Scala
+:   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #boundedMerge }
+
+Java
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #boundedMerge }
+
+**Counterexamples: do not run these graphs.** With the same input, a two-slot merge and
+`concatSubstreams` (one slot) can both deadlock. The snippets only build the graphs.
 
 Scala
 :   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #groupBy4 }
@@ -87,12 +101,10 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #groupBy4 }
 
-However, since the number of running (i.e. not yet completed) substreams is capped,
-be careful so that these methods do not cause deadlocks with back pressure like in the below diagram.
-
-Element one and two leads to two created substreams, but since the number of substreams are capped to 2 
-when element 3 comes in it cannot lead to creation of a new substream until one of the previous two are completed 
-and this leads to the stream being deadlocked.
+In the diagram below, elements 1 and 2 occupy both merge slots with their groups. Element 3 opens a
+third group, but the merge cannot accept it until a slot is free. While that group is waiting,
+`groupBy` cannot pull the rest of the input, so the first two groups cannot finish and free a slot.
+With `concatSubstreams`, the same dependency arises at element 2.
 
 ![stream-substream-groupBy4.png](../images/stream-substream-groupBy4.png)
 

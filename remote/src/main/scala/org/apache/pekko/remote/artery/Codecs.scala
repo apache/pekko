@@ -559,7 +559,8 @@ private[remote] class Decoder(
           }
         } catch {
           case NonFatal(e) =>
-            log.warning("Dropping message due to: {}", e)
+            // Keep the text for plain loggers and the cause for backends that render stack traces.
+            log.warning(e, "Dropping message due to: {}", e)
             pull(in)
         }
 
