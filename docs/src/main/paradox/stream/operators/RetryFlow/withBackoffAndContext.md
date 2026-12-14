@@ -23,7 +23,8 @@ Wrap the given @apidoc[FlowWithContext] and retry individual elements in that st
 When an element is emitted by the wrapped `flow` it is passed to the `decideRetry` function, which may return an element to retry in the `flow`. 
 
 The retry backoff is controlled by the `minBackoff`, `maxBackoff` and `randomFactor` parameters.
-At most `maxRetries` will be made after the initial try.
+`maxRetries` limits retries per element after the initial attempt. Use `0` for no retries.
+Any negative value lets `decideRetry` request retries without a count limit.
 
 The wrapped `flow` must have **one-in one-out semantics**. It may not filter, nor duplicate elements. The `RetryFlow` will fail if two elements are emitted from the `flow`, it will be stuck "forever" if nothing is emitted. Just one element will be emitted into the `flow` at any time. The `flow` needs to emit an element before the next will be emitted to it. 
 

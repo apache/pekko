@@ -14,7 +14,6 @@
 package org.apache.pekko.stream.javadsl;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -75,31 +74,44 @@ public class RetryFlowTest extends StreamTestJupiter {
   }
 
   @Test
-  public void withBackoffShouldRejectNegativeMaxRetries() {
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            RetryFlow.withBackoff(
-                Duration.ofMillis(1),
-                Duration.ofSeconds(1),
-                0d,
-                -1,
-                Flow.of(Integer.class),
-                (in, out) -> Optional.empty()));
+  public void withBackoffShouldLetTheDeciderStopRetriesForANegativeLimit() {
+    final Flow<Integer, Integer, NotUsed> flow = Flow.of(Integer.class).map(i -> i + 1);
+    final Flow<Integer, Integer, NotUsed> retryFlow =
+        RetryFlow.withBackoff(
+            Duration.ofMillis(1),
+            Duration.ofSeconds(1),
+            0d,
+            -1,
+            flow,
+            (in, out) -> out < 10 ? Optional.of(out) : Optional.empty());
+
+    final TestSubscriber.Probe<Integer> sink =
+        Source.single(7).via(retryFlow).runWith(TestSink.create(system), system);
+    sink.request(2);
+    sink.expectNext(10);
+    sink.expectComplete();
   }
 
   @Test
-  public void withBackoffAndContextShouldRejectNegativeMaxRetries() {
-    assertThrows(
-        IllegalArgumentException.class,
-        () ->
-            RetryFlow.withBackoffAndContext(
-                Duration.ofMillis(1),
-                Duration.ofSeconds(1),
-                0d,
-                -1,
-                FlowWithContext.<Integer, String>create(),
-                (in, out) -> Optional.empty()));
+  public void withBackoffAndContextShouldLetTheDeciderStopRetriesForANegativeLimit() {
+    final FlowWithContext<Integer, String, Integer, String, NotUsed> flow =
+        FlowWithContext.<Integer, String>create().map(i -> i + 1);
+    final FlowWithContext<Integer, String, Integer, String, NotUsed> retryFlow =
+        RetryFlow.withBackoffAndContext(
+            Duration.ofMillis(1),
+            Duration.ofSeconds(1),
+            0d,
+            -2,
+            flow,
+            (in, out) -> out.first() < 11 ? Optional.of(out) : Optional.empty());
+
+    final TestSubscriber.Probe<Pair<Integer, String>> sink =
+        Source.single(Pair.create(7, "order"))
+            .via(retryFlow)
+            .runWith(TestSink.create(system), system);
+    sink.request(2);
+    sink.expectNext(Pair.create(11, "order"));
+    sink.expectComplete();
   }
 
   @Test

@@ -50,8 +50,6 @@ import pekko.util.OptionVal
     decideRetry: (In, Out) => Option[In])
     extends GraphStage[BidiShape[In, In, Out, Out]] {
 
-  require(maxRetries >= 0, "maxRetries must be non-negative")
-
   private val externalIn = Inlet[In]("RetryFlow.externalIn")
   private val externalOut = Outlet[Out]("RetryFlow.externalOut")
 
@@ -148,7 +146,8 @@ import pekko.util.OptionVal
     private def planRetry(element: In): Unit = {
       val delay = RetrySupport.calculateDelay(retryNo, minBackoff, maxBackoff, randomFactor)
       elementInProgress = OptionVal.Some(element)
-      retryNo += 1
+      // An unlimited retry count must not wrap into a negative limit or reset the backoff.
+      if (retryNo < Int.MaxValue) retryNo += 1
       pull(internalIn)
       scheduleOnce(RetryFlowCoordinator.RetryCurrentElement, delay)
     }
