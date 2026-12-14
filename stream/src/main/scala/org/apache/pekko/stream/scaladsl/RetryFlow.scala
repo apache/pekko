@@ -31,14 +31,16 @@ object RetryFlow {
    * The implementation of the `RetryFlow` requires that `flow` follows strict first-in-first-out and
    * one-in-one-out semantics, i.e., the [[pekko.stream.scaladsl.Flow Flow]] may neither filter elements,
    * nor emit more than one element per incoming element. The `RetryFlow` will fail if two elements
-   * are emitted for one incoming element. Any sort of batching, grouping, or filtering
-   * will make it hang forever.
+   * are emitted for one incoming element, and waits if the wrapped flow stays open without a response.
    *
    * Just one element will be emitted into the `flow` at any time.
    * Let's say the flow is handling an element, either first-time executing some calculation, or retrying.
    * The next element won't be emitted into the flow until the current element has been finished processing.
    * By finished, it means either succeed the very first attempt, succeed after a few attempts, or get dropped after
    * using up `maxRetries` retries.
+   *
+   * A retry is sent only after the backoff and when the wrapped flow can accept input. If the
+   * wrapped flow stops accepting input normally, a final response, if present, is delivered without retrying.
    *
    * @param minBackoff minimum duration to backoff between issuing retries
    * @param maxBackoff maximum duration to backoff between issuing retries
@@ -70,13 +72,17 @@ object RetryFlow {
    *
    * The implementation of the `RetryFlow` requires that `flow` follows one-in-one-out semantics,
    * the [[pekko.stream.scaladsl.FlowWithContext FlowWithContext]] may not filter elements,
-   * nor emit more than one element per incoming element. The `RetryFlow` will fail if two elements are
-   * emitted from the `flow`, it will be stuck "forever" if nothing is emitted. Just one element will
-   * be emitted into the `flow` at any time. The `flow` needs to emit an element before the next
-   * will be emitted to it.
+   * nor emit more than one element per incoming element. The `RetryFlow` will fail if two elements
+   * are emitted for one incoming element, and waits if the wrapped flow stays open without a response.
+   *
+   * Just one element will be emitted into the `flow` at any time.
+   * The `flow` needs to emit an element before the next will be emitted to it.
    *
    * The wrapped `flow` and `decideRetry` take the additional context parameters which can be a context,
    * or used to control retrying with other information.
+   *
+   * A retry is sent only after the backoff and when the wrapped flow can accept input. If the
+   * wrapped flow stops accepting input normally, a final response, if present, is delivered without retrying.
    *
    * @param minBackoff minimum duration to backoff between issuing retries
    * @param maxBackoff maximum duration to backoff between issuing retries
