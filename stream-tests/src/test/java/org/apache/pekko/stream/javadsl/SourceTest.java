@@ -961,6 +961,25 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustWaitForDemandForTheFinalStatefulMapElement() throws Exception {
+    final var closed = new CompletableFuture<Integer>();
+    final var out =
+        Source.single(2)
+            .statefulMap(
+                () -> 10,
+                (state, elem) -> Pair.create(state + elem, elem),
+                state -> {
+                  closed.complete(state);
+                  return Optional.of(state);
+                })
+            .runWith(TestSink.create(system), system);
+
+    out.request(1).expectNext(2);
+    assertEquals(12, closed.get(3, TimeUnit.SECONDS));
+    out.request(1).expectNext(12).expectComplete();
+  }
+
+  @Test
   public void mustBeAbleToUseDropRepeated() throws Exception {
     final java.lang.Iterable<Integer> input = List.of(1, 1, 1, 2, 3, 3, 3, 4, 1, 5, 5, 5);
     final CompletionStage<String> result =
