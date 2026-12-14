@@ -14,11 +14,17 @@
 package org.apache.pekko.stream.scaladsl
 
 import scala.annotation.nowarn
-import scala.concurrent.{ Await, Future }
+import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.stream.testkit.{ StreamSpec, TestPublisher }
-import pekko.stream.{ AbruptTerminationException, ActorMaterializer, ActorMaterializerSettings, Materializer }
+import pekko.stream.{
+  AbruptStageTerminationException,
+  AbruptTerminationException,
+  ActorMaterializer,
+  ActorMaterializerSettings,
+  Materializer
+}
 
 import com.typesafe.config.ConfigFactory
 
@@ -103,6 +109,34 @@ class TakeLastSinkSpec
       val future: Future[Seq[Int]] = Source(input).runWith(Sink.takeLast(1))
       val result: Seq[Int] = Await.result(future, remainingOrDefault)
       result should be(Seq(4))
+    }
+  }
+
+  List(
+    "takeLast" -> Sink.takeLast[Int](2),
+    "last" -> Sink.last[Int],
+    "lastOption" -> Sink.lastOption[Int]).foreach { case (name, sink) =>
+    s"Sink.$name" must {
+      "fail the materialized value when stopped with a buffered element and no input boundary" in {
+        val materializer = Materializer(system)
+        val waiting = Promise[Unit]()
+        val result = try {
+          // The second pull confirms the sink has buffered the first element. No external
+          // publisher is present to signal a failure through onUpstreamFailure on shutdown.
+          val future = Source.unfoldAsync[Int, Int](0) {
+            case 0 => Future.successful(Some((1, 42)))
+            case _ =>
+              waiting.success(())
+              Future.never
+          }.runWith(sink)(materializer)
+
+          waiting.future.futureValue
+          future.value shouldBe None
+          future
+        } finally materializer.shutdown()
+
+        result.failed.futureValue shouldBe an[AbruptStageTerminationException]
+      }
     }
   }
 }

@@ -53,6 +53,37 @@ public class FlowDocTest extends AbstractJavaTest {
     system = null;
   }
 
+  // #flatMapPrefix
+  static Flow<Integer, Integer, NotUsed> scale(boolean keepFirst) {
+    return Flow.of(Integer.class)
+        .flatMapPrefix(
+            1,
+            prefix -> {
+              var data = Flow.of(Integer.class);
+              if (keepFirst) data = data.prepend(Source.from(prefix));
+              return !prefix.isEmpty() && prefix.get(0) == 1 ? data.map(n -> n * 10) : data;
+            });
+  }
+
+  // #flatMapPrefix
+
+  private static List<Integer> runScale(List<Integer> input, boolean keepFirst) throws Exception {
+    return Source.from(input)
+        .via(scale(keepFirst))
+        .runWith(Sink.seq(), system)
+        .toCompletableFuture()
+        .get(3, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void flatMapPrefixTreatsTheFirstElementAsAHeaderOrAsData() throws Exception {
+    assertEquals(List.of(20, 30), runScale(List.of(1, 2, 3), false));
+    assertEquals(List.of(10, 20, 30), runScale(List.of(1, 2, 3), true));
+    assertEquals(List.of(2, 1, 3), runScale(List.of(2, 1, 3), true));
+    assertEquals(List.of(), runScale(List.of(), false));
+    assertEquals(List.of(), runScale(List.of(), true));
+  }
+
   @Test
   public void sourceIsImmutable() throws Exception {
     // #source-immutable

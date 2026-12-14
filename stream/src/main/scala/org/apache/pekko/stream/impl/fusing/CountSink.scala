@@ -41,6 +41,7 @@ import pekko.stream.{ AbruptStageTerminationException, Attributes, Inlet, SinkSh
       private var counter: Long = 0L
       override def preStart(): Unit = pull(in)
       override def onPush(): Unit = {
+        val _ = grab(in)
         counter += 1
         pull(in)
       }

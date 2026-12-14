@@ -19,6 +19,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -67,6 +68,14 @@ public class SinkTest extends StreamTestJupiter {
     final List<Integer> list = List.of(1);
     final CompletionStage<Integer> future = Source.from(list).runWith(futSink, system);
     assertEquals(1, future.toCompletableFuture().get(1, TimeUnit.SECONDS).intValue());
+  }
+
+  @Test
+  public void queueShouldReturnAnEmptyOptionalAfterTheLastElement() throws Exception {
+    final SinkQueueWithCancel<String> queue = Source.single("A").runWith(Sink.queue(), system);
+
+    assertEquals(Optional.of("A"), queue.pull().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(Optional.empty(), queue.pull().toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test

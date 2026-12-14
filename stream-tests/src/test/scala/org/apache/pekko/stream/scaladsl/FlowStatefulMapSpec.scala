@@ -103,6 +103,22 @@ class FlowStatefulMapSpec extends StreamSpec {
       gate.ensure()
     }
 
+    "wait for demand for the final element before completing" in {
+      val closed = Promise[Int]()
+      val out = Source
+        .single(2)
+        .statefulMap(() => 10)((state, elem) => (state + elem, elem),
+          state => {
+            closed.success(state)
+            Some(state)
+          })
+        .runWith(TestSink[Int]())
+
+      out.request(1).expectNext(2)
+      closed.future.futureValue shouldBe 12
+      out.request(1).expectNext(12).expectComplete()
+    }
+
     "be able to resume" in {
       val gate = BeenCalledTimesGate()
       val testSink = Source(List(1, 2, 3, 4, 5))

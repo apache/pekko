@@ -27,8 +27,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.*;
+import java.util.Collections;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -103,6 +103,27 @@ public class SourceTest extends StreamTestJupiter {
             .toCompletableFuture()
             .get(3, TimeUnit.SECONDS);
     assertEquals(List.of("a", "b", "c"), result);
+  }
+
+  @Test
+  public void mustKeepRightWhenCompositeSourceIsFollowedByIdentityFlow() throws Exception {
+    final Source<Integer, Object> composite =
+        Source.fromGraph(
+            GraphDSL.create(
+                Source.single(1).<Object>mapMaterializedValue(unused -> "source"),
+                (builder, first) -> {
+                  final var increment = builder.add(Flow.of(Integer.class).map(value -> value + 1));
+                  builder.from(first).via(increment);
+                  return SourceShape.of(increment.out());
+                }));
+    final var result =
+        composite
+            .viaMat(Flow.of(Integer.class), Keep.<Object, Object>right())
+            .toMat(Sink.seq(), Keep.both())
+            .run(system);
+
+    assertEquals(List.of(2), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertSame(NotUsed.getInstance(), result.first());
   }
 
   @Test
@@ -544,6 +565,50 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustPreserveQueuedCompletionStagesBeforeTheirCallbacksAreHandled() throws Exception {
+    assertEquals(
+        List.of(2, 3), runQueuedCompletionStage(p -> p.complete(2)).get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(3), runQueuedCompletionStage(p -> p.complete(null)).get(3, TimeUnit.SECONDS));
+    final var cause = new IllegalStateException("inner source failed");
+    final var failed = runQueuedCompletionStage(p -> p.completeExceptionally(cause));
+    assertSame(
+        cause,
+        assertThrows(ExecutionException.class, () -> failed.get(3, TimeUnit.SECONDS)).getCause());
+  }
+
+  private CompletableFuture<List<Integer>> runQueuedCompletionStage(
+      java.util.function.Consumer<CompletableFuture<Integer>> publish) throws Exception {
+    final var head = new CompletableFuture<Integer>();
+    final var pending = new CompletableFuture<Integer>();
+    final var queued = new CompletableFuture<Void>();
+    final var published = new CompletableFuture<Void>();
+    final var output =
+        Source.from(List.of(1, 2, 3))
+            .flatMapConcat(
+                3,
+                n -> {
+                  if (n == 1) return Source.completionStage(head);
+                  if (n == 2) return Source.completionStage(pending);
+                  // Keep both callbacks in the mailbox until both stages have completed.
+                  queued.complete(null);
+                  published.get(3, TimeUnit.SECONDS);
+                  return Source.single(n);
+                })
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture();
+
+    try {
+      queued.get(3, TimeUnit.SECONDS);
+      head.complete(null);
+      publish.accept(pending);
+    } finally {
+      published.complete(null);
+    }
+    return output;
+  }
+
+  @Test
   public void mustBeAbleToUseFlatMapMerge() throws Exception {
     final TestKit probe = new TestKit(system);
     final Iterable<Integer> input1 = List.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
@@ -896,6 +961,25 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustWaitForDemandForTheFinalStatefulMapElement() throws Exception {
+    final var closed = new CompletableFuture<Integer>();
+    final var out =
+        Source.single(2)
+            .statefulMap(
+                () -> 10,
+                (state, elem) -> Pair.create(state + elem, elem),
+                state -> {
+                  closed.complete(state);
+                  return Optional.of(state);
+                })
+            .runWith(TestSink.create(system), system);
+
+    out.request(1).expectNext(2);
+    assertEquals(12, closed.get(3, TimeUnit.SECONDS));
+    out.request(1).expectNext(12).expectComplete();
+  }
+
+  @Test
   public void mustBeAbleToUseDropRepeated() throws Exception {
     final java.lang.Iterable<Integer> input = List.of(1, 1, 1, 2, 3, 3, 3, 4, 1, 5, 5, 5);
     final CompletionStage<String> result =
@@ -974,6 +1058,33 @@ public class SourceTest extends StreamTestJupiter {
         List.of("caf\u00e9", "", "end"),
         lines.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
     assertEquals(1, closes.get());
+  }
+
+  @Test
+  public void unfoldResourceReadsAFreshQueueOnEachRun() throws Exception {
+    // #unfold-resource-queue
+    final List<Optional<String>> entries =
+        List.of(
+            Optional.of("A"),
+            Optional.of("B"),
+            Optional.of("A"),
+            Optional.of("C"),
+            Optional.empty());
+
+    final Source<String, NotUsed> source =
+        Source.unfoldResource(
+            () -> new ArrayBlockingQueue<>(entries.size(), false, entries),
+            BlockingQueue::take,
+            queue -> {});
+
+    final CompletionStage<List<String>> result = source.runWith(Sink.seq(), system);
+    // #unfold-resource-queue
+
+    final List<String> expected = List.of("A", "B", "A", "C");
+    assertEquals(expected, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        source.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test

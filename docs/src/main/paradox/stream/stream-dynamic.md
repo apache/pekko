@@ -230,6 +230,9 @@ Pending jobs and jobs queued for all consumers count towards the same `bufferSiz
 shared buffer fills, the hub backpressures the producer. A backlog of jobs routed to one slow consumer
 can fill it even if other consumers are ready.
 
+Once the hub has processed upstream completion, a new consumer completes without receiving any jobs,
+even if existing consumers are still draining their queues.
+
 Unlike `BroadcastHub`, which gives each active subscriber a copy, `PartitionHub` routes an element
 to at most one consumer. A drain such as `Sink.ignore` counts towards the startup threshold and remains
 eligible for routing when a worker joins. For example, with just a drain and a worker connected,

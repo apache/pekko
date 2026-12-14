@@ -153,14 +153,28 @@ class InputStreamSinkSpec extends StreamSpec(UnboundedMailboxConfig) {
       inputStream.close()
     }
 
-    "throw exception when call read with wrong parameters" in {
+    "reject invalid destinations with the specified exceptions" in {
       val inputStream = Source.single(byteString).runWith(StreamConverters.asInputStream())
       val buf = new Array[Byte](3)
-      an[IllegalArgumentException] shouldBe thrownBy(inputStream.read(buf, -1, 2))
-      an[IllegalArgumentException] shouldBe thrownBy(inputStream.read(buf, 0, 5))
-      an[IllegalArgumentException] shouldBe thrownBy(inputStream.read(new Array[Byte](0), 0, 1))
-      an[IllegalArgumentException] shouldBe thrownBy(inputStream.read(buf, 0, -1))
-      inputStream.close()
+      try {
+        an[NullPointerException] shouldBe thrownBy(inputStream.read(null, 0, 0))
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(buf, -1, 2))
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(buf, 0, 5))
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(Array.emptyByteArray, 0, 1))
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(buf, 0, -1))
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(buf, buf.length + 1, 0))
+      } finally inputStream.close()
+    }
+
+    "reject overflowing destination ranges before consuming bytes" in {
+      val inputStream = Source.single(byteString).runWith(StreamConverters.asInputStream())
+      val buf = Array.fill[Byte](3)(-1)
+      try {
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(buf, Int.MaxValue, 1))
+        an[IndexOutOfBoundsException] shouldBe thrownBy(inputStream.read(buf, 1, Int.MaxValue))
+        buf.toSeq should ===(Seq[Byte](-1, -1, -1))
+        readN(inputStream, byteString.size) should ===((byteString.size, byteString))
+      } finally inputStream.close()
     }
 
     "successfully read several chunks at once" in {
@@ -258,17 +272,62 @@ class InputStreamSinkSpec extends StreamSpec(UnboundedMailboxConfig) {
       }
     }
 
+    for (firstRead <- List(true, false)) {
+      val which = if (firstRead) "the first read" else "a subsequent read"
+      s"report interruption during $which as an IOException" in {
+        val (probe, inputStream) = TestSource[ByteString]().toMat(StreamConverters.asInputStream())(Keep.both).run()
+        try {
+          if (!firstRead) {
+            probe.sendNext(ByteString(1))
+            inputStream.read() should ===(1)
+          }
+          val ex = intercept[IOException] {
+            Thread.currentThread().interrupt()
+            try inputStream.read()
+            finally {
+              val _ = Thread.interrupted() // Do not leave the test thread interrupted.
+            }
+          }
+          ex.getCause shouldBe a[InterruptedException]
+          probe.sendNext(ByteString(2))
+          inputStream.read() should ===(2)
+        } finally inputStream.close()
+      }
+    }
+
     "propagate error to InputStream" in {
       val readTimeout = 3.seconds
       val (probe, inputStream: InputStream) =
         TestSource[ByteString]().toMat(StreamConverters.asInputStream(readTimeout))(Keep.both).run()
       val error = new RuntimeException("failure")
-      probe.sendError(error)
-      val buffer = Array.ofDim[Byte](5)
-      val thrown = intercept[IOException] {
-        inputStream.read(buffer) should !==(-1)
-      }
-      thrown.getCause should ===(error)
+      try {
+        probe.sendError(error)
+        val thrown = intercept[IOException] {
+          inputStream.read(new Array[Byte](5))
+        }
+        (thrown.getCause should be).theSameInstanceAs(error)
+        inputStream.read() should ===(-1)
+      } finally inputStream.close()
+    }
+
+    "remain at EOF after a read that observed failure after copying bytes" in {
+      val sinkProbe = TestProbe()
+      val (probe, inputStream) = TestSource[ByteString]().toMat(testSink(sinkProbe))(Keep.both).run()
+      val error = new RuntimeException("failure")
+      try {
+        probe.sendNext(ByteString(11, 22))
+        sinkProbe.expectMsg(GraphStageMessages.Push)
+        probe.sendError(error)
+        sinkProbe.expectMsg(GraphStageMessages.Failure(error))
+
+        val buffer = Array.fill[Byte](5)(99)
+        val thrown = intercept[IOException] {
+          inputStream.read(buffer, 1, 4)
+        }
+        (thrown.getCause should be).theSameInstanceAs(error)
+        buffer.toList should ===(List[Byte](99, 11, 22, 99, 99))
+        inputStream.read() should ===(-1)
+      } finally inputStream.close()
     }
 
     "a read of length 0 should not request bytes from upstream" in {
@@ -276,7 +335,9 @@ class InputStreamSinkSpec extends StreamSpec(UnboundedMailboxConfig) {
       probe.ensureSubscription()
       probe.expectRequest()
 
-      inputStream.read(new Array[Byte](byteString.size), 0, 0) should ===(0)
+      inputStream.read(Array.emptyByteArray) should ===(0)
+      inputStream.read(Array.emptyByteArray, 0, 0) should ===(0)
+      inputStream.read(new Array[Byte](byteString.size), byteString.size, 0) should ===(0)
       probe.expectNoMessage()
 
       inputStream.close()

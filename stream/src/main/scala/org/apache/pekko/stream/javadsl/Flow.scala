@@ -39,7 +39,7 @@ import pekko.japi.Pair
 import pekko.japi.function
 import pekko.japi.function.Creator
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.stream.{ javadsl, _ }
 import pekko.util.ConstantFun
 import pekko.util.Timeout
@@ -787,16 +787,17 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * For stateless variant see [[map]].
    *
-   * The `onComplete` function is called only once when the upstream or downstream finished, You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * `onComplete` closes the current state once, whether upstream completes or fails, or downstream cancels.
+   * The stage waits for demand to emit any final element from `onComplete` before signaling completion or failure.
+   * Downstream cancellation discards any pending final element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' downstream has demand for a mapped element or an element returned by `onComplete`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes and any final element has been emitted
    *
    * '''Cancels when''' downstream cancels
    *
@@ -852,9 +853,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
       f: function.Function2[? >: R, ? >: Out, ? <: T],
       close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.Flow[In, T, Mat] =
     new Flow(
-      delegate.mapWithResource(() => create.create())(
+      ResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => optionalToScala(close.apply(resource))))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.
@@ -1446,10 +1449,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def limit(n: Long): javadsl.Flow[In, Out, Mat] = new Flow(delegate.limit(n))
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitReachedException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `n`.
+   * A zero-cost element can still pass after the total reaches `n`.
+   * If the next element would put the total over `n`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
@@ -1457,13 +1460,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' upstream emits and the accumulated cost has not reached max
+   * '''Emits when''' upstream emits and the total cost including that element is at most `n`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the accumulated cost has not reached max
+   * '''Completes when''' upstream completes normally, even if the total cost equals `n`
    *
-   * '''Errors when''' the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds `n`
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1517,10 +1520,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.scan(zero)(f.apply))
 
   /**
-   * Similar to `scan` but with an asynchronous function,
-   * emits its current value which starts at `zero` and then
-   * applies the current and next value to the given function `f`,
-   * emitting a `Future` that resolves to the next current value.
+   * Like `scan`, this operator emits `zero` on first demand, even if the
+   * input completes normally without an element. For each input element,
+   * `f` takes the current value and the element and returns a `CompletionStage`.
+   * The operator emits the resolved value and uses it as the next accumulator.
    *
    * If the function `f` throws an exception and the supervision decision is
    * [[pekko.stream.Supervision.Restart]] current value starts at `zero` again
@@ -1534,11 +1537,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Note that the `zero` value must be immutable.
    *
-   * '''Emits when''' the future returned by f` completes
+   * '''Emits when''' downstream first requests an element (`zero`), then when each `CompletionStage` completes successfully
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the last future returned by `f` completes
+   * '''Completes when''' upstream has completed and the operator has emitted `zero` and any pending result
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2776,24 +2779,27 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.prefixAndTail(n).map { case (taken, tail) => pekko.japi.Pair(taken.asJava, tail.asJava) })
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements),
-   * then apply `f` on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
-   * This method returns a flow consuming the rest of the stream producing the materialized flow's output.
+   * Collects up to `n` elements and passes this prefix to `f` to select a nested flow. Only the remaining
+   * elements are sent to that flow. If upstream completes normally before emitting `n` elements,
+   * `f` receives the shorter prefix. The selected flow then sees completed input and can still emit elements.
    *
-   * '''Emits when''' the materialized flow emits.
-   *  Notice the first `n` elements are buffered internally before materializing the flow and connecting it to the rest of the upstream - producing elements at its own discretion (might 'swallow' or multiply elements).
+   * <strong>Emits when</strong> the nested flow emits and downstream has demand.
    *
-   * '''Backpressures when''' downstream backpressures
+   * <strong>Backpressures when</strong> the nested flow's input backpressures. For positive `n` on a live upstream,
+   * downstream demand normally starts prefix collection. The operator can collect the whole prefix
+   * without another downstream request. After materialization, the nested flow's input drives further pulls.
+   * A flow with independent input and output can keep consuming input after its output completes.
    *
-   * '''Completes when''' the materialized flow completes.
-   *  If upstream completes before producing `n` elements, `f` will be applied with the provided elements,
-   *  the resulting flow will be materialized and signalled for upstream completion, it can then complete or continue to emit elements at its own discretion.
+   * <strong>Completes when</strong> the nested flow's output completes.
    *
-   * '''Cancels when''' the materialized flow cancels.
-   *  Notice that when downstream cancels prior to prefix completion, the cancellation cause is stashed until prefix completion (or upstream completion) and then handed to the materialized flow.
+   * <strong>Cancels when</strong> the nested flow cancels its input. If downstream cancellation reaches this operator
+   * before the nested flow materializes, the default `EagerCancellation` policy cancels without calling `f`.
+   * The opt-in `PropagateToNested` policy, available through
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, lets the operator continue
+   * collecting the prefix. If the nested flow materializes, the operator cancels its output with the original cause.
    *
-   *  @param n the number of elements to accumulate before materializing the downstream flow.
-   *  @param f a function that produces the downstream flow based on the upstream's prefix.
+   * @param n the maximum number of elements to collect for the prefix
+   * @param f selects the nested flow from the prefix
    */
   def flatMapPrefix[Out2, Mat2](
       n: Int,
@@ -2804,8 +2810,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   }
 
   /**
-   * mat version of [[#flatMapPrefix]], this method gives access to a future materialized value of the downstream flow (as a completion stage).
-   * see [[#flatMapPrefix]] for details.
+   * Like [[#flatMapPrefix]], but `matF` combines the original materialized value with a `CompletionStage`
+   * for the nested flow's materialized value. This stage reports materialization, not stream completion.
+   * If upstream fails or downstream cancels under the default `EagerCancellation` policy before the nested
+   * flow materializes, the `CompletionStage` fails with a `NeverMaterializedException`.
    */
   def flatMapPrefixMat[Out2, Mat2, Mat3](
       n: Int,
@@ -2922,13 +2930,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * operator itself—and thereby all substreams—once all internal or
    * explicit buffers are filled.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision#stop]] the stream and substreams will be completed
-   * with failure.
+   * If the predicate `p` throws a non-fatal exception while a substream is active, the supervision
+   * decision `Resume` drops the element and continues in the same substream. `Stop` and `Restart`
+   * fail both the active substream and the outer stream with that exception.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision#resume]] or [[pekko.stream.Supervision#restart]]
-   * the element is dropped and the stream and substreams continue.
+   * If a consumer cancels the active substream normally while upstream and the outer stream are still open,
+   * `Stop` propagates cancellation upstream. With `Resume` or `Restart`, `splitWhen` skips non-matching
+   * elements and starts a new substream with the next matching element, if any.
    *
    * '''Emits when''' the first input element arrives or a later element satisfies the predicate.
    * That element is the first element of the new substream.
@@ -2936,9 +2944,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Backpressures when''' there is an element pending for the next substream, but the previous
    * is not fully consumed yet, or the substream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes. With the default cancellation strategy, `Stop` also
+   * completes the outer stream when the active substream is cancelled normally.
    *
-   * '''Cancels when''' downstream cancels and substreams cancel
+   * '''Cancels when''' the outer stream cancels with no active substream, the active substream
+   * cancels and the supervision decision is `Stop`, or both have cancelled. If the outer stream
+   * cancels first and the substream then cancels under `Resume` or `Restart`, `splitWhen` can
+   * keep pulling until the next match or upstream completion.
    *
    * See also [[Flow.splitAfter]].
    */
@@ -2966,13 +2978,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * operator itself—and thereby all substreams—once all internal or
    * explicit buffers are filled.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision.Stop]] the stream and substreams will be completed
-   * with failure.
+   * If the predicate throws a non-fatal exception, [[pekko.stream.Supervision.Resume]] drops that element
+   * without treating it as a split point. [[pekko.stream.Supervision.Stop]] and
+   * [[pekko.stream.Supervision.Restart]] fail the stream.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision.Resume]] or [[pekko.stream.Supervision.Restart]]
-   * the element is dropped and the stream and substreams continue.
+   * If downstream cancels the current substream before it reaches a split, [[pekko.stream.Supervision.Stop]]
+   * propagates the cancellation to the outer stream. [[pekko.stream.Supervision.Resume]] and
+   * [[pekko.stream.Supervision.Restart]] drain the rest of that substream and continue at the next split.
    *
    * '''Emits when''' an element passes through. When the provided predicate is true it emits the element
    * and opens a new substream for subsequent element
@@ -2982,7 +2994,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels and substreams cancel
+   * '''Cancels when''' an active substream propagates cancellation, or downstream cancels with no active substream
    *
    * See also [[Flow.splitWhen]].
    */
@@ -3702,7 +3714,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Emits when''' an element is available from some input and each input emits at least one element from stream start
    *
-   * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
+   * '''Backpressures when''' an input has a list waiting for demand. That input is not pulled again until its list is emitted.
+   *
+   * '''Completes when''' all upstreams complete (eagerComplete=false) or one upstream completes (eagerComplete=true),
+   * after emitting any pending lists
    */
   def mergeLatest(
       that: Graph[? <: SourceShape[? <: Out], ?],
@@ -4738,8 +4753,9 @@ abstract class RunnableGraph[+Mat] extends Graph[ClosedShape, Mat] {
   override def addAttributes(attr: Attributes): RunnableGraph[Mat] =
     withAttributes(traversalBuilder.attributes and attr)
 
+  /** Give this graph a name without removing its existing attributes. */
   override def named(name: String): RunnableGraph[Mat] =
-    withAttributes(Attributes.name(name))
+    addAttributes(Attributes.name(name))
 
   /**
    * Converts this Java DSL element to its Scala DSL counterpart.

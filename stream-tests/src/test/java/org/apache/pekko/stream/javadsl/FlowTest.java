@@ -79,6 +79,68 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void javaFlowProcessorShouldBeCreatedForEachMaterialization() throws Exception {
+    final var calls = new AtomicInteger();
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer>fromProcessor(
+            () -> {
+              final int id = calls.incrementAndGet();
+              return JavaFlowSupport.Flow.toProcessor(Flow.of(Integer.class).map(n -> n + id))
+                  .run(system);
+            });
+    final var graph = Source.single(10).via(flow).toMat(Sink.head(), Keep.right());
+    assertEquals(0, calls.get());
+    assertEquals(11, graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(12, graph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(2, calls.get());
+  }
+
+  @Test
+  public void javaFlowProcessorMatShouldKeepEachProcessorsMaterializedValue() throws Exception {
+    final var calls = new AtomicInteger();
+    final var flow =
+        JavaFlowSupport.Flow.<List<Object>, List<Object>, Object>fromProcessorMat(
+            () -> {
+              calls.incrementAndGet();
+              final var marker = new Object();
+              final var append =
+                  Flow.<List<Object>>create()
+                      .map(input -> Stream.concat(input.stream(), Stream.of(marker)).toList());
+              return Pair.create(JavaFlowSupport.Flow.toProcessor(append).run(system), marker);
+            });
+    final var twice = flow.viaMat(flow, Keep.both());
+    final var graph =
+        Source.single(List.<Object>of())
+            .viaMat(twice, Keep.right())
+            .toMat(Sink.head(), Keep.both());
+    final var seen = new HashSet<Object>();
+    assertEquals(0, calls.get());
+    for (int run = 1; run <= 2; run++) {
+      final var result = graph.run(system);
+      final var markers = result.first();
+      final var output = result.second().toCompletableFuture().get(3, TimeUnit.SECONDS);
+      assertEquals(2 * run, calls.get());
+      assertEquals(2, output.size());
+      assertSame(markers.first(), output.get(0));
+      assertSame(markers.second(), output.get(1));
+      assertTrue(seen.add(markers.first()));
+      assertTrue(seen.add(markers.second()));
+    }
+  }
+
+  @Test
+  public void javaFlowProcessorFactoryFailureShouldOccurAtMaterialization() throws Exception {
+    final Exception failure = new Exception("processor creation failed");
+    final var flow =
+        JavaFlowSupport.Flow.<Integer, Integer>fromProcessor(
+            () -> {
+              throw failure;
+            });
+    final var graph = Source.single(10).via(flow).to(Sink.ignore());
+    assertSame(failure, assertThrows(Exception.class, () -> graph.run(system)));
+  }
+
+  @Test
   public void mustBeAbleToUseSimpleOperators() {
     final TestKit probe = new TestKit(system);
     final String[] lookup = {"a", "b", "c", "d", "e", "f"};

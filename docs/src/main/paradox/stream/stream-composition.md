@@ -125,6 +125,27 @@ Scala
 Java
 :   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #reuse }
 
+### Transforming a flow before running it
+
+Use `via` to append a reusable flow. To transform the whole blueprint, pass the `Flow` to a method
+that returns another `Flow`. Here `nonEmptyLengths` uses `via` to change the output from strings to
+lengths while keeping the original flow’s materialized value of type `M`.
+
+Scala
+:   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #flow-helper }
+
+Java
+:   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #flow-helper }
+
+You call `nonEmptyLengths` when building the graph, not once per element. When the stream runs,
+it trims each string before filtering out empty strings. The result is `[3, 4]`.
+
+Scala
+:   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #flow-helper-use }
+
+Java
+:   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #flow-helper-use }
+
 ## Composing complex systems
 
 In the previous section we explored the possibility of composition, and hierarchy, but we stayed away from non-linear,

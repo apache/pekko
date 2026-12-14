@@ -58,6 +58,21 @@ class FanoutPublisherTest extends PekkoPublisherVerification[Int] {
   }
 
   @Test
+  def largeAndUnboundedPublishersEmitTheRequestedPrefix(): Unit = {
+    List(Int.MaxValue.toLong + 1, Long.MaxValue - 1, Long.MaxValue).foreach { elements =>
+      val probe = TestSubscriber.manualProbe[Int]()
+      createPublisher(elements).subscribe(probe)
+      val subscription = probe.expectSubscription()
+      try {
+        subscription.request(1)
+        probe.expectNext(0)
+        subscription.request(2)
+        probe.expectNext(1, 2)
+      } finally subscription.cancel()
+    }
+  }
+
+  @Test
   def onlyLongMaxValueHasNoElementLimit(): Unit = {
     val aboveIntMax = Int.MaxValue.toLong + 1
     assert(elementLimit(aboveIntMax).contains(aboveIntMax))

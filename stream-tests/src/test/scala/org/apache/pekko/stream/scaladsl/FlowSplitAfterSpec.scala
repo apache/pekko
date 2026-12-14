@@ -13,6 +13,8 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.Await
 import scala.concurrent.duration._
 
@@ -257,6 +259,43 @@ class FlowSplitAfterSpec extends StreamSpec("""
       upstreamSubscription.sendComplete()
       subscriber.expectComplete()
       substreamPuppet2.expectComplete()
+    }
+
+    for ((position, input, expected) <- List(
+        ("at stream start", Vector(-1, -2, 1, 2, 3, 4), Vector(Vector(1, 2, 3), Vector(4))),
+        ("after a completed substream", Vector(1, 2, 3, -1, 4, 5, 6, 7),
+          Vector(Vector(1, 2, 3), Vector(4, 5, 6), Vector(7))),
+        ("at the end after a split", Vector(1, 2, 3, -1), Vector(Vector(1, 2, 3))))) {
+      s"resume without opening an empty substream when the predicate throws $position" in {
+        val failure = TE("unclassifiable element")
+        val resumed = new AtomicInteger
+        val decider: Decider = {
+          case cause if cause eq failure =>
+            val _ = resumed.incrementAndGet()
+            Supervision.Resume
+          case _ => Supervision.Stop
+        }
+
+        val groups = Source(input)
+          .splitAfter(n => if (n < 0) throw failure else n % 3 == 0)
+          .fold(Vector.empty[Int])(_ :+ _)
+          .concatSubstreams
+          .withAttributes(ActorAttributes.supervisionStrategy(decider))
+          .runWith(Sink.seq)
+
+        Await.result(groups, 3.seconds) shouldBe expected
+        resumed.get() shouldBe input.count(_ < 0)
+      }
+    }
+
+    "stop with the original predicate exception on the first element by default" in {
+      val failure = TE("unclassifiable first element")
+      val result = Source(1 to 2)
+        .splitAfter(n => if (n == 1) throw failure else false)
+        .concatSubstreams
+        .runWith(Sink.seq)
+
+      (intercept[TE](Await.result(result, 3.seconds)) should be).theSameInstanceAs(failure)
     }
 
     "pass along early cancellation" in {

@@ -94,6 +94,17 @@ class TcpConnectionSpec extends PekkoSpec("""
     }
   }
 
+  "Tcp.WritePath" must {
+    "identify the command and invalid field when rejecting a file range" in {
+      val path = java.nio.file.Paths.get("data")
+      val positionError = intercept[IllegalArgumentException](WritePath(path, -1, 1, NoAck))
+      positionError.getMessage should include("WritePath.position")
+
+      val countError = intercept[IllegalArgumentException](TcpMessage.writePath(path, 0, 0, NoAck))
+      countError.getMessage should include("WritePath.count")
+    }
+  }
+
   "An outgoing connection" must {
     info("Connection reset by peer message expected is " + ConnectionResetByPeerMessage)
     info("Connection refused message prefix expected is " + ConnectionRefusedMessagePrefix)

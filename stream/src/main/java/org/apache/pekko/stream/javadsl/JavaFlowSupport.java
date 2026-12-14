@@ -84,7 +84,10 @@ public final class JavaFlowSupport {
       throw new RuntimeException("No instances allowed!");
     }
 
-    /** Creates a Flow from a {@link java.util.concurrent.Flow.Processor} */
+    /**
+     * Creates a Flow from a {@link java.util.concurrent.Flow.Processor}. The factory is called once
+     * per materialization and must return a new processor each time.
+     */
     public static <I, O> org.apache.pekko.stream.javadsl.Flow<I, O, NotUsed> fromProcessor(
         Creator<java.util.concurrent.Flow.Processor<I, O>> processorFactory) throws Exception {
       return fromProcessorMat(() -> Pair.apply(processorFactory.create(), NotUsed));
@@ -92,19 +95,20 @@ public final class JavaFlowSupport {
 
     /**
      * Creates a Flow from a {@link java.util.concurrent.Flow.Processor} and returns a materialized
-     * value.
+     * value. The factory is called once per materialization and must return a new processor each
+     * time.
      */
     public static <I, O, M> org.apache.pekko.stream.javadsl.Flow<I, O, M> fromProcessorMat(
         org.apache.pekko.japi.function.Creator<
                 org.apache.pekko.japi.Pair<java.util.concurrent.Flow.Processor<I, O>, M>>
             processorFactory)
         throws Exception {
-      final Pair<java.util.concurrent.Flow.Processor<I, O>, M> value = processorFactory.create();
-      final java.util.concurrent.Flow.Processor<I, O> processor = value.first();
-      final M mat = value.second();
-
       return org.apache.pekko.stream.javadsl.Flow.fromProcessorMat(
-          () -> org.apache.pekko.japi.Pair.apply(JavaFlowAndRsConverters.asRs(processor), mat));
+          () -> {
+            final Pair<java.util.concurrent.Flow.Processor<I, O>, M> value =
+                processorFactory.create();
+            return Pair.apply(JavaFlowAndRsConverters.asRs(value.first()), value.second());
+          });
     }
 
     /**

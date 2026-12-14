@@ -179,6 +179,52 @@ class StreamTestKitSpec extends PekkoSpec {
       p.toStrict(remainingOrDefault) should ===(List(1, 2, 3, 4))
     }
 
+    "reuse an explicitly observed subscription for successive requests" in {
+      val p = Source(1 to 2).runWith(TestSink[Int]())
+      p.expectSubscription()
+      p.request(1).expectNext(1)
+      p.request(1).expectNext(2).expectComplete()
+    }
+
+    "switch from direct subscription demand to requestNext on the same probe" in {
+      val p = Source(List(7, 4, 9)).runWith(TestSink[Int]())
+      val subscription = p.expectSubscription()
+      subscription.request(1)
+      p.expectNext(7)
+      p.requestNext(4)
+      p.requestNext() should ===(9)
+      p.expectComplete()
+    }
+
+    "send only the requested demand after observing the subscription" in {
+      val upstream = TestPublisher.manualProbe[Int]()
+      val p = Source.fromPublisher(upstream).runWith(TestSink[Int]())
+      val subscription = upstream.expectSubscription()
+      p.expectSubscription()
+      p.ensureSubscription().request(1)
+      upstream.expectRequest(subscription, 1)
+      subscription.sendNext(42)
+      subscription.sendComplete()
+      p.expectNext(42).expectComplete()
+      upstream.expectNoMessage()
+    }
+
+    "cancel an explicitly observed subscription without requesting elements" in {
+      val upstream = TestPublisher.manualProbe[Int]()
+      val p = Source.fromPublisher(upstream).runWith(TestSink[Int]())
+      val subscription = upstream.expectSubscription()
+      val observed = p.expectSubscription()
+      var cancelled = false
+      try {
+        p.cancel()
+        val actual = upstream.expectEventPF { case TestPublisher.CancelSubscription(s, _) => s }
+        assert(actual eq subscription)
+        cancelled = true
+      } finally {
+        if (!cancelled) observed.cancel()
+      }
+    }
+
     "#expectNextOrError with right element" in {
       Source(1 to 4).runWith(TestSink()).request(4).expectNextOrError(1, ex)
     }

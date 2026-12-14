@@ -24,10 +24,18 @@ If retries remain, the `decideRetry` function receives the input and the result 
 The retry backoff is controlled by the `minBackoff`, `maxBackoff` and `randomFactor` parameters.
 At most `maxRetries` will be made after the initial try.
 
-The wrapped `flow` must have **one-in one-out semantics**. It may not filter, nor duplicate elements. The `RetryFlow` will fail if two elements are emitted from the `flow`, it will be stuck "forever" if nothing is emitted. Just one element will be emitted into the `flow` at any time. The `flow` needs to emit an element before the next will be emitted to it. 
+The wrapped `flow` must have **one-in one-out semantics**. It may not filter, nor duplicate elements. The `RetryFlow` fails if the wrapped flow emits more than one response for an input, and waits if the wrapped flow stays open without a response. The wrapped flow only receives one element at a time.
 
-Elements are retried as long as `maxRetries` is not reached and the `decideRetry` function returns a new element to be sent to `flow`. The `decideRetry` function gets passed in the original element sent to the `flow` and the element emitted by it.
+The first argument to `decideRetry` is the input to the current attempt. Suppose the first attempt
+uses `A` and `decideRetry` requests a retry with `B`. If `decideRetry` is called for the result of
+that retry, it receives `B` as its first argument, not `A`.
 When `decideRetry` returns @scala[`None`]@java[`Optional.empty`], no retries will be issued, and the response will be emitted downstream.
+
+A retry is sent only after the backoff has elapsed and the wrapped flow is ready to receive it.
+If the wrapped flow stops accepting input normally, any response from the current attempt is emitted as the final
+result. If it completes or stops accepting input before a scheduled retry can be sent, the last received response is
+emitted instead. Once a retry has been sent, an earlier response is not replayed if the flow completes without
+responding to that attempt. A failure from the wrapped flow is propagated rather than retried.
 
 @@@ note
 
@@ -75,7 +83,7 @@ set a timeout on the lookup.
 
 @@@div { .callout }
 
-**emits** when the wrapped flow emits, and either `maxRetries` is reached or `decideRetry` returns @scala[`None`]@java[`Optional.empty`]
+**emits** when the wrapped flow emits, and either `maxRetries` is reached or `decideRetry` returns @scala[`None`]@java[`Optional.empty`], or with the last response when the wrapped flow ends normally before its retry can be sent
 
 **backpressures** during backoff, when the wrapped flow backpressures, or when downstream backpressures
 

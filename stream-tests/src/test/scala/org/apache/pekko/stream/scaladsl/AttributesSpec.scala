@@ -16,6 +16,7 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.{ CompletionStage, TimeUnit }
 
 import scala.annotation.nowarn
+import scala.jdk.CollectionConverters._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
@@ -268,6 +269,23 @@ class AttributesSpec
       leastSpecificName shouldBe Some(Name("whole-graph"))
       val leastSpecificWhatever = attributes.getFirst[WhateverAttribute]
       leastSpecificWhatever shouldBe None
+    }
+
+    "apply each runnable graph attribute once" in {
+      val attributes =
+        Source
+          .fromMaterializer((_, inherited) => Source.single(inherited))
+          .withAttributes(Attributes.name("stage") and whateverAttribute("shared") and whateverAttribute("stage"))
+          .toMat(Sink.head)(Keep.right)
+          .withAttributes(Attributes.name("root") and whateverAttribute("shared") and whateverAttribute("root"))
+          .run()
+          .futureValue
+
+      val expected = List("stage", "shared", "root", "shared").map(WhateverAttribute.apply)
+      (attributes.nameLifted,
+        attributes.filtered[WhateverAttribute],
+        attributes.getAttributeList(classOf[WhateverAttribute]).asScala.toList) shouldBe
+      ((Some("root-stage"), expected, expected))
     }
 
     "not replace stage specific attributes with attributes on surrounding composite source" in {

@@ -78,6 +78,16 @@ class FlowScanSpec extends StreamSpec("""
         Seq(0, 1, 4, 9, 16))
     }
 
+    "retain the last accumulator when resuming after a null result" in {
+      val result = Source(List("a", "skip", "c"))
+        .scan("") { (acc, elem) =>
+          if (elem == "skip") null else acc + elem
+        }
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+      Await.result(result, remainingOrDefault) should ===(Seq("", "a", "ac"))
+    }
+
     "scan normally for empty source" in {
       Source
         .empty[Int]

@@ -27,9 +27,16 @@ A read can block the **calling thread** while waiting for initialization or data
 stream dispatcher by default. Changing it does not move the call to `read`. Run the stream first,
 then read on an application executor suited to blocking work, not in `mapMaterializedValue` or a
 callback needed for stream progress.
+If a read is interrupted while waiting for the stream, it throws an `IOException` with the interruption as its cause.
+
+A valid zero-length read returns `0` immediately, even for an empty destination array. Invalid destination
+ranges throw `IndexOutOfBoundsException` without consuming bytes.
 
 After normal completion, the reader can drain buffered data before seeing end of input.
 Closing the `InputStream` cancels the sink if it is still running.
+
+If the upstream stream fails, the read that observes the failure throws an `IOException` with the upstream failure as its
+cause. Further non-empty reads return `-1` while the `InputStream` remains open.
 
 ## Reactive Streams semantics
 

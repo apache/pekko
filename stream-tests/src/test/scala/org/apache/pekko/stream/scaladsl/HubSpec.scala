@@ -20,13 +20,15 @@ import org.apache.pekko
 import pekko.Done
 import pekko.stream.ThrottleMode
 import pekko.stream.impl.ActorPublisher
+import pekko.stream.stage.GraphStageLogic
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
-import pekko.stream.{ KillSwitches, Materializer }
+import pekko.stream.{ Attributes, KillSwitches, Materializer }
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
 
@@ -83,20 +85,40 @@ class HubSpec extends StreamSpec {
       result.futureValue.sorted should ===(1 to 5)
     }
 
-    "notify new producers if consumer cancels after a few elements" in {
-      val (sink, result) = MergeHub.source[Int](16).take(5).toMat(Sink.seq)(Keep.both).run()
-      val upstream1 = TestPublisher.probe[Int]()
-      val upstream2 = TestPublisher.probe[Int]()
+    "notify new producers and release producer demand after consumer cancellation" in {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new MergeHub[Int](16) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
 
-      Source.fromPublisher(upstream1).runWith(sink)
-      for (i <- 1 to 5) upstream1.sendNext(i)
+      assertAllStagesStopped {
+        val ((sink, _), result) = Source.fromGraph(hub).take(5).toMat(Sink.seq)(Keep.both).run()
+        val first = TestPublisher.probe[Int]()
+        val second = TestPublisher.probe[Int]()
 
-      upstream1.expectCancellation()
-      result.futureValue.sorted should ===(1 to 5)
+        Source.fromPublisher(first).runWith(sink)
+        Source.fromPublisher(second).runWith(sink)
+        for (i <- 1 to 3) first.sendNext(i)
+        for (i <- 4 to 5) second.sendNext(i)
 
-      Source.fromPublisher(upstream2).runWith(sink)
+        result.futureValue.sorted should ===(1 to 5)
+        first.expectCancellation()
+        second.expectCancellation()
 
-      upstream2.expectCancellation()
+        val late = TestPublisher.probe[Int]()
+        Source.fromPublisher(late).runWith(sink)
+        late.expectCancellation()
+      }
+
+      // Inspect only after the actor has stopped, without adding an accessor to the stage.
+      val logic = materializedLogic.future.futureValue
+      val field = logic.getClass.getDeclaredField("demands")
+      field.setAccessible(true)
+      field.get(logic).asInstanceOf[scala.collection.mutable.LongMap[?]].nonEmpty shouldBe false
     }
 
     "respect buffer size" in {
@@ -1023,6 +1045,22 @@ class HubSpec extends StreamSpec {
       Thread.sleep(10)
 
       source.runWith(Sink.seq).futureValue should ===(Nil)
+    }
+
+    "complete a late consumer while an earlier consumer drains its queue" in {
+      pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+        val hub = Source(0 to 3)
+          .runWith(PartitionHub.sink[Int]((size, elem) => elem % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+        val slow = hub.runWith(TestSink[Int]())
+        val fast = hub.runWith(TestSink[Int]())
+
+        slow.request(1).expectNext(0)
+        // Seeing completion proves the hub has processed upstream finish. The slow queue still holds 2.
+        fast.request(3).expectNext(1, 3).expectComplete()
+
+        hub.runWith(TestSink[Int]()).ensureSubscription().expectComplete()
+        slow.request(2).expectNext(2).expectComplete()
+      }
     }
 
     "remember completion for materialisations after completion" in {

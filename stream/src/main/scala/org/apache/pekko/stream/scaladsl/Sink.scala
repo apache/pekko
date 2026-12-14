@@ -237,11 +237,11 @@ object Sink {
   }
 
   /**
-   * A `Sink` that materializes into a `Future` of `Seq[T]` containing the last `n` collected elements.
+   * A `Sink` that collects the last `n` elements in stream order, or all elements if fewer than `n` arrive.
    *
-   * If the stream completes before signaling at least n elements, the `Future` will complete with all elements seen so far.
-   * If the stream never completes, the `Future` will never complete.
-   * If there is a failure signaled in the stream the `Future` will be completed with failure.
+   * The materialized `Future` remains pending while the stream runs and yields a `Seq[T]` on normal completion.
+   * If upstream fails, the result fails with the same cause. If the stage stops abruptly before receiving
+   * an upstream completion or failure, the result fails with `AbruptStageTerminationException`.
    */
   def takeLast[T](n: Int): Sink[T, Future[Seq[T]]] =
     Sink.fromGraph(new TakeLastStage[T](n)).withAttributes(DefaultAttributes.takeLastSink)
@@ -573,7 +573,10 @@ object Sink {
 
             var completionSignalled = false
 
-            override def onPush(): Unit = pull(in)
+            override def onPush(): Unit = {
+              val _ = grab(in)
+              pull(in)
+            }
 
             override def onPull(): Unit = pull(in)
 
