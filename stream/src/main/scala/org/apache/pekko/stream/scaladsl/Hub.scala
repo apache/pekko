@@ -1474,6 +1474,10 @@ object PartitionHub {
         try consumer.callback.invoke(message)
         catch { case NonFatal(_) => }
       }
+
+      // The reusable Source keeps this logic alive to report the terminal state to late consumers.
+      if (consumerInfo.consumers.nonEmpty) consumerInfo = new ConsumerInfoImpl(Vector.empty)
+      if (needWakeup.nonEmpty) needWakeup.clear()
     }
 
     // Consumer API
