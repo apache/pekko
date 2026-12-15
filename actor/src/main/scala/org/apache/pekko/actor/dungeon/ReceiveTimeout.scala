@@ -26,11 +26,15 @@ private[pekko] object ReceiveTimeout {
 
   /**
    * INTERNAL API: Typed actors decide whether to renew after adapting a message. An old timeout
-   * can already be queued by then, so each scheduled notification needs a distinct identity.
-   * Classic actors keep receiving the public ReceiveTimeout value.
+   * can already be queued by then, so the actor is told which instance belongs to the current
+   * deadline and compares by reference. The message stays the public ReceiveTimeout, because
+   * custom mailboxes may match on it.
+   *
+   * A ReceiveTimeout does not renew the deadline of such an actor by itself. The actor has to call
+   * `cancelReceiveTimeoutTask` when it accepts one.
    */
-  @InternalApi private[pekko] trait TokenRecipient {
-    def newTimeoutToken(): AnyRef
+  @InternalApi private[pekko] trait TimeoutOwner {
+    def receiveTimeoutScheduled(notification: pekko.actor.ReceiveTimeout): Unit
   }
 
   // Compared only across one message invocation, so wrapping over an actor's lifetime is harmless.
@@ -61,7 +65,7 @@ private[pekko] trait ReceiveTimeout { this: ActorCell =>
   protected def checkReceiveTimeoutIfNeeded(message: Any, beforeReceiveVersion: Int): Unit = {
     val timeoutChanged = receiveTimeoutChanged(beforeReceiveVersion)
     if (hasTimeoutData || timeoutChanged)
-      checkReceiveTimeout(!ReceiveTimeoutCompat.isNotInfluenceReceiveTimeout(message) || timeoutChanged)
+      checkReceiveTimeout(influencesReceiveTimeout(message) || timeoutChanged)
   }
 
   final def checkReceiveTimeout(reschedule: Boolean): Unit = {
@@ -84,13 +88,20 @@ private[pekko] trait ReceiveTimeout { this: ActorCell =>
 
   private def rescheduleReceiveTimeout(data: State, timeout: FiniteDuration): Unit = {
     data.task.cancel() // Cancel any ongoing future
-    val notification = actor match {
-      case owner: TokenRecipient => owner.newTimeoutToken()
-      case _                     => pekko.actor.ReceiveTimeout(timeout)
+    val notification = pekko.actor.ReceiveTimeout(timeout)
+    actor match {
+      case owner: TimeoutOwner => owner.receiveTimeoutScheduled(notification)
+      case _                   =>
     }
     data.task = system.scheduler.scheduleOnce(timeout, self, notification)(this.dispatcher)
     data.version += 1
   }
+
+  private def influencesReceiveTimeout(message: Any): Boolean =
+    message match {
+      case _: pekko.actor.ReceiveTimeout => !actor.isInstanceOf[TimeoutOwner]
+      case _                             => !ReceiveTimeoutCompat.isNotInfluenceReceiveTimeout(message)
+    }
 
   private def hasTimeoutData: Boolean = receiveTimeoutData ne null
 
@@ -101,7 +112,7 @@ private[pekko] trait ReceiveTimeout { this: ActorCell =>
     receiveTimeoutVersion != beforeReceiveVersion
 
   protected def cancelReceiveTimeoutIfNeeded(message: Any): Int = {
-    if (hasTimeoutData && !ReceiveTimeoutCompat.isNotInfluenceReceiveTimeout(message))
+    if (hasTimeoutData && influencesReceiveTimeout(message))
       cancelReceiveTimeoutTask()
 
     receiveTimeoutVersion

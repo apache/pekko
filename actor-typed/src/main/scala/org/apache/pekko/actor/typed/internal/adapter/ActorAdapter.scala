@@ -48,12 +48,6 @@ import pekko.{ actor => classic }
    */
   final case class TypedActorFailedException(cause: Throwable) extends RuntimeException
 
-  // One opaque identity per scheduled receive timeout, never a business command.
-  private final class TimeoutTick extends classic.NotInfluenceReceiveTimeout
-      with classic.PossiblyHarmful with classic.NoSerializationVerificationNeeded {
-    override def toString: String = "ReceiveTimeoutTick"
-  }
-
   private val DummyReceive: classic.Actor.Receive = {
     case _ => throw new RuntimeException("receive should never be called on the typed ActorAdapter")
   }
@@ -70,15 +64,14 @@ import pekko.{ actor => classic }
  */
 @InternalApi private[typed] final class ActorAdapter[T](_initialBehavior: Behavior[T], rethrowTypedFailure: Boolean)
     extends classic.Actor
-    with classic.dungeon.ReceiveTimeout.TokenRecipient {
+    with classic.dungeon.ReceiveTimeout.TimeoutOwner {
 
-  private var activeTick: ActorAdapter.TimeoutTick = _
-  override def newTimeoutToken(): AnyRef = {
-    activeTick = new ActorAdapter.TimeoutTick
-    activeTick
-  }
+  // The notification of the current deadline. Compared by reference, since an older one can be equal.
+  private var activeTimeout: classic.ReceiveTimeout = _
+  override def receiveTimeoutScheduled(notification: classic.ReceiveTimeout): Unit =
+    activeTimeout = notification
 
-  private[adapter] def invalidateReceiveTimeout(): Unit = activeTick = null
+  private[adapter] def invalidateReceiveTimeout(): Unit = activeTimeout = null
 
   private var behavior: Behavior[T] = _initialBehavior
   def currentBehavior: Behavior[T] = behavior
@@ -114,22 +107,19 @@ import pekko.{ actor => classic }
               ChildFailed(ActorRefAdapter(ref), ex)
             } else Terminated(ActorRefAdapter(ref))
           handleSignal(msg)
-        case tick: ActorAdapter.TimeoutTick =>
-          // Obsolete tokens are non-influencing, including at ActorCell.invoke's entry.
-          if (tick eq activeTick) {
-            activeTick = null
+        case timeout: classic.ReceiveTimeout =>
+          // A ReceiveTimeout that was already enqueued when its deadline was superseded or cancelled
+          // cannot be retracted. Discard it without renewing the current deadline. This also avoids
+          // passing the null that cancelReceiveTimeout() leaves in receiveTimeoutMsg into the typed
+          // behavior stack (#3084).
+          if (timeout eq activeTimeout) {
+            activeTimeout = null
             val timeoutMsg = ctx.receiveTimeoutMsg
             if (timeoutMsg != null) {
               cancelTaskForActivity()
               handleMessage(timeoutMsg)
             }
           }
-        case _: classic.ReceiveTimeout =>
-          // cancelReceiveTimeout() sets receiveTimeoutMsg to null, but a classic ReceiveTimeout
-          // that was already enqueued in the mailbox before the cancel cannot be retracted.
-          // Discard the stale timeout to avoid passing null into the typed behavior stack (#3084).
-          val timeoutMsg = ctx.receiveTimeoutMsg
-          if (timeoutMsg != null) handleMessage(timeoutMsg)
         case wrapped: AdaptMessage[Any, T] @unchecked =>
           withSafelyAdapted(() => wrapped.adapt()) {
             case AdaptWithRegisteredMessageAdapter(msg) =>
