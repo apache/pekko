@@ -27,6 +27,11 @@ source can emit further elements or complete without emitting any.
 
 ![recoverWith marble diagram](../../../images/operators/recoverWith.svg)
 
+@java[The class-based overload matches the specified exception class and its subclasses. It calls
+`creator.create()` without passing the exception. Use the partial-function overload if the fallback
+depends on the exception. Both forms can recover from matching failures of the replacement source
+without a limit. To limit the number of replacements, use @ref[`recoverWithRetries`](recoverWithRetries.md).]
+
 Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
 
 If the alternative comes from @ref[`fromJavaStream`](../Source/fromJavaStream.md), its Java stream is closed when the
@@ -43,4 +48,3 @@ alternative source stops, including on failure or cancellation.
 **completes** when the original upstream or the current recovery source completes normally
 
 @@@
-

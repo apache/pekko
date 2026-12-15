@@ -19,9 +19,11 @@ import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import jdocs.AbstractJavaTest;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.japi.function.Creator;
 import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.japi.pf.PFBuilder;
 import org.apache.pekko.stream.ActorAttributes;
@@ -199,23 +201,40 @@ public class FlowErrorDocTest extends AbstractJavaTest {
   }
 
   @Test
-  public void demonstrateRecoverWithRetries() {
+  public void demonstrateRecoverWithRetries() throws Exception {
     // #recoverWithRetries
+    Source<String, NotUsed> input =
+        Source.from(List.of(0, 1, 2, 3, 4, 5, 6))
+            .map(
+                n -> {
+                  if (n < 5) return n.toString();
+                  else throw new RuntimeException("Boom!");
+                });
     Source<String, NotUsed> planB = Source.from(List.of("five", "six", "seven", "eight"));
 
-    Source.from(List.of(0, 1, 2, 3, 4, 5, 6))
-        .map(
-            n -> {
-              if (n < 5) return n.toString();
-              else throw new RuntimeException("Boom!");
-            })
-        .recoverWithRetries(
-            1, // max attempts
-            PFBuilder.<Throwable, Source<String, NotUsed>>create()
-                .match(RuntimeException.class, ex -> planB)
-                .build())
-        .runForeach(System.out::println, system);
+    CompletionStage<List<String>> result =
+        input
+            .recoverWithRetries(
+                1, // max attempts
+                PFBuilder.<Throwable, Source<String, NotUsed>>create()
+                    .match(RuntimeException.class, ex -> planB)
+                    .build())
+            .runWith(Sink.seq(), system);
     // #recoverWithRetries
+
+    // #recoverWithRetries-creator
+    CompletionStage<List<String>> resultWithCreator =
+        input
+            .recoverWithRetries(
+                1,
+                RuntimeException.class,
+                () -> Source.from(List.of("five", "six", "seven", "eight")))
+            .runWith(Sink.seq(), system);
+    // #recoverWithRetries-creator
+
+    List<String> expected = List.of("0", "1", "2", "3", "4", "five", "six", "seven", "eight");
+    assertEquals(expected, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(expected, resultWithCreator.toCompletableFuture().get(3, TimeUnit.SECONDS));
 
     /*
     Output:
@@ -231,5 +250,37 @@ public class FlowErrorDocTest extends AbstractJavaTest {
     eight
     //#recoverWithRetries-output
      */
+  }
+
+  @Test
+  public void recoverOnlyMatchingFailuresWithinTheAttemptLimit() {
+    var original = new IllegalArgumentException("original");
+    var replacement = new IllegalArgumentException("replacement");
+    var calls = new AtomicInteger();
+    Source<String, NotUsed> source = Source.failed(original);
+    Creator<Source<String, NotUsed>> fallback =
+        () -> {
+          calls.incrementAndGet();
+          return Source.failed(replacement);
+        };
+
+    Assertions.assertSame(
+        original, failureOf(source.recoverWithRetries(1, IllegalStateException.class, fallback)));
+    assertEquals(0, calls.get());
+
+    Assertions.assertSame(
+        original, failureOf(source.recoverWithRetries(0, RuntimeException.class, fallback)));
+    assertEquals(0, calls.get());
+
+    Assertions.assertSame(
+        replacement, failureOf(source.recoverWithRetries(1, RuntimeException.class, fallback)));
+    assertEquals(1, calls.get());
+  }
+
+  private static Throwable failureOf(Source<String, NotUsed> source) {
+    CompletionStage<List<String>> result = source.runWith(Sink.seq(), system);
+    return Assertions.assertThrows(
+            ExecutionException.class, () -> result.toCompletableFuture().get(3, TimeUnit.SECONDS))
+        .getCause();
   }
 }

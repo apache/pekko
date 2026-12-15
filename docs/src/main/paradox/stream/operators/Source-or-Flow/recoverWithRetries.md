@@ -21,10 +21,14 @@ RecoverWithRetries allows to switch to alternative Source on flow failure.
 
 ## Description
 
-RecoverWithRetries allows to switch to alternative Source on flow failure. It will stay in effect after
-a failure has been recovered up to *attempts* number of times so that each time there is a failure
-it is fed into the *pf* and a new Source may be materialized. Note that if you pass in 0, this won't
-attempt to recover at all. A negative `attempts` number is interpreted as "infinite", which results in the exact same behavior as `recoverWith`.
+Switch to a replacement source on a matching failure. The `attempts` limit counts replacements
+across the whole stream, including failures of replacement sources. Zero disables recovery and
+a negative value removes the limit, as in @ref[`recoverWith`](recoverWith.md).
+A failure that does not match or occurs after the limit is reached propagates downstream.
+
+The partial function receives the exception and selects a replacement source.
+@java[Alternatively, pass an exception class and a `Creator`. The class also matches subclasses.
+On a match with attempts left, `creator.create()` supplies a new source without receiving the exception.]
 
 Matching a failure does not guarantee successful completion. A selected replacement source can emit
 further elements or complete without emitting any.

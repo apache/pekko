@@ -92,8 +92,9 @@ Java
 @apidoc[recoverWithRetries](stream.*.Source) {scala="#recoverWithRetries[T&gt;:Out](attempts:Int,pf:PartialFunction[Throwable,org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[T],org.apache.pekko.NotUsed]]):FlowOps.this.Repr[T]" java="#recoverWithRetries(int,java.lang.Class,org.apache.pekko.japi.function.Creator)"} allows you to put a new upstream in place of the failed one, recovering 
 stream failures up to a specified maximum number of times. 
 
-Deciding which exceptions should be recovered is done through a @scaladoc[PartialFunction](scala.PartialFunction). If an exception
-does not have a @scala[matching case] @java[match defined] the stream is failed.
+Use a @scaladoc[PartialFunction](scala.PartialFunction) to select a replacement source based on the
+exception. A failure that does not match propagates downstream. Here a single switch is allowed:
+if the replacement also fails, the stream fails.
 
 Scala
 :   @@snip [FlowErrorDocSpec.scala](/docs/src/test/scala/docs/stream/FlowErrorDocSpec.scala) { #recoverWithRetries }
@@ -101,8 +102,20 @@ Scala
 Java
 :   @@snip [FlowErrorDocTest.java](/docs/src/test/java/jdocs/stream/FlowErrorDocTest.java) { #recoverWithRetries }
 
-This will output:
+@@@div { .group-java }
 
+If you only need to match an exception type, you can reuse the same `input` with a class and a
+`Creator` instead of a `PFBuilder`. `RuntimeException.class` also matches subclasses. The creator
+takes no arguments and builds a fresh source for each recovery. Use the partial function above if
+you need the exception itself and want to keep the same attempt limit. The class-based
+`onErrorResume` passes the matching non-fatal exception to its callback but does not limit replacements.
+
+Java
+:   @@snip [FlowErrorDocTest.java](/docs/src/test/java/jdocs/stream/FlowErrorDocTest.java) { #recoverWithRetries-creator }
+
+@@@
+
+@scala[This example prints:]@java[Both completion stages yield a list containing these elements:]
 
 Scala
 :   @@snip [FlowErrorDocSpec.scala](/docs/src/test/scala/docs/stream/FlowErrorDocSpec.scala) { #recoverWithRetries-output }
