@@ -2430,16 +2430,17 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     new Source(delegate.recoverWith(pf.asInstanceOf[PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]]))
 
   /**
-   * RecoverWith allows to switch to alternative Source on flow failure. It will stay in effect after
-   * a failure has been recovered so that each time there is a failure it is fed into the `pf` and a new
-   * Source may be materialized.
+   * Switches to a replacement source for failures of type `clazz` or any subclass.
+   * On a match, `creator.create()` supplies the replacement without receiving the exception.
+   * A non-matching failure propagates without calling the creator.
    *
    * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
    * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
    *
    * Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
    *
-   * It will keep trying to recover indefinitely, if you want to limit the number of attempts, use `recoverWithRetries`.
+   * Matching failures from replacement sources can also trigger recovery, without a limit.
+   * Use `recoverWithRetries` to limit the number of replacements.
    *
    * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
@@ -2484,12 +2485,13 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
       pf.asInstanceOf[PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]]))
 
   /**
-   * RecoverWithRetries allows to switch to alternative Source on flow failure. It will stay in effect after
-   * a failure has been recovered up to `attempts` number of times so that each time there is a failure
-   * it is fed into the `pf` and a new Source may be materialized. Note that if you pass in 0, this won't
-   * attempt to recover at all.
+   * Switches to a replacement source for failures of type `clazz` or any subclass.
+   * If a match occurs with attempts left, `creator.create()` supplies the replacement
+   * without receiving the exception.
+   * A non-matching failure propagates without calling the creator.
    *
-   * A negative `attempts` number is interpreted as "infinite", which results in the exact same behavior as `recoverWith`.
+   * Each switch counts towards `attempts`, including switches after a replacement source fails.
+   * Once the limit is reached, the next failure propagates without calling the creator.
    *
    * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
    * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
@@ -2504,9 +2506,10 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * '''Cancels when''' downstream cancels
    *
-   * @param attempts Maximum number of retries or -1 to retry indefinitely
-   * @param clazz the class object of the failure cause
-   * @param creator create the new Source to be materialized
+   * @param attempts maximum number of replacements; zero disables recovery and any negative value
+   *                 removes the limit, as in `recoverWith`
+   * @param clazz exception class to match
+   * @param creator creates a new source for each recovery
    */
   def recoverWithRetries(
       attempts: Int,
