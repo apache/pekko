@@ -25,7 +25,7 @@ import pekko.actor.{ Actor, ActorIdentity, ActorLogging, ActorRef, ActorSystem, 
 import pekko.cluster.MultiNodeClusterSpec
 import pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy
 import pekko.persistence.Persistence
-import pekko.persistence.journal.PersistencePluginProxy
+import pekko.persistence.journal.rocksdb.{ SharedRocksDbJournal, SharedRocksDbStore }
 import pekko.persistence.journal.leveldb.{ SharedLeveldbJournal, SharedLeveldbStore }
 import pekko.remote.testconductor.RoleName
 import pekko.serialization.jackson.CborSerializable
@@ -194,14 +194,13 @@ abstract class MultiNodeClusterShardingSpec(val config: MultiNodeClusterSharding
   /**
    * Point the journal of `sys` to the shared journal that was started on the `storeOn` node.
    */
-  protected def setStore(sys: ActorSystem, storeOn: RoleName): Unit =
-    if (config.sharedLeveldbJournal) {
-      val probe = TestProbe()(sys)
-      sys.actorSelection(node(storeOn) / "user" / "store").tell(Identify(None), probe.ref)
-      val sharedStore = probe.expectMsgType[ActorIdentity](20.seconds).ref.get
-      SharedLeveldbJournal.setStore(sharedStore, sys)
-    } else
-      Persistence(sys).journalFor(null) ! PersistencePluginProxy.TargetLocation(node(storeOn).address)
+  protected def setStore(sys: ActorSystem, storeOn: RoleName): Unit = {
+    val probe = TestProbe()(sys)
+    sys.actorSelection(node(storeOn) / "user" / "store").tell(Identify(None), probe.ref)
+    val sharedStore = probe.expectMsgType[ActorIdentity](20.seconds).ref.get
+    if (config.sharedLeveldbJournal) SharedLeveldbJournal.setStore(sharedStore, sys)
+    else SharedRocksDbJournal.setStore(sharedStore, sys)
+  }
 
   /**
    * {{{
@@ -229,7 +228,7 @@ abstract class MultiNodeClusterShardingSpec(val config: MultiNodeClusterSharding
     Persistence(system)
     runOn(startOn) {
       if (config.sharedLeveldbJournal) system.actorOf(Props[SharedLeveldbStore](), "store")
-      else Persistence(system).journalFor(MultiNodeClusterShardingConfig.SharedJournalPluginId)
+      else system.actorOf(Props[SharedRocksDbStore](), "store")
     }
     enterBarrier("persistence-started")
 

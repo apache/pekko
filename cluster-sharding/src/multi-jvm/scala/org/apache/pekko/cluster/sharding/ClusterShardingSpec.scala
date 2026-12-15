@@ -149,6 +149,7 @@ abstract class ClusterShardingSpecConfig(
     
     pekko.cluster.roles = ["backend"]
     pekko.cluster.distributed-data.gossip-interval = 1s
+    pekko.persistence.journal.rocksdb-test-shared.timeout = 10s #the original default, base test uses 5s
     pekko.cluster.sharding {
       retry-interval = 1 s
       handoff-timeout = 10 s

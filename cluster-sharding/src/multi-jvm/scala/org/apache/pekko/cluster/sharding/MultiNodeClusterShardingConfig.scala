@@ -20,6 +20,7 @@ import java.util.stream.{ Stream => JStream }
 import org.apache.pekko
 import pekko.cluster.MultiNodeClusterSpec
 import pekko.persistence.journal.leveldb.SharedLeveldbJournal
+import pekko.persistence.journal.rocksdb.SharedRocksDbJournal
 import pekko.remote.testkit.MultiNodeConfig
 
 import com.typesafe.config.{ Config, ConfigFactory }
@@ -74,22 +75,22 @@ object MultiNodeClusterShardingConfig {
   }
 
   /**
-   * The journal plugin that the nodes share through the `PersistencePluginProxy`. It is the RocksDB journal
-   * from the persistence test sources, which is not a supported Pekko feature.
-   */
-  val SharedJournalPluginId = "pekko.persistence.journal.rocksdb-test"
-
-  /**
-   * All nodes use the `PersistencePluginProxy`, which forwards to the journal that is started on one of the nodes.
+   * The nodes share a RocksDB store that is started on one of the nodes. The RocksDB journal is from the
+   * persistence test sources and is not a supported Pekko feature. Like the shared LevelDB journal, every
+   * journal operation fails after `timeout`, which the specs that test journal failures rely on.
    */
   def persistenceConfig(targetDir: String): Config =
-    ConfigFactory.parseString(s"""
-      pekko.persistence.journal.plugin = "pekko.persistence.journal.proxy"
-      pekko.persistence.journal.proxy.target-journal-plugin = "$SharedJournalPluginId"
-      $SharedJournalPluginId.dir = "$targetDir/journal"
+    ConfigFactory
+      .parseString(s"""
+      pekko.persistence.journal.plugin = "${SharedRocksDbJournal.PluginId}"
+      ${SharedRocksDbJournal.PluginId} {
+        timeout = 5s
+        store.dir = "$targetDir/journal"
+      }
       pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
       pekko.persistence.snapshot-store.local.dir = "$targetDir/snapshots"
       """)
+      .withFallback(SharedRocksDbJournal.configToEnableJavaSerializationForTest)
 
   /**
    * The deprecated shared LevelDB journal. It is still supported, so a few specs keep using it.
@@ -162,11 +163,6 @@ abstract class MultiNodeClusterShardingConfig(
         pekko.cluster.sharding.fail-on-invalid-entity-state-transition = on
         pekko.loglevel = $loglevel
         pekko.remote.log-remote-lifecycle-events = off
-        # the journal requests and replies are sent between the nodes
-        pekko.actor.serialization-bindings {
-          "org.apache.pekko.persistence.JournalProtocol$$Message" = java-test
-          "scala.collection.immutable.Vector" = java-test
-        }
         """)
       .withFallback(MultiNodeClusterSpec.clusterConfig)
 
