@@ -549,7 +549,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
 
     "not resend HostShard while a shard is rebalancing" in {
       val typeName = nextTypeName("coord-no-resend-rebal")
-      val settings = settingsWith("shard-start-timeout = 100ms\nhandoff-timeout = 5s\nrebalance-interval = 1h")
+      val settings = settingsWith("shard-start-timeout = 500ms\nhandoff-timeout = 5s\nrebalance-interval = 1h")
       val strategy = new ShardAllocationStrategy {
         override def allocateShard(
             requester: ActorRef,
@@ -577,8 +577,8 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         coordinator.tell(StopShards(Set("1")), stopRequester.ref)
         region1.expectMsg(BeginHandOff("1"))
 
-        // Hold BeginHandOffAck longer than shard-start-timeout (100ms): no ResendShardHost may fire
-        region1.expectNoMessage(350.millis)
+        // Hold BeginHandOffAck longer than shard-start-timeout (500ms): no ResendShardHost may fire
+        region1.expectNoMessage(1.second)
 
         region1.reply(BeginHandOffAck("1"))
         region1.expectMsg(HandOff("1"))
@@ -591,7 +591,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
 
     "keep a shutting-down region excluded from allocation after a shard handoff timeout and retry remaining shards" in {
       val typeName = nextTypeName("coord-graceful-timeout")
-      val settings = settingsWith("handoff-timeout = 250ms\nshard-start-timeout = 5s\nrebalance-interval = 1h")
+      val settings = settingsWith("handoff-timeout = 1s\nshard-start-timeout = 5s\nrebalance-interval = 1h")
       val region1 = TestProbe()
       val region2 = TestProbe()
       val strategy = new ShardAllocationStrategy {
@@ -628,7 +628,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
           coordinator.tell(GracefulShutdownReq(region1.ref), region1.ref)
           region1.expectMsg(BeginHandOff("1"))
           region2.expectMsg(BeginHandOff("1"))
-          // Deliberately withhold BeginHandOffAck so handoff times out after 250ms
+          // Deliberately withhold BeginHandOffAck so handoff times out after 1s
         }
 
         // After the timeout, region1 MUST still be excluded from activeRegions when allocating shard "2"
