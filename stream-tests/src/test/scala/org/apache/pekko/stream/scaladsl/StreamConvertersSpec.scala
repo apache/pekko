@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.scaladsl
 
 import java.util
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.BiConsumer
 import java.util.function.BinaryOperator
 import java.util.function.Supplier
@@ -28,9 +29,11 @@ import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.stream.ActorAttributes
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.DefaultTimeout
 import pekko.util.ByteString
 
@@ -42,7 +45,7 @@ class StreamConvertersSpec extends StreamSpec with DefaultTimeout {
   implicit val config: PatienceConfig = PatienceConfig(timeout = Span(timeout.duration.toMillis, Millis))
 
   "Java Stream source" must {
-    import java.util.stream.IntStream
+    import java.util.stream.{ DoubleStream, IntStream, LongStream }
     import java.util.stream.Stream
 
     import scala.jdk.FunctionConverters._
@@ -89,6 +92,144 @@ class StreamConvertersSpec extends StreamSpec with DefaultTimeout {
         .runFold(0)(_ + _)
         .futureValue should ===(1001000)
     }
+
+    val inflightFlatteners: Seq[(String, Source[Integer, NotUsed] => Source[Integer, NotUsed])] = Seq(
+      ("flatMapConcat", inner => Source.single(NotUsed).flatMapConcat(_ => inner)),
+      ("flatMapConcat(2)", inner => Source.single(NotUsed).flatMapConcat(2, _ => inner)),
+      ("flatMapMerge(2)", inner => Source.single(NotUsed).flatMapMerge(2, _ => inner)))
+
+    def trackedValues(sized: Boolean, traversed: AtomicInteger, closed: AtomicInteger): Stream[Integer] = {
+      val values = Stream.of[Integer](1, 2)
+      val input = if (sized) values else values.filter(_ => true)
+      input
+        .map[Integer] { value =>
+          traversed.incrementAndGet()
+          Integer.valueOf(value.intValue() + 10)
+        }
+        .onClose(() => {
+          closed.incrementAndGet()
+          ()
+        })
+    }
+
+    for ((name, flatten) <- inflightFlatteners) {
+      s"not evaluate the second sized inflight Java Stream value after taking one with $name" in {
+        val traversed = new AtomicInteger()
+        val closed = new AtomicInteger()
+        val inner = Source.fromJavaStream(() => trackedValues(sized = true, traversed, closed))
+        flatten(inner).take(1).runWith(Sink.seq).futureValue shouldBe Seq[Integer](11)
+        awaitAssert(closed.get() shouldBe 1)
+        traversed.get() shouldBe 1
+      }
+
+      for (sized <- Seq(true, false)) {
+        s"close a finite inflight Java Stream after exact demand with $name (sized = $sized)" in {
+          val traversed = new AtomicInteger()
+          val closed = new AtomicInteger()
+          val inner = Source.fromJavaStream(() => trackedValues(sized, traversed, closed))
+          val out = flatten(inner).runWith(TestSink())
+          out.request(2).expectNextN(2) shouldBe Seq[Integer](11, 12)
+          out.expectComplete()
+          awaitAssert(closed.get() shouldBe 1)
+          traversed.get() shouldBe 2
+        }
+      }
+
+      s"close an inflight Java Stream whose first unsized traversal fails with $name" in {
+        val error = TE("first element failed")
+        val closed = new AtomicInteger()
+        val inner = Source.fromJavaStream(() =>
+          Stream.of[Integer](1).filter(_ => throw error).onClose(() => {
+            closed.incrementAndGet()
+            ()
+          }))
+        val out = flatten(inner).runWith(TestSink())
+        assert(out.request(1).expectError() eq error)
+        closed.get() shouldBe 1
+      }
+
+      s"skip a known empty inflight Java Stream and close it once with $name" in {
+        val closed = new AtomicInteger()
+        val inner = Source.fromJavaStream(() =>
+          Stream.empty[Integer]().onClose(() => {
+            closed.incrementAndGet()
+            ()
+          }))
+        val out = flatten(inner).runWith(TestSink())
+        out.request(1).expectComplete()
+        awaitAssert(closed.get() shouldBe 1)
+      }
+    }
+
+    def checkPrimitiveInflight[T, S <: BaseStream[T, S]](
+        name: String,
+        open: (Boolean, AtomicInteger) => S,
+        expected: Seq[T]): Unit = {
+      def flatten(sized: Boolean, traversed: AtomicInteger, closed: AtomicInteger) = {
+        val inner = Source.fromJavaStream[T, S](() =>
+          open(sized, traversed).onClose(() => {
+            closed.incrementAndGet()
+            ()
+          }))
+        Source.single(NotUsed).flatMapConcat(2, _ => inner)
+      }
+
+      s"evaluate one sized primitive inflight Java Stream element after take(1) ($name)" in {
+        val traversed = new AtomicInteger()
+        val closed = new AtomicInteger()
+        flatten(sized = true, traversed, closed).take(1).runWith(Sink.seq).futureValue shouldBe Seq(expected.head)
+        awaitAssert(closed.get() shouldBe 1)
+        traversed.get() shouldBe 1
+      }
+
+      for (sized <- Seq(true, false)) {
+        s"complete primitive inflight Java Stream after exact demand ($name, sized = $sized)" in {
+          val traversed = new AtomicInteger()
+          val closed = new AtomicInteger()
+          val out = flatten(sized, traversed, closed).runWith(TestSink())
+          out.request(2).expectNextN(2) shouldBe expected
+          out.expectComplete()
+          awaitAssert(closed.get() shouldBe 1)
+          traversed.get() shouldBe 2
+        }
+      }
+    }
+
+    checkPrimitiveInflight[Integer, IntStream](
+      "IntStream",
+      (sized, traversed) => {
+        val stream = IntStream.of(1, 2)
+        val input = if (sized) stream else stream.filter(_ => true)
+        input.map { value =>
+          traversed.incrementAndGet()
+          value + 10
+        }
+      },
+      Seq[Integer](11, 12))
+
+    checkPrimitiveInflight[java.lang.Long, LongStream](
+      "LongStream",
+      (sized, traversed) => {
+        val stream = LongStream.of(1L, 2L)
+        val input = if (sized) stream else stream.filter(_ => true)
+        input.map { value =>
+          traversed.incrementAndGet()
+          value + 3000000000L
+        }
+      },
+      Seq[java.lang.Long](3000000001L, 3000000002L))
+
+    checkPrimitiveInflight[java.lang.Double, DoubleStream](
+      "DoubleStream",
+      (sized, traversed) => {
+        val stream = DoubleStream.of(1.0, 2.0)
+        val input = if (sized) stream else stream.filter(_ => true)
+        input.map { value =>
+          traversed.incrementAndGet()
+          value / 2.0
+        }
+      },
+      Seq[java.lang.Double](0.5, 1.0))
 
     "properly report errors during iteration" in {
       import pekko.stream.testkit.Utils.TE
