@@ -612,6 +612,8 @@ private[pekko] class Shard(
       onEntitiesRemembered(entityIds)
     case RememberEntityTimeout(GetEntities) =>
       loadingEntityIdsFailed()
+    case ll: LeaseLost =>
+      receiveLeaseLost(ll)
     case HandOff(`shardId`) =>
       handOffWhileInitializing(sender())
     case msg: CoordinatorMessage =>
@@ -942,12 +944,42 @@ private[pekko] class Shard(
                 settings.tuningParameters.handOffTimeout),
               "HandOffStopper")))
 
-        // During hand off we only care about watching for termination of the hand off stopper
-        context.become {
-          case Terminated(ref) => receiveTerminated(ref)
-        }
+        // During hand off we wait for the hand off stopper, while still tracking
+        // retried HandOff requests, lease loss, and cluster shutdown events.
+        context.become(awaitingHandOffStopper(replyTo, Set.empty))
       } else {
         replyTo ! ShardStopped(shardId)
+        context.stop(self)
+      }
+  }
+
+  private def replyShardStopped(primaryReplyTo: ActorRef, additionalReplyTo: Set[ActorRef]): Unit = {
+    primaryReplyTo ! ShardStopped(shardId)
+    additionalReplyTo.foreach(_ ! ShardStopped(shardId))
+  }
+
+  private def awaitingHandOffStopper(primaryReplyTo: ActorRef, additionalReplyTo: Set[ActorRef]): Receive = {
+    case Terminated(ref) =>
+      if (handOffStopper.contains(ref)) {
+        additionalReplyTo.foreach(_ ! ShardStopped(shardId))
+        context.stop(self)
+      }
+    case HandOff(`shardId`) =>
+      val replyTo = sender()
+      if (replyTo != primaryReplyTo && !additionalReplyTo.contains(replyTo)) {
+        log.debug("{}: HandOff shard [{}] received during existing handOff from [{}]", typeName, shardId, replyTo)
+        context.become(awaitingHandOffStopper(primaryReplyTo, additionalReplyTo + replyTo))
+      }
+    case HandOff(shard) =>
+      log.warning("{}: Shard [{}] can not hand off for another Shard [{}]", typeName, shardId, shard)
+    case ll: LeaseLost =>
+      replyShardStopped(primaryReplyTo, additionalReplyTo)
+      receiveLeaseLost(ll)
+    case me: MemberEvent =>
+      receiveMemberEvent(me)
+      if (preparingForShutdown) {
+        log.info("{}: Shard [{}] preparing for shutdown while handing off. Stopping right away.", typeName, shardId)
+        replyShardStopped(primaryReplyTo, additionalReplyTo)
         context.stop(self)
       }
   }
