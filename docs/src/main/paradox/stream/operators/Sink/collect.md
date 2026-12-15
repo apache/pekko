@@ -22,6 +22,8 @@ Collect all input elements using a Java @javadoc[Collector](java.util.stream.Col
 A @javadoc[Sink](pekko.stream.javadsl.Sink) which materializes into a @javadoc[CompletionStage](java.util.concurrent.CompletionStage) 
 which will be completed with a result of the Java @javadoc[Collector](java.util.stream.Collector) transformation and reduction operations.
 
+![Sink.collect marble diagram](../../../images/operators/Sink/collect.svg)
+
 ## Example
 
 Given a stream of numbers we can collect the numbers into a `List` with the `collect` operator and `Collectors.toList()`

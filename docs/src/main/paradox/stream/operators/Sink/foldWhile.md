@@ -30,6 +30,8 @@ Fold over emitted elements with a function, where each invocation will get the n
 A Sink that will invoke the given function for every received element, giving it its previous output (or the given zero value) 
 and the element as input. 
 
+![Sink.foldWhile marble diagram](../../../images/operators/Sink/foldWhile.svg)
+
 Materializes into a @scala[`Future`] @java[`CompletionStage`] that will complete with the last state when the stream has completed, 
 predicate p returns false, or completed with Failure if there is a failure signaled in the stream.
 

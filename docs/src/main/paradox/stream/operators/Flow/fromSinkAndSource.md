@@ -21,6 +21,8 @@ Creates a `Flow` from a `Sink` and a `Source` where the Flow's input will be sen
 
 <img src="../../../images/fromSinkAndSource.png" alt="Diagram" width="350"/>
 
+![Flow.fromSinkAndSource marble diagram](../../../images/operators/Flow/fromSinkAndSource.svg)
+
 `fromSinkAndSource` combines a separate `Sink` and `Source` into a `Flow`.
 
 Useful in many cases where an API requires a `Flow` but you want to provide a `Sink` and `Source` whose flows of elements are decoupled.

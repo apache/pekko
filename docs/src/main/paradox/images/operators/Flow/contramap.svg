@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements.  See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License.  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 193" width="640" height="193" role="img" aria-labelledby="title desc">
+<title id="title">Flow.contramap marble diagram</title>
+<desc id="desc">The incoming elements "1", "2", "3" are first converted with the given function and then passed to the flow, which multiplies by 10, giving 10, 20, 30.</desc>
+<rect x="0.5" y="0.5" width="639" height="192" rx="8" fill="#ffffff" stroke="#d5dce2"/>
+<line x1="28" y1="35" x2="485" y2="35" stroke="#1d2b36" stroke-width="2"/>
+<line x1="485" y1="21" x2="485" y2="49" stroke="#1d2b36" stroke-width="3" stroke-linecap="round"/>
+<g>
+<rect x="91" y="20" width="38" height="30" rx="15" fill="#8ecae6" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="110" y="39.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">"1"</text>
+</g>
+<g>
+<rect x="216" y="20" width="38" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="235" y="39.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">"2"</text>
+</g>
+<g>
+<rect x="341" y="20" width="38" height="30" rx="15" fill="#95d5b2" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="360" y="39.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">"3"</text>
+</g>
+<rect x="28" y="70" width="578" height="53" rx="6" fill="#eef3f7" stroke="#1d2b36" stroke-width="1.5"/>
+<text x="320" y="93" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" fill="#1d2b36">flow.contramap((s: String) =&gt; s.toInt)</text>
+<text x="320" y="112" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5b6b78">flow = Flow[Int].map(_ * 10); the function is applied to each incoming element first</text>
+<line x1="28" y1="158" x2="485" y2="158" stroke="#1d2b36" stroke-width="2"/>
+<line x1="485" y1="144" x2="485" y2="172" stroke="#1d2b36" stroke-width="3" stroke-linecap="round"/>
+<g>
+<rect x="95" y="143" width="30" height="30" rx="15" fill="#8ecae6" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="110" y="162.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">10</text>
+</g>
+<g>
+<rect x="220" y="143" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="235" y="162.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">20</text>
+</g>
+<g>
+<rect x="345" y="143" width="30" height="30" rx="15" fill="#95d5b2" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="360" y="162.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">30</text>
+</g>
+</svg>

@@ -25,6 +25,8 @@ This method gives you the capability to publish the data from the `Sink` through
 Generally, in Pekko Streams a `Sink` is considered a subscriber, which consumes the data from source. To integrate with other Reactive Stream implementations `Sink.asPublisher` provides a `Publisher` materialized value when run.
 Now, the data from this publisher can be consumed by subscribing to it. We can control if we allow more than one downstream subscriber from the single running Pekko stream through the `fanout` parameter.
 
+![Sink.asPublisher marble diagram](../../../images/operators/Sink/asPublisher.svg)
+
 With fanout enabled, subscribers share a buffer. The maximum `inputBuffer` size configured on the sink bounds how
 many elements the fastest subscriber can be ahead of the slowest subscriber. Once this limit is reached, the publisher
 backpressures upstream until the slowest subscribers request more elements or cancel. A new subscriber starts with the

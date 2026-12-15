@@ -31,6 +31,8 @@ A `Sink` that materializes this `Sink` itself as a `Source`, the returning `Sour
 
 A `Sink` that materialize this `Sink` itself as a `Source`, the returning `Source` can only have one subscriber.
 
+![Sink.source marble diagram](../../../images/operators/Sink/source.svg)
+
 Use `BroadcastHub.sink` if you need a `Source` that allows multiple subscribers.
 
 ## Reactive Streams semantics

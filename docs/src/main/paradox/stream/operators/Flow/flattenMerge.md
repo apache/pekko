@@ -31,6 +31,8 @@ Flattens a stream of `Source` into a single output stream by merging, where at m
 at any given time. This function is equivalent to `flatMapMerge(breadth, identity)`.
 Emits when a currently consumed substream has an element available
 
+![Flow.flattenMerge marble diagram](../../../images/operators/Flow/flattenMerge.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

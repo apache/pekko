@@ -19,6 +19,8 @@ Streams the elements to the given future sink once it successfully completes.
 Streams the elements through the given future sink once it successfully completes. 
 If the future fails the stream is failed.
 
+![Sink.completionStageSink marble diagram](../../../images/operators/Sink/completionStageSink.svg)
+
 `completionStageSink` uses the same lazy materialization semantics as
 @ref:[lazyCompletionStageSink](lazyCompletionStageSink.md): the nested sink is not materialized until the first
 upstream element arrives. If the stream completes before the first element, the materialized value fails with

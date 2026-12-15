@@ -23,6 +23,8 @@ Materializes into a @scala[`Future`] @java[`CompletionStage`] which completes wi
 Materializes into a @scala[`Future`] @java[`CompletionStage`] which completes with the first value arriving,
 after this the stream is canceled. If no element is emitted, the @scala[`Future`] @java[`CompletionStage`] is failed.
 
+![Sink.head marble diagram](../../../images/operators/Sink/head.svg)
+
 ## Example
 
 Scala

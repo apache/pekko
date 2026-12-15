@@ -23,6 +23,8 @@ Streams the elements through the given future flow once it successfully complete
 Streams the elements through the given flow once the `CompletionStage` successfully completes. 
 If the future fails the stream fails.
 
+![Flow.completionStageFlow marble diagram](../../../images/operators/Flow/completionStageFlow.svg)
+
 ## Examples
 
 A deferred creation of the stream based on the initial element by combining `completionStageFlow`

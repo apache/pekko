@@ -23,6 +23,8 @@ Always backpressure never cancel and never consume any elements from the stream.
 
 A `Sink` that will always backpressure never cancel and never consume any elements from the stream.
 
+![Sink.never marble diagram](../../../images/operators/Sink/never.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

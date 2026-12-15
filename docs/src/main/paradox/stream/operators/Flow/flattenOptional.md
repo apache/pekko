@@ -23,6 +23,8 @@ Collect the value of `Optional` from all the elements passing through this flow 
 Creates a `Flow` that emits the value of each present @javadoc[Optional](java.util.Optional) element passing through it,
 while empty `Optional` elements are filtered out (dropped).
 
+![Flow.flattenOptional marble diagram](../../../images/operators/Flow/flattenOptional.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
