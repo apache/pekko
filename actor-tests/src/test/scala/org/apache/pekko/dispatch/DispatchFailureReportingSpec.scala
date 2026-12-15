@@ -43,6 +43,9 @@ object RejectingExecutorConfigurator {
   /** Flipped by the spec to make every submission fail, the way a shut down or saturated executor does. */
   val rejecting = new AtomicBoolean(false)
   val pendingTasks = new AtomicInteger(0)
+
+  /** How many submissions have been rejected because of `rejecting`. */
+  val rejections = new AtomicInteger(0)
 }
 
 /**
@@ -67,9 +70,10 @@ class RejectingExecutorConfigurator(
         new ExecutorServiceDelegate {
           override def executor: ExecutorService = underlying
           override def execute(command: Runnable): Unit =
-            if (RejectingExecutorConfigurator.rejecting.get())
+            if (RejectingExecutorConfigurator.rejecting.get()) {
+              RejectingExecutorConfigurator.rejections.incrementAndGet()
               throw new RejectedExecutionException("test executor is rejecting")
-            else {
+            } else {
               RejectingExecutorConfigurator.pendingTasks.incrementAndGet()
               try executor.execute(() => {
                   try command.run()
