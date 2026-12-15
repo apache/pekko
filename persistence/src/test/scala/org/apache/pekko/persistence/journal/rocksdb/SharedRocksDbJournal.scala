@@ -58,13 +58,15 @@ private[pekko] final class SharedRocksDbStore(config: Config) extends Actor {
   // The event adapters are applied by the journal of each node, the store keeps the events as they come.
   def receive: Receive = {
     case WriteMessages(messages) =>
-      sender() ! (Try(storage.writeMessages(messages.toVector)) match {
+      sender() !
+      (Try(storage.writeMessages(messages.toVector)) match {
         case Success(results) => results
         case Failure(e)       => Status.Failure(e)
       })
 
     case DeleteMessagesTo(persistenceId, toSequenceNr) =>
-      sender() ! (Try(storage.deleteMessagesTo(persistenceId, toSequenceNr)) match {
+      sender() !
+      (Try(storage.deleteMessagesTo(persistenceId, toSequenceNr)) match {
         case Success(_) => ()
         case Failure(e) => Status.Failure(e)
       })
@@ -74,10 +76,12 @@ private[pekko] final class SharedRocksDbStore(config: Config) extends Actor {
       val result = Try {
         val highestSequenceNr = storage.readHighestSequenceNr(persistenceId)
         if (highestSequenceNr > 0L && max > 0L)
-          storage.replayMessages(persistenceId, fromSequenceNr, math.min(toSequenceNr, highestSequenceNr), max)(replyTo ! _)
+          storage.replayMessages(persistenceId, fromSequenceNr, math.min(toSequenceNr, highestSequenceNr), max)(
+            replyTo ! _)
         highestSequenceNr
       }
-      replyTo ! (result match {
+      replyTo !
+      (result match {
         case Success(highestSequenceNr) => ReplaySuccess(highestSequenceNr)
         case Failure(e)                 => ReplayFailure(e)
       })
