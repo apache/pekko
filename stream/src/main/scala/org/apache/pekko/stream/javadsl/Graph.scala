@@ -513,7 +513,8 @@ object Zip {
  * '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
  *                  available on either of the inputs
  *
- * '''Backpressures when''' downstream backpressures
+ * '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+ * an input that has supplied a value while it waits for another input's first value.
  *
  * '''Completes when''' any upstream completes
  *
