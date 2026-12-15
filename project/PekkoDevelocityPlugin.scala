@@ -85,7 +85,7 @@ object PekkoDevelocityJdk21TestSettingsPlugin extends AutoPlugin {
   // TODO [sbt2-migration] Blocked on sbt-develocity sbt 2 support
   // override lazy val trigger: PluginTrigger = allRequirements
   // override lazy val requires: Plugins = DevelocityPlugin && Jdk21
-  override lazy val requires: Plugins = plugins.JvmPlugin
+  override lazy val requires: Plugins = sbt.plugins.JvmPlugin
 
   // TODO [sbt2-migration] Blocked on sbt-develocity sbt 2 support
   // See https://docs.gradle.com/develocity/sbt-plugin/#enabling_build_cache_in_a_custom_sbt_configuration

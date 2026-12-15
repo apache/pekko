@@ -145,5 +145,5 @@ object MetaInfLicenseFilesWithPrValidation extends AutoPlugin {
 
   override lazy val trigger = allRequirements
   override lazy val requires = PekkoValidatePullRequest && AddMetaInfLicenseFiles
-  override lazy val projectSettings = Seq(additionalTasks += Compile / checkPackageBinMetaInfLegalFiles)
+  override lazy val projectSettings = Seq(additionalTasks := Def.uncached { additionalTasks.value :+ (Compile / checkPackageBinMetaInfLegalFiles) })
 }

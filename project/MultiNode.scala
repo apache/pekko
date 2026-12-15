@@ -16,7 +16,7 @@ import TestExtras.Filter.Keys.*
 import sbt.MultiJvmPlugin.autoImport.multiJvmCreateLogger
 import sbt.MultiJvmPlugin.autoImport.*
 
-import sbt.{ *, Def }
+import sbt.{ Def, * }
 import sbt.Keys.*
 import sbtheader.HeaderPlugin.autoImport.*
 import org.scalafmt.sbt.ScalafmtPlugin.scalafmtConfigSettings

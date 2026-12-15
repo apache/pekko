@@ -78,7 +78,7 @@ object Paradox {
       "zstd_jni_version" -> Dependencies.zstdJniVersion,
       "bouncycastle_version" -> Dependencies.bouncyCastleVersion,
       "conscrypt_version" -> Dependencies.conscryptVersion,
-      "logback_version" -> Dependencies.logbackVersion))
+      "logback_version" -> Dependencies.logbackVersion) })
 
   lazy val rootsSettings = Seq(
     paradoxRoots := List(
