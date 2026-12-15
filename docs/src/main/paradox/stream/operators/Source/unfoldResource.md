@@ -22,6 +22,8 @@ Wrap any resource that can be opened, queried for next element (in a blocking wa
 
 `Source.unfoldResource` allows us to safely extract stream elements from blocking resources by providing it with three functions: 
 
+![Source.unfoldResource marble diagram](../../../images/operators/Source/unfoldResource.svg)
+
 1. `create`: Open or create the resource
 1. `read`: Fetch the next element or signal that we reached the end of the stream by returning a @java[`Optional.empty`]@scala[`None`]
 1. `close`: Close the resource, invoked on end of stream or if the stream fails

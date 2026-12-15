@@ -32,6 +32,8 @@ Creates a sequential Source by iterating with the given predicate `p` and functi
 starting with the given seed value. Each value is tested before it is emitted. The first value
 for which `p` returns false is excluded. If that value is the seed, the source is empty.
 
+![Source.iterate marble diagram](../../../images/operators/Source/iterate.svg)
+
 @@@ warning
 
 The same `seed` value will be used for every materialization of the `Source` so it is **mandatory** that the state is immutable. For example a `java.util.Iterator`, `Array` or Java standard library collection would not be safe as the `f` function could mutate the value. If you must use a mutable value, combining with @ref:[Source.lazySource](lazySource.md) to make sure a new mutable `seed` value is created for each materialization is one solution.

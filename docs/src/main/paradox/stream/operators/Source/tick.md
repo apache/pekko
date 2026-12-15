@@ -23,6 +23,8 @@ A periodical repetition of an arbitrary object.
 A periodical repetition of an arbitrary object. Delay of first tick is specified
 separately from interval of the following ticks. 
 
+![Source.tick marble diagram](../../../images/operators/Source/tick.svg)
+
 If downstream is applying backpressure when the time period has passed the tick is dropped.
 
 The source materializes a @apidoc[Cancellable] that can be used to complete the source.

@@ -22,6 +22,8 @@ Materialize an `ActorRef` of the classic actors API; sending messages to it will
 Materialize an `ActorRef`, sending messages to it will emit them on the stream. The actor responds with the provided ack message
 once the element could be emitted allowing for backpressure from the source. Sending another message before the previous one has been acknowledged will fail the stream.
 
+![Source.actorRefWithBackpressure marble diagram](../../../images/operators/Source/actorRefWithBackpressure.svg)
+
 See also:
 
 * @ref[Source.actorRef](../Source/actorRef.md) This operator without backpressure control

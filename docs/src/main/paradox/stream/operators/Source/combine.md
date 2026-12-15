@@ -22,6 +22,8 @@ Combine several sources, using a given strategy such as merge or concat, into on
 
 Provides a way to create a "fan-in" of multiple sources without having to use the more advanced @ref:[GraphDSL](../../stream-graphs.md#constructing-graphs).
 
+![Source.combine marble diagram](../../../images/operators/Source/combine.svg)
+
 The `fanInStrategy` function takes the number of sources and builds a graph with one inlet per source and one outlet.
 You can use @scala[`Merge(_)` or `Concat(_)`]@java[`Merge::create` or `Concat::create`], or supply your own function.
 

@@ -23,6 +23,8 @@ Streams the elements of the given future source once it successfully completes.
 Streams the elements of the given future source once it successfully completes. 
 If the future fails the stream is failed.
 
+![Source.futureSource marble diagram](../../../images/operators/Source/futureSource.svg)
+
 For the corresponding operator for the Java standard library `CompletionStage` see @ref:[completionStageSource](completionStageSource.md).
 
 ## Example

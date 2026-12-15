@@ -23,6 +23,8 @@ Materialize an `ActorRef`, sending messages to it will emit them on the stream. 
 a buffer but since communication is one way, there is no back pressure. Handling overflow is done by either dropping
 elements or failing the stream; the strategy is chosen by the user.
 
+![Source.actorRef marble diagram](../../../images/operators/Source/actorRef.svg)
+
 The stream can be completed successfully by sending the actor reference a message that is matched by the
 `completionMatcher`. If the matcher returns `org.apache.pekko.stream.CompletionStrategy.immediately` the completion
 will be signaled immediately. If it returns `org.apache.pekko.stream.CompletionStrategy.draining`, already buffered

@@ -31,6 +31,8 @@ Create a `Source` from an @scala[`Option[T]`] @java[`Optional<T>`] value, emitti
 
 Create a `Source` from an @scala[`Option[T]`] @java[`Optional<T>`] value, emitting the value if it is present.
 
+![Source.fromOption marble diagram](../../../images/operators/Source/fromOption.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

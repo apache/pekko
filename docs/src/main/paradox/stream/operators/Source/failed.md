@@ -22,6 +22,8 @@ Fail directly with a user specified exception.
 
 Fail directly with a user specified exception.
 
+![Source.failed marble diagram](../../../images/operators/Source/failed.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

@@ -21,6 +21,8 @@ Stream a single object once.
 
 Stream a single object once and complete thereafter.
 
+![Source.single marble diagram](../../../images/operators/Source/single.svg)
+
 See also:
 
 * @ref:[`repeat`](repeat.md) Stream a single object repeatedly.

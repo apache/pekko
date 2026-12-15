@@ -24,6 +24,8 @@ Create a source with a materialized @scala[`Promise[Option[T]]`] @java[`Completa
 controls what element will be emitted by the Source. This makes it possible to inject a value into a stream
 after creation.
 
+![Source.maybe marble diagram](../../../images/operators/Source/maybe.svg)
+
 * If the materialized promise is completed with a @scala[`Some`]@java[non-empty `Optional`],
   that value will be produced downstream, followed by completion.
 * If the materialized promise is completed with a @scala[`None`]@java[empty `Optional`],

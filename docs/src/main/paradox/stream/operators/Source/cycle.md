@@ -25,6 +25,8 @@ call. The source calls the factory on its first pull and again when the current 
 runs out. It can check for exhaustion immediately after emitting an element, so the
 next iterator may be created before another downstream request arrives.
 
+![Source.cycle marble diagram](../../../images/operators/Source/cycle.svg)
+
 With the default supervision strategy, an empty iterator fails the stream with
 `IllegalArgumentException`, even after a successful cycle.
 
