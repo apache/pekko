@@ -1187,13 +1187,13 @@ object ZipLatestWith extends ZipLatestWithApply
  *
  * An `Unzip` has one `in` port and one `left` and one `right` output port.
  *
- * '''Emits when''' all of the outputs stop backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressure
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object Unzip {
 
@@ -1208,13 +1208,13 @@ object Unzip {
  *
  * An `Unzip` has one `in` port and one `left` and one `right` output port.
  *
- * '''Emits when''' all of the outputs stop backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressure
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 final class Unzip[A, B]() extends UnzipWith2[(A, B), A, B](ConstantFun.scalaIdentityFunction) {
   override def toString = "Unzip"
@@ -1223,13 +1223,13 @@ final class Unzip[A, B]() extends UnzipWith2[(A, B), A, B](ConstantFun.scalaIden
 /**
  * Transforms each element of input stream into multiple streams using a splitter function.
  *
- * '''Emits when''' all of the outputs stop backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressure
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object UnzipWith extends UnzipWithApply
 

@@ -579,13 +579,13 @@ object ZipWithN {
  *
  * An `Unzip` has one `in` port and one `left` and one `right` output port.
  *
- * '''Emits when''' all of the outputs stops backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressures
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object Unzip {
 
