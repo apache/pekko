@@ -953,6 +953,11 @@ private[pekko] class Shard(
       }
   }
 
+  private def replyShardStopped(primaryReplyTo: ActorRef, additionalReplyTo: Set[ActorRef]): Unit = {
+    primaryReplyTo ! ShardStopped(shardId)
+    additionalReplyTo.foreach(_ ! ShardStopped(shardId))
+  }
+
   private def awaitingHandOffStopper(primaryReplyTo: ActorRef, additionalReplyTo: Set[ActorRef]): Receive = {
     case Terminated(ref) =>
       if (handOffStopper.contains(ref)) {
@@ -968,13 +973,13 @@ private[pekko] class Shard(
     case HandOff(shard) =>
       log.warning("{}: Shard [{}] can not hand off for another Shard [{}]", typeName, shardId, shard)
     case ll: LeaseLost =>
+      replyShardStopped(primaryReplyTo, additionalReplyTo)
       receiveLeaseLost(ll)
     case me: MemberEvent =>
       receiveMemberEvent(me)
       if (preparingForShutdown) {
         log.info("{}: Shard [{}] preparing for shutdown while handing off. Stopping right away.", typeName, shardId)
-        primaryReplyTo ! ShardStopped(shardId)
-        additionalReplyTo.foreach(_ ! ShardStopped(shardId))
+        replyShardStopped(primaryReplyTo, additionalReplyTo)
         context.stop(self)
       }
   }

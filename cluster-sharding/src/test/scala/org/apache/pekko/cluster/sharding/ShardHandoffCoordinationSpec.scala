@@ -215,7 +215,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
     "stop immediately on LeaseLost while awaiting remembered entities without starting entities" in {
       val typeName = nextTypeName("lease-lost-remembered")
       val leaseName = s"lease-$typeName"
-      val settings = settingsWith("remember-entities = on")
+      val settings = settingsWith("remember-entities = on\nwaiting-for-state-timeout = 30s")
         .withLeaseSettings(new LeaseUsageSettings("test-lease", 2.seconds).withLeaseName(leaseName))
       val storeProbe = TestProbe()
       val starterProbe = TestProbe()
@@ -251,10 +251,12 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
       store should not be null
 
       // Trigger LeaseLost while Shard is waiting for remembered entities
-      lease.getCurrentCallback().apply(None)
-
-      // Shard must terminate immediately without emitting ShardInitialized or StartEntities
-      termProbe.expectTerminated(shard)
+      EventFilter.error(start = s"$typeName: Shard id [1] lease lost", occurrences = 1).intercept {
+        lease.getCurrentCallback().apply(None)
+        // Shard must terminate immediately without waiting for waiting-for-state-timeout
+        // and without emitting ShardInitialized or StartEntities
+        termProbe.expectTerminated(shard, 2.seconds)
+      }
       parentProbe.expectNoMessage(200.millis)
       starterProbe.expectNoMessage(200.millis)
       system.stop(parent)
@@ -280,14 +282,20 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
       shard.tell(EntityEnvelope("1", "hello"), client.ref)
       client.expectMsg("ack:hello")
 
-      val worker = TestProbe()
-      shard.tell(HandOff("1"), worker.ref)
+      val worker1 = TestProbe()
+      val worker2 = TestProbe()
+      shard.tell(HandOff("1"), worker1.ref)
       val entity = stopProbe.expectMsgType[StopReceived].entity
       watch(entity)
+      shard.tell(HandOff("1"), worker2.ref)
 
-      lease.getCurrentCallback().apply(None)
-      expectTerminated(entity)
-      expectTerminated(shard)
+      EventFilter.error(start = s"$typeName: Shard id [1] lease lost", occurrences = 1).intercept {
+        lease.getCurrentCallback().apply(None)
+        worker1.expectMsg(ShardStopped("1"))
+        worker2.expectMsg(ShardStopped("1"))
+        expectTerminated(entity)
+        expectTerminated(shard)
+      }
     }
 
     "complete handoff right away when MemberPreparingForShutdown arrives while HandOffStopper is active" in {
@@ -683,6 +691,51 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
           .intercept {
             coordinator.tell(GracefulShutdownReq(region1.ref), region1.ref)
           }
+      } finally {
+        system.stop(coordinator)
+      }
+    }
+
+    "resend HostShard to an active owner when a non-shutdown handoff times out" in {
+      val typeName = nextTypeName("coord-rehost-on-timeout")
+      val settings = settingsWith("handoff-timeout = 250ms\nshard-start-timeout = 500ms\nrebalance-interval = 1h")
+      val region1 = TestProbe()
+      val strategy = new ShardAllocationStrategy {
+        override def allocateShard(
+            requester: ActorRef,
+            shardId: ShardId,
+            currentShardAllocations: Map[ActorRef, scala.collection.immutable.IndexedSeq[ShardId]]): Future[ActorRef] =
+          Future.successful(region1.ref)
+        override def rebalance(
+            currentShardAllocations: Map[ActorRef, scala.collection.immutable.IndexedSeq[ShardId]],
+            rebalanceInProgress: Set[ShardId]): Future[Set[ShardId]] =
+          Future.successful(Set.empty)
+      }
+      val coordinator = system.actorOf(Props(new TestCoordinator(typeName, settings, strategy)))
+      try {
+        coordinator.tell(Register(region1.ref), region1.ref)
+        region1.expectMsg(RegisterAck(coordinator))
+
+        coordinator.tell(GetShardHome("1"), region1.ref)
+        region1.expectMsg(HostShard("1"))
+        region1.expectMsg(ShardHome("1", region1.ref))
+        region1.reply(ShardStarted("1"))
+
+        // Start a non-shutdown handoff (StopShards) and let it time out without acking BeginHandOff
+        val stopRequester = TestProbe()
+        EventFilter
+          .warning(pattern = s".*Shard \\[1\\] deallocation didn't complete within.*", occurrences = 1)
+          .intercept {
+            coordinator.tell(StopShards(Set("1")), stopRequester.ref)
+            region1.expectMsg(BeginHandOff("1"))
+          }
+
+        // Since region1 is still active (not shutting down), coordinator must re-send HostShard("1")
+        // and re-arm the resend timer until ShardStarted("1") is received.
+        region1.expectMsg(HostShard("1"))
+        region1.expectMsg(2.seconds, HostShard("1"))
+        region1.reply(ShardStarted("1"))
+        region1.expectNoMessage(700.millis)
       } finally {
         system.stop(coordinator)
       }

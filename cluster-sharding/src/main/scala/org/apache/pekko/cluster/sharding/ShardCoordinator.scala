@@ -932,6 +932,12 @@ abstract class ShardCoordinator(
           // Keep any shutting-down owner in gracefulShutdownInProgress so it is not chosen for
           // new allocations while shutting down; its next GracefulShutdownReq will retry the shard.
           clearRebalanceInProgress(shard)
+          // Re-send HostShard to an active owner so a shard stopped during the timed-out handoff
+          // (or whose HostShard resend timer was cancelled when rebalance started) is re-hosted.
+          state.shards.get(shard).foreach { region =>
+            if (!gracefulShutdownInProgress.contains(region) && !regionTerminationInProgress.contains(region))
+              sendHostShardMsg(shard, region)
+          }
         }
 
       case GracefulShutdownReq(region) =>
