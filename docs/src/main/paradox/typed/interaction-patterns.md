@@ -471,6 +471,33 @@ Java
  * Children have life cycles that must be managed to not create a resource leak, it can be easy to miss a scenario where the session actor is not stopped
 
 
+## Detecting an idle actor
+
+Use `context.setReceiveTimeout` to receive a message after a period without activity.
+For example, a session might expire after a minute without user input. A health check every ten seconds
+should not keep it alive. Mark the command that the actor receives (including the command produced by
+an adapter) with `org.apache.pekko.actor.NotInfluenceReceiveTimeout`. The actor still processes the message.
+
+For `messageAdapter`, `ask`, `askWithStatus`, and `pipeToSelf`, the receive timeout is preserved when
+the resulting protocol command implements `NotInfluenceReceiveTimeout`. This matches Classic actors,
+where only the message received by the actor is checked, and works even when the external reply type
+belongs to a library that cannot carry the marker. Mapping a marked input to an ordinary command counts
+as activity, as do a missing adapter, an exception in the mapper, or a null result.
+
+To start a new interval explicitly, call `setReceiveTimeout` again, even with the same duration.
+Use `cancelReceiveTimeout` to disable it. A notification from a superseded deadline is ignored even if
+it was already queued.
+
+In this example `HealthReply` is an ordinary external reply, while both `CheckHealth` and the adapted
+`HealthSeen` command implement `NotInfluenceReceiveTimeout`. The session reports the health status but
+still expires after ten seconds without a `UserAction`.
+
+Scala
+:  @@snip [InteractionPatternsSpec.scala](/actor-typed-tests/src/test/scala/docs/org/apache/pekko/typed/InteractionPatternsSpec.scala) { #receive-timeout-adapter }
+
+Java
+:  @@snip [InteractionPatternsTest.java](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/InteractionPatternsTest.java) { #receive-timeout-adapter }
+
 <a id="typed-scheduling"></a>
 ## Scheduling messages to self
 

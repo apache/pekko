@@ -21,6 +21,11 @@
 
 ## Unreleased
 
+* Typed actors: An adapted message (`messageAdapter`, `ask`, `askWithStatus`, `pipeToSelf`) no longer
+  resets the receive timeout when the resulting protocol command implements `NotInfluenceReceiveTimeout`.
+  To restart the interval explicitly, call `setReceiveTimeout` again. Typed actors also ignore queued
+  notifications from superseded deadlines. Classic actors are unchanged.
+  ([PR4326](https://github.com/apache/pekko/pull/4326))
 * Stream TestKit: In 2.0.0, the `java.time.Duration` overload of `expectNextWithTimeoutPF` passed the `OnNext`
   event to the matcher. It now passes the element. To keep matching `OnNext`, use `expectEventWithTimeoutPF`.
   For that event matcher, use `TestSubscriber.SubscriberEvent` instead of `Object` as the Java `PFBuilder` input type.

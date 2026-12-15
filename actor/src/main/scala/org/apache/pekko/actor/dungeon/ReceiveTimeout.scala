@@ -20,8 +20,19 @@ import org.apache.pekko
 import pekko.actor.ActorCell
 import pekko.actor.Cancellable
 import pekko.actor.dungeon.ReceiveTimeoutCompat
+import pekko.annotation.InternalApi
 
 private[pekko] object ReceiveTimeout {
+
+  /**
+   * INTERNAL API: Typed actors decide whether to renew after adapting a message. An old timeout
+   * can already be queued by then, so each scheduled notification needs a distinct identity.
+   * Classic actors keep receiving the public ReceiveTimeout value.
+   */
+  @InternalApi private[pekko] trait TokenRecipient {
+    def newTimeoutToken(): AnyRef
+  }
+
   // Compared only across one message invocation, so wrapping over an actor's lifetime is harmless.
   private final class State(var timeout: Duration, var task: Cancellable, var version: Int)
 }
@@ -73,7 +84,11 @@ private[pekko] trait ReceiveTimeout { this: ActorCell =>
 
   private def rescheduleReceiveTimeout(data: State, timeout: FiniteDuration): Unit = {
     data.task.cancel() // Cancel any ongoing future
-    data.task = system.scheduler.scheduleOnce(timeout, self, pekko.actor.ReceiveTimeout(timeout))(this.dispatcher)
+    val notification = actor match {
+      case owner: TokenRecipient => owner.newTimeoutToken()
+      case _                     => pekko.actor.ReceiveTimeout(timeout)
+    }
+    data.task = system.scheduler.scheduleOnce(timeout, self, notification)(this.dispatcher)
     data.version += 1
   }
 
