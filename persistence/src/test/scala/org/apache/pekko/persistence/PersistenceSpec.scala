@@ -82,6 +82,7 @@ object PersistenceSpec {
       pekko.persistence.publish-plugin-commands = on
       pekko.persistence.journal.plugin = "pekko.persistence.journal.$plugin"
       pekko.persistence.journal.leveldb.dir = "target/journal-$test"
+      pekko.persistence.journal.rocksdb-test.dir = "target/journal-rocksdb-$test"
       pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
       pekko.persistence.snapshot-store.local.dir = "target/snapshots-$test/"
       pekko.test.single-expect-default = 10s
@@ -92,6 +93,7 @@ trait Cleanup { this: PekkoSpec =>
   val storageLocations =
     List("pekko.persistence.snapshot-store.local.dir",
       "pekko.persistence.journal.leveldb.dir",
+      "pekko.persistence.journal.rocksdb-test.dir",
       "pekko.persistence.journal.leveldb-shared.store.dir").map(s => new File(system.settings.config.getString(s)))
 
   override protected def atStartup(): Unit = {

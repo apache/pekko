@@ -23,9 +23,7 @@ import pekko.remote.testconductor.RoleName
 import pekko.testkit._
 
 abstract class ClusterShardingGracefulShutdownOldestSpecConfig(mode: String)
-    extends MultiNodeClusterShardingConfig(
-      mode,
-      additionalConfig = "pekko.persistence.journal.leveldb-shared.store.native = off") {
+    extends MultiNodeClusterShardingConfig(mode) {
   val first = role("first")
   val second = role("second")
 }

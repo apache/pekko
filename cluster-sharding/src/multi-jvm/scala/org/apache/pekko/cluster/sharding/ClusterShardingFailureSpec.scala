@@ -70,7 +70,6 @@ abstract class ClusterShardingFailureSpecConfig(override val mode: String)
         }
         # don't leak ddata state across runs
         pekko.cluster.sharding.distributed-data.durable.keys = []
-        pekko.persistence.journal.leveldb-shared.store.native = off
         # using Java serialization for these messages because test is sending them
         # to other nodes, which isn't normal usage.
         pekko.actor.serialization-bindings {

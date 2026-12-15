@@ -121,14 +121,21 @@ object EndToEndEventAdapterSpec {
 }
 
 // needs persistence between actor systems, thus not running with the inmem journal
-// FIXME move to inmem + proxy
-class EndToEndEventAdapterSpec extends AnyWordSpecLike with Matchers with BeforeAndAfterAll {
+class EndToEndEventAdapterSpec extends EndToEndEventAdapterSpecBase("rocksdb-test")
+
+// The LevelDB journal is deprecated but still supported, so it keeps its own run of this spec.
+class LeveldbEndToEndEventAdapterSpec extends EndToEndEventAdapterSpecBase("leveldb")
+
+abstract class EndToEndEventAdapterSpecBase(val journalName: String)
+    extends AnyWordSpecLike
+    with Matchers
+    with BeforeAndAfterAll {
   import EndToEndEventAdapterSpec._
 
-  val journalName = "leveldb"
-  val journalConfig = PersistenceSpec.config("leveldb", "LeveldbEndToEndEventAdapterSpec")
+  val journalConfig = PersistenceSpec.config(journalName, getClass.getSimpleName)
 
-  val storageLocations = List("pekko.persistence.journal.leveldb.dir").map(s => new File(journalConfig.getString(s)))
+  val storageLocations =
+    List(s"pekko.persistence.journal.$journalName.dir").map(s => new File(journalConfig.getString(s)))
 
   override protected def beforeAll(): Unit = {
     storageLocations.foreach(FileUtils.deleteDirectory)

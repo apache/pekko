@@ -48,7 +48,6 @@ abstract class ClusterShardingRememberEntitiesSpecConfig(
       additionalConfig = s"""
       pekko.testconductor.barrier-timeout = 60 s
       pekko.test.single-expect-default = 60 s
-      pekko.persistence.journal.leveldb-shared.store.native = off
       """) {
 
   val first = role("first")

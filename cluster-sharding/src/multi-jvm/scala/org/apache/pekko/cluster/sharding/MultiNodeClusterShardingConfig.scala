@@ -20,6 +20,7 @@ import java.util.stream.{ Stream => JStream }
 import org.apache.pekko
 import pekko.cluster.MultiNodeClusterSpec
 import pekko.persistence.journal.leveldb.SharedLeveldbJournal
+import pekko.persistence.journal.rocksdb.SharedRocksDbJournal
 import pekko.remote.testkit.MultiNodeConfig
 
 import com.typesafe.config.{ Config, ConfigFactory }
@@ -73,8 +74,30 @@ object MultiNodeClusterShardingConfig {
       .replaceAll("[^a-zA-Z_0-9]", "_")
   }
 
+  /**
+   * The nodes share a RocksDB store that is started on one of the nodes. The RocksDB journal is from the
+   * persistence test sources and is not a supported Pekko feature. Like the shared LevelDB journal, every
+   * journal operation fails after `timeout`, which the specs that test journal failures rely on.
+   */
   def persistenceConfig(targetDir: String): Config =
-    ConfigFactory.parseString(s"""
+    ConfigFactory
+      .parseString(s"""
+      pekko.persistence.journal.plugin = "${SharedRocksDbJournal.PluginId}"
+      ${SharedRocksDbJournal.PluginId} {
+        timeout = 5s
+        store.dir = "$targetDir/journal"
+      }
+      pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
+      pekko.persistence.snapshot-store.local.dir = "$targetDir/snapshots"
+      """)
+      .withFallback(SharedRocksDbJournal.configToEnableJavaSerializationForTest)
+
+  /**
+   * The deprecated shared LevelDB journal. It is still supported, so a few specs keep using it.
+   */
+  def sharedLeveldbPersistenceConfig(targetDir: String): Config =
+    ConfigFactory
+      .parseString(s"""
       pekko.persistence.journal.plugin = "pekko.persistence.journal.leveldb-shared"
       pekko.persistence.journal.leveldb-shared {
         timeout = 5s
@@ -86,6 +109,7 @@ object MultiNodeClusterShardingConfig {
       pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
       pekko.persistence.snapshot-store.local.dir = "$targetDir/snapshots"
       """)
+      .withFallback(SharedLeveldbJournal.configToEnableJavaSerializationForTest)
 
 }
 
@@ -99,13 +123,15 @@ object MultiNodeClusterShardingConfig {
  * @param rememberEntities defaults to off
  * @param additionalConfig additional config
  * @param loglevel defaults to INFO
+ * @param sharedLeveldbJournal use the deprecated shared LevelDB journal instead of the RocksDB test journal
  */
 abstract class MultiNodeClusterShardingConfig(
     val mode: String = ClusterShardingSettings.StateStoreModeDData,
     val rememberEntities: Boolean = false,
     val rememberEntitiesStore: String = ClusterShardingSettings.RememberEntitiesStoreDData,
     additionalConfig: String = "",
-    loglevel: String = "INFO")
+    loglevel: String = "INFO",
+    val sharedLeveldbJournal: Boolean = false)
     extends MultiNodeConfig {
 
   import MultiNodeClusterShardingConfig._
@@ -118,6 +144,7 @@ abstract class MultiNodeClusterShardingConfig(
     if (mode == ClusterShardingSettings.StateStoreModeDData &&
       rememberEntitiesStore != ClusterShardingSettings.RememberEntitiesStoreEventsourced)
       ConfigFactory.empty
+    else if (sharedLeveldbJournal) MultiNodeClusterShardingConfig.sharedLeveldbPersistenceConfig(targetDir)
     else MultiNodeClusterShardingConfig.persistenceConfig(targetDir)
 
   val common: Config =
@@ -137,7 +164,6 @@ abstract class MultiNodeClusterShardingConfig(
         pekko.loglevel = $loglevel
         pekko.remote.log-remote-lifecycle-events = off
         """)
-      .withFallback(SharedLeveldbJournal.configToEnableJavaSerializationForTest)
       .withFallback(MultiNodeClusterSpec.clusterConfig)
 
   commonConfig(ConfigFactory.parseString(additionalConfig).withFallback(persistenceConfig).withFallback(common))

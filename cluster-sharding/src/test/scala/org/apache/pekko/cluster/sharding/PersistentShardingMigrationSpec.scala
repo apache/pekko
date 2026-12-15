@@ -55,13 +55,12 @@ object PersistentShardingMigrationSpec {
         retry-interval = 500ms 
        }
        
-       pekko.persistence.journal.plugin = "pekko.persistence.journal.leveldb"
+       pekko.persistence.journal.plugin = "pekko.persistence.journal.rocksdb-test"
        pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
        pekko.persistence.snapshot-store.local.dir = "target/PersistentShardingMigrationSpec-${UUID
       .randomUUID()
       .toString}"
-       pekko.persistence.journal.leveldb {
-         native = off
+       pekko.persistence.journal.rocksdb-test {
           dir = "target/journal-PersistentShardingMigrationSpec-${UUID.randomUUID()}"
       }
       """)
@@ -74,7 +73,7 @@ object PersistentShardingMigrationSpec {
         state-store-mode = "ddata"
        }
        
-       pekko.persistence.journal.leveldb {
+       pekko.persistence.journal.rocksdb-test {
         event-adapters {
           coordinator-migration = "org.apache.pekko.cluster.sharding.OldCoordinatorStateMigrationEventAdapter"
         }

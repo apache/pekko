@@ -49,8 +49,8 @@ object PersistentFsmToTypedMigrationSpec {
   // cannot be moved to testkit journals as it requires sharing journal content across actor system instances
   val config = ConfigFactory.parseString(s"""
     pekko.actor.allow-java-serialization = on
-    pekko.persistence.journal.leveldb.dir = "target/typed-persistence-${UUID.randomUUID().toString}"
-    pekko.persistence.journal.plugin = "pekko.persistence.journal.leveldb"
+    pekko.persistence.journal.rocksdb-test.dir = "target/typed-persistence-${UUID.randomUUID().toString}"
+    pekko.persistence.journal.plugin = "pekko.persistence.journal.rocksdb-test"
     pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
     pekko.persistence.snapshot-store.local.dir = "target/typed-persistence-${UUID.randomUUID().toString}"
     """)

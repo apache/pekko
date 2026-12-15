@@ -18,7 +18,6 @@ import scala.concurrent.duration._
 import org.apache.pekko
 import pekko.actor._
 import pekko.cluster.{ Cluster, MemberStatus }
-import pekko.persistence.journal.leveldb.SharedLeveldbJournal
 import pekko.testkit._
 
 import com.typesafe.config.ConfigFactory
@@ -60,9 +59,7 @@ object ClusterShardingRememberEntitiesNewExtractorSpec {
 }
 
 abstract class ClusterShardingRememberEntitiesNewExtractorSpecConfig(mode: String)
-    extends MultiNodeClusterShardingConfig(
-      mode,
-      additionalConfig = "pekko.persistence.journal.leveldb-shared.store.native = off") {
+    extends MultiNodeClusterShardingConfig(mode) {
   val first = role("first")
   val second = role("second")
   val third = role("third")
@@ -213,11 +210,7 @@ abstract class ClusterShardingRememberEntitiesNewExtractorSpec(
         val sys2 = ActorSystem(system.name, system.settings.config)
         val probe2 = TestProbe()(sys2)
 
-        if (persistenceIsNeeded) {
-          sys2.actorSelection(node(first) / "user" / "store").tell(Identify(None), probe2.ref)
-          val sharedStore = probe2.expectMsgType[ActorIdentity](10.seconds).ref.get
-          SharedLeveldbJournal.setStore(sharedStore, sys2)
-        }
+        setStoreIfNeeded(sys2, storeOn = first)
 
         Cluster(sys2).join(node(first).address)
         startShardingWithExtractor2(sys2, probe2.ref)
