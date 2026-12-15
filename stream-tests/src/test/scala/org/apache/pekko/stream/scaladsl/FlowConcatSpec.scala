@@ -16,6 +16,7 @@ package org.apache.pekko.stream.scaladsl
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.stream.{ BaseStream, IntStream, Stream => JStream }
 
 import scala.concurrent.Await
 import scala.concurrent.Future
@@ -28,7 +29,10 @@ import pekko.NotUsed
 import pekko.stream.ActorAttributes.supervisionStrategy
 import pekko.stream.KillSwitches
 import pekko.stream.Supervision.{ restartingDecider, resumingDecider }
+import pekko.stream.impl.{ JavaStreamConcat, JavaStreamSource }
+import pekko.stream.impl.fusing.GraphInterpreterSpecKit
 import pekko.stream.testkit.BaseTwoStreamsSetup
+import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.StreamTestKit._
@@ -601,4 +605,157 @@ class FlowConcatLazySpec extends AbstractFlowConcatSpec {
     }
   }
 
+}
+
+class JavaStreamConcatSpec extends StreamSpec with GraphInterpreterSpecKit with ScalaFutures {
+  private def values(traversed: AtomicInteger): JStream[Integer] =
+    JStream.of[Integer](2, 3).map[Integer] { n =>
+      traversed.incrementAndGet()
+      n
+    }
+
+  // Record the number of close() calls, not just the idempotent JDK stream's onClose callback.
+  private class TrackedStream(delegate: JStream[Integer], closes: AtomicInteger)
+      extends BaseStream[Integer, TrackedStream] {
+    override def iterator(): java.util.Iterator[Integer] = delegate.iterator()
+    override def spliterator(): java.util.Spliterator[Integer] = delegate.spliterator()
+    override def isParallel(): Boolean = delegate.isParallel
+    override def sequential(): TrackedStream = new TrackedStream(delegate.sequential(), closes)
+    override def parallel(): TrackedStream = new TrackedStream(delegate.parallel(), closes)
+    override def unordered(): TrackedStream = new TrackedStream(delegate.unordered(), closes)
+    override def onClose(handler: Runnable): TrackedStream = new TrackedStream(delegate.onClose(handler), closes)
+    override def close(): Unit = {
+      closes.incrementAndGet()
+      delegate.close()
+    }
+  }
+
+  private class ConcatSetup[S <: BaseStream[Integer, S]](open: () => S, inlined: Boolean) extends TestSetup {
+    val prefix = new UpstreamProbe[Integer]("prefix")
+    val output = new DownstreamProbe[Integer]("output")
+
+    if (inlined) {
+      val concat = new JavaStreamConcat[Integer](open)
+      builder(concat).connect(prefix, concat.in).connect(concat.out, output).init()
+    } else {
+      val rhs = new JavaStreamSource[Integer, S](open)
+      val concat = new Concat[Integer](2) // the non-detached stage
+      builder(rhs, concat).connect(prefix, concat.in(0)).connect(rhs.out, concat.in(1)).connect(concat.out,
+        output).init()
+    }
+    stepAll()
+  }
+
+  "Lazy Java stream concatenation" must {
+    for (inlined <- Seq(true, false)) {
+      s"not advance at handover without demand and close once on cancel (inlined = $inlined)" in {
+        val traversed = new AtomicInteger()
+        val closes = new AtomicInteger()
+        new ConcatSetup(() => new TrackedStream(values(traversed), closes), inlined) {
+          output.requestOne()
+          lastEvents() shouldBe Set(RequestOne(prefix))
+          prefix.onNext(1)
+          lastEvents() shouldBe Set(OnNext(output, 1))
+          prefix.onComplete()
+          lastEvents() shouldBe Set.empty
+          traversed.get() shouldBe 0
+          closes.get() shouldBe 0
+          output.cancel()
+          closes.get() shouldBe 1
+        }
+      }
+
+      s"advance a primitive stream once for a pull already waiting at handover (inlined = $inlined)" in {
+        val traversed = new AtomicInteger()
+        val open = () =>
+          IntStream.of(2, 3).map { n =>
+            traversed.incrementAndGet()
+            n
+          }
+        new ConcatSetup(open, inlined) {
+          output.requestOne()
+          lastEvents() shouldBe Set(RequestOne(prefix))
+          prefix.onComplete()
+          lastEvents() shouldBe Set(OnNext(output, 2))
+          traversed.get() shouldBe 1
+          output.requestOne()
+          if (inlined) {
+            lastEvents() shouldBe Set(OnNext(output, 3), OnComplete(output))
+          } else {
+            lastEvents() shouldBe Set(OnNext(output, 3))
+            output.requestOne()
+            lastEvents() shouldBe Set(OnComplete(output))
+          }
+          traversed.get() shouldBe 2
+        }
+      }
+
+      for (sized <- Seq(true, false)) {
+        s"complete at exact demand only when exhaustion is known (inlined = $inlined, sized = $sized)" in {
+          val closes = new AtomicInteger()
+          val open = () => {
+            val one = JStream.of[Integer](2)
+            new TrackedStream(if (sized) one else one.filter(_ => true), closes)
+          }
+          new ConcatSetup(open, inlined) {
+            output.requestOne()
+            lastEvents() shouldBe Set(RequestOne(prefix))
+            prefix.onComplete()
+            if (inlined && sized) {
+              lastEvents() shouldBe Set(OnNext(output, 2), OnComplete(output))
+            } else {
+              lastEvents() shouldBe Set(OnNext(output, 2))
+              closes.get() shouldBe 0
+              output.requestOne()
+              lastEvents() shouldBe Set(OnComplete(output))
+            }
+            closes.get() shouldBe 1
+          }
+        }
+      }
+
+      s"complete a known empty Java stream without waiting for an extra pull (inlined = $inlined)" in {
+        val closes = new AtomicInteger()
+        new ConcatSetup(() => new TrackedStream(JStream.empty[Integer](), closes), inlined) {
+          prefix.onComplete()
+          lastEvents() shouldBe Set(OnComplete(output))
+          closes.get() shouldBe 1
+        }
+      }
+
+      s"only test for EOF in an unsized empty stream on demand (inlined = $inlined)" in {
+        val filtered = new AtomicInteger()
+        val closes = new AtomicInteger()
+        val open = () => {
+          val empty = JStream.of[Integer](2).filter { _ =>
+            filtered.incrementAndGet()
+            false
+          }
+          new TrackedStream(empty, closes)
+        }
+        new ConcatSetup(open, inlined) {
+          prefix.onComplete()
+          lastEvents() shouldBe Set.empty
+          filtered.get() shouldBe 0
+          closes.get() shouldBe 0
+          output.requestOne()
+          lastEvents() shouldBe Set(OnComplete(output))
+          filtered.get() shouldBe 1
+          closes.get() shouldBe 1
+        }
+      }
+
+      s"only traverse the requested elements through the public operator (inlined = $inlined)" in {
+        val traversed = new AtomicInteger()
+        val rhs = Source.fromJavaStream(() => values(traversed))
+        val lhs = Source.single[Integer](1)
+        // concatLazyMat uses the general Concat and materializes JavaStreamSource.
+        val concat = if (inlined) lhs.concatLazy(rhs) else lhs.concatLazyMat(rhs)(Keep.left)
+        concat.traversalBuilder.pendingBuilder.toString.contains("JavaStreamConcat") shouldBe inlined
+
+        concat.take(2).runWith(Sink.seq).futureValue shouldBe Seq[Integer](1, 2)
+        traversed.get() shouldBe 1
+      }
+    }
+  }
 }

@@ -9,7 +9,7 @@
 
 # fromJavaStream
 
-Stream the values from a Java 8 `Stream`, requesting the next value when there is demand.
+Create a source that wraps a Java stream.
 
 @ref[Source operators](../index.md#source-operators)
 
@@ -20,8 +20,9 @@ Stream the values from a Java 8 `Stream`, requesting the next value when there i
 
 ## Description
 
-Stream the values from a Java 8 `Stream`, requesting the next value when there is demand. The iterator will be created anew
-for each materialization, which is the reason the @scala[`method`] @java[`factory`] takes a @scala[`function`] @java[`Creator`] rather than an `Stream` directly.
+Pass a @scala[`function`] @java[`Creator`] that returns a fresh Java stream for each materialization.
+When running as its own stage, this source traverses the Java stream on demand at that stage.
+For the optimized case of appending this source directly, see @ref:[`concatLazy`](../Source-or-Flow/concatLazy.md).
 
 You can use `Source.async` to create asynchronous boundaries between synchronous java stream and the rest of flow.
 
@@ -38,9 +39,9 @@ Java
 
 @@@div { .callout }
 
-**emits** the next value returned from the iterator
+**emits** the next element of the Java stream
 
-**completes** when the iterator reaches its end
+**completes** when it detects that the Java stream is exhausted
 
 @@@
 

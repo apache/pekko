@@ -31,6 +31,14 @@ To defer the materialization of the given source (or to completely avoid its mat
 
 Use `concatLazyMat` to combine the materialized values without changing when the second source is pulled.
 
+When the second source is a directly appended @ref:[`Source.fromJavaStream`](../Source/fromJavaStream.md),
+its factory runs at materialization, not on the first pull. The optimized `concatLazy` path calls
+`spliterator()` rather than `iterator()`, a difference custom `BaseStream` implementations can observe.
+
+After the first source completes, this path advances the spliterator only on demand at `concatLazy`.
+Downstream buffers can request elements in advance. With an exact initial size, the stage can complete
+with the last element, or at handover for an empty stream. Otherwise it may need another pull to detect the end.
+
 ## Example
 Scala
 :   @@snip [FlowConcatSpec.scala](/stream-tests/src/test/scala/org/apache/pekko/stream/scaladsl/FlowConcatSpec.scala) { #concatLazy }
