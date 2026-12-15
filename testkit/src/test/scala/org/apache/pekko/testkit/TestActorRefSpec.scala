@@ -117,7 +117,18 @@ object TestActorRefSpec {
 
 }
 
-class TestActorRefSpec extends PekkoSpec("disp1.type=Dispatcher") with BeforeAndAfterEach with DefaultTimeout {
+class TestActorRefSpec
+    extends PekkoSpec("""
+      disp1.type = Dispatcher
+      bounded-deque-capacity-2 {
+        mailbox-type = "org.apache.pekko.dispatch.BoundedDequeBasedMailbox"
+        mailbox-capacity = 2
+        # a full queue drops to dead letters at once instead of blocking
+        mailbox-push-timeout-time = 0s
+      }
+      """)
+    with BeforeAndAfterEach
+    with DefaultTimeout {
 
   import TestActorRefSpec._
 
@@ -259,6 +270,78 @@ class TestActorRefSpec extends PekkoSpec("disp1.type=Dispatcher") with BeforeAnd
     "set CallingThreadDispatcher" in {
       val a = TestActorRef[WorkerActor]
       a.underlying.dispatcher.getClass should ===(classOf[CallingThreadDispatcher])
+    }
+
+    "process messages unstashed by a scheduled self-message before queued self-messages" in {
+      class StashingActor extends Actor with Stash {
+        def receive: Receive = {
+          case "first" =>
+            stash()
+            context.system.scheduler.scheduleOnce(Duration.Zero, self, "release")(context.system.dispatcher, self)
+          case "release" =>
+            context.become {
+              case "first" => sender() ! "first"
+              case "next"  => testActor ! "next"
+            }
+            self ! "next"
+            unstashAll()
+            testActor ! "released"
+        }
+      }
+
+      val ref = TestActorRef(new StashingActor)
+      ref.tell("first", testActor)
+      expectMsg("released")
+      expectMsg("first")
+      expectMsg("next")
+    }
+
+    "process an ordinary message on its own calling thread while another thread holds a deque-based actor" in {
+      val entered = TestLatch()
+      class HoldingActor extends Actor {
+        def receive: Receive = {
+          case "hold" =>
+            entered.countDown()
+            val lock = context.asInstanceOf[ActorCell].mailbox.asInstanceOf[CallingThreadMailbox].ctdLock
+            // wait until the test thread has queued its message and is waiting for the actor
+            awaitCond(lock.hasQueuedThreads, interval = 10.millis)
+            testActor ! "released"
+          case "ordinary" =>
+            testActor ! Thread.currentThread
+        }
+      }
+
+      val ref = TestActorRef(Props(new HoldingActor).withMailbox("pekko.actor.mailbox.unbounded-deque-based"))
+      val holder = new Thread(() => ref.tell("hold", testActor))
+      holder.start()
+      Await.ready(entered, remainingOrDefault)
+      ref.tell("ordinary", testActor)
+      expectMsg("released")
+      expectMsg(Thread.currentThread)
+      holder.join()
+    }
+
+    "give unstashed messages their own bounded deque capacity, ahead of queued self-messages" in {
+      class BoundedStashingActor extends Actor with Stash {
+        def receive: Receive = {
+          case "release" =>
+            context.become { case msg => testActor ! msg }
+            // fill this thread's queue to its capacity of 2 before unstashing 2 more
+            self ! "x"
+            self ! "y"
+            unstashAll()
+          case _ => stash()
+        }
+      }
+
+      val ref = TestActorRef(Props(new BoundedStashingActor).withMailbox("bounded-deque-capacity-2"))
+      ref ! "a"
+      ref ! "b"
+      ref ! "release"
+      expectMsg("a")
+      expectMsg("b")
+      expectMsg("x")
+      expectMsg("y")
     }
 
     "allow override of dispatcher" in {
