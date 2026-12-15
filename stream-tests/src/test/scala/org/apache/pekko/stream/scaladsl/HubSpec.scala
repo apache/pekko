@@ -528,9 +528,22 @@ class HubSpec extends StreamSpec {
     }
 
     "ensure that subsequent consumers see subsequent elements without gap" in {
-      val source = Source(1 to 20).runWith(BroadcastHub.sink(8))
-      source.take(10).runWith(Sink.seq).futureValue should ===(1 to 10)
-      source.take(10).runWith(Sink.seq).futureValue should ===(11 to 20)
+      val bufferSize = 8
+      val firstCount = 10
+      val headAdvanced = Promise[Done]()
+      val source = Source(1 to 20)
+        .map { n =>
+          // Keep this map fused with the hub: it cannot pull element 18 until
+          // it has advanced past the first ten elements.
+          if (n == firstCount + bufferSize) headAdvanced.success(Done)
+          n
+        }
+        .runWith(BroadcastHub.sink(bufferSize))
+
+      source.take(firstCount).runWith(Sink.seq).futureValue should ===(1 to 10)
+      // The first sink can complete before the hub has seen its final offset.
+      headAdvanced.future.futureValue should ===(Done)
+      source.runWith(Sink.seq).futureValue should ===(11 to 20)
     }
 
     "send the same elements to consumers of different speed attaching around the same time" in {
