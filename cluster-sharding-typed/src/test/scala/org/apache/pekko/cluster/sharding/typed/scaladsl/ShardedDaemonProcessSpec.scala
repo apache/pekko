@@ -13,6 +13,9 @@
 
 package org.apache.pekko.cluster.sharding.typed.scaladsl
 
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -22,6 +25,9 @@ import pekko.actor.typed.ActorRef
 import pekko.actor.typed.Behavior
 import pekko.actor.typed.scaladsl.Behaviors
 import pekko.cluster.MemberStatus
+import pekko.cluster.ddata.{ Replicator => ClassicReplicator }
+import pekko.cluster.ddata.Replicator.ReadAll
+import pekko.cluster.ddata.Replicator.ReadMajorityPlus
 import pekko.cluster.ddata.typed.scaladsl.DistributedData
 import pekko.cluster.ddata.typed.scaladsl.Replicator
 import pekko.cluster.sharding.typed.ChangeNumberOfProcesses
@@ -51,6 +57,7 @@ object ShardedDaemonProcessSpec {
       pekko.remote.artery.canonical.hostname = 127.0.0.1
 
       pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+      pekko.cluster.sharding.distributed-data.majority-min-cap = 7
       
       # ping often/start fast for test
       pekko.cluster.sharded-daemon-process.keep-alive-interval = 1s
@@ -142,6 +149,97 @@ class ShardedDaemonProcessSpec
       val started = probe.receiveMessages(5)
       started.toSet.size should ===(5)
       probe.expectNoMessage()
+    }
+
+    "use the configured scale-state read for a dynamic worker before invoking its factory" in {
+      val requests = createTestProbe[Replicator.Command]()
+      val started = createTestProbe[Any]()
+      val settings = ClusterShardingSettings(system)
+      val timeout = 3456.millis
+
+      def check(plus: Int, expected: Replicator.ReadConsistency, stopBeforeStart: Boolean = false): Unit = {
+        val invocations = new AtomicInteger()
+        val tuning =
+          settings.tuningParameters.withWaitingForStateTimeout(timeout).withCoordinatorStateReadMajorityPlus(plus)
+        val process = new ShardedDaemonProcessContext {
+          override val name = s"worker-read-$plus"
+          override val processNumber = 0
+          override val totalProcesses = 1
+          override val revision = 0L
+        }
+        val factory = ShardedDaemonProcessState.verifyRevisionBeforeStarting[MyActor.Command](
+          context => {
+            invocations.incrementAndGet()
+            MyActor(context.processNumber, started.ref)
+          },
+          ShardedDaemonProcessCoordinator.readConsistency(system, settings.withTuningParameters(tuning)),
+          requests.ref,
+          Some(MyActor.Stop))
+        val worker = spawn(factory(process))
+        val read = requests.expectMessageType[Replicator.Get[?]]
+        read.key should ===(ShardedDaemonProcessStateKey(process.name))
+        read.consistency should ===(expected)
+        invocations.get() should ===(0)
+        if (stopBeforeStart) {
+          worker ! MyActor.Stop
+          started.expectTerminated(worker)
+          invocations.get() should ===(0)
+        } else {
+          DistributedData(system).replicator ! read
+          started.expectMessage(MyActor.Started(0, worker))
+          worker ! MyActor.Stop
+          started.expectTerminated(worker)
+          invocations.get() should ===(1)
+        }
+      }
+
+      check(2, ReadMajorityPlus(timeout, 2, 7))
+      check(Int.MaxValue, ReadAll(timeout))
+      check(2, ReadMajorityPlus(timeout, 2, 7), stopBeforeStart = true)
+
+      def checkRejected(label: String,
+          response: ShardedDaemonProcessStateKey => Replicator.GetResponse[ShardedDaemonProcessState]): Unit = {
+        val invocations = new AtomicInteger()
+        val process = new ShardedDaemonProcessContext {
+          override val name = s"worker-rejected-$label"
+          override val processNumber = 0
+          override val totalProcesses = 1
+          override val revision = 0L
+        }
+        val factory = ShardedDaemonProcessState.verifyRevisionBeforeStarting[MyActor.Command](
+          context => {
+            invocations.incrementAndGet()
+            MyActor(context.processNumber, started.ref)
+          },
+          ShardedDaemonProcessCoordinator.readConsistency(system, settings),
+          requests.ref,
+          Some(MyActor.Stop))
+        val worker = spawn(factory(process))
+        val read = requests.expectMessageType[Replicator.Get[ShardedDaemonProcessState]]
+        val key = ShardedDaemonProcessStateKey(process.name)
+        read.key should ===(key)
+        read.replyTo ! response(key)
+        started.expectTerminated(worker)
+        invocations.get() should ===(0)
+      }
+
+      checkRejected("get-failure", key => ClassicReplicator.GetFailure(key, None))
+      checkRejected(
+        "incomplete",
+        key =>
+          ClassicReplicator.GetSuccess(key, None)(
+            ShardedDaemonProcessState(revision = 0L, numberOfProcesses = 1, completed = false,
+              started = Instant.now())))
+      checkRejected(
+        "size-mismatch",
+        key =>
+          ClassicReplicator.GetSuccess(key, None)(
+            ShardedDaemonProcessState(revision = 0L, numberOfProcesses = 2, completed = true, started = Instant.now())))
+      checkRejected(
+        "revision-mismatch",
+        key =>
+          ClassicReplicator.GetSuccess(key, None)(
+            ShardedDaemonProcessState(revision = 1L, numberOfProcesses = 1, completed = true, started = Instant.now())))
     }
 
     "restart actors if they stop" in {

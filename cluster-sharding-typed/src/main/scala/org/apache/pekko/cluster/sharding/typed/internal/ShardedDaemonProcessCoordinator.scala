@@ -84,6 +84,17 @@ private[pekko] object ShardedDaemonProcessCoordinator {
       extends NumberOfProcesses
       with ClusterShardingTypedSerializable
 
+  private def majorityMinCap(system: ActorSystem[?]): Int =
+    system.settings.config.getInt("pekko.cluster.sharding.distributed-data.majority-min-cap")
+
+  def readConsistency(system: ActorSystem[?], settings: ClusterShardingSettings): Replicator.ReadConsistency = {
+    val tuning = settings.tuningParameters
+    tuning.coordinatorStateReadMajorityPlus match {
+      case Int.MaxValue => ReadAll(tuning.waitingForStateTimeout)
+      case additional   => ReadMajorityPlus(tuning.waitingForStateTimeout, additional, majorityMinCap(system))
+    }
+  }
+
   def apply[T](
       settings: ShardedDaemonProcessSettings,
       shardingSettings: ClusterShardingSettings,
@@ -144,17 +155,12 @@ private final class ShardedDaemonProcessCoordinator private (
   // stop shard command is idempotent)
   private val stopShardsTimeout = shardingSettings.tuningParameters.handOffTimeout / 4
 
-  private val majorityMinCap =
-    context.system.settings.config.getInt("pekko.cluster.sharding.distributed-data.majority-min-cap")
-  private val stateReadConsistency = shardingSettings.tuningParameters.coordinatorStateReadMajorityPlus match {
-    case Int.MaxValue => ReadAll(shardingSettings.tuningParameters.waitingForStateTimeout)
-    case additional   =>
-      ReadMajorityPlus(shardingSettings.tuningParameters.waitingForStateTimeout, additional, majorityMinCap)
-  }
+  private val stateReadConsistency = readConsistency(context.system, shardingSettings)
   private val stateWriteConsistency = shardingSettings.tuningParameters.coordinatorStateWriteMajorityPlus match {
     case Int.MaxValue => WriteAll(shardingSettings.tuningParameters.updatingStateTimeout)
     case additional   =>
-      WriteMajorityPlus(shardingSettings.tuningParameters.updatingStateTimeout, additional, majorityMinCap)
+      WriteMajorityPlus(shardingSettings.tuningParameters.updatingStateTimeout, additional,
+        majorityMinCap(context.system))
   }
 
   private val shardStoppedAdapter = context
