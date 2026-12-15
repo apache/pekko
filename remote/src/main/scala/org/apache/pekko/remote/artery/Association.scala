@@ -915,9 +915,15 @@ private[remote] class Association(
                   abortQuarantined() // quarantine ignored due to unknown UID, have to stop this task anyway
             }
           } else if (lastUsedDurationNanos >= StopIdleOutboundAfter.toNanos) {
-            streamMatValues.get.foreach {
+            val matValues = streamMatValues.get
+            // Read again after the streams have been looked up. A stream that was restarted by a message
+            // marks the association as used before it is registered, so a stream that is found here is
+            // not stopped based on the time before its restart.
+            val stillIdle =
+              System.nanoTime() - associationState.lastUsedTimestamp.get >= StopIdleOutboundAfter.toNanos
+            matValues.foreach {
               case (queueIndex, OutboundStreamMatValues(streamKillSwitch, _, stopping)) =>
-                if (isStreamActive(queueIndex) && stopping.isEmpty) {
+                if (stillIdle && isStreamActive(queueIndex) && stopping.isEmpty) {
                   if (queueIndex != ControlQueueIndex) {
                     streamKillSwitch match {
                       case OptionVal.Some(k) =>
@@ -1370,7 +1376,14 @@ private[remote] class Association(
     // Retries of a failed restart are not nested, see RestartCoordinator.
     lazy val restartCoordinator: RestartCoordinator = new RestartCoordinator(
       installLazyQueues,
-      restart,
+      () => {
+        // The restart is requested by a message, which is use of the association. Otherwise the timestamp
+        // is first updated by the handshake stage of the new stream, and until then the idle timer could
+        // stop the new stream again, based on the idle time before the restart, and the message is lost.
+        // Must be done before the new stream is registered in streamMatValues, see setupIdleTimer.
+        associationState.lastUsedTimestamp.set(System.nanoTime())
+        restart()
+      },
       e => {
         // Logged here, the failure is not thrown to a sender whose message requested the restart.
         log.warning(
