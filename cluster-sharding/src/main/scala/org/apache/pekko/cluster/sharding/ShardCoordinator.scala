@@ -1695,11 +1695,15 @@ private[pekko] class DDataShardCoordinator(
 
     }: Receive).orElse[Any, Unit](receiveTerminated)
 
+  private def mergeRememberedShards(target: State, rememberedShards: Set[ShardId]): State = {
+    val newUnallocatedShards = target.unallocatedShards.union(rememberedShards.diff(target.shards.keySet))
+    target.copy(unallocatedShards = newUnallocatedShards)
+  }
+
   private def onInitialState(loadedState: State, rememberedShards: Set[ShardId]): Unit = {
     state = if (settings.rememberEntities && rememberedShards.nonEmpty) {
       // Note that we don't wait for shards from store so they could also arrive later
-      val newUnallocatedShards = state.unallocatedShards.union(rememberedShards.diff(state.shards.keySet))
-      loadedState.copy(unallocatedShards = newUnallocatedShards)
+      mergeRememberedShards(loadedState, rememberedShards)
     } else loadedState
     if (state.isEmpty) {
       // empty state, activate immediately
@@ -1732,8 +1736,9 @@ private[pekko] class DDataShardCoordinator(
         "{}: Received [{}] remembered shard ids (when waitingForStateInitialized)",
         typeName,
         rememberedShards.size)
-      val newUnallocatedShards = state.unallocatedShards.union(rememberedShards.diff(state.shards.keySet))
-      state.copy(unallocatedShards = newUnallocatedShards)
+      if (rememberedShards.nonEmpty) {
+        state = mergeRememberedShards(state, rememberedShards)
+      }
       timers.cancel(RememberEntitiesTimeoutKey)
 
     case RememberEntitiesLoadTimeout =>
@@ -1926,8 +1931,7 @@ private[pekko] class DDataShardCoordinator(
     case RememberEntitiesCoordinatorStore.RememberedShards(shardIds) =>
       log.debug("{}: Received [{}] remembered shard ids (after state initialized)", typeName, shardIds.size)
       if (shardIds.nonEmpty) {
-        val newUnallocatedShards = state.unallocatedShards.union(shardIds.diff(state.shards.keySet))
-        state = state.copy(unallocatedShards = newUnallocatedShards)
+        state = mergeRememberedShards(state, shardIds)
         allocateShardHomesForRememberEntities()
       }
       timers.cancel(RememberEntitiesTimeoutKey)
