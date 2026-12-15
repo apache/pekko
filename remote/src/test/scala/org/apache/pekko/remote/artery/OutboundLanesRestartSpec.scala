@@ -33,6 +33,9 @@ import org.scalatest.time.Span
 
 object OutboundLanesRestartSpec {
   val OutboundLanes = 4
+
+  // must be longer than the test takes, so that the remote system doesn't stop its outbound streams
+  val RemoteSystemConfig = "pekko.remote.artery.advanced.stop-idle-outbound-after = 5 minutes"
 }
 
 class OutboundLanesRestartSpec extends ArteryMultiNodeSpec(s"""
@@ -102,7 +105,11 @@ class OutboundLanesRestartSpec extends ArteryMultiNodeSpec(s"""
    * the idle ordinary lanes have been stopped.
    */
   private def withIdleStoppedLanes(test: (ActorRef, Association, TestProbe, ArteryTransport) => Any): Unit = {
-    val remoteSystem = newRemoteSystem()
+    // Only the outbound streams of the system under test are to be stopped when idle. Both systems are idle
+    // for the same time, so the remote system would stop its own outbound streams at about the same time
+    // as the test sends the next message. A reply that the echo actor sends while that stream is stopping
+    // goes to dead letters and is never received.
+    val remoteSystem = newRemoteSystem(extraConfig = Some(RemoteSystemConfig))
     try {
       val remoteAddress = RARP(remoteSystem).provider.getDefaultAddress
       // the outbound lane is selected by the recipient uid, so use an echo actor that is not on the first lane
