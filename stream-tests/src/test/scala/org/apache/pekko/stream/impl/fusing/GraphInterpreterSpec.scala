@@ -131,6 +131,30 @@ class GraphInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       lastEvents() should ===(Set(OnNext(sink, (42, "Meaning of life")), RequestOne(source1), RequestOne(source2)))
     }
 
+    "let ZipLatest backpressure an input at startup despite downstream demand" in new TestSetup {
+      val readings = new UpstreamProbe[Int]("readings")
+      val settings = new UpstreamProbe[String]("settings")
+      val sink = new DownstreamProbe[(Int, String)]("sink")
+      val latest = pekko.stream.scaladsl.ZipLatest[Int, String]()
+
+      builder(latest).connect(readings, latest.in0).connect(settings, latest.in1).connect(latest.out, sink).init()
+      stepAll()
+      lastEvents() should ===(Set(RequestOne(readings), RequestOne(settings)))
+
+      sink.requestOne()
+      lastEvents() should ===(Set.empty[TestEvent])
+
+      readings.onNext(42)
+      lastEvents() should ===(Set.empty[TestEvent])
+
+      settings.onNext("C")
+      val events = lastEvents()
+      events should contain(OnNext(sink, (42, "C")))
+      events should contain(RequestOne(readings))
+
+      sink.cancel()
+    }
+
     "implement Broadcast" in new TestSetup {
       val source = new UpstreamProbe[Int]("source")
       val sink1 = new DownstreamProbe[Int]("sink1")

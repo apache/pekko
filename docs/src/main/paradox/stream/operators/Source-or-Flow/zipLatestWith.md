@@ -30,6 +30,10 @@ Combines elements from each of multiple sources through a `combine` function and
 No element is emitted until every input has supplied at least one value. For each output, the `combine` function
 receives the latest value from each input.
 
+For example, when combining readings with settings, the stage may receive a reading and wait for the first
+setting before requesting another reading, even if downstream is ready. The stage uses the latest values
+it has received. It does not guarantee continuous consumption of readings while it waits.
+
 With `eagerComplete = true` (the default), the stream completes when the first upstream finishes,
 unless new input values are waiting to be combined. In that case, the stage waits for every input to have a value
 and for downstream demand, emits one final combination, then completes.
@@ -45,7 +49,8 @@ In either mode, an upstream that completes without ever emitting an element ends
 
 **emits** when downstream has demand, every input has supplied a value, and there is a new element to combine
 
-**backpressures** when downstream backpressures
+**backpressures** when downstream backpressures. An input that has supplied a value may also be backpressured
+                  while the stage waits for the first value from the other input, even with downstream demand.
 
 **completes** immediately if an upstream completes without ever emitting an element. Otherwise, the first
               upstream completion (default), or the last if `eagerComplete = false`, ends the stream.
