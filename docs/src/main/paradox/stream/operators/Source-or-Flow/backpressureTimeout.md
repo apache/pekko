@@ -26,6 +26,8 @@ If the time between the emission of an element and the following downstream dema
 the stream is failed with a `TimeoutException`. Checks run periodically. The timeout sets the threshold, not the
 check interval; detection can occur after the threshold is reached.
 
+![backpressureTimeout marble diagram](../../../images/operators/backpressureTimeout.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

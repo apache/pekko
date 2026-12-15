@@ -32,6 +32,8 @@ Transform each element into zero or more elements that are individually passed d
 the transformation function is created from a factory for every materialization of the flow. This makes it possible to create and
 use mutable state for the operation, each new materialization of the stream will have its own state.
 
+![statefulMapConcat marble diagram](../../../images/operators/statefulMapConcat.svg)
+
 For cases where no state is needed but only a way to emit zero or more elements for every incoming element you can use @ref:[mapConcat](mapConcat.md)
 
 ## Examples

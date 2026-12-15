@@ -30,6 +30,8 @@ Partitions this stream into chunks by a delimiter function and a weight limit.
 
 Partitions this stream into chunks by a delimiter function and a weight limit.
 
+![groupedAdjacentByWeighted marble diagram](../../../images/operators/groupedAdjacentByWeighted.svg)
+
 Adheres to the ActorAttributes.SupervisionStrategy attribute (applied to both the key and cost functions). On `Supervision.Resume` the offending element is skipped; on `Supervision.Restart` the current group is dropped.
 
 See also:

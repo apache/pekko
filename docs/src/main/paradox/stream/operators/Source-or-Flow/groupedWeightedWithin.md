@@ -27,6 +27,8 @@ Chunk up this stream into groups of elements received within a time window, or l
 the elements, whatever happens first. Empty groups will not be emitted if no elements are received from upstream.
 The last group before end-of-stream will contain the buffered elements since the previously emitted group.
 
+![groupedWeightedWithin marble diagram](../../../images/operators/groupedWeightedWithin.svg)
+
 The weight limit controls grouping, not the size of individual elements. For example, with
 `maxWeight = 10` and an identity cost function, a single `11` produces `[11]`. If a group is already
 open when `11` arrives, the operator keeps `11` for the next group and emits the current group first.

@@ -23,6 +23,8 @@ Use the "Ask Pattern" to send a request-reply message to the target `ref` actor 
 Use the @ref[Ask Pattern](../../../actors.md#ask-send-and-receive-future) to send a request-reply message to the target `ref` actor.
 If any of the asks times out it will fail the stream with a @apidoc[AskTimeoutException].
 
+![ask marble diagram](../../../images/operators/ask.svg)
+
 The @java[`mapTo` class]@scala[`S` generic] parameter is used to cast the responses from the actor to the expected outgoing flow type.
 
 Similar to the plain ask pattern, the target actor is allowed to reply with @apidoc[actor.Status$].

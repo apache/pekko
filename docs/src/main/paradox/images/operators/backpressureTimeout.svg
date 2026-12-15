@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements.  See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License.  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 255" width="640" height="255" role="img" aria-labelledby="title desc">
+<title id="title">backpressureTimeout marble diagram</title>
+<desc id="desc">Upstream emits 1 and 2. Downstream signals demand again after 1 but not after 2. When one second has passed since 2 was emitted without new demand, backpressureTimeout fails the stream with a TimeoutException.</desc>
+<rect x="0.5" y="0.5" width="639" height="254" rx="8" fill="#ffffff" stroke="#d5dce2"/>
+<line x1="28" y1="35" x2="606" y2="35" stroke="#1d2b36" stroke-width="2"/>
+<path d="M606 35 l-9 -5 v10 z" fill="#1d2b36"/>
+<g>
+<rect x="95" y="20" width="30" height="30" rx="15" fill="#8ecae6" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="110" y="39.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">1</text>
+</g>
+<g>
+<rect x="170" y="20" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="185" y="39.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">2</text>
+</g>
+<rect x="285" y="20" width="30" height="30" rx="15" fill="#ffffff"/>
+<g opacity="0.3">
+<rect x="285" y="20" width="30" height="30" rx="15" fill="#95d5b2" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="300" y="39.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">3</text>
+</g>
+<rect x="28" y="70" width="578" height="53" rx="6" fill="#eef3f7" stroke="#1d2b36" stroke-width="1.5"/>
+<text x="320" y="93" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" fill="#1d2b36">backpressureTimeout(1.second)</text>
+<text x="320" y="112" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5b6b78">fails if downstream does not signal demand within the timeout after an element</text>
+<text x="28" y="143" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#1f6a94">downstream demand</text>
+<path d="M80 163 v-12 m-5 6 l5 -7 l5 7" stroke="#2f8fc4" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M145 163 v-12 m-5 6 l5 -7 l5 7" stroke="#2f8fc4" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="185" y="173" width="150" height="18" rx="3" fill="#d6ecf7" stroke="#2f8fc4" stroke-width="1"/>
+<text x="260" y="186" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#1f6a94">1 second without demand</text>
+<line x1="28" y1="220" x2="345" y2="220" stroke="#1d2b36" stroke-width="2"/>
+<path d="M335 210 l20 20 m0 -20 l-20 20" stroke="#c62828" stroke-width="3.5" stroke-linecap="round" fill="none"/>
+<text x="362" y="224.5" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#c62828">TimeoutException</text>
+<g>
+<rect x="95" y="205" width="30" height="30" rx="15" fill="#8ecae6" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="110" y="224.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">1</text>
+</g>
+<g>
+<rect x="170" y="205" width="30" height="30" rx="15" fill="#ffd166" stroke="#1d2b36" stroke-width="1.2"/>
+<text x="185" y="224.5" text-anchor="middle" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#1d2b36">2</text>
+</g>
+</svg>

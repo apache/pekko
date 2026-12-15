@@ -21,6 +21,8 @@ Emit each incoming element to each of `n` outputs.
 
 Emit each incoming element to each of `n` outputs.
 
+![Broadcast marble diagram](../../images/operators/Broadcast.svg)
+
 ## Example
 
 `Broadcast` sends the integers 1 through 10 to three sinks. The first counts the elements, the second

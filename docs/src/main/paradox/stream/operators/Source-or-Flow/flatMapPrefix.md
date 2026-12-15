@@ -25,6 +25,8 @@ Take up to *n* elements from the stream (less than *n* only if the upstream comp
 then apply *f* on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
 This method returns a flow consuming the rest of the stream producing the materialized flow's output.
 
+![flatMapPrefix marble diagram](../../../images/operators/flatMapPrefix.svg)
+
 ## Example
 
 Use `flatMapPrefix(1)` to choose a flow based on the first element. The factory sees the prefix,

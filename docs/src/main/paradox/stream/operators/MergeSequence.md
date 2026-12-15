@@ -23,6 +23,8 @@ Merge a linear sequence partitioned across multiple sources. Each element from u
 starting from 0. There must be no gaps in the sequence, nor may there be any duplicates. Each upstream source must be
 ordered by the sequence.
 
+![MergeSequence marble diagram](../../images/operators/MergeSequence.svg)
+
 ## Example
 
 `MergeSequence` is most useful when used in combination with `Partition`, to merge the partitioned stream back into

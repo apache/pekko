@@ -21,6 +21,8 @@ Splits each element of input into multiple downstreams using a function
 
 Splits each element of input into multiple downstreams using a function
 
+![UnzipWith marble diagram](../../images/operators/UnzipWith.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

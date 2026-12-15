@@ -30,6 +30,8 @@ Run the given function when the downstream cancels.
 
 Run the given function when the downstream cancels.
 
+![doOnCancel marble diagram](../../../images/operators/doOnCancel.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

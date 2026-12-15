@@ -26,6 +26,8 @@ If the input completes normally without emitting any elements, the only output i
 For each input element, the function takes the current value and the element and returns a
 @scala[`Future`]@java[`CompletionStage`]. The stream emits the resolved value and uses it as the next accumulator.
 
+![scanAsync marble diagram](../../../images/operators/scanAsync.svg)
+
 @@@ warning
 
 Note that the `zero` value must be immutable, because otherwise

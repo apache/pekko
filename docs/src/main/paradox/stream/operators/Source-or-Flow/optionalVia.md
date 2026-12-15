@@ -31,6 +31,8 @@ For a stream containing optional elements, transforms each element by applying t
 For a stream containing optional elements, transforms each element by applying
 the given `viaFlow` and passing the value downstream as an optional value.
 
+![optionalVia marble diagram](../../../images/operators/optionalVia.svg)
+
 Scala
 :  @@snip [OptionalVia.scala](/docs/src/test/scala/docs/stream/operators/sourceorflow/OptionalVia.scala) { #optionalVia }
 

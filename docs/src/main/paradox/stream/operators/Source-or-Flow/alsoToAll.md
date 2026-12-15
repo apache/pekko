@@ -23,6 +23,8 @@ Attaches the given @apidoc[Sink]s to this @apidoc[Flow], meaning that elements t
 Attaches the given @apidoc[Sink]s to this @apidoc[Flow], meaning that elements that pass through this @apidoc[Flow]
 will also be sent to all those @apidoc[Sink]s.
 
+![alsoToAll marble diagram](../../../images/operators/alsoToAll.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

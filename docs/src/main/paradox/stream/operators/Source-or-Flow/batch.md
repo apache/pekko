@@ -26,6 +26,8 @@ Allow for a slower downstream by passing incoming elements and a summary into an
 is backpressure and a maximum number of batched elements is not yet reached. When the maximum number is reached and
 downstream still backpressures batch will also backpressure.
 
+![batch marble diagram](../../../images/operators/batch.svg)
+
 When backpressure starts or there is no backpressure element is passed into a `seed` function to transform it
 to the summary type.
 

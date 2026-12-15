@@ -25,6 +25,8 @@ Emits a specifiable number of elements from the original source, then from the p
 If one source completes the rest of the other stream will be emitted when `eagerClose` is false, otherwise 
 the flow is complete.
 
+![interleaveAll marble diagram](../../../images/operators/interleaveAll.svg)
+
 ## Example
 Scala
 :   @@snip [FlowInterleaveSpec.scala](/stream-tests/src/test/scala/org/apache/pekko/stream/scaladsl/FlowInterleaveAllSpec.scala) { #interleaveAll }

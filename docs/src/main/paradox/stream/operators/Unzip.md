@@ -21,6 +21,8 @@ Takes a stream of two element tuples and unzips the two elements into two differ
 
 Takes a stream of two element tuples and unzips the two elements into two different downstreams.
 
+![Unzip marble diagram](../../images/operators/Unzip.svg)
+
 ## Reactive Streams semantics
 
 @@@div { .callout }

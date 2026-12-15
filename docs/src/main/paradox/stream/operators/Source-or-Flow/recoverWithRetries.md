@@ -30,6 +30,8 @@ The partial function receives the exception and selects a replacement source.
 @java[Alternatively, pass an exception class and a `Creator`. The class also matches subclasses.
 On a match with attempts left, `creator.create()` supplies a new source without receiving the exception.]
 
+![recoverWithRetries marble diagram](../../../images/operators/recoverWithRetries.svg)
+
 Matching a failure does not guarantee successful completion. A selected replacement source can emit
 further elements or complete without emitting any.
 

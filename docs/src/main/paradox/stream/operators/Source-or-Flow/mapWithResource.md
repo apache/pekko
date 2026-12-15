@@ -39,6 +39,8 @@ The functions are by default called on Pekko's dispatcher for blocking IO to avo
 See @ref:[Blocking Needs Careful Management](../../../typed/dispatchers.md#blocking-needs-careful-management) for an explanation on why this is important.
 The resource creation function is invoked once when the stream is materialized and the returned resource is passed to the mapping function for mapping the first element. The mapping function returns a mapped element to emit downstream. The returned T MUST NOT be null as it is illegal as stream element - according to the Reactive Streams specification.
 
+![mapWithResource marble diagram](../../../images/operators/mapWithResource.svg)
+
 The close function is called when upstream or downstream completes normally or exceptionally, and will be called only once.
 - upstream completes or fails, the optional value returns by `close` will be emitted to downstream if defined.
 - downstream cancels or fails, the optional value returns by `close` will be ignored.

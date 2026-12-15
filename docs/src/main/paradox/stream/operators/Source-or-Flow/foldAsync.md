@@ -22,6 +22,8 @@ Just like `fold` but receives a function that results in a @scala[`Future`] @jav
 
 Just like `fold` but receives a function that results in a @scala[`Future`] @java[`CompletionStage`] to the next value.
 
+![foldAsync marble diagram](../../../images/operators/foldAsync.svg)
+
 @@@ warning
 
 Note that the `zero` value must be immutable, because otherwise
