@@ -915,24 +915,26 @@ private[remote] class Association(
                   abortQuarantined() // quarantine ignored due to unknown UID, have to stop this task anyway
             }
           } else if (lastUsedDurationNanos >= StopIdleOutboundAfter.toNanos) {
-            val matValues = streamMatValues.get
-            // Read again after the streams have been looked up. A stream that was restarted by a message
-            // marks the association as used before it is registered, so a stream that is found here is
-            // not stopped based on the time before its restart.
-            val stillIdle =
+            // A stream that was restarted by a message marks the association as used before it becomes
+            // active, sets its control kill switch or is registered in streamMatValues. The timestamp is
+            // therefore read again after each of those has been read, so that a restarted stream is not
+            // stopped based on the time before its restart, also when a stale entry of its previous
+            // incarnation is found here.
+            def stillIdle(): Boolean =
               System.nanoTime() - associationState.lastUsedTimestamp.get >= StopIdleOutboundAfter.toNanos
-            matValues.foreach {
+            streamMatValues.get.foreach {
               case (queueIndex, OutboundStreamMatValues(streamKillSwitch, _, stopping)) =>
-                if (stillIdle && isStreamActive(queueIndex) && stopping.isEmpty) {
+                if (isStreamActive(queueIndex) && stopping.isEmpty && stillIdle()) {
                   if (queueIndex != ControlQueueIndex) {
                     streamKillSwitch match {
                       case OptionVal.Some(k) =>
-                        // for non-control streams we can stop the entire stream
-                        log.info("Stopping idle outbound stream [{}] to [{}]", queueIndex, remoteAddress)
-                        flightRecorder.transportStopIdleOutbound(remoteAddress, queueIndex)
-                        setStopReason(queueIndex, OutboundStreamStopIdleSignal)
-                        clearStreamKillSwitch(queueIndex, k)
-                        k.abort(OutboundStreamStopIdleSignal)
+                        // for non-control streams we can stop the entire stream, unless it has been replaced
+                        if (setIdleStopReason(queueIndex, k)) {
+                          log.info("Stopping idle outbound stream [{}] to [{}]", queueIndex, remoteAddress)
+                          flightRecorder.transportStopIdleOutbound(remoteAddress, queueIndex)
+                          clearStreamKillSwitch(queueIndex, k)
+                          k.abort(OutboundStreamStopIdleSignal)
+                        }
                       case _ => // already aborted
                     }
 
@@ -940,12 +942,12 @@ private[remote] class Association(
                     // only stop the transport parts of the stream because SystemMessageDelivery stage has
                     // state (seqno) and system messages might be sent at the same time
                     associationState.controlIdleKillSwitch match {
-                      case OptionVal.Some(killSwitch) =>
+                      case OptionVal.Some(killSwitch) if stillIdle() =>
                         log.info("Stopping idle outbound control stream to [{}]", remoteAddress)
                         flightRecorder.transportStopIdleOutbound(remoteAddress, queueIndex)
                         setControlIdleKillSwitch(OptionVal.None)
                         killSwitch.abort(OutboundStreamStopIdleSignal)
-                      case _ => // already stopped
+                      case _ => // already stopped, or used again
                     }
                   }
                 }
@@ -1519,6 +1521,24 @@ private[remote] class Association(
         if (!streamMatValues.compareAndSet(prev, prev.updated(streamId, v.copy(stopping = OptionVal.Some(stopSignal)))))
           setStopReason(streamId, stopSignal)
       case None => throw new IllegalStateException(s"Expected streamMatValues for [$streamId]")
+    }
+  }
+
+  /**
+   * Marks the stream as stopped because it was idle, but only if it is still the stream with the given kill
+   * switch and it is not already stopping. A stream that has been replaced by a restart is left alone.
+   *
+   * @return true if the stop reason was set
+   */
+  @tailrec private def setIdleStopReason(streamId: Int, killSwitch: SharedKillSwitch): Boolean = {
+    val prev = streamMatValues.get()
+    prev.get(streamId) match {
+      case Some(v) if v.stopping.isEmpty && v.streamKillSwitch.isDefined && (v.streamKillSwitch.get eq killSwitch) =>
+        if (streamMatValues.compareAndSet(
+            prev,
+            prev.updated(streamId, v.copy(stopping = OptionVal.Some(OutboundStreamStopIdleSignal))))) true
+        else setIdleStopReason(streamId, killSwitch)
+      case _ => false
     }
   }
 
