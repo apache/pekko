@@ -659,7 +659,12 @@ private[pekko] class ActorCell(
   }
 
   protected def create(failure: Option[ActorInitializationException]): Unit = {
-    def failActor(): Unit =
+    def failActor(): Unit = {
+      // DO NOT CHANGE this to setFailedFatally(): failed creation leaves no actor instance.
+      // faultCreate requires a self-owned failure that finishCreate can clear.
+      // If #4025 restores the outer `if (!isFailed)` in handleInvokeFailure, let that method set the failure.
+      // Setting it here would suppress the first report to the supervisor.
+      setFailed(self)
       if (_actor ne null) {
         // A failed create bypasses both timer lifecycle hooks. Keep the original failure
         // for supervision and do not run arbitrary postStop code on a partially started actor.
@@ -680,6 +685,7 @@ private[pekko] class ActorCell(
         clearActorFields(actor, recreate = false)
         _actor = null // ensure that we know that we failed during creation
       }
+    }
 
     failure.foreach { throw _ }
 
@@ -691,12 +697,10 @@ private[pekko] class ActorCell(
         publish(Debug(self.path.toString, clazz(created), "started (" + created + ")"))
     } catch {
       case e: InterruptedException =>
-        setFailedFatally()
         failActor()
         Thread.currentThread().interrupt()
         throw ActorInitializationException(self, "interruption during creation", e)
       case NonFatal(e) =>
-        if (actor ne null) setFailed(actor.self)
         failActor()
         e match {
           case i: InstantiationException =>
