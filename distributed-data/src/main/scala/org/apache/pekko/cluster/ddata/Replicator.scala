@@ -2197,18 +2197,23 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
       otherDigests: Map[KeyId, (Digest, Timestamp)],
       chunk: Int,
       totChunks: Int,
-      fromSystemUid: Option[Long]): Unit = {
+      fromSystemUid: Option[Long]): Unit =
     if (totChunks < 1 || chunk < 0 || chunk >= totChunks) {
       // totChunks and chunk are supplied by the sending peer; a malformed
-      // value must not crash this actor (e.g. modulo by zero below) or be
-      // echoed back in a reply Status.
+      // value must not crash this actor (e.g. modulo by zero in
+      // receiveWellFormedStatus) or be echoed back in a reply Status.
       log.warning(
         "Ignoring gossip status from [{}] with malformed chunk [{}] of [{}].",
         replyTo.path.address,
         chunk,
         totChunks)
-      return
-    }
+    } else receiveWellFormedStatus(otherDigests, chunk, totChunks, fromSystemUid)
+
+  private def receiveWellFormedStatus(
+      otherDigests: Map[KeyId, (Digest, Timestamp)],
+      chunk: Int,
+      totChunks: Int,
+      fromSystemUid: Option[Long]): Unit = {
     if (log.isDebugEnabled)
       log.debug(
         "Received gossip status from [{}], chunk [{}] of [{}] containing [{}].",
