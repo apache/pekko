@@ -1253,7 +1253,7 @@ private[pekko] class ShardRegion(
 
       // log some insight to how buffers are filled up every 10% of the buffer capacity
       val tot = totBufSize + 1
-      if (tot % (bufferSize / 10) == 0) {
+      if (tot % math.max(1, bufferSize / 10) == 0) {
         val logMsg = s"$typeName: ShardRegion is using [${100.0 * tot / bufferSize} %] of its buffer capacity."
         if (tot <= bufferSize / 2)
           log.info(logMsg)

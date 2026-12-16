@@ -821,5 +821,21 @@ class ClusterShardingSettingsSpec extends AnyWordSpec with Matchers {
         .passivationStrategy shouldBe ClusterShardingSettings.NoPassivationStrategy
     }
 
+    "allow a small positive buffer-size to be configured (via config)" in {
+      settings("""
+        pekko.cluster.sharding.buffer-size = 5
+      """).tuningParameters.bufferSize shouldBe 5
+    }
+
+    "reject a non-positive buffer-size (via config)" in {
+      val config = ConfigFactory
+        .parseString("pekko.cluster.sharding.buffer-size = 0")
+        .withFallback(PekkoSpec.testConf)
+      val exception = intercept[IllegalArgumentException] {
+        ClusterShardingSettings(config.getConfig("pekko.cluster.sharding"))
+      }
+      exception.getMessage should include("'buffer-size' must be > 0")
+    }
+
   }
 }

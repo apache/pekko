@@ -879,6 +879,7 @@ object ClusterShardingSettings {
       val leastShardAllocationAbsoluteLimit: Int,
       val leastShardAllocationRelativeLimit: Double) {
 
+    require(bufferSize > 0, s"'buffer-size' must be > 0, but was [$bufferSize]")
     require(
       entityRecoveryStrategy == "all" || entityRecoveryStrategy == "constant",
       s"Unknown 'entity-recovery-strategy' [$entityRecoveryStrategy], valid values are 'all' or 'constant'")
