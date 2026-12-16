@@ -22,8 +22,10 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.stream.scaladsl.Keep
+import pekko.stream.scaladsl.RunnableGraph
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
+import pekko.stream.snapshot.MaterializerState
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
@@ -40,7 +42,54 @@ import pekko.testkit.EventFilter
 
 class FanoutPublisherBehaviorSpec extends StreamSpec {
 
+  private def fanoutAttributes(graph: RunnableGraph[?]): Attributes = {
+    val mat = Materializer(system)
+    try {
+      graph.run()(mat)
+      awaitAssert {
+        val streams = MaterializerState.streamSnapshots(mat).futureValue
+        streams should have size 2
+        val connections = streams.map { stream =>
+          stream.activeInterpreters should have size 1
+          val interpreter = stream.activeInterpreters.head
+          interpreter.logics should have size 2
+          interpreter.connections should have size 1
+          interpreter.connections.head
+        }
+
+        // Each actor has one operator and one end of the same async boundary, not a round trip via Identity.
+        val (upstream, fanout) = connections.partition(_.out.label.contains("MaybeSource"))
+        upstream should have size 1
+        upstream.head.in.label should startWith("ActorOutputBoundary")
+        fanout should have size 1
+        fanout.head.out.label should startWith("BatchingActorInputBoundary")
+        fanout.head.in.label should include("FanoutPublisherBridgeStage")
+        fanout.head.in.attributes
+      }
+    } finally mat.shutdown()
+  }
+
   "Sink.asPublisher(fanout = true)" must {
+
+    "isolate the bridge behind one async boundary" in {
+      val sink = Sink.asPublisher[Int](true)
+      sink.getAttributes shouldBe Attributes.none
+      fanoutAttributes(Source.maybe[Int].toMat(sink)(Keep.right))
+    }
+
+    "keep the bridge isolated when replacing attributes, including on an async graph" in {
+      val mode = StreamSubscriptionTimeoutTerminationMode.NoopTermination
+      val timeout = ActorAttributes.streamSubscriptionTimeout(23.seconds, mode)
+      val sink = Sink.asPublisher[Int](true).withAttributes(Attributes.inputBuffer(1, 4) and timeout)
+      val graph = Source.maybe[Int].toMat(sink)(Keep.right)
+      for (g <- List(graph, graph.async)) {
+        val attributes = fanoutAttributes(g)
+        attributes.get[Attributes.Name] shouldBe Some(Attributes.Name("fanoutPublisherSink"))
+        attributes.mandatoryAttribute[Attributes.InputBuffer] shouldBe Attributes.InputBuffer(1, 4)
+        attributes.mandatoryAttribute[ActorAttributes.StreamSubscriptionTimeout] shouldBe
+        ActorAttributes.StreamSubscriptionTimeout(23.seconds, mode)
+      }
+    }
 
     "surface upstream failure to late subscribers without subscriptions" in {
       val boom = TE("boom")
