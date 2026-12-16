@@ -455,6 +455,33 @@ public class SinkTest extends StreamTestJupiter {
   }
 
   @Test
+  public void predicateSinkMustKeepFailuresLocalToEachMaterialization() throws Exception {
+    IllegalArgumentException failure = new IllegalArgumentException("predicate");
+    Sink<Integer, CompletionStage<Boolean>> sink =
+        Sink.exists(
+            n -> {
+              if (n == 2) throw failure;
+              return n == 1;
+            });
+
+    CompletableFuture<Boolean> failed =
+        Source.single(2).runWith(sink, system).toCompletableFuture();
+    assertSame(
+        failure,
+        assertThrows(ExecutionException.class, () -> failed.get(3, TimeUnit.SECONDS)).getCause());
+    assertTrue(
+        Source.from(List.of(1, 2))
+            .runWith(sink, system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertFalse(
+        Source.<Integer>empty()
+            .runWith(sink, system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void sinkMustBeAbleToUseForall()
       throws InterruptedException, ExecutionException, TimeoutException {
     CompletionStage<Boolean> cs =

@@ -30,7 +30,7 @@ none operator applies a predicate function to assert each element received, it r
 
 ![Sink.none marble diagram](../../../images/operators/Sink/none.svg)
 
-It materializes into a `Future` (in Scala) or a `CompletionStage` (in Java) that completes with the last state when the stream has finished.
+It materializes a `Future` (in Scala) or a `CompletionStage` (in Java) that completes as soon as the result is known.
 
 Note that if source is empty, it will return true
 
@@ -40,8 +40,8 @@ A `Sink` that will test the given predicate `p` for every received element and
  - completes and returns  @scala[`Future`] @java[`CompletionStage`] of `true` if the stream is empty (i.e. completes before signalling any elements); 
  - completes and returns  @scala[`Future`] @java[`CompletionStage`] of `false` if the predicate is true for any element.
 
-The materialized value @scala[`Future`] @java[`CompletionStage`] will be completed with the value `true` or `false`
-when the input stream ends, or completed with `Failure` if there is a failure signaled in the stream.
+When `p` first returns `true`, the @scala[`Future`] @java[`CompletionStage`] completes with `false` and the sink cancels upstream.
+If upstream fails before the result is known, the materialized value fails with the same exception.
 
 ## Example
 

@@ -788,3 +788,69 @@ import org.reactivestreams.Subscriber
     (stageLogic, promise.future)
   }
 }
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class PredicateSink[T](
+    p: T => Boolean,
+    shortCircuitOn: Boolean,
+    emptyResult: Boolean,
+    name: String)
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[Boolean]] {
+  private val in = Inlet[T](name + ".in")
+  override val shape: SinkShape[T] = SinkShape.of(in)
+  override protected def initialAttributes: Attributes = Attributes.name(name) and SourceLocation.forLambda(p)
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, Future[Boolean]) = {
+    val result = Promise[Boolean]()
+    val logic = new GraphStageLogic(shape) with InHandler {
+      override def preStart(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        if (decidedBy(grab(in))) {
+          completeStage()
+          result.success(!emptyResult)
+        }
+        // As in foldWhile, only AfterDelay leaves the inlet open after cancellation.
+        // Its replacement handler ignores the extra element without evaluating p again.
+        tryPull(in)
+      }
+
+      private def decidedBy(element: T): Boolean =
+        try p(element) == shortCircuitOn
+        catch {
+          case NonFatal(ex) =>
+            val decider = inheritedAttributes.mandatoryAttribute[ActorAttributes.SupervisionStrategy].decider
+            val directive =
+              try decider(ex)
+              catch {
+                case NonFatal(cause) =>
+                  onUpstreamFailure(cause)
+                  return false
+              }
+            // Until a decision, the accumulator is still the initial value: Resume and Restart both skip.
+            if (directive == Supervision.Stop) onUpstreamFailure(ex)
+            false
+        }
+
+      override def onUpstreamFinish(): Unit = {
+        result.success(emptyResult)
+        completeStage()
+      }
+
+      override def onUpstreamFailure(ex: Throwable): Unit = {
+        result.failure(ex)
+        failStage(ex)
+      }
+
+      override def postStop(): Unit =
+        if (!result.isCompleted) result.failure(new AbruptStageTerminationException(this))
+
+      setHandler(in, this)
+    }
+    (logic, result.future)
+  }
+
+  override def toString: String = name
+}

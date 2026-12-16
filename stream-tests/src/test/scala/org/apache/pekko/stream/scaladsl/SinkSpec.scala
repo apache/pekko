@@ -13,11 +13,11 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import java.util.concurrent.atomic.AtomicIntegerArray
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicIntegerArray }
 
 import scala.annotation.nowarn
 import scala.concurrent.duration._
-import scala.concurrent.{ Await, Future }
+import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.Done
@@ -398,6 +398,77 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
       // 4
       // #foreach
       done shouldBe Done
+    }
+  }
+
+  "The predicate sinks" must {
+    "stop testing on the first decision, including when cancellation is delayed" in {
+      def check(attributes: Attributes, expectedPulls: Int): Unit = {
+        val produced = new AtomicInteger
+        val tested = new AtomicInteger
+        val cancelled = Promise[Throwable]()
+        val result = Source(1 to 5)
+          .map(_ => produced.incrementAndGet())
+          .doOnCancel((cause, _) => cancelled.success(cause))
+          .runWith(Sink.none[Int] { n =>
+            tested.incrementAndGet()
+            n == 1
+          }.addAttributes(attributes))
+
+        result.futureValue shouldBe false
+        cancelled.future.futureValue shouldBe SubscriptionWithCancelException.StageWasCompleted
+        produced.get() shouldBe expectedPulls
+        tested.get() shouldBe 1
+      }
+
+      check(Attributes.none, 1)
+      import Attributes.CancellationStrategy
+      val delayed = CancellationStrategy.AfterDelay(100.millis, CancellationStrategy.PropagateFailure)
+      check(Attributes.none and CancellationStrategy(delayed), 2)
+    }
+
+    "fail the result and cancel upstream with the predicate or decider failure" in {
+      val predicateError = new IllegalArgumentException("predicate")
+      val deciderError = new IllegalStateException("decider")
+      def check(decider: Supervision.Decider, expected: Throwable): Unit = {
+        val sink = Sink.forall[Int](_ => throw predicateError).withAttributes(supervisionStrategy(decider))
+        val (source, result) = TestSource[Int]().toMat(sink)(Keep.both).run()
+        source.sendNext(1)
+        source.expectCancellationWithCause(expected)
+        assert(result.failed.futureValue eq expected)
+      }
+
+      check(Supervision.stoppingDecider, predicateError)
+      check(_ => throw deciderError, deciderError)
+    }
+
+    "skip a failing element and keep testing on resume or restart" in {
+      for (decider <- List(Supervision.resumingDecider, Supervision.restartingDecider)) {
+        val sink = Sink.exists[Int] { n =>
+          if (n == 2) throw new IllegalArgumentException("predicate")
+          n == 3
+        }.withAttributes(supervisionStrategy(decider))
+
+        Source(1 to 3).runWith(sink).futureValue shouldBe true
+        Source(1 to 2).runWith(sink).futureValue shouldBe false
+      }
+    }
+
+    "fail a pending result on abrupt materializer termination" in {
+      val mat = Materializer(system)
+      val tested = Promise[Unit]()
+      val pending = try {
+        // A publisher boundary would signal an upstream failure instead of exercising postStop.
+        val result = Source.single(0).concat(Source.maybe[Int]).runWith(Sink.exists { n =>
+          tested.success(())
+          n > 0
+        })(mat)
+        tested.future.futureValue
+        result.value shouldBe None
+        result
+      } finally mat.shutdown()
+
+      pending.failed.futureValue shouldBe a[AbruptStageTerminationException]
     }
   }
 
