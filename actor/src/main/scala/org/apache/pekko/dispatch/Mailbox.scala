@@ -961,6 +961,11 @@ final case class BoundedControlAwareMailbox(capacity: Int, override final val pu
   def this(settings: ActorSystem.Settings, config: Config) =
     this(config.getInt("mailbox-capacity"), config.getNanosDuration("mailbox-push-timeout-time"))
 
+  if (capacity < 0)
+    throw new IllegalArgumentException("The capacity for BoundedControlAwareMailbox can not be negative")
+  if (pushTimeOut eq null)
+    throw new IllegalArgumentException("The push time-out for BoundedControlAwareMailbox can not be null")
+
   def create(owner: Option[ActorRef], system: Option[ActorSystem]): MessageQueue =
     new BoundedControlAwareMailbox.MessageQueue(capacity, pushTimeOut)
 }
