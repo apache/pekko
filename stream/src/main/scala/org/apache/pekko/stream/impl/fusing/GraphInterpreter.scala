@@ -926,9 +926,9 @@ import pekko.stream.stage._
     val currentState = connection.portState
     if (Debug) println(s"$Name   cancel($connection) [$currentState]")
     connection.portState = currentState | InClosed
-    if ((currentState & OutClosed) == 0) {
+    if ((currentState & (InClosed | OutClosed)) == 0) {
       connection.slot = Cancelled(cause)
-      if ((currentState & (Pulling | Pushing | InClosed)) == 0) enqueue(connection)
+      if ((currentState & (Pulling | Pushing)) == 0) enqueue(connection)
       else if (chasedPull eq connection) {
         // Abort chasing so Cancel is not lost (chasing does NOT decode the event but assumes it to be a PULL
         // but we just changed the event!)
