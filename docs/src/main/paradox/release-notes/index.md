@@ -31,6 +31,9 @@
   `cause` upstream. With the default `PropagateFailure` strategy, `cancel(in)` followed by `failStage(ex)` now causes
   normal cancellation upstream rather than propagating `ex` upstream. Open downstream outlets still receive the
   failure. ([PR3890](https://github.com/apache/pekko/pull/3890))
+* Streams: Under `CancellationStrategy.AfterDelay`, a `GraphStage` inlet now schedules at most one delayed
+  cancellation and ignores subsequent `cancel`, `completeStage`, or `failStage` calls on that inlet while the
+  timer is pending, preserving the first accepted cancellation cause. ([PR3892](https://github.com/apache/pekko/pull/3892))
 * Stream TestKit: In 2.0.0, the `java.time.Duration` overload of `expectNextWithTimeoutPF` passed the `OnNext`
   event to the matcher. It now passes the element. To keep matching `OnNext`, use `expectEventWithTimeoutPF`.
   For that event matcher, use `TestSubscriber.SubscriberEvent` instead of `Object` as the Java `PFBuilder` input type.

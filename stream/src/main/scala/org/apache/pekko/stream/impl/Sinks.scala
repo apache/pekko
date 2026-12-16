@@ -592,7 +592,7 @@ import org.reactivestreams.Subscriber
           }
         }
 
-        // The stage must not be shut down automatically; it is completed when maybeCompleteStage decides
+        // Upstream can finish before the substream has requested the cached first element.
         setKeepGoing(true)
 
         setHandler(
@@ -637,7 +637,8 @@ import org.reactivestreams.Subscriber
 
           override def onDownstreamFinish(cause: Throwable): Unit = {
             if (!isClosed(in)) cancel(in, cause)
-            maybeCompleteStage()
+            // The substream has stopped; let the inlet close even if its cancellation is delayed.
+            setKeepGoing(false)
           }
         })
 
