@@ -490,8 +490,22 @@ private[remote] class Association(
     AbstractAssociation.sharedStateHandle.getVolatile(this)
 
   def setControlIdleKillSwitch(killSwitch: OptionVal[SharedKillSwitch]): Unit = {
+    @tailrec def loop(): Unit = {
+      val current = associationState
+      if (!swapState(current, current.withControlIdleKillSwitch(killSwitch)))
+        loop()
+    }
+    loop()
+  }
+
+  @tailrec private def clearControlIdleKillSwitch(killSwitch: SharedKillSwitch): Boolean = {
     val current = associationState
-    swapState(current, current.withControlIdleKillSwitch(killSwitch))
+    current.controlIdleKillSwitch match {
+      case OptionVal.Some(k) if k eq killSwitch =>
+        if (swapState(current, current.withControlIdleKillSwitch(OptionVal.None))) true
+        else clearControlIdleKillSwitch(killSwitch)
+      case _ => false
+    }
   }
 
   def completeHandshake(peer: UniqueAddress): Future[Done] = {
@@ -942,10 +956,9 @@ private[remote] class Association(
                     // only stop the transport parts of the stream because SystemMessageDelivery stage has
                     // state (seqno) and system messages might be sent at the same time
                     associationState.controlIdleKillSwitch match {
-                      case OptionVal.Some(killSwitch) if stillIdle() =>
+                      case OptionVal.Some(killSwitch) if stillIdle() && clearControlIdleKillSwitch(killSwitch) =>
                         log.info("Stopping idle outbound control stream to [{}]", remoteAddress)
                         flightRecorder.transportStopIdleOutbound(remoteAddress, queueIndex)
-                        setControlIdleKillSwitch(OptionVal.None)
                         killSwitch.abort(OutboundStreamStopIdleSignal)
                       case _ => // already stopped, or used again
                     }
