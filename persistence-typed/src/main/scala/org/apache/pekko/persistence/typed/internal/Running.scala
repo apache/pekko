@@ -615,8 +615,6 @@ private[pekko] object Running {
 
           events.foreach { event =>
             _currentSequenceNumber += 1
-            if (shouldSnapshotAfterPersist == NoSnapshot)
-              shouldSnapshotAfterPersist = setup.shouldSnapshot(currentState.state, event, _currentSequenceNumber)
             val evtManifest = setup.eventAdapter.manifest(event)
             val eventMetadata = metadataTemplate match {
               case Some(template) =>
@@ -634,6 +632,9 @@ private[pekko] object Running {
             currentState = currentState.applyEvent(setup, event)
 
             val adaptedEvent = adaptEvent(currentState.state, event)
+
+            if (shouldSnapshotAfterPersist == NoSnapshot)
+              shouldSnapshotAfterPersist = setup.shouldSnapshot(currentState.state, event, _currentSequenceNumber)
 
             eventsToPersist = EventToPersist(adaptedEvent, evtManifest, eventMetadata) :: eventsToPersist
           }

@@ -46,6 +46,11 @@
   clusters of roughly ten nodes or fewer cannot start dynamic workers while any node is unreachable
   until downed; failed read attempts stop and are retried only on the next `keep-alive-interval`.
   ([PR4347](https://github.com/apache/pekko/pull/4347))
+* Typed Persistence: In 2.1, `snapshotWhen` (Scala) and `shouldSnapshot` (Java) see the state after each
+  event in a batch, as they already did for single writes. In Pekko 2.0.x and earlier (1.x and 2.0.x),
+  batches supplied the previous state. Review predicates that compensated for it: a different first match
+  can cause retention cleanup of old snapshots or, if enabled, events to happen earlier or later.
+  ([PR4342](https://github.com/apache/pekko/pull/4342))
 
 @@@ index
 

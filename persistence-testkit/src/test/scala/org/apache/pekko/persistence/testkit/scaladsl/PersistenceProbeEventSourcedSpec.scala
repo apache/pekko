@@ -243,7 +243,7 @@ class PersistenceProbeEventSourcedSpec extends AnyWordSpec with Matchers {
         PersistenceId.ofUniqueId("batch-snapshot"),
         0,
         (_, _) => Effect.persist(List(2, 3, 4)),
-        _ + _).snapshotWhen((state, event, seqNr) => state == 2 && event == 3 && seqNr == 2L)
+        _ + _).snapshotWhen((state, event, seqNr) => state == 5 && event == 3 && seqNr == 2L)
 
       PersistenceProbeBehavior.fromEventSourced[Unit, Int, Int](behavior) { (testkit, _, snapshots) =>
         testkit.run(())

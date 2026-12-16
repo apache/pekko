@@ -180,11 +180,9 @@ object EventSourcedBehavior {
   /**
    * Initiates a snapshot if the given `predicate` evaluates to true.
    *
-   * Decide to store a snapshot based on the State, Event and sequenceNr when the event has
-   * been successfully persisted.
-   *
-   * When persisting multiple events at once the snapshot is triggered after all the events have
-   * been persisted.
+   * The predicate receives the state after applying the event, the event and its sequence number.
+   * Once a snapshot is requested, the remaining events in the batch need not be checked.
+   * The snapshot captures the final state after all events in the batch have been persisted.
    *
    * Snapshots triggered by `snapshotWhen` will not trigger deletes of old snapshots and events if
    * [[EventSourcedBehavior.withRetention]] with `RetentionCriteria.snapshotEvery` is used together with
