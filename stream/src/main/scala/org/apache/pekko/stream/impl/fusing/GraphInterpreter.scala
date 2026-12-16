@@ -13,14 +13,16 @@
 
 package org.apache.pekko.stream.impl.fusing
 
-import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.{ ThreadLocalRandom, TimeUnit }
 
 import scala.concurrent.Promise
 import scala.util.control.NonFatal
 
+import com.typesafe.config.ConfigException
+
 import org.apache.pekko
 import pekko.Done
-import pekko.actor.ActorRef
+import pekko.actor.{ ActorRef, ExtendedActorSystem, Extension, ExtensionId }
 import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
 import pekko.event.LoggingAdapter
@@ -28,6 +30,7 @@ import pekko.stream.Attributes.LogLevels
 import pekko.stream._
 import pekko.stream.snapshot._
 import pekko.stream.stage._
+import pekko.util.{ Clock, NanoClock }
 
 /**
  * INTERNAL API
@@ -35,6 +38,72 @@ import pekko.stream.stage._
  * (See the class for the documentation of the internals)
  */
 @InternalApi private[pekko] object GraphInterpreter {
+
+  private val ErrorThrottleConfigPath = "pekko.stream.materializer.stage-errors-log-throttle-period"
+
+  private final class ErrorThrottleSettings(val nanos: Long) extends Extension
+
+  private object ErrorThrottleSettings extends ExtensionId[ErrorThrottleSettings] {
+    override def createExtension(system: ExtendedActorSystem): ErrorThrottleSettings = {
+      val config = system.settings.config
+      val nanos =
+        try {
+          val value = config.getString(ErrorThrottleConfigPath)
+          if (pekko.util.Helpers.toRootLowerCase(value) == "off") 0L
+          else {
+            val duration = config.getDuration(ErrorThrottleConfigPath, TimeUnit.NANOSECONDS)
+            if (duration <= 0L)
+              throw new ConfigException.BadValue(ErrorThrottleConfigPath, "Expected a positive duration or 'off'")
+            duration
+          }
+        } catch {
+          case e: ConfigException =>
+            // A logging option must not replace the exception the stage is already reporting.
+            system.log.warning("Ignoring invalid stream error log throttle [{}]: {}", ErrorThrottleConfigPath,
+              e.getMessage)
+            0L
+        }
+      new ErrorThrottleSettings(nanos)
+    }
+  }
+
+  // Keep the opt-in window on the monotonic nanosecond clock, not the coarser scheduled clock.
+  private lazy val ErrorLogClock: Clock = new NanoClock
+
+  private[fusing] final class StageErrorLogThrottle(
+      periodNanos: Long,
+      log: LoggingAdapter,
+      clock: Clock) {
+    def this(periodNanos: Long, log: LoggingAdapter) = this(periodNanos, log, ErrorLogClock)
+
+    require(periodNanos > 0L, "Expected a positive stage error log throttle period")
+    private[this] var lastErrorLogTime: Long = 0L
+    private[this] var initialized: Boolean = false
+    private[this] var suppressed: Long = 0L
+
+    def shouldLog(): Boolean = shouldLog(clock.currentTime())
+
+    def shouldLog(nowNanos: Long): Boolean =
+      if (!initialized || nowNanos - lastErrorLogTime >= periodNanos) {
+        flush()
+        initialized = true
+        lastErrorLogTime = nowNanos
+        true
+      } else {
+        if (suppressed < Long.MaxValue) suppressed += 1L
+        false
+      }
+
+    def flush(): Unit = {
+      val count = suppressed
+      suppressed = 0L
+      if (count > 0L) {
+        val message = "{} additional stage error(s) were suppressed during throttle period"
+        if (log.isWarningEnabled) log.warning(message, count)
+        else if (log.isErrorEnabled) log.error(message, count)
+      }
+    }
+  }
 
   /**
    * Compile time constant, enable it for debug logging to the console.
@@ -282,6 +351,17 @@ import pekko.stream.stage._
   private var _subFusingMaterializer: Materializer = _
   private lazy val defaultErrorReportingLogLevel = LogLevels.defaultErrorLevel(materializer.system)
 
+  // Read the opt-in once, only when an ERROR could be logged. The disabled path allocates no window.
+  private[this] lazy val throttlePeriodNanos: Long = {
+    val system =
+      try materializer.system
+      catch {
+        case _: UnsupportedOperationException => null // NoMaterializer in tests
+      }
+    if (system eq null) 0L else ErrorThrottleSettings(system).nanos
+  }
+  private[this] var errorLogThrottle: StageErrorLogThrottle = _
+
   def subFusingMaterializer: Materializer = _subFusingMaterializer
 
   // An event queue implemented as a circular buffer
@@ -379,6 +459,7 @@ import pekko.stream.stage._
    * Finalizes the state of all operators by calling postStop() (if necessary).
    */
   def finish(): Unit = {
+    flushSuppressedErrors()
     var i = 0
     while (i < logics.length) {
       val logic = logics(i)
@@ -406,6 +487,23 @@ import pekko.stream.stage._
         conn.slot = Empty
       }
       j += 1
+    }
+  }
+
+  private[fusing] def flushSuppressedErrors(): Unit =
+    if (errorLogThrottle ne null) errorLogThrottle.flush()
+
+  // Select one clock for this interpreter; changing it midway would mix time origins.
+  private[fusing] def initErrorLogThrottle(clock: Clock): Unit = {
+    if (errorLogThrottle ne null) throw new IllegalStateException("Stage error log throttle already initialized")
+    errorLogThrottle = new StageErrorLogThrottle(throttlePeriodNanos, log, clock)
+  }
+
+  private def shouldLogError(): Boolean = {
+    if (throttlePeriodNanos == 0L) true
+    else {
+      if (errorLogThrottle eq null) initErrorLogThrottle(ErrorLogClock)
+      errorLogThrottle.shouldLog()
     }
   }
 
@@ -460,7 +558,8 @@ import pekko.stream.stage._
       }
       logAt match {
         case Logging.ErrorLevel =>
-          log.error(e, "Error in stage [{}]: {}", activeStage.toString, e.getMessage)
+          if (log.isErrorEnabled && shouldLogError())
+            log.error(e, "Error in stage [{}]: {}", activeStage.toString, e.getMessage)
         case Logging.WarningLevel =>
           log.warning(e, "Error in stage [{}]: {}", activeStage.toString, e.getMessage)
         case Logging.InfoLevel =>

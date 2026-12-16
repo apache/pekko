@@ -59,6 +59,17 @@ java.lang.ArithmeticException: / by zero
 If you want to control logging levels on each element, completion, and failure, you can find more details 
 in @ref:[Logging in streams](stream-cookbook.md#logging-in-streams).
 
+Set `pekko.stream.materializer.stage-errors-log-throttle-period` to a positive duration to limit
+ERROR reports from a stream interpreter's stage event loop. The default is `off`.
+The first eligible failure is logged in full. Later eligible failures in that window are counted
+and summarized on the first eligible failure of the next window or when the interpreter stops.
+The summary is logged at WARNING, or at ERROR if WARNING is disabled for the logging adapter.
+This does not change how failures propagate. Startup and cleanup logging are unchanged.
+Each interpreter has its own window, even when several interpreters share one actor.
+Substreams with separate interpreters can each log a first error in the same period, so
+this setting does not cap their combined output. Explicit `log()` operators and supervised
+retry or restart messages are not governed by this setting.
+
 ## Recover
 
 @apidoc[recover](stream.*.Source) {scala="#recover[T&gt;:Out](pf:PartialFunction[Throwable,T]):FlowOps.this.Repr[T]" java="#recover(java.lang.Class,org.apache.pekko.japi.function.Creator)"} allows you to emit a final element and then complete the stream on an upstream failure.
