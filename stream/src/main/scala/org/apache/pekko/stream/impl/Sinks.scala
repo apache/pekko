@@ -388,6 +388,101 @@ import org.reactivestreams.Subscriber
 
 /**
  * INTERNAL API
+ */
+@InternalApi private[pekko] final class JavaCollectorSink[T, R](
+    collectorFactory: () => java.util.stream.Collector[T, Any, R])
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[R]] {
+
+  private val in = Inlet[T]("javaCollector.in")
+  override val shape: SinkShape[T] = SinkShape.of(in)
+  override protected def initialAttributes: Attributes = DefaultAttributes.javaCollector
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, Future[R]) = {
+    val result = Promise[R]()
+    val logic = new GraphStageLogic(shape) with InHandler {
+      private var collector: java.util.stream.Collector[T, Any, R] = _
+      private var accumulator: java.util.function.BiConsumer[Any, T] = _
+      private var container: Any = _
+
+      setHandler(in, this)
+
+      override def preStart(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        val elem = grab(in)
+        try {
+          if (collector ne null) accumulator.accept(container, elem)
+          else {
+            // As in FirstCollectorState, Resume must discard a failed first update.
+            val next = collectorFactory()
+            val accept = next.accumulator()
+            val initial = next.supplier().get()
+            accept.accept(initial, elem)
+            collector = next
+            accumulator = accept
+            container = initial
+          }
+        } catch {
+          case NonFatal(ex) => supervise(ex, finishing = false)
+        }
+        tryPull(in)
+      }
+
+      override def onUpstreamFinish(): Unit = {
+        val value = try {
+          val finished =
+            if (collector ne null) collector.finisher().apply(container)
+            else {
+              // Empty stream: no accumulator is needed.
+              val empty = collectorFactory()
+              empty.finisher().apply(empty.supplier().get())
+            }
+          ReactiveStreamsCompliance.requireNonNullElement(finished)
+          finished
+        } catch {
+          case NonFatal(ex) =>
+            supervise(ex, finishing = true)
+            return
+        }
+        result.success(value)
+        completeStage()
+      }
+
+      private def supervise(ex: Throwable, finishing: Boolean): Unit = {
+        val directive =
+          try inheritedAttributes.mandatoryAttribute[ActorAttributes.SupervisionStrategy].decider(ex)
+          catch {
+            case NonFatal(deciderFailure) =>
+              onUpstreamFailure(deciderFailure)
+              return
+          }
+        directive match {
+          case Supervision.Stop => onUpstreamFailure(ex)
+          case _ if finishing   =>
+            // A supervised map dropped the only result, leaving Sink.head empty.
+            onUpstreamFailure(new NoSuchElementException("head of empty stream"))
+          case Supervision.Restart =>
+            collector = null
+            accumulator = null
+            container = null
+          case _ => ()
+        }
+      }
+
+      override def onUpstreamFailure(ex: Throwable): Unit = {
+        result.failure(ex)
+        failStage(ex)
+      }
+
+      override def postStop(): Unit =
+        if (!result.isCompleted) result.failure(new AbruptStageTerminationException(this))
+    }
+    (logic, result.future)
+  }
+}
+
+/**
+ * INTERNAL API
  *
  * Helper class to be able to express collection as a fold using mutable data without
  * accidentally sharing state between materializations
