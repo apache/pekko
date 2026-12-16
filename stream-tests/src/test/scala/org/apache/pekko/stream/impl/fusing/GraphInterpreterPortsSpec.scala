@@ -14,8 +14,16 @@
 package org.apache.pekko.stream.impl.fusing
 
 import org.apache.pekko
+import pekko.stream.Attributes
+import pekko.stream.FlowShape
+import pekko.stream.Inlet
+import pekko.stream.Outlet
 import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.snapshot.ConnectionSnapshot
+import pekko.stream.stage.GraphStage
+import pekko.stream.stage.GraphStageLogic
+import pekko.stream.stage.InHandler
+import pekko.stream.stage.OutHandler
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.Utils._
 
@@ -24,6 +32,33 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
   "Port states" must {
 
     // FIXME test failure scenarios
+
+    "keep normal inlet cancellation upstream while a later stage failure reaches the outlet" in new TestSetup {
+      val upstream = new UpstreamProbe[Int]("upstream")
+      val downstream = new DownstreamProbe[Int]("downstream")
+      val failure = new RuntimeException("stage failed after cancellation")
+      val stage = new GraphStage[FlowShape[Int, Int]] {
+        override val shape: FlowShape[Int, Int] = FlowShape(Inlet[Int]("in"), Outlet[Int]("out"))
+
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler with OutHandler {
+            override def onPush(): Unit = push(shape.out, grab(shape.in))
+
+            override def onPull(): Unit = {
+              cancel(shape.in)
+              failStage(failure)
+            }
+
+            setHandlers(shape.in, shape.out, this)
+          }
+      }
+
+      builder(stage).connect(upstream, stage.shape.in).connect(stage.shape.out, downstream).init()
+      downstream.requestOne()
+
+      lastEvents() should be(Set(Cancel(upstream, SubscriptionWithCancelException.NoMoreElementsNeeded),
+        OnError(downstream, failure)))
+    }
 
     for (chasing <- List(false, true)) {
 
@@ -421,6 +456,45 @@ class GraphInterpreterPortsSpec extends StreamSpec with GraphInterpreterSpecKit 
         an[IllegalArgumentException] should be thrownBy { in.pull() }
         an[IllegalArgumentException] should be thrownBy { out.push(0) }
         an[IllegalArgumentException] should be thrownBy { in.grab() }
+      }
+
+      s"preserve the first cancellation cause when a stage then completes (chasing = $chasing)" in new PortTestSetup(
+        chasing) {
+        val cause = new RuntimeException("downstream stopped")
+        in.cancelStage(cause)
+        in.completeStage()
+
+        stepAll()
+        lastEvents() should be(Set(Cancel(out, cause)))
+      }
+
+      s"preserve the first cancellation cause with an in-flight pull (chasing = $chasing)" in new TestSetup {
+        val upstream = new UpstreamProbe[Int]("upstream")
+        val downstream = new DownstreamProbe[Int]("downstream")
+        val cause = new RuntimeException("downstream stopped")
+        val stage = new GraphStage[FlowShape[Int, Int]] {
+          override val shape: FlowShape[Int, Int] = FlowShape(Inlet[Int]("in"), Outlet[Int]("out"))
+
+          override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler with OutHandler {
+              override def onPush(): Unit = push(shape.out, grab(shape.in))
+
+              override def onPull(): Unit = {
+                pull(shape.in)
+                cancel(shape.in, cause)
+                completeStage()
+              }
+
+              setHandlers(shape.in, shape.out, this)
+            }
+        }
+
+        builder(stage).connect(upstream, stage.shape.in).connect(stage.shape.out, downstream).init()
+        // Leave room for event chasing only in the second variant.
+        downstream.requestOne(eventLimit = if (chasing) Int.MaxValue else 1)
+        stepAll()
+
+        lastEvents() should be(Set(Cancel(upstream, cause), OnComplete(downstream)))
       }
 
       s"propagate cancel while downstream is active (chasing = $chasing)" in new PortTestSetup(chasing) {

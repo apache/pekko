@@ -20,6 +20,7 @@ import scala.jdk.CollectionConverters._
 import scala.runtime.AbstractFunction5
 
 import org.apache.pekko
+import pekko.Done
 import pekko.actor.DeadLetterSuppression
 import pekko.actor.{ Actor, ActorRef, Address }
 import pekko.annotation.{ DoNotInherit, InternalApi }
@@ -677,6 +678,11 @@ private[cluster] final class ClusterDomainEventPublisher
   }
 
   def receive = {
+    case PublishChangesAndCompleteExiting(newState, selfExiting) =>
+      publishChanges(newState)
+      // Release the phase only after updating our snapshot and submitting events to the local
+      // event bus. We don't wait for subscribers to process them.
+      val _ = selfExiting.trySuccess(Done)
     case PublishChanges(newState)            => publishChanges(newState)
     case currentStats: CurrentInternalStats  => publishInternalStats(currentStats)
     case SendCurrentClusterState(receiver)   => sendCurrentClusterState(receiver)
