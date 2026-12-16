@@ -164,10 +164,18 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
       if (handler.isEmpty) behavior
       else behavior.receiveSignal(handler.handler)
 
-    if (onPersistFailure.isPresent)
-      behaviorWithSignalHandler.onPersistFailure(onPersistFailure.get)
-    else
-      behaviorWithSignalHandler
+    val withOnPersistFailure =
+      if (onPersistFailure.isPresent)
+        behaviorWithSignalHandler.onPersistFailure(onPersistFailure.get)
+      else
+        behaviorWithSignalHandler
+
+    val customStash = stashCapacity
+    if (customStash.isPresent) {
+      withOnPersistFailure.withStashCapacity(customStash.get)
+    } else {
+      withOnPersistFailure
+    }
   }
 
   /**
@@ -176,6 +184,13 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
   final def lastSequenceNumber(ctx: ActorContext[?]): Long = {
     scaladsl.DurableStateBehavior.lastSequenceNumber(ctx.asScala)
   }
+
+  /**
+   * Override to define a custom stash capacity per entity.
+   * If not defined, the default `pekko.persistence.typed.stash-capacity` will be used.
+   * @since 2.1.0
+   */
+  def stashCapacity: Optional[java.lang.Integer] = Optional.empty()
 
 }
 
