@@ -336,7 +336,7 @@ class FramingSpec extends StreamSpec {
         byteOrder <- byteOrders
         fieldOffset <- fieldOffsets
         fieldLength <- fieldLengths
-        frameLength <- frameLengths if frameLength < (1 << (fieldLength * 8)) && (frameLength != 0)
+        frameLength <- frameLengths if frameLength < (1L << (fieldLength * 8)) && (frameLength != 0)
       } yield {
 
         val fullFrame = encode(referenceChunk.take(frameLength), fieldOffset, fieldLength, byteOrder)
@@ -351,8 +351,14 @@ class FramingSpec extends StreamSpec {
           .map(ex => (ex, (byteOrder, fieldOffset, fieldLength, frameLength)))
       }
 
-      val futureResults = Future.sequence(resultFutures)
-      futureResults.futureValue.foreach {
+      val results = Future.sequence(resultFutures).futureValue
+      val expected = for {
+        byteOrder <- byteOrders
+        fieldLength <- fieldLengths
+      } yield (byteOrder, fieldLength)
+      results.map { case (_, (order, _, width, _)) => (order, width) }.toSet shouldBe expected.toSet
+
+      results.foreach {
         case (ex, (byteOrder, fieldOffset, fieldLength, frameLength)) =>
           withClue(
             s"byteOrder: $byteOrder, fieldOffset: $fieldOffset, fieldLength: $fieldLength, frameLength: $frameLength") {
