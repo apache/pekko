@@ -23,15 +23,19 @@ Splits each element of input into multiple downstreams using a function
 
 ![UnzipWith marble diagram](../../images/operators/UnzipWith.svg)
 
+If one output cancels, the remaining outputs can still receive their parts of each subsequent element.
+
 ## Reactive Streams semantics
 
 @@@div { .callout }
 
-**emits** when all of the outputs stops backpressuring and there is an input element available
+**emits** when an input element is available and every open output has demand
 
-**backpressures** when any of the outputs backpressures
+**backpressures** when any open output lacks demand
 
 **completes** when upstream completes
+
+**cancels** upstream when the last open output cancels
 
 @@@
 

@@ -23,13 +23,13 @@ import org.apache.pekko.NotUsed
 /**
  * Split one stream into several streams using a splitting function.
  *
- * '''Emits when''' all of the outputs stops backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressures
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object UnzipWith {
 
