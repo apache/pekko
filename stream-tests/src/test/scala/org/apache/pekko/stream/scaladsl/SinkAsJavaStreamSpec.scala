@@ -15,6 +15,8 @@ package org.apache.pekko.stream.scaladsl
 
 import java.util.stream.Collectors
 
+import scala.util.Using
+
 import org.apache.pekko
 import pekko.stream._
 import pekko.stream.impl.PhasedFusingActorMaterializer
@@ -32,6 +34,26 @@ class SinkAsJavaStreamSpec extends StreamSpec(UnboundedMailboxConfig) {
     "work in happy case" in {
       val javaSource = Source(1 to 100).runWith(StreamConverters.asJavaStream())
       javaSource.count() should ===(100L)
+    }
+
+    "read elements sequentially through Sink.asJavaStream" in {
+      val result = Using.resource(Source(1 to 3).runWith(Sink.asJavaStream[Int]()))(_.toList())
+      result should ===(java.util.List.of(1, 2, 3))
+    }
+
+    "propagate upstream failure through Sink.asJavaStream" in {
+      val failure = TE("upstream failure")
+      val observed = Using.resource(Source.failed[Int](failure).runWith(Sink.asJavaStream[Int]())) { stream =>
+        intercept[TE](stream.findFirst())
+      }
+      assert(observed eq failure)
+    }
+
+    "cancel upstream when a short-circuited Java stream from Sink.asJavaStream is closed" in {
+      val (upstream, stream) = TestSource[Int]().toMat(Sink.asJavaStream[Int]())(Keep.both).run()
+      upstream.sendNext(1)
+      Using.resource(stream)(_.findFirst().get()) should ===(1)
+      upstream.expectCancellation()
     }
 
     "fail if parent stream is failed" in {
