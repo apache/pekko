@@ -92,6 +92,21 @@ class RetryFlowSpec extends StreamSpec("""
       }
     }
 
+    "let the decider stop retries when maxRetries is negative" in {
+      val retryFlow = RetryFlow.withBackoff(1.millis, 1.second, 0d, -1, Flow[Int].map(_ + 1)) { (_, out) =>
+        if (out < 10) Some(out) else None
+      }
+      Source.single(7).via(retryFlow).runWith(Sink.seq).futureValue shouldBe Seq(10)
+    }
+
+    "emit the initial or last result at the configured retry limit" in {
+      for ((maxRetries, expected) <- List(0 -> 7, 1 -> 8, 3 -> 10)) {
+        val retryFlow =
+          RetryFlow.withBackoff(1.millis, 1.second, 0d, maxRetries, Flow[Int])((in, _) => Some(in + 1))
+        Source.single(7).via(retryFlow).runWith(Sink.seq).futureValue shouldBe Seq(expected)
+      }
+    }
+
     "send elements through" in {
       val sink =
         Source(List(13, 17, 19, 23, 27))
@@ -226,6 +241,14 @@ class RetryFlowSpec extends StreamSpec("""
   }
 
   "RetryFlow.withBackoffAndContext" should {
+
+    "let the decider stop retries when maxRetries is negative" in {
+      val flow = FlowWithContext[Int, String].map(_ + 1)
+      val retryFlow = RetryFlow.withBackoffAndContext(1.millis, 1.second, 0d, -2, flow) { (_, out) =>
+        if (out._1 < 11) Some(out) else None
+      }
+      Source.single(7 -> "order").via(retryFlow).runWith(Sink.seq).futureValue shouldBe Seq(11 -> "order")
+    }
 
     "send elements through" in {
       val sink =

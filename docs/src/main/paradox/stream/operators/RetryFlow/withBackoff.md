@@ -22,7 +22,8 @@ Wrap the given @apidoc[Flow] and retry individual elements in that stream with a
 If retries remain, the `decideRetry` function receives the input and the result emitted by the wrapped `flow`. It may return an element to retry.
 
 The retry backoff is controlled by the `minBackoff`, `maxBackoff` and `randomFactor` parameters.
-At most `maxRetries` will be made after the initial try.
+`maxRetries` limits retries per element after the initial attempt. Use `0` for no retries.
+Any negative value lets `decideRetry` request retries without a count limit.
 
 The wrapped `flow` must have **one-in one-out semantics**. It may not filter, nor duplicate elements. The `RetryFlow` fails if the wrapped flow emits more than one response for an input, and waits if the wrapped flow stays open without a response. The wrapped flow only receives one element at a time.
 

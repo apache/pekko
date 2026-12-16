@@ -45,6 +45,8 @@ object RetryFlow {
    * @param minBackoff minimum duration to backoff between issuing retries
    * @param maxBackoff maximum duration to backoff between issuing retries
    * @param randomFactor adds jitter to the retry delay. Use 0 for no jitter
+   * @param maxRetries maximum number of retries per element after the initial attempt. Use 0 for no retries.
+   *                   Any negative value lets `decideRetry` request retries without a count limit.
    * @param flow a flow to retry elements from
    * @param decideRetry retry condition decision function
    */
@@ -87,6 +89,8 @@ object RetryFlow {
    * @param minBackoff minimum duration to backoff between issuing retries
    * @param maxBackoff maximum duration to backoff between issuing retries
    * @param randomFactor adds jitter to the retry delay. Use 0 for no jitter
+   * @param maxRetries maximum number of retries per element after the initial attempt. Use 0 for no retries.
+   *                   Any negative value lets `decideRetry` request retries without a count limit.
    * @param flow a flow to retry elements from
    * @param decideRetry retry condition decision function
    */

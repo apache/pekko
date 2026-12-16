@@ -157,7 +157,8 @@ import pekko.util.OptionVal
       val delay = RetrySupport.calculateDelay(retryNo, minBackoff, maxBackoff, randomFactor)
       elementInProgress = OptionVal.Some(element)
       pendingRetryResult = OptionVal.Some(result)
-      retryNo += 1
+      // An unlimited retry count must not wrap into a negative limit or reset the backoff.
+      if (retryNo < Int.MaxValue) retryNo += 1
       pull(internalIn)
       scheduleOnce(RetryCurrentElement, delay)
     }
