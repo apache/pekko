@@ -47,8 +47,45 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
   final case class SrvQuestion(id: Short, name: String) extends DnsQuestion
   final case class Question4(id: Short, name: String) extends DnsQuestion
   final case class Question6(id: Short, name: String) extends DnsQuestion
-  final case class Answer(id: Short, rrs: im.Seq[ResourceRecord], additionalRecs: im.Seq[ResourceRecord] = Nil)
-      extends NoSerializationVerificationNeeded
+  sealed trait DnsAnswer extends NoSerializationVerificationNeeded {
+    def id: Short
+    def rrs: im.Seq[ResourceRecord]
+    def additionalRecs: im.Seq[ResourceRecord]
+  }
+
+  final case class UdpDnsAnswer(id: Short, rrs: im.Seq[ResourceRecord], additionalRecs: im.Seq[ResourceRecord] = Nil)
+      extends DnsAnswer
+
+  final case class TcpDnsAnswer(
+      id: Short,
+      rrs: im.Seq[ResourceRecord],
+      additionalRecs: im.Seq[ResourceRecord] = Nil,
+      questions: im.Seq[Question] = Nil)
+      extends DnsAnswer
+
+  private[internal] def isFallbackQuestion(actual: Seq[Question], expected: Seq[Question]): Boolean =
+    actual.isEmpty || isSameQuestionIgnoringAsciiCase(actual, expected)
+
+  private def isSameQuestionIgnoringAsciiCase(actual: Seq[Question], expected: Seq[Question]): Boolean = {
+    // RFC 4343, section 3: DNS labels compare ASCII letters without regard to case.
+    def foldAscii(question: Question): Question =
+      question.copy(name = question.name.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c))
+
+    isSameQuestion(actual.map(foldAscii), expected.map(foldAscii))
+  }
+
+  private def isSameQuestion(q1s: Seq[Question], q2s: Seq[Question]): Boolean = {
+    @tailrec
+    def impl(q1s: List[Question], q2s: List[Question]): Boolean = {
+      (q1s, q2s) match {
+        case (Nil, Nil)           => true
+        case (h1 :: t1, h2 :: t2) => h1.isSame(h2) && impl(t1, t2)
+        case _                    => false
+      }
+    }
+
+    impl(q1s.sortBy(_.name).toList, q2s.sortBy(_.name).toList)
+  }
 
   final case class DuplicateId(id: Short) extends NoSerializationVerificationNeeded
 
@@ -130,7 +167,7 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
   def ready(socket: ActorRef): Receive = {
     case DropRequest(msg) =>
       inflightRequests.get(msg.id) match {
-        case Some(request) if isSameQuestion(Seq(question(msg)), request.message.questions) =>
+        case Some(request) if isSameQuestionIgnoringAsciiCase(Seq(question(msg)), request.message.questions) =>
           log.debug("Dropping request [{}]", msg.id)
           removeInflightRequest(msg.id, request)
           sender() ! Dropped(msg.id)
@@ -174,7 +211,9 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
           Try {
             val msg = Message.parse(send.payload)
             inflightRequests.get(msg.id).foreach {
-              case request if isSameQuestion(msg.questions, request.message.questions) =>
+              case request if request.tcpRequest.isDefined =>
+                log.debug("Ignoring UDP send failure after TCP fallback for id {}", msg.id)
+              case request if isSameQuestionIgnoringAsciiCase(msg.questions, request.message.questions) =>
                 request.replyTo ! Failure(new RuntimeException("Send failed to nameserver"))
                 removeInflightRequest(msg.id, request)
               case request =>
@@ -199,20 +238,26 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       log.debug("Decoded UDP DNS response [{}]", msg)
 
       if (msg.flags.isTruncated) {
-        log.debug("DNS response truncated, falling back to TCP")
         inflightRequests.get(msg.id) match {
           case Some(InflightRequest(_, _, _, Some(_))) =>
             log.debug("Request [{}] has already been handed over to the TCP client", msg.id)
-          case Some(request) =>
+          case Some(request) if isFallbackQuestion(msg.questions, request.message.questions) =>
+            log.debug("DNS response truncated, falling back to TCP")
             val tcpRequest = TcpRequest(request.attempt, request.message)
             inflightRequests += (msg.id -> request.copy(tcpRequest = Some(tcpRequest)))
             tcpDnsClient ! tcpRequest
+          case Some(request) =>
+            log.warning(
+              "Unexpected truncated DNS response id {} question [{}] does not match question asked [{}]",
+              msg.id,
+              msg.questions.mkString(","),
+              request.message.questions.mkString(","))
           case _ =>
             log.debug("Client for id {} not found. Discarding unsuccessful response.", msg.id)
         }
       } else {
         inflightRequests.get(msg.id) match {
-          case Some(request) if !isSameQuestion(msg.questions, request.message.questions) =>
+          case Some(request) if !isSameQuestionIgnoringAsciiCase(msg.questions, request.message.questions) =>
             log.warning(
               "Unexpected DNS response id {} question [{}] does not match question asked [{}]",
               msg.id,
@@ -229,17 +274,30 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
               if (msg.flags.responseCode == ResponseCode.SUCCESS) (msg.answerRecs, msg.additionalRecs) else (Nil, Nil)
             // Answered right away and not with a message to self: a TcpRequestFailed for this lookup that
             // is already in the mailbox would be handled first, and fail the lookup that has been answered.
-            answerInflightRequest(request, Answer(msg.id, recs, additionalRecs))
+            answerInflightRequest(request, UdpDnsAnswer(msg.id, recs, additionalRecs))
           case None =>
             log.warning("Unexpected DNS response invalid id {}", msg.id)
         }
       }
-    case response: Answer =>
-      inflightRequests.get(response.id) match {
-        case Some(request) =>
-          answerInflightRequest(request, response)
+    case answer: TcpDnsAnswer =>
+      inflightRequests.get(answer.id) match {
+        case Some(request)
+            if request.tcpRequest.isDefined &&
+            (answer.questions.isEmpty ||
+            isSameQuestionIgnoringAsciiCase(answer.questions, request.message.questions)) =>
+          // TcpDnsClient has already removed this request from its pending map before sending the answer.
+          inflightRequests -= answer.id
+          request.replyTo ! answer
+        case Some(request) if request.tcpRequest.isDefined =>
+          log.warning(
+            "Unexpected TCP DNS response id {} question [{}] does not match question asked [{}]",
+            answer.id,
+            answer.questions.mkString(","),
+            request.message.questions.mkString(","))
+        case Some(_) =>
+          log.debug("No TCP request for id {}. Discarding answer.", answer.id)
         case None =>
-          log.debug("Client for id {} not found. Discarding response.", response.id)
+          log.debug("Client for id {} not found. Discarding answer.", answer.id)
       }
     case TcpRequestFailed(request, cause) =>
       failTcpRequest(request, cause)
@@ -252,7 +310,7 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
     case Udp.Unbound => context.stop(self)
   }
 
-  private def answerInflightRequest(request: InflightRequest, response: Answer): Unit = {
+  private def answerInflightRequest(request: InflightRequest, response: DnsAnswer): Unit = {
     request.replyTo ! response
     removeInflightRequest(response.id, request)
   }
@@ -288,19 +346,6 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       log.warning("Received duplicate message [{}] with id [{}]", msg, msg.id)
       theSender ! DuplicateId(msg.id)
     }
-  }
-
-  private def isSameQuestion(q1s: Seq[Question], q2s: Seq[Question]): Boolean = {
-    @tailrec
-    def impl(q1s: List[Question], q2s: List[Question]): Boolean = {
-      (q1s, q2s) match {
-        case (Nil, Nil)           => true
-        case (h1 :: t1, h2 :: t2) => h1.isSame(h2) && impl(t1, t2)
-        case _                    => false
-      }
-    }
-
-    impl(q1s.sortBy(_.name).toList, q2s.sortBy(_.name).toList)
   }
 
   private def question(msg: DnsQuestion): Question =

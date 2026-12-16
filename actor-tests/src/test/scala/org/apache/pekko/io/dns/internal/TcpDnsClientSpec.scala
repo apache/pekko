@@ -24,7 +24,7 @@ import pekko.PekkoException
 import pekko.actor.{ ActorKilledException, Kill, Props }
 import pekko.io.Tcp
 import pekko.io.Tcp.{ Connected, PeerClosed, Register }
-import pekko.io.dns.internal.DnsClient.{ Answer, DropTcpRequest, TcpRequest, TcpRequestFailed }
+import pekko.io.dns.internal.DnsClient.{ DropTcpRequest, TcpDnsAnswer, TcpRequest, TcpRequestFailed }
 import pekko.io.dns.{ RecordClass, RecordType }
 import pekko.testkit.{ EventFilter, ImplicitSender, PekkoSpec, TestProbe }
 
@@ -87,7 +87,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       expectMsgType[Tcp.Write]
       registered ! Tcp.Received(encodeLength(exampleResponseMessage.write().length) ++ exampleResponseMessage.write())
 
-      answerProbe.expectMsg(Answer(42, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
 
       // When a new request arrived after the connection is closed
       registered ! PeerClosed
@@ -116,7 +116,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       expectMsgType[Tcp.Write]
       expectMsgType[Tcp.Write]
       registered ! Tcp.Received(encodeLength(exampleResponseMessage.write().length) ++ exampleResponseMessage.write())
-      answerProbe.expectMsg(Answer(42, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
 
       registered ! PeerClosed
       // only the request that was not answered, and only once
@@ -179,8 +179,8 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       } finally closeIsQueued.countDown()
 
       // both responses are complete, so neither of their requests is failed by the close
-      answerProbe.expectMsg(Answer(42, Nil))
-      answerProbe.expectMsg(Answer(43, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(43, Nil))
       // only the request that was really not answered is (RFC 7766 section 6.2.4)
       answerProbe.expectMsgType[TcpRequestFailed].request shouldBe unansweredRequest
       answerProbe.expectNoMessage(100.millis)
@@ -212,8 +212,39 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       registered ! Tcp.Received(responses.takeRight(3))
       registered ! PeerClosed
 
-      answerProbe.expectMsg(Answer(42, Nil))
-      answerProbe.expectMsg(Answer(43, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(43, Nil))
+      answerProbe.expectNoMessage(100.millis)
+    }
+
+    "keep a replacement pending request when a late TCP response for a dropped request with the same id arrives" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val oldQuestion = Question("old.pekko.io", RecordType.A, RecordClass.IN)
+      val newQuestion = Question("new.pekko.io", RecordType.A, RecordClass.IN)
+      val firstRequest = TcpRequest(1, Message(42, MessageFlags(), questions = Seq(oldQuestion)))
+      val replacementRequest = TcpRequest(2, Message(42, MessageFlags(), questions = Seq(newQuestion)))
+
+      client ! firstRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+      expectMsgType[Tcp.Write]
+
+      client ! DropTcpRequest(firstRequest)
+      client ! replacementRequest
+      expectMsgType[Tcp.Write]
+
+      val staleResponse = Message(42, MessageFlags(answer = true), questions = Seq(oldQuestion)).write()
+      registered ! Tcp.Received(encodeLength(staleResponse.length) ++ staleResponse)
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil, Nil, List(oldQuestion)))
+
+      // The replacement request was not answered by the stale reply and must still fail on PeerClosed.
+      registered ! PeerClosed
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe replacementRequest
       answerProbe.expectNoMessage(100.millis)
     }
 
@@ -327,7 +358,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       registered ! Tcp.Received(fullResponse.take(8))
       registered ! Tcp.Received(fullResponse.drop(8))
 
-      answerProbe.expectMsg(Answer(42, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
     }
 
     "accept merged TCP responses" in {
@@ -352,8 +383,8 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       registered ! Tcp.Received(fullResponse.take(8))
       registered ! Tcp.Received(fullResponse.drop(8))
 
-      answerProbe.expectMsg(Answer(42, Nil))
-      answerProbe.expectMsg(Answer(43, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
+      answerProbe.expectMsg(TcpDnsAnswer(43, Nil))
     }
 
     "fail when the connection just terminates" in {

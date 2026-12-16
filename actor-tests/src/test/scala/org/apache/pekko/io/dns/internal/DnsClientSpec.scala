@@ -25,18 +25,44 @@ import pekko.actor.Props
 import pekko.actor.Status.Failure
 import pekko.io.Udp
 import pekko.io.dns.internal.DnsClient.{
-  Answer,
   DropRequest,
   DropTcpRequest,
   Dropped,
   DuplicateId,
   Question4,
   Question6,
+  TcpDnsAnswer,
   TcpRequest,
-  TcpRequestFailed
+  TcpRequestFailed,
+  UdpDnsAnswer
 }
 import pekko.io.dns.{ ARecord, CachePolicy, RecordClass, RecordType }
-import pekko.testkit.{ ImplicitSender, PekkoSpec, TestProbe }
+import pekko.testkit.{ EventFilter, ImplicitSender, PekkoSpec, TestProbe }
+
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.wordspec.AnyWordSpec
+
+class DnsClientQuestionMatchingSpec extends AnyWordSpec with Matchers {
+  "The DNS fallback question comparison" should {
+    val expected = Question("pekko.io", RecordType.A, RecordClass.IN)
+
+    "match the same name with different ASCII case and a trailing dot" in {
+      val actual = expected.copy(name = "PeKkO.iO.")
+      DnsClient.isFallbackQuestion(im.Seq(actual), im.Seq(expected)) shouldBe true
+    }
+
+    "still require the original record type and class" in {
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(qType = RecordType.AAAA)), im.Seq(expected)) shouldBe false
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(qClass = RecordClass.CH)), im.Seq(expected)) shouldBe false
+    }
+
+    "not change label boundaries or fold letters outside ASCII" in {
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(name = "pe.kko.io")), im.Seq(expected)) shouldBe false
+      val accented = expected.copy(name = "pékko.io")
+      DnsClient.isFallbackQuestion(im.Seq(accented.copy(name = "pÉkko.io")), im.Seq(accented)) shouldBe false
+    }
+  }
+}
 
 class DnsClientSpec extends PekkoSpec with ImplicitSender {
   "The async DNS client" should {
@@ -44,7 +70,8 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
     val exampleQuestion = Question("pekko.io", RecordType.A, RecordClass.IN)
     val exampleRequestMessage = Message(42, MessageFlags(), questions = im.Seq(exampleQuestion))
     val exampleResponseMessage = Message(42, MessageFlags(answer = true), questions = im.Seq(exampleQuestion))
-    val exampleResponse = Answer(42, Nil)
+    val exampleResponse = UdpDnsAnswer(42, Nil)
+    val exampleTcpResponse = TcpDnsAnswer(42, Nil, Nil, im.Seq(exampleQuestion))
     val dnsServerAddress = InetSocketAddress.createUnresolved("foo", 53)
 
     "not connect to the DNS server over TCP eagerly" in {
@@ -92,9 +119,9 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       client ! Udp.Received(Message(exampleRequest.id, MessageFlags(truncated = true)).write(), dnsServerAddress)
 
       tcpClientProbe.expectMsgType[TcpRequest].message shouldBe exampleRequestMessage
-      tcpClientProbe.reply(exampleResponse)
+      tcpClientProbe.reply(exampleTcpResponse)
 
-      expectMsg(exampleResponse)
+      expectMsg(exampleTcpResponse)
     }
 
     "fail a lookup that fell back to TCP when its TCP request fails" in {
@@ -355,8 +382,8 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       badSenderProbe.send(client, badRequest)
       badSenderProbe.expectMsg(DuplicateId(exampleRequest.id))
 
-      val answer = Answer(exampleRequest.id, im.Seq(), im.Seq())
-      udpSocketProbe.reply(answer)
+      val answer = UdpDnsAnswer(exampleRequest.id, im.Seq(), im.Seq())
+      udpSocketProbe.reply(Udp.Received(exampleResponseMessage.write(), dnsServerAddress))
       goodSenderProbe.expectMsg(answer)
 
       udpSocketProbe.expectNoMessage()
@@ -397,7 +424,7 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       udpSocketProbe.reply(Udp.Received(internal.ByteResponse(badQuestion), dnsServerAddress))
       udpSocketProbe.reply(Udp.Received(internal.ByteResponse(goodAnswer), dnsServerAddress))
 
-      val answer = Answer(exampleRequest.id, im.Seq(goodRecord), im.Seq())
+      val answer = UdpDnsAnswer(exampleRequest.id, im.Seq(goodRecord), im.Seq())
       goodSenderProbe.expectMsg(answer)
 
       udpSocketProbe.expectNoMessage()
@@ -486,7 +513,7 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
 
       udpSocketProbe.reply(Udp.Received(internal.ByteResponse(goodAnswer), dnsServerAddress))
 
-      val answer = Answer(exampleRequest.id, im.Seq(goodRecord), im.Seq())
+      val answer = UdpDnsAnswer(exampleRequest.id, im.Seq(goodRecord), im.Seq())
       goodSenderProbe.expectMsg(answer)
     }
 
@@ -534,6 +561,106 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
       // no duplicate shows inflight message was deleted
       goodSenderProbe.send(client, exampleRequest)
       goodSenderProbe.expectNoMessage()
+    }
+
+    "ignore a truncated UDP reply with a mismatched question and still complete via UDP" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+
+      client ! exampleRequest
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+      expectMsgType[Udp.Send]
+
+      val wrongTruncated = Message(
+        exampleRequest.id,
+        MessageFlags(answer = true, truncated = true),
+        questions = im.Seq(Question("not.pekko.io", RecordType.A, RecordClass.IN)))
+      EventFilter.warning(pattern = "Unexpected truncated DNS response id 42.*", occurrences = 1).intercept {
+        client ! Udp.Received(wrongTruncated.write(), dnsServerAddress)
+      }
+      tcpClientProbe.expectNoMessage(100.millis)
+
+      client ! Udp.Received(exampleResponseMessage.write(), dnsServerAddress)
+      expectMsg(exampleResponse)
+    }
+
+    "ignore late UDP send failure, duplicate truncation, and mismatched TCP answer while TCP fallback is pending" in {
+      val udpExtensionProbe = TestProbe()
+      val udpSocketProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+      val senderProbe = TestProbe()
+      val socket = InetSocketAddress.createUnresolved("localhost", 41325)
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpSocketProbe.send(udpExtensionProbe.lastSender, Udp.Bound(socket))
+
+      senderProbe.send(client, exampleRequest)
+      val udpSend = udpSocketProbe.expectMsgType[Udp.Send]
+
+      val truncated = Message(
+        exampleRequest.id,
+        MessageFlags(answer = true, truncated = true),
+        questions = im.Seq(Question("PEKKO.IO", RecordType.A, RecordClass.IN)))
+      client ! Udp.Received(truncated.write(), dnsServerAddress)
+      tcpClientProbe.expectMsgType[TcpRequest].message shouldBe exampleRequestMessage
+
+      // Repeated truncated reply must not dispatch a second TCP query.
+      client ! Udp.Received(truncated.write(), dnsServerAddress)
+      // Late UDP send failure must not fail the pending TCP fallback lookup.
+      udpSocketProbe.reply(Udp.CommandFailed(udpSend))
+      // Mismatched TCP answer must warn and be ignored without failing the requester.
+      val wrongTcpAnswer = TcpDnsAnswer(
+        exampleRequest.id,
+        Nil,
+        Nil,
+        im.Seq(Question("other.pekko.io", RecordType.A, RecordClass.IN)))
+      EventFilter.warning(pattern = "Unexpected TCP DNS response id 42.*", occurrences = 1).intercept {
+        tcpClientProbe.send(client, wrongTcpAnswer)
+      }
+
+      tcpClientProbe.expectNoMessage(100.millis)
+      senderProbe.expectNoMessage(100.millis)
+
+      // Matching TCP answer (case-insensitive ASCII) completes the lookup.
+      val matchingTcpAnswer = TcpDnsAnswer(
+        exampleRequest.id,
+        Nil,
+        Nil,
+        im.Seq(Question("PeKkO.iO", RecordType.A, RecordClass.IN)))
+      tcpClientProbe.send(client, matchingTcpAnswer)
+      senderProbe.expectMsg(matchingTcpAnswer)
+    }
+
+    "discard an unsolicited TCP answer for a lookup that has not fallen back to TCP" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+
+      client ! exampleRequest
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+      expectMsgType[Udp.Send]
+
+      tcpClientProbe.send(client, exampleTcpResponse)
+      expectNoMessage(100.millis)
+
+      client ! Udp.Received(exampleResponseMessage.write(), dnsServerAddress)
+      expectMsg(exampleResponse)
     }
   }
 }
