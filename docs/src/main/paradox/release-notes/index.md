@@ -55,6 +55,12 @@
   now cancels the upstream write side (`bytesIn`) immediately and drains only bytes already accepted by
   the TCP stage instead of continuing to pull from `bytesIn` until upstream completes.
   ([PR3928](https://github.com/apache/pekko/pull/3928))
+* Streams: With the TLS graph-stage engine, an `SSLException` from the TLS provider while closing now fails the
+  stream instead of being reported as normal completion (an inbound failure while waiting for the peer's close
+  fails the plaintext output and completes the ciphertext output normally). Transport EOF is handled separately,
+  and the legacy TLS engine is unchanged. The graph stage also bounds synchronous provider work to 1,024 delegated
+  tasks per processing pass; exceeding that budget fails the stream. This does not time out individual provider
+  callbacks. ([PR3871](https://github.com/apache/pekko/pull/3871))
 
 @@@ index
 

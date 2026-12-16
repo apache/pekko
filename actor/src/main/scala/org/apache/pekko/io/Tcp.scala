@@ -619,7 +619,7 @@ class TcpExt(system: ExtendedActorSystem) extends IO.Extension {
     val AcceptErrorRetryDelay: FiniteDuration = _config
       .getMillisDuration("accept-error-retry-delay")
       .requiring(_ > Duration.Zero, "accept-error-retry-delay must be at least 1 millisecond")
-    val DirectBufferSize: Int = getIntBytes("direct-buffer-size")
+    val DirectBufferSize: Int = TcpBufferPool.readBufferSize(_config)
     val MaxDirectBufferPoolSize: Int = getInt("direct-buffer-pool-limit")
     val RegisterTimeout: Duration = getString("register-timeout") match {
       case "infinite" => Duration.Undefined
@@ -667,8 +667,27 @@ class TcpExt(system: ExtendedActorSystem) extends IO.Extension {
    */
   def getManager: ActorRef = manager
 
-  val bufferPool: BufferPool = new DirectByteBufferPool(Settings.DirectBufferSize, Settings.MaxDirectBufferPoolSize)
+  val bufferPool: BufferPool = TcpBufferPool(system).bufferPool
   val fileIoDispatcher = system.dispatchers.lookup(Settings.FileIODispatcher)
+}
+
+/** INTERNAL API: shared transport buffers without starting the TCP manager. */
+@InternalApi private[pekko] object TcpBufferPool extends ExtensionId[TcpBufferPool] {
+  override def createExtension(system: ExtendedActorSystem): TcpBufferPool =
+    new TcpBufferPool(system.settings.config.getConfig("pekko.io.tcp"))
+
+  def readBufferSize(config: Config): Int = {
+    val size = config.getBytes("direct-buffer-size")
+    require(size < Int.MaxValue, "direct-buffer-size must be < 2 GiB")
+    require(size >= 0, "direct-buffer-size must be non-negative")
+    size.toInt
+  }
+}
+
+/** INTERNAL API */
+@InternalApi private[pekko] final class TcpBufferPool(config: Config) extends Extension {
+  val bufferSize: Int = TcpBufferPool.readBufferSize(config)
+  val bufferPool: BufferPool = new DirectByteBufferPool(bufferSize, config.getInt("direct-buffer-pool-limit"))
 }
 
 /**
