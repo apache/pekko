@@ -701,57 +701,23 @@ class SourceOrFlow {
     // #groupBy
   }
 
-  void watchTerminationExample() {
+  void watchTerminationExample(ActorSystem system) {
     // #watchTermination
-    Source.range(1, 5)
-        .watchTermination(
-            (prevMatValue, completionStage) -> {
-              completionStage.whenComplete(
-                  (done, exc) -> {
-                    if (done != null)
-                      System.out.println("The stream materialized " + prevMatValue.toString());
-                    else System.out.println(exc.getMessage());
-                  });
-              return prevMatValue;
-            })
-        .runForeach(System.out::println, system);
+    var results =
+        Source.range(1, 4)
+            .watchTermination(Keep.right())
+            .take(3)
+            .toMat(Sink.seq(), Keep.both())
+            .run(system);
 
-    /*
-    Prints:
-    1
-    2
-    3
-    4
-    5
-    The stream materialized NotUsed
-     */
-
-    Source.range(1, 5)
-        .watchTermination(
-            (prevMatValue, completionStage) -> {
-              // this function will be run when the stream terminates
-              // the CompletionStage provided as a second parameter indicates whether
-              // the stream completed successfully or failed
-              completionStage.whenComplete(
-                  (done, exc) -> {
-                    if (done != null)
-                      System.out.println("The stream materialized " + prevMatValue.toString());
-                    else System.out.println(exc.getMessage());
-                  });
-              return prevMatValue;
-            })
-        .runForeach(
-            element -> {
-              if (element == 3) throw new Exception("Boom");
-              else System.out.println(element);
-            },
-            system);
-    /*
-    Prints:
-    1
-    2
-    Boom
-     */
+    CompletionStage<Done> termination = results.first();
+    CompletionStage<List<Integer>> elements = results.second();
+    termination.whenComplete(
+        (done, cause) -> {
+          if (cause == null) System.out.println("The watch completed successfully");
+          else System.out.println(cause.getMessage());
+        });
+    elements.thenAccept(System.out::println);
     // #watchTermination
   }
 

@@ -44,7 +44,9 @@ import org.apache.pekko.stream.javadsl.GraphDSL.Builder;
 import org.apache.pekko.stream.scaladsl.FlowSpec;
 import org.apache.pekko.stream.stage.*;
 import org.apache.pekko.stream.testkit.TestPublisher;
+import org.apache.pekko.stream.testkit.TestSubscriber;
 import org.apache.pekko.stream.testkit.javadsl.TestSink;
+import org.apache.pekko.stream.testkit.javadsl.TestSource;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
 import org.apache.pekko.testkit.PekkoSpec;
 import org.apache.pekko.testkit.javadsl.TestKit;
@@ -1077,6 +1079,55 @@ public class FlowTest extends StreamTestJupiter {
         Source.from(input).watchTermination(Keep.right()).to(Sink.ignore()).run(system);
 
     assertEquals(done(), future.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  private record WatchedFlow(
+      TestPublisher.Probe<Integer> upstream,
+      CompletableFuture<Done> termination,
+      TestSubscriber.Probe<Integer> downstream) {}
+
+  private WatchedFlow watchOpenFlow() {
+    final var probes =
+        TestSource.<Integer>create(system)
+            .viaMat(Flow.of(Integer.class).watchTermination(Keep.right()), Keep.both())
+            .toMat(TestSink.<Integer>create(system), Keep.both())
+            .run(system);
+    final var upstream = probes.first().first();
+    final var downstream = probes.second();
+    downstream.request(1);
+    upstream.sendNext(1);
+    downstream.expectNext(1);
+    return new WatchedFlow(upstream, probes.first().second().toCompletableFuture(), downstream);
+  }
+
+  @Test
+  public void watchTerminationShouldSucceedOnOrdinaryCancellation() throws Exception {
+    final var flow = watchOpenFlow();
+    flow.downstream().cancel();
+    flow.upstream().expectCancellation();
+    assertEquals(done(), flow.termination().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void watchTerminationShouldReportDownstreamCancellationCause() {
+    final var flow = watchOpenFlow();
+    final var cause = new RuntimeException("downstream");
+    flow.downstream().cancel(cause);
+    flow.upstream().expectCancellationWithCause(cause);
+    final var failure =
+        assertThrows(ExecutionException.class, () -> flow.termination().get(3, TimeUnit.SECONDS));
+    assertSame(cause, failure.getCause());
+  }
+
+  @Test
+  public void watchTerminationShouldReportUpstreamFailure() {
+    final var flow = watchOpenFlow();
+    final var cause = new RuntimeException("upstream");
+    flow.upstream().sendError(cause);
+    assertSame(cause, flow.downstream().expectError());
+    final var failure =
+        assertThrows(ExecutionException.class, () -> flow.termination().get(3, TimeUnit.SECONDS));
+    assertSame(cause, failure.getCause());
   }
 
   @Test

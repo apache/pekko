@@ -329,7 +329,7 @@ There is a number of fan-out operators for which currently no 'fluent' is API av
 | |Operator|Description|
 |--|--|--|
 |Source/Flow|<a name="monitor"></a>@ref[monitor](Source-or-Flow/monitor.md)|Materializes to a `FlowMonitor` that monitors messages flowing through or completion of the operators.|
-|Source/Flow|<a name="watchtermination"></a>@ref[watchTermination](Source-or-Flow/watchTermination.md)|Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be completed with Done or failed depending whether the upstream of the operator has been completed or failed.|
+|Source/Flow|<a name="watchtermination"></a>@ref[watchTermination](Source-or-Flow/watchTermination.md)|At materialization, the combiner receives a @scala[`Future[Done]`]@java[`CompletionStage<Done>`] that reports completion, failure or downstream cancellation at this point in the stream.|
 
 ## Actor interop operators
 

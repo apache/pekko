@@ -9,7 +9,7 @@
 
 # watchTermination
 
-Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be completed with Done or failed depending whether the upstream of the operator has been completed or failed.
+At materialization, the combiner receives a @scala[`Future[Done]`]@java[`CompletionStage<Done>`] that reports completion, failure or downstream cancellation at this point in the stream.
 
 @ref[Watching status operators](../index.md#watching-status-operators)
 
@@ -21,18 +21,31 @@ Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be complet
 
 ## Description
 
-Materializes to a @scala[`Future`] @java[`CompletionStage`] that will be completed with Done or failed depending whether the upstream of the operator has been completed or failed.
+The combiner runs when the stream is materialized, not when it terminates.
+It takes the previous materialized value and the watch and returns the new materialized value.
+
+- Normal upstream completion or ordinary downstream cancellation completes the watch successfully with `Done`.
+- An upstream failure fails the watch with the same error.
+- If a downstream cancellation carrying a failure reaches the still-open watch, it fails with that cause.
+  Not every downstream error reaches this point.
+- If the stage stops without observing completion, failure or cancellation, the watch fails with
+  `AbruptStageTerminationException`.
+
+A successful watch does not mean that all input was consumed, the entire graph finished or the sink completed its cleanup.
 The operator otherwise passes through elements unchanged.
 
 ## Examples
+
+@scala[`Keep.right`]@java[`Keep.right()`] keeps the watch. When attaching the sink,
+@scala[`Keep.both`]@java[`Keep.both()`] retains both the watch and the sink's result.
+Here `take(3)` ends the stream early: the watch succeeds, but the sink collects only 1, 2 and 3.
+The callbacks can run in either order.
 
 Scala
 :   @@snip [WatchTermination.scala](/docs/src/test/scala/docs/stream/operators/sourceorflow/WatchTermination.scala) { #watchTermination }
 
 Java
-:   @@snip [WatchTermination.java](/docs/src/test/java/jdocs/stream/operators/SourceOrFlow.java) { #watchTermination } 
-
-You can also use the lambda function expected by `watchTermination` to map the materialized value of the stream. Additionally, the completion of the @scala[`Future`]@java[`CompletionStage`] provided as a second parameter of the lambda can be used to perform cleanup operations of the resources used by the stream itself. 
+:   @@snip [SourceOrFlow.java](/docs/src/test/java/jdocs/stream/operators/SourceOrFlow.java) { #watchTermination }
 
 ## Reactive Streams semantics
 
@@ -43,6 +56,8 @@ You can also use the lambda function expected by `watchTermination` to map the m
 **backpressures** when output backpressures
 
 **completes** when upstream completes
+
+**cancels** when downstream cancels
 
 @@@
 
