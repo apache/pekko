@@ -232,6 +232,20 @@ class ControlAwareMailboxSpec extends MailboxSpec {
       new BoundedControlAwareMailbox(capacity, pushTimeOut).create(None, None)
     case _ => throw new RuntimeException() // compiler exhaustiveness check pleaser
   }
+
+  "BoundedControlAwareMailbox" should {
+    "reject a negative capacity" in {
+      intercept[IllegalArgumentException] {
+        BoundedControlAwareMailbox(-1, 10.milliseconds)
+      }.getMessage should include("capacity")
+    }
+
+    "reject a null push time-out" in {
+      intercept[IllegalArgumentException] {
+        BoundedControlAwareMailbox(10, null)
+      }.getMessage should include("push time-out")
+    }
+  }
 }
 
 object CustomMailboxSpec {
