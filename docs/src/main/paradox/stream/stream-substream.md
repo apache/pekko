@@ -143,6 +143,17 @@ This prints out the following output.
 
 ![stream-substream-splitWhen-splitAfter.png](../images/stream-substream-splitWhen-splitAfter.png)
 
+@@@ warning
+
+`mergeSubstreams` and `mergeSubstreamsWithParallelism` (for `parallelism > 1`) emit elements from
+concurrent substreams as they become available and **do not preserve ordering across substreams**.
+If a substream created by `splitWhen` or `splitAfter` contains an asynchronous boundary or a
+separate dispatcher (such as `ActorAttributes.IODispatcher`), a smaller or faster later substream
+can overtake an earlier one. Use `concatSubstreams` whenever downstream logic depends on substream
+order (for example, before zipping substream results with sequential indices or part numbers).
+
+@@@
+
 #### A sink result for each segment
 
 Suppose an empty line ends a batch of numbers. A simple sum only needs a `fold` on each substream.

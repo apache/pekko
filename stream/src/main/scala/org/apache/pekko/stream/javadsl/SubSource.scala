@@ -60,6 +60,12 @@ final class SubSource[Out, Mat](
    * without parallelism limit (i.e. having an unbounded number of sub-flows
    * active concurrently).
    *
+   * Elements from concurrent substreams are emitted as they become available;
+   * ordering across substreams is not preserved. When flattening substreams
+   * produced by `splitWhen` or `splitAfter` whose output order matters
+   * (especially with async boundaries or custom dispatchers inside the
+   * substream), use [[#concatSubstreams]] instead.
+   *
    * This is identical in effect to `mergeSubstreamsWithParallelism(Integer.MAX_VALUE)`.
    */
   def mergeSubstreams(): Source[Out, Mat] =
@@ -72,6 +78,12 @@ final class SubSource[Out, Mat](
    * yet executed are also not materialized, meaning that back-pressure will
    * be exerted at the operator that creates the substreams when the parallelism
    * limit is reached.
+   *
+   * Elements from concurrent substreams are emitted as they become available;
+   * ordering across substreams is not preserved when `parallelism > 1`. When
+   * flattening substreams produced by `splitWhen` or `splitAfter` whose output
+   * order matters (especially with async boundaries or custom dispatchers inside
+   * the substream), use [[#concatSubstreams]] instead.
    */
   def mergeSubstreamsWithParallelism(parallelism: Int): Source[Out, Mat] =
     new Source(delegate.mergeSubstreamsWithParallelism(parallelism))
