@@ -697,6 +697,44 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   }
 
   /**
+   * INTERNAL API
+   *
+   * Assigns one handler to a dynamic inlet and a dynamic outlet, in that order.
+   * Both ports must belong to this logic. Install the handler before the first
+   * substream callback. This does not connect the ports or request an element.
+   * In Java, use an `AbstractInOutHandler`. For two regular ports, use `setHandlers`.
+   *
+   * @since 2.1.0
+   */
+  @InternalApi
+  protected def setSubHandlers[H <: InHandler with OutHandler](
+      in: SubSinkInlet[?],
+      out: SubSourceOutlet[?],
+      handler: H): Unit = {
+    in.setHandler(handler)
+    out.setHandler(handler)
+  }
+
+  /**
+   * INTERNAL API
+   *
+   * Assigns one handler to a dynamic inlet and a regular outlet, in that order.
+   * Both ports must belong to this logic. Install the handler before the first
+   * substream callback. This does not connect the ports or request an element.
+   * In Java, use an `AbstractInOutHandler`. For two regular ports, use `setHandlers`.
+   *
+   * @since 2.1.0
+   */
+  @InternalApi
+  protected def setSubHandlers[H <: InHandler with OutHandler](
+      in: SubSinkInlet[?],
+      out: Outlet[?],
+      handler: H): Unit = {
+    in.setHandler(handler)
+    setHandler(out, handler)
+  }
+
+  /**
    * Retrieves the current callback for the events on the given [[Inlet]]
    */
   final protected def getHandler(in: Inlet[?]): InHandler = {

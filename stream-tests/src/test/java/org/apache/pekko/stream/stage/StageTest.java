@@ -118,4 +118,78 @@ public class StageTest extends StreamTestJupiter {
     assertEquals(List.of(42), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
     StreamTestKit.assertAllStagesStopped(system);
   }
+
+  @Test
+  public void installSubHandlersOnDynamicAndRegularOutputs() throws Exception {
+    final Outlet<Integer> out = Outlet.create("out");
+    final GraphStage<SourceShape<Integer>> stage =
+        new GraphStage<>() {
+          @Override
+          public SourceShape<Integer> shape() {
+            return SourceShape.of(out);
+          }
+
+          @Override
+          public GraphStageLogic createLogic(Attributes attributes) {
+            return new GraphStageLogic(shape()) {
+              private final SubSinkInlet<Integer> first = new SubSinkInlet<>("first");
+              private final SubSourceOutlet<Integer> middle = new SubSourceOutlet<>("middle");
+              private final SubSinkInlet<Integer> last = new SubSinkInlet<>("last");
+
+              {
+                setSubHandlers(
+                    first,
+                    middle,
+                    new AbstractInOutHandler() {
+                      @Override
+                      public void onPull() {
+                        first.pullIfOpen();
+                      }
+
+                      @Override
+                      public void onPush() {
+                        middle.push(first.grab());
+                      }
+
+                      @Override
+                      public void onUpstreamFinish() {
+                        middle.complete();
+                      }
+                    });
+                setSubHandlers(
+                    last,
+                    out,
+                    new AbstractInOutHandler() {
+                      @Override
+                      public void onPull() {
+                        last.pullIfOpen();
+                      }
+
+                      @Override
+                      public void onPush() {
+                        push(out, last.grab());
+                      }
+                    });
+              }
+
+              @Override
+              public void preStart() {
+                Source.from(List.of(3, 5))
+                    .runWith(Sink.fromGraph(first.sink()), subFusingMaterializer());
+                Source.fromGraph(middle.source())
+                    .map(i -> i + 1)
+                    .runWith(Sink.fromGraph(last.sink()), subFusingMaterializer());
+              }
+            };
+          }
+        };
+
+    assertEquals(
+        List.of(4, 6),
+        Source.fromGraph(stage)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    StreamTestKit.assertAllStagesStopped(system);
+  }
 }

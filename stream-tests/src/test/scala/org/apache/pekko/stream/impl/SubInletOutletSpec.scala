@@ -221,6 +221,70 @@ class SubInletOutletSpec extends StreamSpec {
 
   }
 
+  "setSubHandlers" should {
+    "install a shared handler on both ports before the substream starts" in assertAllStagesStopped {
+      val out = Outlet[Int]("out")
+      val stage = new GraphStage[SourceShape[Int]] {
+        override val shape: SourceShape[Int] = SourceShape(out)
+
+        override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          private val subOut = new SubSourceOutlet[Int]("subOut")
+          private val subIn = new SubSinkInlet[Int]("subIn") {
+            override def setHandler(handler: InHandler): Unit = {
+              // The two assignments are observable when a port overrides setHandler.
+              assert(subOut.currentHandler == null)
+              super.setHandler(handler)
+            }
+          }
+          private val handler = new InHandler with OutHandler {
+            override def onPull(): Unit = {
+              subOut.push(21)
+              subOut.complete()
+            }
+            override def onPush(): Unit = push(out, subIn.grab())
+          }
+
+          setSubHandlers(subIn, subOut, handler)
+          assert(subIn.currentHandler eq handler)
+          assert(subOut.currentHandler eq handler)
+          setHandler(out,
+            new OutHandler {
+              override def onPull(): Unit = subIn.pullIfOpen()
+            })
+
+          override def preStart(): Unit =
+            Source.fromGraph(subOut.source).map(_ * 2).runWith(Sink.fromGraph(subIn.sink))(subFusingMaterializer)
+        }
+      }
+      Source.fromGraph(stage).runWith(Sink.seq).futureValue shouldBe Seq(42)
+    }
+
+    "install a shared handler on a dynamic inlet and a regular outlet" in assertAllStagesStopped {
+      val out = Outlet[Int]("out")
+      val stage = new GraphStage[SourceShape[Int]] {
+        override val shape: SourceShape[Int] = SourceShape(out)
+
+        override def createLogic(attributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler with OutHandler {
+            private val subIn = new SubSinkInlet[Int]("subIn") {
+              override def setHandler(handler: InHandler): Unit = {
+                assert(getHandler(out) == null)
+                super.setHandler(handler)
+              }
+            }
+            setSubHandlers(subIn, out, this)
+            assert(subIn.currentHandler eq this)
+            assert(getHandler(out) eq this)
+            override def onPull(): Unit = subIn.pullIfOpen()
+            override def onPush(): Unit = push(out, subIn.grab())
+            override def preStart(): Unit =
+              Source(List(1, 2)).runWith(Sink.fromGraph(subIn.sink))(subFusingMaterializer)
+          }
+      }
+      Source.fromGraph(stage).runWith(Sink.seq).futureValue shouldBe Seq(1, 2)
+    }
+  }
+
   "SubSourceOutlet" should {
 
     // a contrived custom sink graph stage just to observe what happens to the SubSourceOutlet when its parent
