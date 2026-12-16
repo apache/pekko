@@ -187,17 +187,22 @@ class Dispatcher(
     try {
       // 10, 20, 40, 80, 160 and then every 200 milliseconds
       val delay = math.min(10L << math.min(attempt - 1, 5), 200L).millis
-      scheduler.scheduleOnce(delay,
-        new Runnable {
-          override def run(): Unit = retryMailbox(mbox, attempt)
-        })(new ExecutionContext {
-        override def execute(runnable: Runnable): Unit = runnable.run()
-        override def reportFailure(t: Throwable): Unit = Dispatcher.this.reportFailure(t)
-      })
+      scheduler.scheduleOnce(delay, new MailboxRetry(mbox, attempt))(timerThreadExecutionContext)
       true
     } catch {
       case _: IllegalStateException => false // the scheduler has been shut down
     }
+
+  /** Runs a scheduled mailbox retry on the timer thread itself, rather than on the executor that rejected it. */
+  private val timerThreadExecutionContext: ExecutionContext = new ExecutionContext {
+    override def execute(runnable: Runnable): Unit = runnable.run()
+    override def reportFailure(t: Throwable): Unit = Dispatcher.this.reportFailure(t)
+  }
+
+  /** The scheduled resubmission of a mailbox that the executor rejected. */
+  private final class MailboxRetry(mbox: Mailbox, attempt: Int) extends Runnable {
+    override def run(): Unit = retryMailbox(mbox, attempt)
+  }
 
   private def retryMailbox(mbox: Mailbox, attempt: Int): Unit =
     if (!mbox.isClosed) {
