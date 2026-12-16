@@ -237,7 +237,7 @@ class ReplicatorKnownNodeSpec
         val key = GCounterKey("malformed-status")
         probe.send(replicator, Replicator.Get(key, Replicator.ReadLocal))
         probe.expectMsgType[Replicator.GetSuccess[GCounter]].get(key) shouldEqual
-          GCounter.empty.increment(cluster.selfMember.uniqueAddress, 1)
+        GCounter.empty.increment(cluster.selfMember.uniqueAddress, 1)
       }
     }
 
