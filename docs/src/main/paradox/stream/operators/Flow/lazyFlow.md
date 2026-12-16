@@ -40,8 +40,8 @@ See also:
 
 ## Examples
 
-In this sample we produce a short sequence of numbers, mostly to side effect and write to standard out to see in which
-order things happen. Note how producing the first value in the `Source` happens before the creation of the flow:
+The first element triggers the factory and is also the first element the nested flow maps.
+The source and the map each log all three elements in order, but their messages can interleave.
 
 Scala
 :   @@snip [Lazy.scala](/docs/src/test/scala/docs/stream/operators/flow/Lazy.scala) { #simple-example }
@@ -49,9 +49,8 @@ Scala
 Java
 :   @@snip [Lazy.java](/docs/src/test/java/jdocs/stream/operators/flow/Lazy.java) { #simple-example }
 
-Since the factory is called once per stream materialization it can be used to safely construct a mutable object to 
-use with the actual deferred `Flow`. In this example we fold elements into an `ArrayList` created inside the lazy 
-flow factory:
+The factory runs at most once per materialization. It does not run for an empty input.
+Creating the `ArrayList` inside the factory gives each nonempty run its own accumulator:
 
 Scala
 :   @@snip [Lazy.scala](/docs/src/test/scala/docs/stream/operators/flow/Lazy.scala) { #mutable-example }
