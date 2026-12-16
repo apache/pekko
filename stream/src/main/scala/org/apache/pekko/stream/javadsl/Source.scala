@@ -20,7 +20,7 @@ import java.util.concurrent.{ CompletableFuture, CompletionStage }
 import scala.annotation.unchecked.uncheckedVariance
 import scala.annotation.{ nowarn, varargs }
 import scala.collection.immutable
-import scala.concurrent.ExecutionContext
+import scala.concurrent.ExecutionContext.parasitic
 import scala.concurrent.Promise
 import scala.jdk.CollectionConverters._
 import scala.jdk.DurationConverters._
@@ -74,8 +74,8 @@ object Source {
   def maybe[T]: Source[T, CompletableFuture[Optional[T]]] = {
     new Source(scaladsl.Source.maybe[T].mapMaterializedValue { (scalaOptionPromise: Promise[Option[T]]) =>
       val javaOptionPromise = new CompletableFuture[Optional[T]]()
-      scalaOptionPromise.completeWith(
-        javaOptionPromise.asScala.map(_.toScala)(scala.concurrent.ExecutionContext.parasitic))
+      scalaOptionPromise.completeWith(javaOptionPromise.asScala.map(_.toScala)(parasitic))
+      scalaOptionPromise.future.foreach(v => javaOptionPromise.complete(v.toJava))(parasitic)
 
       javaOptionPromise
     })
@@ -351,7 +351,7 @@ object Source {
       completionStageSource: CompletionStage[? <: Graph[? <: SourceShape[? <: T], M]]): Source[T, CompletionStage[M]] =
     scaladsl.Source
       .futureSource(
-        completionStageSource.asScala.map(g => scaladsl.Source.fromGraph(sourceGraph(g)))(ExecutionContext.parasitic))
+        completionStageSource.asScala.map(g => scaladsl.Source.fromGraph(sourceGraph(g)))(parasitic))
       .mapMaterializedValue(_.asJava)
       .asJava
 
@@ -837,7 +837,7 @@ object Source {
     new Source(
       scaladsl.Source.unfoldResourceAsync[T, R](
         () => stageToScala(create.create()),
-        (resource: R) => stageToScala(read.apply(resource)).map(_.toScala)(scala.concurrent.ExecutionContext.parasitic),
+        (resource: R) => stageToScala(read.apply(resource)).map(_.toScala)(parasitic),
         (resource: R) => close.apply(resource).asScala))
 
   /**

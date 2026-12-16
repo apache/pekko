@@ -1927,6 +1927,48 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void maybeCompletesWithEmptyOnDownstreamCancellation() throws Exception {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    final var future = result.first();
+    final var probe = result.second();
+
+    probe.ensureSubscription();
+    assertFalse(future.isDone());
+    probe.cancel();
+
+    assertEquals(Optional.empty(), future.get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void maybeEmitsSuppliedValue() {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    result.second().request(1);
+    assertTrue(result.first().complete(Optional.of(42)));
+    result.second().expectNext(42).expectComplete();
+  }
+
+  @Test
+  public void maybeCompletesWithoutElementForEmptyOptional() {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    result.second().ensureSubscription();
+    assertTrue(result.first().complete(Optional.empty()));
+    result.second().expectComplete();
+  }
+
+  @Test
+  public void maybePropagatesSuppliedFailure() {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    final var failure = new RuntimeException("failed");
+    result.second().ensureSubscription();
+    assertTrue(result.first().completeExceptionally(failure));
+    assertSame(failure, result.second().expectError());
+  }
+
+  @Test
   public void mustBeAbleToUseIdleInject() throws Exception {
     Integer result =
         Source.<Integer>maybe()
