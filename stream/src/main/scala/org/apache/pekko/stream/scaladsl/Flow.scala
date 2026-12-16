@@ -1197,12 +1197,17 @@ trait FlowOps[+Out, +Mat] {
   /**
    * Transform each stream element with the help of a resource.
    *
-   * The resource creation function is invoked once when the stream is materialized and the returned resource is passed to
-   * the mapping function for mapping the first element. The mapping function returns a mapped element to emit
-   * downstream. The returned `T` MUST NOT be `null` as it is illegal as stream element - according to the Reactive Streams specification.
+   * The stage calls `create` before processing any input. For each element, `f` receives the current resource
+   * and must return a non-null element.
    *
-   * The `close` function is called only once when the upstream or downstream finishes or fails. You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
+   * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
+   * `create` again if cleanup succeeds. Neither directive retries the input.
+   * With `Stop`, the stage can emit a value returned by `close` before signaling the mapper failure.
+   *
+   * The stage calls `close` once per successful acquisition, not once per stream. On restart, a value
+   * returned by `close` can be emitted before the next mapped result. On upstream completion or failure,
+   * the stage waits for demand to emit any such value before terminating. Downstream cancellation discards it.
    *
    * Early completion can be done with combination of the `takeWhile` operator.
    *
@@ -1211,7 +1216,7 @@ trait FlowOps[+Out, +Mat] {
    * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
    * set it for a given Source by using [[ActorAttributes]].
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' `f` or `close` returns an element and downstream is ready to consume it
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -1223,7 +1228,7 @@ trait FlowOps[+Out, +Mat] {
    * @tparam T the type of the output elements
    * @param create function that creates the resource
    * @param f function that transforms the upstream element and the resource to output element
-   * @param close function that closes the resource, optionally outputting a last element
+   * @param close function that closes the current resource and may return an element to emit
    * @since 1.1.0
    */
   def mapWithResource[R, T](create: () => R)(f: (R, Out) => T, close: R => Option[T]): Repr[T] =
@@ -1232,11 +1237,15 @@ trait FlowOps[+Out, +Mat] {
   /**
    * Transform each stream element with the help of an `AutoCloseable` resource and close it when the stream finishes or fails.
    *
-   * The resource creation function is invoked once when the stream is materialized and the returned resource is passed to
-   * the mapping function for mapping the first element. The mapping function returns a mapped element to emit
-   * downstream. The returned `T` MUST NOT be `null` as it is illegal as stream element - according to the Reactive Streams specification.
+   * The stage calls `create` before processing any input. For each element, `f` receives the current resource
+   * and must return a non-null element.
    *
-   * The `AutoCloseable` resource is closed only once when the upstream or downstream finishes or fails.
+   * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
+   * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
+   * `create` again if cleanup succeeds. Neither directive retries the input.
+   *
+   * The stage calls `AutoCloseable.close()` once per successful acquisition, including when replacing the
+   * resource on restart. Closing the resource does not emit an element.
    *
    * Early completion can be done with combination of the `takeWhile` operator.
    *

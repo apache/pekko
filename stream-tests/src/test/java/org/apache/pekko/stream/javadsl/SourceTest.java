@@ -1106,6 +1106,51 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mapWithResourceShouldEmitCloseResultsOnRestartAndCompletion() throws Exception {
+    checkResourceLifecycle(
+        ActorAttributes.withSupervisionStrategy(Supervision.getResumingDecider()),
+        List.of("open 1", "close 1"),
+        List.of("1:1", "1:3", "close-1"));
+    checkResourceLifecycle(
+        ActorAttributes.withSupervisionStrategy(Supervision.getRestartingDecider()),
+        List.of("open 1", "close 1", "open 2", "close 2"),
+        List.of("1:1", "close-1", "2:3", "close-2"));
+  }
+
+  private void checkResourceLifecycle(
+      Attributes supervision, List<String> expectedLifecycle, List<String> expectedOutput)
+      throws Exception {
+    var lifecycle = new ArrayList<String>();
+    var inputs = new ArrayList<Integer>();
+    var nextId = new AtomicInteger();
+    var failOnce = new AtomicBoolean(true);
+    var result =
+        Source.from(List.of(1, 2, 3))
+            .mapWithResource(
+                () -> {
+                  int id = nextId.incrementAndGet();
+                  lifecycle.add("open " + id);
+                  return id;
+                },
+                (id, input) -> {
+                  inputs.add(input);
+                  if (input == 2 && failOnce.getAndSet(false))
+                    throw new IllegalStateException("mapper failed");
+                  return id + ":" + input;
+                },
+                id -> {
+                  lifecycle.add("close " + id);
+                  return Optional.of("close-" + id);
+                })
+            .addAttributes(supervision)
+            .runWith(Sink.seq(), system);
+
+    assertEquals(expectedOutput, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(List.of(1, 2, 3), inputs);
+    assertEquals(expectedLifecycle, lifecycle);
+  }
+
+  @Test
   public void mustBeAbleToUseMapWithAutoCloseableResource() throws Exception {
     final TestKit probe = new TestKit(system);
     final AtomicInteger closed = new AtomicInteger();
