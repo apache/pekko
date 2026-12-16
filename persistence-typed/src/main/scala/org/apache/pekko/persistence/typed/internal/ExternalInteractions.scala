@@ -174,7 +174,7 @@ private[pekko] trait JournalInteractions[C, E, S] {
   protected def internalDeleteEvents(lastSequenceNr: Long, toSequenceNr: Long): Unit = {
     if (setup.isSnapshotOptional) {
       setup.internalLogger.warn(
-        "Delete events shouldn't be used together with snapshot-is-optional=false. " +
+        s"Delete events shouldn't be used together with snapshot-is-optional=${setup.isSnapshotOptional}. " +
         "That can result in wrong recovered state if snapshot load fails.")
     }
     if (toSequenceNr > 0) {

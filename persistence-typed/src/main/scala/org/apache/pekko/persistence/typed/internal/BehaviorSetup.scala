@@ -98,7 +98,7 @@ private[pekko] final class BehaviorSetup[C, E, S](
       case _                                              => false
     })) {
     throw new IllegalArgumentException(
-      "Retention criteria with delete events can't be used together with snapshot-is-optional=false. " +
+      s"Retention criteria with delete events can't be used together with snapshot-is-optional=$isSnapshotOptional. " +
       "That can result in wrong recovered state if snapshot load fails.")
   }
 

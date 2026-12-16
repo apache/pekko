@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonCreator
 
 import org.apache.pekko
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
+import pekko.actor.testkit.typed.scaladsl.LoggingTestKit
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.typed.ActorRef
 import pekko.persistence.typed.PersistenceId
@@ -101,9 +102,11 @@ class SnapshotIsOptionalSpec
       val pid = nextPid()
 
       val stateProbe1 = createTestProbe[State1]()
-      val ref = spawn(
-        behavior(pid, stateProbe1.ref).withRetention(RetentionCriteria.snapshotEvery(10, 3).withDeleteEventsOnSnapshot))
-      createTestProbe().expectTerminated(ref)
+      val retention = RetentionCriteria.snapshotEvery(10, 3).withDeleteEventsOnSnapshot
+      LoggingTestKit.error("snapshot-is-optional=true").expect {
+        val ref = spawn(behavior(pid, stateProbe1.ref).withRetention(retention))
+        createTestProbe().expectTerminated(ref)
+      }
     }
 
   }
