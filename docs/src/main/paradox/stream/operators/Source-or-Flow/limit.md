@@ -15,13 +15,18 @@ Limit number of elements from upstream to given `max` number.
 
 ## Signature
 
-@apidoc[Flow.limit](Flow$) { scala="#limit(max:Long):FlowOps.this.Repr[Out]" java="#limit(long)" } 
+@apidoc[Source.limit](Source) { scala="#limit(max:Long):FlowOps.this.Repr[Out]" java="#limit(long)" }
+@apidoc[Flow.limit](Flow) { scala="#limit(max:Long):FlowOps.this.Repr[Out]" java="#limit(long)" }
 
 ## Description
 
 Limits the number of elements from upstream to a given `max` number, if the limit is passed the operator fails the stream with a @apidoc[StreamLimitReachedException](StreamLimitReachedException).
 
 ![limit marble diagram](../../../images/operators/limit.svg)
+
+@java[`Source`, `SubSource`, and `SourceWithContext` accept a `long` limit. The old `int` overloads are deprecated but remain available.
+When passing a `source::limit` method reference to another overloaded method, an explicit `IntFunction` or `LongFunction`
+target may be necessary. Assign the reference to a variable of that type or cast it at the call site.]
 
 See also @ref:[limitWeighted](limitWeighted.md) which can choose a weight for each element counting to a total max limit weight. @ref:[take](take.md) is also closely related but completes the stream instead of failing it after a certain number of elements.
 
@@ -45,6 +50,8 @@ Java
 
 **backpressures** when downstream backpressures
 
-**completes** when upstream completes and the number of emitted elements has not reached max
+**completes** when upstream completes without exceeding the limit
+
+**fails** when upstream emits more than `max` elements
 
 @@@
