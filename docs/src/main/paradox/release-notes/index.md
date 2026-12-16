@@ -51,6 +51,10 @@
   batches supplied the previous state. Review predicates that compensated for it: a different first match
   can cause retention cleanup of old snapshots or, if enabled, events to happen earlier or later.
   ([PR4342](https://github.com/apache/pekko/pull/4342))
+* Stream TCP: With `halfClose = false`, cancelling the read side (`bytesOut`) during an in-flight write
+  now cancels the upstream write side (`bytesIn`) immediately and drains only bytes already accepted by
+  the TCP stage instead of continuing to pull from `bytesIn` until upstream completes.
+  ([PR3928](https://github.com/apache/pekko/pull/3928))
 
 @@@ index
 
