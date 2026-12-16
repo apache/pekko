@@ -31,8 +31,9 @@ Distributed publish subscribe is achieved by representing each pub sub topic wit
 
 The topic actor needs to run on each node where subscribers will live or that wants to publish messages to the topic.
  
-The identity of the topic is a tuple of the type of messages that can be published and a string topic name but it is recommended
-to not define multiple topics with different types and the same topic name.
+Use distinct topic names for different message types. Topic instances with the same name discover each other
+and forward messages to one another. A receiving instance delivers only messages compatible with its runtime
+message class. Type erasure prevents this check from distinguishing, for example, `List[String]` from `List[Int]`.
 
 Scala
 :  @@snip [PubSubExample.scala](/actor-typed-tests/src/test/scala/docs/org/apache/pekko/typed/pubsub/PubSubExample.scala) { #start-topic }

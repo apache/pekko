@@ -126,6 +126,29 @@ class LocalPubSubSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike wit
       }
     }
 
+    "skip incompatible messages from a same-named topic and deliver compatible ones in order" in {
+      val publisher = testKit.spawn(Topic[Any]("mixed"))
+      val numbers = testKit.spawn(Topic[Int]("mixed"))
+      try {
+        val probe = testKit.createTestProbe[Int]()
+        numbers ! Topic.Subscribe(probe.ref)
+        val stats = testKit.createTestProbe[Topic.TopicStats]()
+        stats.awaitAssert {
+          publisher ! Topic.GetTopicStats(stats.ref)
+          stats.receiveMessage().topicInstanceCount should ===(1)
+        }
+
+        publisher ! Topic.Publish[Any](1)
+        publisher ! Topic.Publish[Any]("wrong type")
+        publisher ! Topic.Publish[Any](2)
+        probe.expectMessage(1)
+        probe.expectMessage(2)
+      } finally {
+        testKit.stop(publisher)
+        testKit.stop(numbers)
+      }
+    }
+
     "doesn't publish across topics unsubscribe" in {
       val fruitTopic =
         testKit.spawn(Topic[String]("fruit3"))

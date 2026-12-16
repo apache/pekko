@@ -34,6 +34,7 @@ import pekko.actor.typed.scaladsl.ActorContext
 import pekko.actor.typed.scaladsl.LoggerOps
 import pekko.actor.typed.scaladsl.adapter._
 import pekko.annotation.InternalApi
+import pekko.util.BoxedType
 
 /**
  * INTERNAL API
@@ -80,6 +81,7 @@ private[pekko] final class TopicImpl[T](topicName: String, context: ActorContext
 
   import TopicImpl._
 
+  private val messageClass = BoxedType(classTag.runtimeClass)
   private val topicServiceKey = ServiceKey[TopicImpl.Command[T]](topicName)
   context.log.debugN(
     "Starting up pub-sub topic [{}] for messages of type [{}]",
@@ -164,8 +166,11 @@ private[pekko] final class TopicImpl[T](topicName: String, context: ActorContext
       this
 
     case MessagePublished(msg) =>
-      context.log.trace("Message of type [{}] published", msg.getClass)
-      localSubscribers.foreach(_ ! msg)
+      // The receptionist key is shared by all topic instances with this name.
+      if (messageClass.isInstance(msg)) {
+        context.log.trace("Message of type [{}] published", msg.getClass)
+        localSubscribers.foreach(_ ! msg)
+      }
       this
 
     case Subscribe(subscriber) =>
