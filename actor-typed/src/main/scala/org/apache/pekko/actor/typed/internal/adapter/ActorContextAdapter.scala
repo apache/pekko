@@ -132,6 +132,7 @@ private[pekko] object ActorContextAdapter {
   override def cancelReceiveTimeout(): Unit = {
     checkCurrentActorThread()
 
+    adapter.invalidateReceiveTimeout()
     receiveTimeoutMsg = null.asInstanceOf[T]
     classicActorContext.setReceiveTimeout(Duration.Undefined)
   }

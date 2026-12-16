@@ -150,7 +150,9 @@ private[pekko] final case class AddressTerminated(address: Address)
  * timeout duration will be sent to the Actor when there hasn't been any message for that long.
  */
 @SerialVersionUID(1L)
-final case class ReceiveTimeout(timeout: scala.concurrent.duration.FiniteDuration) extends PossiblyHarmful {
+final case class ReceiveTimeout(timeout: scala.concurrent.duration.FiniteDuration)
+    extends PossiblyHarmful
+    with NoSerializationVerificationNeeded {
 
   /**
    * Java API: get the timeout duration

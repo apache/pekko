@@ -221,8 +221,15 @@ trait ActorContext[T] extends TypedActorContext[T] with ClassicActorContextProvi
   /**
    * Schedule the sending of a notification in case no other
    * message is received during the given period of time. The timeout starts anew
-   * with each received message. Use `cancelReceiveTimeout` to switch off this
-   * mechanism.
+   * with each message except those marked with `org.apache.pekko.actor.NotInfluenceReceiveTimeout`.
+   * For an adapted message (`messageAdapter`, `ask`, `askWithStatus`, or `pipeToSelf`), the
+   * deadline is preserved if the resulting protocol message implements `NotInfluenceReceiveTimeout`.
+   * An input marked with `NotInfluenceReceiveTimeout` that is mapped to an ordinary command counts
+   * as activity. A missing adapter, a thrown exception, or a null result also counts as activity.
+   *
+   * Explicitly setting the timeout, even to the same duration, replaces the previous deadline.
+   * Notifications from an earlier deadline are ignored, even if already queued.
+   * Use `cancelReceiveTimeout` to switch off this mechanism.
    *
    * *Warning*: This method is not thread-safe and must not be accessed from threads other
    * than the ordinary actor message processing thread, such as [[java.util.concurrent.CompletionStage]] callbacks.

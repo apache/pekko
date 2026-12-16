@@ -63,7 +63,15 @@ import pekko.{ actor => classic }
  * INTERNAL API
  */
 @InternalApi private[typed] final class ActorAdapter[T](_initialBehavior: Behavior[T], rethrowTypedFailure: Boolean)
-    extends classic.Actor {
+    extends classic.Actor
+    with classic.dungeon.ReceiveTimeout.TimeoutOwner {
+
+  // The notification of the current deadline. Compared by reference, since an older one can be equal.
+  private var activeTimeout: classic.ReceiveTimeout = _
+  override def receiveTimeoutScheduled(notification: classic.ReceiveTimeout): Unit =
+    activeTimeout = notification
+
+  private[adapter] def invalidateReceiveTimeout(): Unit = activeTimeout = null
 
   private var behavior: Behavior[T] = _initialBehavior
   def currentBehavior: Behavior[T] = behavior
@@ -99,18 +107,25 @@ import pekko.{ actor => classic }
               ChildFailed(ActorRefAdapter(ref), ex)
             } else Terminated(ActorRefAdapter(ref))
           handleSignal(msg)
-        case _: classic.ReceiveTimeout =>
-          // cancelReceiveTimeout() sets receiveTimeoutMsg to null, but a classic ReceiveTimeout
-          // that was already enqueued in the mailbox before the cancel cannot be retracted.
-          // Discard the stale timeout to avoid passing null into the typed behavior stack (#3084).
-          val timeoutMsg = ctx.receiveTimeoutMsg
-          if (timeoutMsg != null) handleMessage(timeoutMsg)
+        case timeout: classic.ReceiveTimeout =>
+          // A ReceiveTimeout that was already enqueued when its deadline was superseded or cancelled
+          // cannot be retracted. Discard it without renewing the current deadline. This also avoids
+          // passing the null that cancelReceiveTimeout() leaves in receiveTimeoutMsg into the typed
+          // behavior stack (#3084).
+          if (timeout eq activeTimeout) {
+            activeTimeout = null
+            val timeoutMsg = ctx.receiveTimeoutMsg
+            if (timeoutMsg != null) {
+              cancelTaskForActivity()
+              handleMessage(timeoutMsg)
+            }
+          }
         case wrapped: AdaptMessage[Any, T] @unchecked =>
           withSafelyAdapted(() => wrapped.adapt()) {
             case AdaptWithRegisteredMessageAdapter(msg) =>
               adaptAndHandle(msg)
             case msg: T @unchecked =>
-              handleMessage(msg)
+              handleAdapted(msg)
           }
         case AdaptWithRegisteredMessageAdapter(msg) =>
           adaptAndHandle(msg)
@@ -124,6 +139,20 @@ import pekko.{ actor => classic }
       ctx.clearCurrentActorThread()
       ctx.clearMdc()
     }
+  }
+
+  // Leave the old task alone until the actor has produced the protocol message.
+  // ActorCell.invoke schedules at most once, after this invocation.
+  // A missing adapter, a thrown exception or a null result produces no protocol message
+  // and remains activity. A valid unhandled T still counts as T.
+  private def cancelTaskForActivity(): Unit =
+    context.asInstanceOf[classic.ActorCell].cancelReceiveTimeoutTask()
+
+  private def handleAdapted(msg: T): Unit = {
+    if ((ctx.receiveTimeoutMsg.asInstanceOf[AnyRef] ne null) &&
+      !classic.dungeon.ReceiveTimeoutCompat.isNotInfluenceReceiveTimeout(msg))
+      cancelTaskForActivity()
+    handleMessage(msg)
   }
 
   private def handleMessage(msg: T): Unit = {
@@ -188,10 +217,11 @@ import pekko.{ actor => classic }
       adapters match {
         case Nil =>
           // no adapter function registered for message class
+          cancelTaskForActivity()
           unhandled(msg)
         case (clazz, f) :: tail =>
           if (clazz.isAssignableFrom(msg.getClass)) {
-            withSafelyAdapted(() => f(msg))(handleMessage)
+            withSafelyAdapted(() => f(msg))(handleAdapted)
           } else
             handle(tail) // recursive
       }
@@ -207,6 +237,7 @@ import pekko.{ actor => classic }
       } catch {
         case NonFatal(ex) =>
           // pass it on through the signal handler chain giving supervision a chance to deal with it
+          cancelTaskForActivity()
           handleSignal(MessageAdaptionFailure(ex))
           // Signal handler should actually throw so this is mostly to keep compiler happy (although a user could override
           // the MessageAdaptionFailure handling to do something weird)
@@ -215,9 +246,11 @@ import pekko.{ actor => classic }
       }
     if (!failed) {
       if (adapted != null) body(adapted)
-      else
+      else {
+        cancelTaskForActivity()
         ctx.log.warn(
           "Adapter function returned null which is not valid as an actor message, ignoring. This can happen for example when using pipeToSelf and returning null from the adapt function. Null value is ignored and not passed on to actor.")
+      }
     }
   }
 
