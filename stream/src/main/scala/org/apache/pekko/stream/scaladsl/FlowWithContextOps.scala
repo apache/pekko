@@ -179,6 +179,24 @@ trait FlowWithContextOps[+Out, +Ctx, +Mat] {
   }
 
   /**
+   * Context-preserving variant of `FlowOps.mapAsyncPartitioned`.
+   * Allows up to `perPartitionConcurrency` operations in flight per key and emits results in input order.
+   * A successful null result is paired with its original context, as in the single-limit overload.
+   * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
+   * and `perPartitionConcurrency` must not exceed `parallelism`.
+   *
+   * @since 2.1.0
+   */
+  def mapAsyncPartitioned[Out2, P](parallelism: Int, perPartitionConcurrency: Int)(
+      partitioner: Out => P)(
+      f: (Out, P) => Future[Out2]): Repr[Out2, Ctx] = {
+    via(flow[Out, Ctx].mapAsyncPartitioned(parallelism, perPartitionConcurrency)(pair => partitioner(pair._1)) {
+      (pair, partition) =>
+        f(pair._1, partition).map((_, pair._2))(ExecutionContext.parasitic)
+    })
+  }
+
+  /**
    * Context-preserving variant of `FlowOps.mapAsyncPartitionedUnordered`.
    *
    * @since 1.1.0
