@@ -186,7 +186,7 @@ object PekkoBuild {
       if (v.endsWith("-SNAPSHOT") || v.contains("+")) None
       else Some(url(s"https://pekko.apache.org/docs/pekko/$v/release-notes/index.html"))
     },
-    apiURL := Some(url(s"https://pekko.apache.org/api/pekko/${version.value}")),
+    apiURL := Some(url(s"https://pekko.apache.org/api/pekko/${version.value}/")),
     initialCommands :=
       """|import language.postfixOps
          |import org.apache.pekko.actor._
