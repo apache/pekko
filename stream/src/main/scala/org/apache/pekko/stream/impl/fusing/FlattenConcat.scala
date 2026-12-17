@@ -56,6 +56,7 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
   override val shape: FlowShape[Graph[SourceShape[T], M], T] = FlowShape(in, out)
   override def createLogic(enclosingAttributes: Attributes) = {
     object FlattenConcatLogic extends GraphStageLogic(shape) with InHandler with OutHandler {
+      private val hasCustomEnclosingSupervision = InflightSources.hasCustomSupervision(enclosingAttributes)
       // InflightSource[T] or SingleSource[T]
       // AnyRef here to avoid lift the SingleSource[T] to InflightSource[T]
       private var queue: BufferImpl[AnyRef] = _
@@ -293,8 +294,12 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
                   case Some(elem) => addCompletedFutureElem(elem)
                   case None       => addPendingFutureElem(future)
                 }
-              case iterable: IterableSource[T] @unchecked                   => addSourceElements(iterable.elements.iterator)
-              case iterator: IteratorSource[T] @unchecked                   => addSourceElements(iterator.createIterator())
+              case iterable: IterableSource[T] @unchecked
+                  if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
+                addSourceElements(iterable.elements.iterator)
+              case iterator: IteratorSource[T] @unchecked
+                  if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
+                addSourceElements(iterator.createIterator())
               case range: RangeSource[T] @unchecked                         => addRangeSource(range.range)
               case repeat: RepeatSource[T] @unchecked                       => addRepeatSource(repeat.elem)
               case javaStream: JavaStreamSource[T, ?] @unchecked            => addJavaStreamSource(javaStream)
