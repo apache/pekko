@@ -223,6 +223,55 @@ class GossipTargetSelectorSpec extends AnyWordSpec with Matchers {
       randomNodes.toSet should ===(Set[UniqueAddress](bDc1, cDc1, eDc2))
     }
 
+    "reduce gossip different view probability for large clusters based on gossipDifferentViewProbability" in {
+      class TestSelector(gossipDiffProb: Double, reduceAt: Int, crossDcProb: Double)
+          extends GossipTargetSelector(gossipDiffProb, reduceAt, crossDcProb) {
+        def adjusted(clusterSize: Int): Double = adjustedGossipDifferentViewProbability(clusterSize)
+      }
+      class LegacyTestSelector extends GossipTargetSelector(400, 0.2) {
+        def adjusted(clusterSize: Int): Double = adjustedGossipDifferentViewProbability(clusterSize)
+      }
+
+      val selector = new TestSelector(0.8, 400, 0.2)
+      selector.adjusted(10) should ===(0.8 +- 1e-6)
+      selector.adjusted(400) should ===(0.8 +- 1e-6)
+      selector.adjusted(800) should ===(0.44 +- 1e-6)
+      selector.adjusted(1200) should ===(0.08 +- 1e-6)
+      selector.adjusted(2000) should ===(0.08 +- 1e-6)
+
+      val customSelector = new TestSelector(0.5, 10, 0.2)
+      customSelector.adjusted(10) should ===(0.5 +- 1e-6)
+      customSelector.adjusted(20) should ===(0.275 +- 1e-6)
+      customSelector.adjusted(30) should ===(0.05 +- 1e-6)
+
+      val legacySelector = new LegacyTestSelector
+      legacySelector.adjusted(10) should ===(0.8 +- 1e-6)
+      legacySelector.adjusted(800) should ===(0.44 +- 1e-6)
+      legacySelector.adjusted(1200) should ===(0.08 +- 1e-6)
+    }
+
+    "never prefer nodes with different view when gossipDifferentViewProbability is 0.0" in {
+      val selector = new GossipTargetSelector(
+        gossipDifferentViewProbability = 0.0,
+        reduceGossipDifferentViewProbability = 400,
+        crossDcGossipProbability = 0.2)
+      val state =
+        MembershipState(Gossip(SortedSet(aDc1, bDc1, cDc1)).seen(bDc1), aDc1, aDc1.dataCenter, crossDcConnections = 5)
+
+      selector.gossipTargets(state) should ===(Vector[UniqueAddress](bDc1, cDc1))
+    }
+
+    "always prefer nodes with different view when gossipDifferentViewProbability is 1.0 within threshold" in {
+      val selector = new GossipTargetSelector(
+        gossipDifferentViewProbability = 1.0,
+        reduceGossipDifferentViewProbability = 400,
+        crossDcGossipProbability = 0.2)
+      val state =
+        MembershipState(Gossip(SortedSet(aDc1, bDc1, cDc1)).seen(bDc1), aDc1, aDc1.dataCenter, crossDcConnections = 5)
+
+      selector.gossipTargets(state) should ===(Vector[UniqueAddress](cDc1))
+    }
+
   }
 
   // made the test so much easier to read
