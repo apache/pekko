@@ -30,6 +30,8 @@ Transform each element in the stream by calling a mapping function with it and e
 
 The mapping function returns an @scala[`Option`]@java[`Optional`] for each input.
 `mapOption` emits the value if present and skips the input otherwise.
+Returning `null`@scala[ or `Some(null)`] fails the stream with a `NullPointerException` by default.
+With a resuming or restarting supervision strategy, the stream skips the input that caused the exception.
 
 ![mapOption marble diagram](../../../images/operators/mapOption.svg)
 

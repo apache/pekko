@@ -1116,7 +1116,7 @@ trait FlowOps[+Out, +Mat] {
    * @since 1.3.0
    */
   def mapOption[T](f: Out => Option[T]): Repr[T] =
-    map(f).collect { case Some(value) => value }.addAttributes(DefaultAttributes.mapOption)
+    via(MapOption(f))
 
   /**
    * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.

@@ -30,8 +30,7 @@ import pekko.NotUsed
 import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOption, ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 /**
@@ -173,9 +172,7 @@ final class SubSource[Out, Mat](
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): SubSource[T, Mat] =
-    new SubSource(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new SubSource(delegate.via(MapOption[Out, T](f)))
 
   /**
    * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
