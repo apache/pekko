@@ -17,7 +17,8 @@ import scala.collection.{ immutable => im }
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.testkit.{ LongRunningTest, PekkoSpec }
+import pekko.cluster.InternalClusterAction._
+import pekko.testkit.{ LongRunningTest, PekkoSpec, TestProbe }
 
 import com.typesafe.config.{ Config, ConfigFactory }
 
@@ -645,7 +646,206 @@ class JoinConfigCompatCheckerSpec extends PekkoSpec with ClusterTestKit {
         clusterTestUtil.shutdownAll()
       }
     }
+
+    "NOT crash seed node on empty, missing-key, or malformed InitJoin configs" in {
+      val clusterTestUtil = new ClusterTestUtil(system.name)
+      val seedNode = clusterTestUtil.newActorSystem(baseConfig)
+      clusterTestUtil.formCluster()
+
+      try {
+        awaitCond(clusterTestUtil.isMemberUp(seedNode), message = "awaiting seed node to be 'Up'")
+        val seedAddr = Cluster(seedNode).selfAddress
+        val daemon = seedNode.actorSelection("/system/cluster/core/daemon")
+        val probe = TestProbe()(seedNode)
+
+        // 1. Empty InitJoin config (legacy pre-2.5.9 joining node or blank payload)
+        daemon.tell(InitJoin(ConfigFactory.empty()), probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, ConfigCheckUnsupportedByJoiningNode))
+
+        // 2. Missing downing-provider-class (e.g., joining node disabled pekko-cluster checker)
+        daemon.tell(InitJoin(ConfigFactory.parseString("""pekko.version = "1.1.0" """)), probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        // 3. Wrong-typed pekko.version (list/object) with matching downing-provider-class
+        val wrongVersionConfig = ConfigFactory.parseString("""
+          pekko.version = [1, 2]
+          pekko.cluster.downing-provider-class = ""
+        """)
+        daemon.tell(InitJoin(wrongVersionConfig), probe.ref)
+        probe.expectMsgType[InitJoinAck](5.seconds).configCheck match {
+          case _: CompatibleConfig => // expected: version falls back to "unknown" without crashing
+          case other               => fail(s"Expected CompatibleConfig, got $other")
+        }
+
+        // 4. Wrong-typed downing-provider-class (list/object/null)
+        daemon.tell(
+          InitJoin(ConfigFactory.parseString("""pekko.cluster.downing-provider-class = [1, 2]""")),
+          probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        daemon.tell(
+          InitJoin(ConfigFactory.parseString("""pekko.cluster.downing-provider-class = { nested = "x" }""")),
+          probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        daemon.tell(
+          InitJoin(ConfigFactory.parseString("""pekko.cluster.downing-provider-class = null""")),
+          probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        // 5. Scalar intermediate path prefixes and unresolved substitutions
+        daemon.tell(InitJoin(ConfigFactory.parseString("""pekko = 123""")), probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        daemon.tell(InitJoin(ConfigFactory.parseString("""pekko.cluster = 123""")), probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        daemon.tell(
+          InitJoin(ConfigFactory.parseString("""pekko.cluster.downing-provider-class = ${UNRESOLVED}""")),
+          probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        // Seed node must still be alive and Up
+        Cluster(seedNode).isTerminated should ===(false)
+        clusterTestUtil.isMemberUp(seedNode) should ===(true)
+      } finally {
+        clusterTestUtil.shutdownAll()
+      }
+    }
+
+    "NOT crash seed node when a custom JoinConfigCompatChecker throws during InitJoin" in {
+      val throwingSeedConfig =
+        ConfigFactory.parseString("""
+          pekko.cluster.configuration-compatibility-check {
+            enforce-on-join = on
+            checkers {
+              throwing-checker = "org.apache.pekko.cluster.ThrowingJoinConfigCompatCheckerTest"
+            }
+          }
+        """).withFallback(baseConfig)
+
+      val clusterTestUtil = new ClusterTestUtil(system.name)
+      val seedNode = clusterTestUtil.newActorSystem(throwingSeedConfig)
+      clusterTestUtil.formCluster()
+
+      try {
+        awaitCond(clusterTestUtil.isMemberUp(seedNode), message = "awaiting seed node to be 'Up'")
+        val seedAddr = Cluster(seedNode).selfAddress
+        val daemon = seedNode.actorSelection("/system/cluster/core/daemon")
+        val probe = TestProbe()(seedNode)
+
+        daemon.tell(
+          InitJoin(ConfigFactory.parseString("""pekko.cluster.downing-provider-class = "" """)),
+          probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        Cluster(seedNode).isTerminated should ===(false)
+        clusterTestUtil.isMemberUp(seedNode) should ===(true)
+      } finally {
+        clusterTestUtil.shutdownAll()
+      }
+    }
+
+    "NOT crash seed node when joining node disables pekko-cluster checker" taggedAs LongRunningTest in {
+      val joinNodeConfig =
+        ConfigFactory.parseString("""
+          pekko.cluster.configuration-compatibility-check {
+            enforce-on-join = on
+            checkers {
+              pekko-cluster = ""
+            }
+          }
+        """).withFallback(baseConfig)
+
+      val clusterTestUtil = new ClusterTestUtil(system.name)
+      val seedNode = clusterTestUtil.newActorSystem(baseConfig)
+      val joiningNode = clusterTestUtil.newActorSystem(joinNodeConfig)
+      clusterTestUtil.formCluster()
+
+      try {
+        within(10.seconds) {
+          awaitCond(clusterTestUtil.isTerminated(joiningNode),
+            message = "awaiting incompatible joining node to terminate")
+        }
+        Cluster(seedNode).isTerminated should ===(false)
+        clusterTestUtil.isMemberUp(seedNode) should ===(true)
+      } finally {
+        clusterTestUtil.shutdownAll()
+      }
+    }
+
+    "cleanly shut down joining node when a custom JoinConfigCompatChecker throws during InitJoinAck" taggedAs
+    LongRunningTest in {
+      val joinNodeConfig =
+        ConfigFactory.parseString("""
+          pekko.cluster.configuration-compatibility-check {
+            enforce-on-join = on
+            checkers {
+              throwing-checker = "org.apache.pekko.cluster.ThrowingJoinConfigCompatCheckerTest"
+            }
+          }
+        """).withFallback(baseConfig)
+
+      val clusterTestUtil = new ClusterTestUtil(system.name)
+      val seedNode = clusterTestUtil.newActorSystem(baseConfig)
+      val joiningNode = clusterTestUtil.newActorSystem(joinNodeConfig)
+      clusterTestUtil.formCluster()
+
+      try {
+        within(10.seconds) {
+          awaitCond(clusterTestUtil.isTerminated(joiningNode), message = "awaiting joining node to terminate cleanly")
+        }
+        Cluster(seedNode).isTerminated should ===(false)
+        clusterTestUtil.isMemberUp(seedNode) should ===(true)
+      } finally {
+        clusterTestUtil.shutdownAll()
+      }
+    }
+
+    "reject non-empty pekko-only InitJoin as IncompatibleConfig when enforce-strict-config-prefix-check-on-join is on" in {
+      val strictAkkaSeedConfig =
+        ConfigFactory.parseString("""
+          pekko.remote.protocol-name = "akka"
+          pekko.remote.accept-protocol-names = ["pekko", "akka"]
+          pekko.remote.enforce-strict-config-prefix-check-on-join = on
+        """).withFallback(baseConfig)
+
+      val clusterTestUtil = new ClusterTestUtil(system.name)
+      val seedNode = clusterTestUtil.newActorSystem(strictAkkaSeedConfig)
+      clusterTestUtil.formCluster()
+
+      try {
+        awaitCond(clusterTestUtil.isMemberUp(seedNode), message = "awaiting seed node to be 'Up'")
+        ConfigUtil.isStrictAkkaConfig(seedNode.settings.config) should ===(true)
+        val seedAddr = Cluster(seedNode).selfAddress
+        val daemon = seedNode.actorSelection("/system/cluster/core/daemon")
+        val probe = TestProbe()(seedNode)
+
+        // Matching pure pekko.* config stripped by strictAkkaConfig must return IncompatibleConfig
+        // (neither CompatibleConfig nor legacy pre-2.5.9 ConfigCheckUnsupportedByJoiningNode)
+        daemon.tell(
+          InitJoin(ConfigFactory.parseString("""pekko.cluster.downing-provider-class = "" """)),
+          probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, IncompatibleConfig))
+
+        // Truly empty InitJoin (legacy pre-2.5.9 node) still returns ConfigCheckUnsupportedByJoiningNode
+        daemon.tell(InitJoin(ConfigFactory.empty()), probe.ref)
+        probe.expectMsg(5.seconds, InitJoinAck(seedAddr, ConfigCheckUnsupportedByJoiningNode))
+
+        Cluster(seedNode).isTerminated should ===(false)
+        clusterTestUtil.isMemberUp(seedNode) should ===(true)
+      } finally {
+        clusterTestUtil.shutdownAll()
+      }
+    }
   }
+}
+
+class ThrowingJoinConfigCompatCheckerTest extends JoinConfigCompatChecker {
+  override def requiredKeys: im.Seq[String] = im.Seq("pekko.cluster.downing-provider-class")
+
+  override def check(toCheck: Config, actualConfig: Config): ConfigValidation =
+    throw new IllegalStateException("simulated checker failure")
 }
 
 class JoinConfigCompatCheckerTest extends JoinConfigCompatChecker {
