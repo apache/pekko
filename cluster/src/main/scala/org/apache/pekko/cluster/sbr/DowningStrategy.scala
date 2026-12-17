@@ -411,7 +411,8 @@ import pekko.coordination.lease.scaladsl.Lease
 
   def isAllUnreachableDownOrExiting: Boolean = {
     _unreachable.isEmpty ||
-    unreachableMembers.forall(m => m.status == MemberStatus.Down || m.status == MemberStatus.Exiting)
+    _allMembers.forall(m =>
+      !_unreachable(m.uniqueAddress) || m.status == MemberStatus.Down || m.status == MemberStatus.Exiting)
   }
 
   def reverseDecision(decision: AcquireLeaseDecision): Decision = {

@@ -22,13 +22,16 @@ import pekko.actor.Address
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Props
 import pekko.cluster.ClusterEvent.LeaderChanged
+import pekko.cluster.ClusterEvent.MemberDowned
 import pekko.cluster.ClusterEvent.MemberExited
+import pekko.cluster.ClusterEvent.MemberJoined
 import pekko.cluster.ClusterEvent.MemberRemoved
 import pekko.cluster.ClusterEvent.MemberUp
 import pekko.cluster.ClusterEvent.MemberWeaklyUp
 import pekko.cluster.ClusterEvent.ReachabilityChanged
 import pekko.cluster.ClusterEvent.ReachableDataCenter
 import pekko.cluster.ClusterEvent.ReachableMember
+import pekko.cluster.ClusterEvent.SeenChanged
 import pekko.cluster.ClusterEvent.UnreachableDataCenter
 import pekko.cluster.ClusterEvent.UnreachableMember
 import pekko.cluster.ClusterSettings.DataCenter
@@ -39,6 +42,7 @@ import pekko.coordination.lease.TestLease
 import pekko.coordination.lease.TimeoutSettings
 import pekko.testkit.EventFilter
 import pekko.testkit.PekkoSpec
+import pekko.testkit.TestActorRef
 
 import org.scalatest.concurrent.Eventually
 
@@ -1251,6 +1255,25 @@ class SplitBrainResolverSpec
       strategy2.unreachable(downed(memberF)) should ===(false)
       strategy2.joining should ===(Set(memberAWeaklyUp, joining(memberC)))
     }
+
+    "report isAllUnreachableDownOrExiting false when Joining or WeaklyUp members are unreachable" in {
+      val s = new KeepMajority(selfDc, role = None, memberA.uniqueAddress)
+      s.add(memberA)
+      s.add(joining(memberB))
+      s.addUnreachable(joining(memberB))
+      s.isAllUnreachableDownOrExiting should ===(false)
+
+      s.remove(joining(memberB))
+      s.add(memberBWeaklyUp)
+      s.addUnreachable(memberBWeaklyUp)
+      s.isAllUnreachableDownOrExiting should ===(false)
+
+      s.add(downed(memberB))
+      s.isAllUnreachableDownOrExiting should ===(true)
+
+      s.add(exiting(memberB))
+      s.isAllUnreachableDownOrExiting should ===(true)
+    }
   }
 
   "Split Brain Resolver" must {
@@ -1988,6 +2011,80 @@ class SplitBrainResolverSpec
         testLease.probe.expectMsgType[TestLease.AcquireReq](200.millis)
       }
       expectDownCalled(memberC)
+      stop()
+    }
+
+    "not down healthy cluster on DownAllNodes or spam warnings on KeepMajority when a reachable member is manually downed" in {
+      new SetupDownAllNodes(stableAfter = Duration.Zero, memberA.uniqueAddress) {
+        memberUp(memberA, memberB, memberC)
+        leader(memberA)
+        a ! MemberDowned(downed(memberB))
+        tick()
+        expectNoDecision(200.millis)
+        stop()
+      }
+
+      new SetupKeepMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        tickInterval = 100.seconds) {
+        memberUp(memberA, memberB, memberC)
+        leader(memberA)
+        EventFilter.warning(pattern = "SBR took decision", occurrences = 0).intercept {
+          a ! MemberDowned(downed(memberB))
+          tick()
+          tick()
+          expectNoDecision(200.millis)
+        }
+        stop()
+      }
+    }
+
+    "reset stableDeadline when ReachabilityChanged reports self as unreachable by a peer" in {
+      val actorRef = TestActorRef(
+        new DowningTestActor(
+          stableAfter = 10.seconds,
+          new KeepMajority(selfDc, role = None, memberA.uniqueAddress),
+          testActor,
+          memberA.uniqueAddress,
+          selfDc,
+          downAllWhenUnstable = Duration.Zero,
+          tick = 100.seconds))
+      try {
+        List(memberA, memberB, memberC, memberD).foreach(m => actorRef ! MemberUp(m))
+        actorRef ! LeaderChanged(Some(memberA.address))
+        actorRef ! UnreachableMember(memberC)
+        actorRef ! ReachabilityChanged(createReachability(List(memberA -> memberC)))
+
+        // Simulate stable-after just expiring for the existing A -> C observation
+        actorRef.underlyingActor.stableDeadline = Deadline.now - 1.second
+
+        // Now B reports self (A) unreachable via ReachabilityChanged (suppressed from UnreachableMember)
+        actorRef ! ReachabilityChanged(createReachability(List(memberA -> memberC, memberB -> memberA)))
+
+        // stableDeadline must have been reset; immediate tick must NOT bypass stable-after
+        actorRef.underlyingActor.stableDeadline.hasTimeLeft() should ===(true)
+        actorRef ! SplitBrainResolver.Tick
+        expectNoMessage(200.millis)
+      } finally {
+        system.stop(actorRef)
+      }
+    }
+
+    "not deadlock in 2-node {A(Up), B(Joining)} cluster on one-way B -> self unreachability" in new SetupKeepMajority(
+      stableAfter = Duration.Zero,
+      memberA.uniqueAddress,
+      role = None,
+      tickInterval = 100.seconds) {
+      val bJoining = joining(memberB)
+      memberUp(memberA)
+      a ! MemberJoined(bJoining)
+      leader(memberA)
+      a ! SeenChanged(convergence = false, Set(memberA.address))
+      a ! ReachabilityChanged(createReachability(List(bJoining -> memberA)))
+      tick()
+      expectDownCalled(memberA, bJoining)
       stop()
     }
 
