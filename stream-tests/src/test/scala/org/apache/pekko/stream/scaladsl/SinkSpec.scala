@@ -13,21 +13,22 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import java.util.concurrent.atomic.AtomicIntegerArray
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicIntegerArray }
 
 import scala.annotation.nowarn
 import scala.concurrent.duration._
-import scala.concurrent.{ Await, Future }
+import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.Done
 import pekko.stream.ActorAttributes.supervisionStrategy
 import pekko.stream._
+import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, OutHandler }
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.testkit.DefaultTimeout
 
-import org.reactivestreams.Publisher
+import org.reactivestreams.{ Publisher, Subscriber, Subscription }
 
 import org.scalatest.concurrent.ScalaFutures
 
@@ -296,6 +297,66 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
 
     "support contramap" in {
       Source(0 to 9).toMat(Sink.seq.contramap(_ + 1))(Keep.right).run().futureValue should ===(1 to 10)
+    }
+  }
+
+  "The cancelled sink" should {
+    "fuse with its upstream and cancel it without pulling" in {
+      val sink = Sink.cancelled[Int]
+      val cancelled = Promise[Throwable]()
+      val source = new GraphStageWithMaterializedValue[SourceShape[Int], GraphStageLogic] {
+        private val out = Outlet[Int]("probe.out")
+        override val shape = SourceShape(out)
+
+        override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, GraphStageLogic) = {
+          val logic = new GraphStageLogic(shape) with OutHandler {
+            setHandler(out, this)
+
+            override def onPull(): Unit = {
+              cancelled.failure(new AssertionError("unexpected demand"))
+              completeStage()
+            }
+
+            override def onDownstreamFinish(cause: Throwable): Unit = {
+              cancelled.success(cause)
+              super.onDownstreamFinish(cause)
+            }
+          }
+          (logic, logic)
+        }
+      }
+
+      // Inspect the wired outlet before preStart can cancel it and release the downstream logic.
+      val (peer, mat) = Source.fromGraph(source).toMat(sink) { (logic, mat) =>
+        (logic.portToConn(0).inOwner.originalStage, mat)
+      }.run()
+      peer.isDefined shouldBe true
+      peer.get.shape shouldBe sink.shape
+      mat shouldBe pekko.NotUsed
+      cancelled.future.futureValue shouldBe SubscriptionWithCancelException.NoMoreElementsNeeded
+    }
+
+    "cancel a direct publisher from onSubscribe alongside an unrelated stream" in {
+      val inline = Promise[Boolean]()
+      val other = Promise[Int]()
+      val publisher = new Publisher[Int] {
+        override def subscribe(subscriber: Subscriber[? >: Int]): Unit = {
+          val caller = Thread.currentThread()
+          val cancelled = new AtomicBoolean(false)
+          subscriber.onSubscribe(new Subscription {
+            override def request(n: Long): Unit = inline.tryFailure(new AssertionError("unexpected demand"))
+            override def cancel(): Unit = cancelled.set(Thread.currentThread() eq caller)
+          })
+          inline.trySuccess(cancelled.get())
+        }
+      }
+      RunnableGraph.fromGraph(GraphDSL.create() { implicit b =>
+        Source.single(42)               ~> Sink.foreach[Int](other.success(_))
+        Source.fromPublisher(publisher) ~> Sink.cancelled
+        ClosedShape
+      }).run()
+      inline.future.futureValue shouldBe true
+      other.future.futureValue shouldBe 42
     }
   }
 

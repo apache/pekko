@@ -25,11 +25,11 @@ import pekko.actor.ExtendedActorSystem
 import pekko.actor.Extension
 import pekko.actor.ExtensionId
 import pekko.actor.ExtensionIdProvider
-import pekko.actor.{ Actor, ActorRef, ActorSystem, PoisonPill, Props }
+import pekko.actor.{ Actor, ActorRef, ActorSystem, Cancellable, PoisonPill, Props }
 import pekko.stream.ActorMaterializerSpec.ActorWithMaterializer
 import pekko.stream.impl.fusing.ActorGraphInterpreter
 import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
-import pekko.stream.scaladsl.{ Keep, Sink, Source }
+import pekko.stream.scaladsl.{ GraphDSL, Keep, RunnableGraph, Sink, Source }
 import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
 import pekko.testkit.TestKit
 import pekko.testkit.{ ImplicitSender, TestProbe }
@@ -71,11 +71,25 @@ class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
     // An empty interpreter can stop before GetChildren is processed. Record real child creation instead.
     val interpreters = new java.util.concurrent.ConcurrentLinkedQueue[ActorRef]()
 
+    private val delays = new java.util.concurrent.ConcurrentLinkedQueue[FiniteDuration]()
+
+    override def scheduleOnce(delay: FiniteDuration, task: Runnable): Cancellable = {
+      delays.add(delay)
+      super.scheduleOnce(delay, task)
+    }
+
+    def scheduled(delay: FiniteDuration): Int = java.util.Collections.frequency(delays, delay)
+
     override private[pekko] def actorOf(props: Props, name: String): ActorRef = {
       val child = super.actorOf(props, name)
       if (props.actorClass() == classOf[ActorGraphInterpreter]) interpreters.add(child)
       child
     }
+  }
+
+  private def delayCancellation(delay: FiniteDuration): Attributes = {
+    import Attributes.CancellationStrategy
+    Attributes(CancellationStrategy(CancellationStrategy.AfterDelay(delay, CancellationStrategy.PropagateFailure)))
   }
 
   "ActorMaterializer" must {
@@ -112,6 +126,80 @@ class ActorMaterializerSpec extends StreamSpec with ImplicitSender {
       val unknown = m.defaultAttributes and ActorAttributes.dispatcher("missing-dispatcher")
       failureWith(missing).getClass shouldBe classOf[IllegalStateException]
       failureWith(unknown).getClass shouldBe classOf[pekko.ConfigurationException]
+    }
+
+    "cancel a direct publisher without requesting or creating an interpreter" in {
+      val delayed = delayCancellation(1.second)
+      val sink = Sink.cancelled[Int]
+      for (target <- List(sink, sink.addAttributes(delayed)); immediate <- List(true, false)) {
+        val m = new RecordingMaterializer()
+        val upstream = TestPublisher.manualProbe[Int](autoOnSubscribe = immediate)
+        Source.fromPublisher(upstream).runWith(target)(m) shouldBe pekko.NotUsed
+        val subscription = upstream.expectSubscription()
+        if (!immediate) subscription.sendOnSubscribe()
+
+        // expectCancellation would fish past any intervening request.
+        upstream.expectEventPF { case TestPublisher.CancelSubscription(sub, cause) =>
+          sub shouldBe subscription
+          cause shouldBe SubscriptionWithCancelException.NoMoreElementsNeeded
+        }
+        m.interpreters shouldBe empty
+      }
+    }
+
+    "avoid a cancellation delay when the source stops in preStart" in {
+      val sink = Sink.cancelled[Int].addAttributes(delayCancellation(257.millis))
+      val sources = List(Source.empty[Int], Source.failed[Int](new IllegalStateException("failed")))
+      for (source <- sources; sourceFirst <- List(true, false)) {
+        val m = new RecordingMaterializer()
+        val delayed = source.addAttributes(delayCancellation(41.millis))
+        RunnableGraph.fromGraph(GraphDSL.create() { implicit b =>
+          import GraphDSL.Implicits._
+          // Exercise both an already released outlet and a source that stops just after the sink starts.
+          if (sourceFirst) {
+            val from = b.add(delayed)
+            from ~> b.add(sink)
+          } else {
+            val to = b.add(sink)
+            b.add(delayed) ~> to
+          }
+          ClosedShape
+        }).run()(m)
+
+        // Include any timer scheduled while processing a queued terminal signal.
+        m.interpreters should have size 1
+        val interpreter = m.interpreters.element()
+        val probe = TestProbe()
+        probe.watch(interpreter)
+        probe.expectTerminated(interpreter)
+        m.scheduled(257.millis) shouldBe 0
+        m.scheduled(41.millis) shouldBe 0
+      }
+    }
+
+    "retain a live source's cancellation delay instead of the sink's" in {
+      val m = new RecordingMaterializer()
+      val source = Source.maybe[Int].addAttributes(delayCancellation(41.millis))
+      val sink = Sink.cancelled[Int].addAttributes(delayCancellation(257.millis))
+      source.toMat(sink)(Keep.left).run()(m).future.futureValue shouldBe None
+      m.scheduled(41.millis) shouldBe 1
+      m.scheduled(257.millis) shouldBe 0
+    }
+
+    "retain the subscriber boundary for an explicitly isolated cancelled sink" in {
+      val m = new RecordingMaterializer()
+      val upstream = TestPublisher.manualProbe[Int]()
+      val sink = Sink.cancelled[Int].mapMaterializedValue(_ => 42).async("pekko.actor.default-blocking-io-dispatcher")
+      Source.fromPublisher(upstream).runWith(sink)(m) shouldBe 42
+      upstream.expectSubscription().expectCancellation() shouldBe SubscriptionWithCancelException.NoMoreElementsNeeded
+      m.interpreters shouldBe empty
+    }
+
+    "keep the enclosing graph's async boundary when a cancelled sink has no attributes" in {
+      val m = new RecordingMaterializer()
+      val upstream = Source.maybe[Int].to(Sink.cancelled.withAttributes(Attributes.none)).async.run()(m)
+      upstream.future.futureValue shouldBe None
+      m.interpreters should have size 1
     }
 
     "create only the non-empty interpreter when the entire graph is async" in {
