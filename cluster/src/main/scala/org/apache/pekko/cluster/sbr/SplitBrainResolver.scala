@@ -50,6 +50,9 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   def props(stableAfter: FiniteDuration, strategy: DowningStrategy): Props =
     Props(new SplitBrainResolver(stableAfter, strategy))
 
+  def props(stableAfter: FiniteDuration, createStrategy: () => DowningStrategy): Props =
+    Props(new SplitBrainResolver(stableAfter, createStrategy()))
+
   case object Tick
 
   /**
@@ -601,7 +604,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
               "The cluster size is [{}] and static-quorum.quorum-size is [{}]. You should not add " +
               "more than [{}] (static-quorum.size * 2 - 1) members to the cluster. If the exceeded cluster size " +
               "remains when a SBR decision is needed it will down all nodes.",
-              s.membersWithRole.size,
+              s.membersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size,
               s.quorumSize,
               s.quorumSize * 2 - 1)
         case _ => // ok

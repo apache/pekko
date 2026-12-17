@@ -134,7 +134,9 @@ You enable a strategy with the configuration property `pekko.cluster.split-brain
 All strategies are inactive until the cluster membership and the information about unreachable nodes
 have been stable for a certain time period. Continuously adding more nodes while there is a network
 partition does not influence this timeout, since the status of those nodes will not be changed to Up
-while there are unreachable nodes. Joining nodes are not counted in the logic of the strategies. 
+while there are unreachable nodes. Joining and WeaklyUp nodes are not counted toward a quorum or majority,
+although strategies still account for them in safety checks (such as the `quorum-size * 2 - 1` size limit
+in `static-quorum`).
 
 @@snip [reference.conf](/cluster/src/main/resources/reference.conf) { #split-brain-resolver }
 
@@ -244,7 +246,9 @@ if you start all nodes at approximately the same time or use the `pekko.cluster.
 to define required number of members before the leader changes member status of 'Joining' members to 'Up'.
 You can tune the timeout after which downing decisions are made using the `stable-after` setting.
 
-You should not add more members to the cluster than **quorum-size * 2 - 1**. A warning is logged
+You should not add more members to the cluster than **quorum-size * 2 - 1**. Joining and WeaklyUp
+members are counted toward this limit so that an add-before-remove rolling replacement cannot cause
+split-brain if a partition occurs before the departing member is removed. A warning is logged
 if this recommendation is violated. If the exceeded cluster size remains when an SBR decision is
 needed it will down all nodes because otherwise there is a risk that both sides may down each
 other and thereby form two separate clusters.

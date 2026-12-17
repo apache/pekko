@@ -233,26 +233,24 @@ class SplitBrainResolverSpec
     "handle joining" in {
       val setup = new Setup2(size = 3, None) {
         side1 = Set(memberA, memberB, joining(memberC))
-        side2 = Set(memberD, memberE, joining(memberF))
+        side2 = Set(memberD, memberE)
       }
       import setup._
-      // Joining not counted
+      // Joining not counted toward quorum (5 total members <= 2*3 - 1)
       strategy(side1).decide() should ===(DownReachable)
       strategy(side2).decide() should ===(DownReachable)
 
-      // if C becomes Up
+      // if C becomes Up (5 total members <= 5)
       side1 = Set(memberA, memberB, memberC)
       strategy(side1).decide() should ===(DownUnreachable)
       strategy(side2).decide() should ===(DownReachable)
 
-      // if F becomes Up, C still Joining
-      side1 = Set(memberA, memberB, joining(memberC))
-      side2 = Set(memberD, memberE, memberF)
-      strategy(side1).decide() should ===(DownReachable)
-      strategy(side2).decide() should ===(DownUnreachable)
+      // if a 6th member F is Joining, total including Joining exceeds quorumSize * 2 - 1 -> DownAll
+      side2 = Set(memberD, memberE, joining(memberF))
+      strategy(side1).decide() should ===(DownAll)
+      strategy(side2).decide() should ===(DownAll)
 
-      // if both C and F become Up, too many
-      side1 = Set(memberA, memberB, memberC)
+      // if both C and F are Up, too many -> DownAll
       side2 = Set(memberD, memberE, memberF)
       strategy(side1).decide() should ===(DownAll)
       strategy(side2).decide() should ===(DownAll)
@@ -270,6 +268,23 @@ class SplitBrainResolverSpec
       side1 = Set(memberA, memberB, exiting(memberC))
       strategy(side1).decide() should ===(DownReachable)
       strategy(side2).decide() should ===(DownReachable)
+    }
+
+    "detect rolling replacement split-brain when Joining pushes total members above quorumSize * 2 - 1" in {
+      val setup = new Setup2(size = 2, role = None) {
+        // 3-node cluster (quorumSize = 2, max = 3) doing rolling replacement: B Leaving, D Joining.
+        // S2={C(Up, leader), D(Joining)} moves B -> Exiting and D -> Up atomically -> S2 sees 3 members, 2 reachable -> DownUnreachable.
+        side1 = Set(memberA, exiting(memberB))
+        side2 = Set(memberC, memberD)
+      }
+      import setup._
+      strategy(side2).decide() should ===(DownUnreachable)
+
+      // On S1={A(Up), B(Leaving)}, B is still Leaving and D is still Joining (4 total members > 2*2 - 1 = 3).
+      // isTooManyMembers must count Joining D and return DownAll to prevent split-brain.
+      side1 = Set(memberA, leaving(memberB))
+      side2 = Set(memberC, joining(memberD))
+      strategy(side1).decide() should ===(DownAll)
     }
   }
 
@@ -2094,6 +2109,23 @@ class SplitBrainResolverSpec
 
     "be loadable through the cluster extension" in {
       Cluster(system).downingProvider shouldBe a[SplitBrainResolverProvider]
+    }
+
+    "create a fresh DowningStrategy instance on actor restart" in {
+      val props = Cluster(system).downingProvider.downingActorProps.get
+      val ref1 = TestActorRef[SplitBrainResolver](props)
+      val ref2 = TestActorRef[SplitBrainResolver](props)
+      try {
+        val s1 = ref1.underlyingActor.strategy
+        val s2 = ref2.underlyingActor.strategy
+        (s1 ne s2) should ===(true)
+
+        s1.addUnreachable(memberB)
+        s2.unreachable should ===(Set.empty[UniqueAddress])
+      } finally {
+        system.stop(ref1)
+        system.stop(ref2)
+      }
     }
   }
 

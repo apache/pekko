@@ -468,7 +468,7 @@ import pekko.coordination.lease.scaladsl.Lease
   }
 
   def isTooManyMembers: Boolean =
-    membersWithRole.size > (quorumSize * 2 - 1)
+    membersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size > (quorumSize * 2 - 1)
 }
 
 /**
