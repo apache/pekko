@@ -206,7 +206,10 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   }
 
   private def resetReachabilityChangedStatsIfAllUnreachableDowned(): Unit = {
-    if (!reachabilityChangedStats.isEmpty && strategy.isAllUnreachableDownOrExiting) {
+    if (!reachabilityChangedStats.isEmpty &&
+      strategy.isAllUnreachableDownOrExiting &&
+      !strategy.hasIndirectlyConnected &&
+      !strategy.reachability.allUnreachableOrTerminated.contains(selfUniqueAddress)) {
       log.debug("SBR resetting reachability stats, after all unreachable healed, downed or removed")
       resetReachabilityChangedStats()
     }
@@ -299,7 +302,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
     case MemberLeft(m)                              => leaving(m)
     case MemberExited(m)                            => exited(m)
     case UnreachableMember(m)                       => unreachableMember(m)
-    case MemberDowned(m)                            => unreachableMember(m)
+    case MemberDowned(m)                            => downed(m)
     case ReachableMember(m)                         => reachableMember(m)
     case ReachabilityChanged(r)                     => reachabilityChanged(r)
     case MemberRemoved(m, _)                        => remove(m)
@@ -340,7 +343,8 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       }
     }
 
-    if (isResponsible && strategy.unreachable.nonEmpty && stableDeadline.isOverdue()) {
+    if (isResponsible && (!strategy.isAllUnreachableDownOrExiting || strategy.hasIndirectlyConnected) &&
+      stableDeadline.isOverdue()) {
       strategy.decide() match {
         case decision: AcquireLeaseDecision =>
           strategy.lease match {
@@ -475,6 +479,8 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
 
       resetReachabilityChangedStats()
       resetStableDeadline()
+    } else {
+      resetStableDeadline()
     }
     nodesToDown
   }
@@ -535,7 +541,20 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   }
 
   private[sbr] def reachabilityChanged(r: Reachability): Unit = {
+    val selfObserversBefore =
+      strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
     strategy.setReachability(r)
+    val selfObserversAfter =
+      strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
+    if (selfObserversBefore != selfObserversAfter) {
+      log.debug(
+        "SBR reachability of self changed from [{}] to [{}], resetting stable deadline",
+        selfObserversBefore,
+        selfObserversAfter)
+      resetStableDeadline()
+      updateReachabilityChangedStats()
+      resetReachabilityChangedStatsIfAllUnreachableDowned()
+    }
   }
 
   private def updateReachabilityChangedStats(): Unit = {
@@ -604,6 +623,17 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       log.debug("SBR exited [{}]", m)
       mutateMemberInfo(resetStable = true) { () =>
         strategy.add(m)
+        resetReachabilityChangedStatsIfAllUnreachableDowned()
+      }
+    }
+  }
+
+  private def downed(m: Member): Unit = {
+    if (selfDc == m.dataCenter) {
+      log.debug("SBR downed [{}]", m)
+      mutateMemberInfo(resetStable = true) { () =>
+        strategy.add(m)
+        resetReachabilityChangedStatsIfAllUnreachableDowned()
       }
     }
   }
