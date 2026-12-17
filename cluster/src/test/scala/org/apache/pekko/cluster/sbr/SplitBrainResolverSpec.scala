@@ -648,6 +648,70 @@ class SplitBrainResolverSpec
       assertDowningSide(side2, Set(memberA, memberB, memberC, memberD, memberE, memberF, memberG))
     }
 
+    "preserve cross-partition edges in >= 11-node clusters when indirect connectivity exists on both sides (KeepMajority)" in {
+      // 11-node cluster: S1 = n1..n5 (minority, 5) | S2 = n6..n11 (majority, 6)
+      // Under default monitored-by-nr-of-members = 9, n1 monitors n2..n5 (4) + n6..n10 (5) = 9 and skips n11;
+      // only n3 monitors n11 (cross-partition edge n3 -> n11).
+      val nodes = (1 to 11).map { i =>
+        new Member(
+          UniqueAddress(addressA.copy(host = Some(f"node-$i%02d")), 0L),
+          upNumber = 12 - i, // n11 is oldest (upNumber = 1)
+          MemberStatus.Up,
+          Set(ClusterSettings.DcRolePrefix + selfDc),
+          pekko.util.Version.Zero)
+      }
+      val s1 = nodes.take(5)
+      val s2 = nodes.drop(5)
+      val n1 = nodes(0)
+      val n2 = nodes(1)
+      val n3 = nodes(2)
+      val n10 = nodes(9)
+      val n11 = nodes(10)
+
+      def buildStrategy(strategy: DowningStrategy, extraS2Edges: List[(Member, Member)]): DowningStrategy = {
+        nodes.foreach(strategy.add)
+        strategy.setSeenBy(s1.map(_.address).toSet)
+        val edges =
+          s2.take(5).map(target => n1 -> target).toList ++ // n1 -> n6..n10
+          List(n2 -> n3, n3 -> n2, n3 -> n11) ++ // intra-S1 cycle + cross-partition n3 -> n11
+          extraS2Edges
+        val reachability = createReachability(edges)
+        strategy.setReachability(reachability)
+        reachability.allUnreachableOrTerminated.foreach { ua =>
+          nodes.find(_.uniqueAddress == ua).foreach(strategy.addUnreachable)
+        }
+        strategy
+      }
+
+      // Case 1: cycles on both sides (n2 <-> n3 on S1, n10 <-> n11 on S2) + cross-partition n3 -> n11.
+      // Flat-set filtering deletes n3 -> n11, misclassifying n11 as reachable (6 vs 5 -> DownUnreachable -> split-brain).
+      // SCC filtering preserves n3 -> n11 so minority S1 (5 < 6) downs all of S1 (plus indirectly connected n10, n11).
+      val kmCycles =
+        buildStrategy(new KeepMajority(selfDc, role = None, n1.uniqueAddress), List(n10 -> n11, n11 -> n10))
+      val downedCycles = kmCycles.nodesToDown()
+      s1.map(_.uniqueAddress).toSet.subsetOf(downedCycles) should ===(true)
+
+      // Case 2: cycle on S1 (n2 <-> n3) + acyclic stale edge on S2 (n11 -> n10) + cross-partition n3 -> n11.
+      // Preserving n3 -> n11 keeps n11 as both observer and subject, triggering IllegalStateException -> DownAll fallback.
+      val kmAcyclic = buildStrategy(new KeepMajority(selfDc, role = None, n1.uniqueAddress), List(n11 -> n10))
+      intercept[IllegalStateException] {
+        kmAcyclic.nodesToDown()
+      }
+
+      // Case 3: StaticQuorum(quorumSize = 6) must not miscount S1 as 6 reachable nodes.
+      val sq = buildStrategy(new StaticQuorum(selfDc, quorumSize = 6, role = None, n1.uniqueAddress),
+        List(n10 -> n11, n11 -> n10))
+      val downedSq = sq.nodesToDown()
+      s1.map(_.uniqueAddress).toSet.subsetOf(downedSq) should ===(true)
+
+      // Case 4: KeepOldest where n11 (on S2) is oldest must not misclassify n11 as reachable on S1.
+      val ko = buildStrategy(
+        new KeepOldest(selfDc, downIfAlone = true, role = None, n1.uniqueAddress),
+        List(n10 -> n11, n11 -> n10))
+      val downedKo = ko.nodesToDown()
+      s1.map(_.uniqueAddress).toSet.subsetOf(downedKo) should ===(true)
+    }
+
   }
 
   "KeepOldest" must {

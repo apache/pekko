@@ -302,15 +302,17 @@ import pekko.coordination.lease.scaladsl.Lease
       val originalReachability = _reachability
 
       try {
-        val intersectionOfObserversAndSubjects = indirectlyConnectedFromIntersectionOfObserversAndSubjects
+        val downableRecords =
+          reachability.records.filter(r => downable.contains(r.observer) && downable.contains(r.subject))
+        val sccIds = stronglyConnectedComponentIds(downableRecords)
         val haveSeenCurrentGossip = indirectlyConnectedFromSeenCurrentGossip
         // remove records between the indirectly connected
         _reachability = reachability.filterRecords { r =>
           // we only retain records for addresses that are still downable
           downable.contains(r.observer) && downable.contains(r.subject) &&
-          // remove records between the indirectly connected
-          !(intersectionOfObserversAndSubjects(r.observer) && intersectionOfObserversAndSubjects(r.subject) ||
-          haveSeenCurrentGossip(r.observer) && haveSeenCurrentGossip(r.subject))
+          // remove records within a strongly connected component (cycle) or between nodes that have seen current gossip
+          !((sccIds.contains(r.observer) && sccIds.get(r.observer) == sccIds.get(r.subject)) ||
+          (haveSeenCurrentGossip(r.observer) && haveSeenCurrentGossip(r.subject)))
         }
         _unreachable = reachability.allUnreachableOrTerminated
 
@@ -327,6 +329,83 @@ import pekko.coordination.lease.scaladsl.Lease
         _unreachable = originalUnreachable
         _reachability = originalReachability
       }
+    }
+  }
+
+  /**
+   * Computes strongly connected component IDs for vertices of the directed unreachability graph
+   * using iterative Tarjan's algorithm (O(V + E), stack-safe for large clusters).
+   */
+  private def stronglyConnectedComponentIds(
+      records: immutable.IndexedSeq[Reachability.Record]): Map[UniqueAddress, Int] = {
+    if (records.isEmpty) Map.empty
+    else {
+      val adj =
+        scala.collection.mutable.HashMap.empty[UniqueAddress, scala.collection.mutable.ArrayBuffer[UniqueAddress]]
+      records.foreach { r =>
+        adj.getOrElseUpdate(r.observer, scala.collection.mutable.ArrayBuffer.empty) += r.subject
+      }
+
+      var nextIndex = 0
+      var nextComp = 0
+      val indices = scala.collection.mutable.HashMap.empty[UniqueAddress, Int]
+      val lowlink = scala.collection.mutable.HashMap.empty[UniqueAddress, Int]
+      val onStack = scala.collection.mutable.HashSet.empty[UniqueAddress]
+      val tarjanStack = scala.collection.mutable.ArrayDeque.empty[UniqueAddress]
+      val compOf = scala.collection.mutable.HashMap.empty[UniqueAddress, Int]
+      val callStack = scala.collection.mutable.ArrayDeque.empty[(UniqueAddress, Int)]
+      val emptyNeighbors = scala.collection.mutable.ArrayBuffer.empty[UniqueAddress]
+
+      adj.keysIterator.foreach { start =>
+        if (!indices.contains(start)) {
+          indices.put(start, nextIndex)
+          lowlink.put(start, nextIndex)
+          nextIndex += 1
+          tarjanStack.append(start)
+          onStack.add(start)
+          callStack.append((start, 0))
+
+          while (callStack.nonEmpty) {
+            val (v, ni) = callStack.last
+            val neighbors = adj.getOrElse(v, emptyNeighbors)
+            if (ni < neighbors.length) {
+              callStack(callStack.length - 1) = (v, ni + 1)
+              val w = neighbors(ni)
+              if (!indices.contains(w)) {
+                indices.put(w, nextIndex)
+                lowlink.put(w, nextIndex)
+                nextIndex += 1
+                tarjanStack.append(w)
+                onStack.add(w)
+                callStack.append((w, 0))
+              } else if (onStack.contains(w)) {
+                val idxW = indices(w)
+                if (idxW < lowlink(v)) lowlink.put(v, idxW)
+              }
+            } else {
+              callStack.removeLast()
+              val lowV = lowlink(v)
+              if (callStack.nonEmpty) {
+                val parent = callStack.last._1
+                if (lowV < lowlink(parent)) lowlink.put(parent, lowV)
+              }
+              if (lowV == indices(v)) {
+                var w = tarjanStack.removeLast()
+                onStack.remove(w)
+                compOf.put(w, nextComp)
+                while (w != v) {
+                  w = tarjanStack.removeLast()
+                  onStack.remove(w)
+                  compOf.put(w, nextComp)
+                }
+                nextComp += 1
+              }
+            }
+          }
+        }
+      }
+
+      compOf.toMap
     }
   }
 
