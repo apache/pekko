@@ -210,8 +210,6 @@ object Member {
       (m1.status, m2.status) match {
         case (Removed, _)              => m1
         case (_, Removed)              => m2
-        case (ReadyForShutdown, _)     => m1
-        case (_, ReadyForShutdown)     => m2
         case (Down, _)                 => m1
         case (_, Down)                 => m2
         case (Exiting, _)              => m1
@@ -222,6 +220,8 @@ object Member {
         case (_, Joining)              => m1
         case (WeaklyUp, _)             => m2
         case (_, WeaklyUp)             => m1
+        case (ReadyForShutdown, _)     => m1
+        case (_, ReadyForShutdown)     => m2
         case (PreparingForShutdown, _) => m1
         case (_, PreparingForShutdown) => m2
         case (Up, Up)                  => m1

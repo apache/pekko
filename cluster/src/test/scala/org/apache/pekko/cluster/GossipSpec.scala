@@ -138,6 +138,32 @@ class GossipSpec extends AnyWordSpec with Matchers {
 
     }
 
+    "preserve Leaving, Exiting, and Down over ReadyForShutdown when merging gossip" in {
+      // Every allowed transition must be strictly monotone in Member.highestPriorityOf
+      for {
+        (from, tos) <- MemberStatus.allowedTransitions
+        to <- tos
+      } {
+        val mFrom = TestMember(a1.address, from)
+        val mTo = TestMember(a1.address, to)
+        Member.highestPriorityOf(mFrom, mTo).status should ===(to)
+        Member.highestPriorityOf(mTo, mFrom).status should ===(to)
+      }
+
+      val aReady = TestMember(a1.address, ReadyForShutdown)
+      val bReady = TestMember(b1.address, ReadyForShutdown)
+      val cReady = TestMember(c1.address, ReadyForShutdown)
+      val aLeaving = TestMember(a1.address, Leaving)
+      val bExiting = TestMember(b1.address, Exiting)
+      val cDown = TestMember(c1.address, Down)
+
+      val gReady = Gossip(members = SortedSet(aReady, bReady, cReady))
+      val gPost = Gossip(members = SortedSet(aLeaving, bExiting, cDown))
+
+      gReady.merge(gPost).members.toSeq.map(_.status) should ===(Seq(Leaving, Exiting, Down))
+      gPost.merge(gReady).members.toSeq.map(_.status) should ===(Seq(Leaving, Exiting, Down))
+    }
+
     "merge unreachable" in {
       val r1 = Reachability.empty
         .unreachable(b1.uniqueAddress, a1.uniqueAddress)

@@ -336,6 +336,75 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       } finally shutdown(sys2)
     }
 
+    "detect full cluster shutdown on non-initiating peers and reject joins and promotions" in {
+      val sys2 = ActorSystem(
+        "ShutdownPeerCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val joiner = UniqueAddress(c.selfAddress.copy(port = Some(2553)), 43L)
+        val alreadyJoining = UniqueAddress(c.selfAddress.copy(port = Some(2554)), 44L)
+
+        val selfUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(2)
+        val joiningMember = Member(alreadyJoining, c.selfRoles, Version.Zero)
+        core.updateLatestGossip(Gossip(Gossip.emptyMembers + selfUp + peerUp + joiningMember))
+
+        // Peer initiates full-cluster shutdown, transitioning all Up members (including self) to PreparingForShutdown
+        val peerVclock = VectorClock.Node(Gossip.vclockName(peer))
+        val prepGossip =
+          (core.latestGossip.update(
+            Gossip.emptyMembers +
+            selfUp.copy(MemberStatus.PreparingForShutdown) +
+            peerUp.copy(MemberStatus.PreparingForShutdown)) :+ peerVclock).onlySeen(peer)
+
+        core.receiveGossip(GossipEnvelope(peer, me, prepGossip))
+
+        // Non-initiating peer must immediately record preparingForShutdown = true without bumping vclock/clearing seen
+        core.preparingForShutdown should ===(true)
+        core.latestGossip.version should ===(prepGossip.version)
+        core.latestGossip.seenByNode(me) should ===(true)
+        core.latestGossip.seenByNode(peer) should ===(true)
+
+        // New joins must be rejected on the non-initiating peer
+        core.joining(joiner, c.selfRoles, Version.Zero)
+        core.latestGossip.hasMember(joiner) should ===(false)
+
+        // Already-Joining member must not be promoted to Up during full-cluster shutdown convergence
+        core.membershipState = core.membershipState.copy(
+          latestGossip = core.latestGossip.seen(me).seen(peer).seen(alreadyJoining))
+        core.leaderActionsOnConvergence()
+        core.latestGossip.member(alreadyJoining).status should ===(MemberStatus.Joining)
+        core.latestGossip.member(me).status should ===(MemberStatus.ReadyForShutdown)
+        core.latestGossip.member(peer).status should ===(MemberStatus.ReadyForShutdown)
+
+        // Concurrent merge promoting an existing Joining member to Up after preparingForShutdown == true
+        // must still transition that Up member to PreparingForShutdown instead of leaving it stuck in Up
+        val concurrentPromoteVclock = VectorClock.Node(Gossip.vclockName(alreadyJoining))
+        val concurrentUpGossip =
+          (core.latestGossip.update(
+            Gossip.emptyMembers + joiningMember.copyUp(3)) :+ concurrentPromoteVclock)
+            .onlySeen(peer)
+        core.receiveGossip(GossipEnvelope(peer, me, concurrentUpGossip))
+        core.latestGossip.member(alreadyJoining).status should ===(MemberStatus.PreparingForShutdown)
+      } finally shutdown(sys2)
+    }
+
     "leave via CoordinatedShutdown.run when member status is Joining" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
