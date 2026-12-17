@@ -35,6 +35,8 @@ import pekko.util.OptionVal
 import com.typesafe.config.ConfigFactory
 
 object ReliableDeliverySupervisorSpec {
+  final case class TestPriorityMessage(payload: String) extends PriorityMessage
+
   val config = ConfigFactory.parseString("""
     pekko {
       actor.provider = remote
@@ -187,6 +189,63 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
 
       underlying.resendBuffer = new AckedSendBuffer[Send](0)
       supervisorProbe.expectNoMessage(100.millis)
+    }
+
+    "flush buffered priority messages when EndpointWriter finishes handshake without ordinary messages" in {
+      val registry = new TestTransport.AssociationRegistry
+      val underlyingTransport =
+        new TestTransport(localAddress.copy(protocol = "test"), registry, schemeIdentifier = "test")
+      underlyingTransport.writeBehavior.pushConstant(true)
+      // Hold associate so EndpointWriter stays in initializing while the priority message is enqueued.
+      val associatePromise = Promise[PekkoProtocolHandle]()
+      val protocolTransport = new PekkoProtocolTransport(
+        underlyingTransport,
+        system,
+        new PekkoProtocolSettings(system.settings.config),
+        PekkoPduProtobufCodec) {
+        override def associate(remoteAddress: Address, refuseUid: Option[Int])
+            : scala.concurrent.Future[PekkoProtocolHandle] =
+          associatePromise.future
+      }
+
+      val parentProbe = TestProbe()
+      val writer = TestActorRef[EndpointWriter](
+        EndpointWriter.props(
+          handleOrActive = None,
+          localAddress = localAddress,
+          remoteAddress = remoteAddress,
+          refuseUid = None,
+          transport = protocolTransport,
+          settings = RARP(system).provider.remoteSettings,
+          codec = PekkoPduProtobufCodec,
+          receiveBuffers = new ConcurrentHashMap[Link, ResendState],
+          reliableDeliverySupervisor = Some(parentProbe.ref)),
+        parentProbe.ref)
+
+      try {
+        val prioSend = Send(
+          message = ReliableDeliverySupervisorSpec.TestPriorityMessage("hb-1"),
+          senderOption = OptionVal.None,
+          recipient = remoteRef,
+          seqOpt = None)
+        writer.receive(prioSend)
+        writer.underlyingActor.buffer.isEmpty should ===(true)
+        writer.underlyingActor.prioBuffer.size should ===(1)
+
+        val handle = newProtocolHandle(oldUid, underlyingTransport)
+        writer.receive(EndpointWriter.Handle(handle))
+        parentProbe.expectMsg(ReliableDeliverySupervisor.GotUid(oldUid, remoteAddress))
+
+        awaitCond(
+          registry.logSnapshot.exists {
+            case TestTransport.WriteAttempt(_, _, _) => true
+            case _                                   => false
+          },
+          max = 3.seconds)
+        writer.underlyingActor.prioBuffer.isEmpty should ===(true)
+      } finally {
+        system.stop(writer)
+      }
     }
   }
 

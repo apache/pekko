@@ -410,7 +410,7 @@ class PekkoProtocolSpec extends PekkoSpec("""pekko.actor.provider = remote """) 
     }
 
     "give up outbound after connection timeout" in {
-      val (failureDetector, _, transport, handle) = collaborators
+      val (failureDetector, registry, transport, handle) = collaborators
       handle.writable = false // nothing will be written
       transport.associateBehavior.pushConstant(handle)
 
@@ -435,6 +435,156 @@ class PekkoProtocolSpec extends PekkoSpec("""pekko.actor.provider = remote """) 
         Await.result(statusPromise.future, 5.seconds)
       }
       expectTerminated(stateActor)
+      awaitCond(registry.logSnapshot.exists {
+        case DisassociateAttempt(_, _) => true
+        case _                         => false
+      })
+    }
+
+    "stop immediately on Disassociated during outbound associate-retry" in {
+      val (failureDetector, registry, transport, handle) = collaborators
+      handle.writable = false // sendAssociate returns false and schedules associate-retry in Closed
+      transport.associateBehavior.pushConstant(handle)
+
+      val statusPromise: Promise[AssociationHandle] = Promise()
+
+      val conf2 =
+        ConfigFactory.parseString("pekko.remote.classic.netty.tcp.connection-timeout = 10 s").withFallback(conf)
+
+      val stateActor = system.actorOf(
+        ProtocolStateActor.outboundProps(
+          HandshakeInfo(origin = localAddress, uid = 42),
+          remoteAddress,
+          statusPromise,
+          transport,
+          new PekkoProtocolSettings(conf2),
+          codec,
+          failureDetector,
+          refuseUid = None))
+
+      watch(stateActor)
+      awaitCond(handle.readHandlerPromise.isCompleted)
+
+      // Underlying channel closes while associate-retry is pending: must fail immediately, not wait 10s.
+      stateActor ! Disassociated(AssociationHandle.Unknown)
+
+      expectTerminated(stateActor, 2.seconds)
+      intercept[PekkoProtocolException] {
+        Await.result(statusPromise.future, 2.seconds)
+      }
+      awaitCond(registry.logSnapshot.exists {
+        case DisassociateAttempt(_, _) => true
+        case _                         => false
+      })
+    }
+
+    "disassociate late handle if underlying associate completes after outbound timeout" in {
+      val (failureDetector, registry, transport, handle) = collaborators
+      val associatePromise = Promise[AssociationHandle]()
+      transport.associateBehavior.push(_ => associatePromise.future)
+
+      val statusPromise: Promise[AssociationHandle] = Promise()
+
+      val conf2 =
+        ConfigFactory.parseString("pekko.remote.classic.netty.tcp.connection-timeout = 200 ms").withFallback(conf)
+
+      val stateActor = system.actorOf(
+        ProtocolStateActor.outboundProps(
+          HandshakeInfo(origin = localAddress, uid = 42),
+          remoteAddress,
+          statusPromise,
+          transport,
+          new PekkoProtocolSettings(conf2),
+          codec,
+          failureDetector,
+          refuseUid = None))
+
+      watch(stateActor)
+      intercept[TimeoutException] {
+        Await.result(statusPromise.future, 5.seconds)
+      }
+      expectTerminated(stateActor)
+
+      // Underlying transport completes after ProtocolStateActor already timed out and stopped.
+      associatePromise.success(handle)
+      awaitCond(registry.logSnapshot.exists {
+        case DisassociateAttempt(_, _) => true
+        case _                         => false
+      })
+    }
+
+    "disassociate late handle if outbound state actor stops normally before associate completes" in {
+      val (failureDetector, registry, transport, handle) = collaborators
+      val associatePromise = Promise[AssociationHandle]()
+      transport.associateBehavior.push(_ => associatePromise.future)
+
+      val statusPromise: Promise[AssociationHandle] = Promise()
+
+      val stateActor = system.actorOf(
+        ProtocolStateActor.outboundProps(
+          HandshakeInfo(origin = localAddress, uid = 42),
+          remoteAddress,
+          statusPromise,
+          transport,
+          new PekkoProtocolSettings(conf),
+          codec,
+          failureDetector,
+          refuseUid = None))
+
+      watch(stateActor)
+      // Normal stop (DisassociateUnderlying) leaves ActorLogging._log uninitialized unless captured in onTermination.
+      stateActor ! ActorTransportAdapter.DisassociateUnderlying(AssociationHandle.Unknown)
+      expectTerminated(stateActor)
+      intercept[PekkoProtocolException] {
+        Await.result(statusPromise.future, 2.seconds)
+      }
+
+      associatePromise.success(handle)
+      awaitCond(registry.logSnapshot.exists {
+        case DisassociateAttempt(_, _) => true
+        case _                         => false
+      })
+    }
+
+    "retry inbound Associate reply when underlying handle is initially not writable" in {
+      val (failureDetector, registry, _, handle) = collaborators
+      handle.writable = false // initial sendAssociate reply hits backpressure
+
+      val reader = system.actorOf(
+        ProtocolStateActor.inboundProps(
+          HandshakeInfo(origin = localAddress, uid = 42),
+          handle,
+          ActorAssociationEventListener(testActor),
+          new PekkoProtocolSettings(conf),
+          codec,
+          failureDetector))
+
+      awaitCond(handle.readHandlerPromise.isCompleted)
+      reader ! testAssociate(uid = 33)
+
+      // Must not transition to Open / notify InboundAssociation before Associate reply is actually sent.
+      expectNoMessage(150.millis)
+      // Outbound peer in WaitHandshake may send Heartbeat while waiting for our Associate reply.
+      reader ! testHeartbeat
+      expectNoMessage(100.millis)
+      registry.logSnapshot.exists {
+        case DisassociateAttempt(_, _) => true
+        case _                         => false
+      } should ===(false)
+
+      // Once channel becomes writable, associate-retry sends Associate and completes inbound handshake.
+      handle.writable = true
+      awaitCond(lastActivityIsAssociate(registry, uid = 42))
+      val wrappedHandle = expectMsgPF() {
+        case InboundAssociation(h: PekkoProtocolHandle) =>
+          h.handshakeInfo.uid should ===(33)
+          h
+      }
+      wrappedHandle.readHandlerPromise.success(ActorHandleEventListener(testActor))
+      reader ! testPayload
+      expectMsgPF() {
+        case InboundPayload(p) => p should ===(testEnvelope)
+      }
     }
 
     "give up inbound after connection timeout" in {
