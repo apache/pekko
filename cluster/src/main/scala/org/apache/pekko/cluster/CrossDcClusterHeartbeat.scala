@@ -278,7 +278,7 @@ private[cluster] final case class CrossDcHeartbeatingState(
     // should happen rarely, since upNumbers are assigned sequentially, and we only ever compare nodes
     // in the same DC. If it happens though, we need to remove the previously monitored node from the failure
     // detector, to prevent both a resource leak and that node actually appearing as unreachable in the gossip (!)
-    val stoppedMonitoringReceivers = updatedState.activeReceiversIn(dc).diff(this.activeReceiversIn(dc))
+    val stoppedMonitoringReceivers = this.activeReceiversIn(dc).diff(updatedState.activeReceiversIn(dc))
     stoppedMonitoringReceivers.foreach(m => failureDetector.remove(m.address)) // at most one element difference
 
     updatedState
