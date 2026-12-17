@@ -170,7 +170,7 @@ private[stream] final class SinkRefStageImpl[In] private[pekko] (
             ref,
             partnerRef,
             finishedWithAwaitingPartnerTermination)
-          if (ref == getPartnerRef)
+          if (partnerRef.isDefined && ref == getPartnerRef)
             finishedWithAwaitingPartnerTermination match {
               case OptionVal.Some(Failure(ex)) =>
                 failStage(ex)
@@ -192,38 +192,42 @@ private[stream] final class SinkRefStageImpl[In] private[pekko] (
             }
 
         case (sender, StreamRefsProtocol.CumulativeDemand(d)) =>
-          // the other side may attempt to "double subscribe", which we want to fail eagerly since we're 1:1 pairings
-          observeAndValidateSender(sender, "Illegal sender for CumulativeDemand")
+          // the other side may attempt to "double subscribe", which we reject eagerly since we're 1:1 pairings
+          if (observeAndValidateSender(sender, "Illegal sender for CumulativeDemand")) {
+            if (remoteCumulativeDemandReceived < d) {
+              remoteCumulativeDemandReceived = d
+              log.debug(
+                "[{}] Received cumulative demand [{}], consumable demand: [{}]",
+                stageActorName,
+                StreamRefsProtocol.CumulativeDemand(d),
+                remoteCumulativeDemandReceived - remoteCumulativeDemandConsumed)
+            }
 
-          if (remoteCumulativeDemandReceived < d) {
-            remoteCumulativeDemandReceived = d
-            log.debug(
-              "[{}] Received cumulative demand [{}], consumable demand: [{}]",
-              stageActorName,
-              StreamRefsProtocol.CumulativeDemand(d),
-              remoteCumulativeDemandReceived - remoteCumulativeDemandConsumed)
+            tryPull()
           }
 
-          tryPull()
-
         case (sender, StreamRefsProtocol.RemoteStreamCompleted(_)) =>
-          // unless we already sent a completed/failed downstream and are awaiting Terminated as ack for that
-          if (finishedWithAwaitingPartnerTermination.isEmpty) {
-            log.debug("[{}] Remote downstream cancelled", stageActorName)
-            self.unwatch(sender)
-            // remote only sent this after unwatching so cancelling is ok
-            cancelStage(SubscriptionWithCancelException.NoMoreElementsNeeded)
-            sender ! StreamRefsProtocol.Ack
+          if (isValidPartnerOrUnbound(sender, "Illegal sender for RemoteStreamCompleted")) {
+            // unless we already sent a completed/failed downstream and are awaiting Terminated as ack for that
+            if (finishedWithAwaitingPartnerTermination.isEmpty) {
+              log.debug("[{}] Remote downstream cancelled", stageActorName)
+              self.unwatch(sender)
+              // remote only sent this after unwatching so cancelling is ok
+              cancelStage(SubscriptionWithCancelException.NoMoreElementsNeeded)
+              sender ! StreamRefsProtocol.Ack
+            }
           }
 
         case (sender, StreamRefsProtocol.RemoteStreamFailure(msg)) =>
-          // unless we already sent a completed/failed downstream and are awaiting Terminated as ack for that
-          if (finishedWithAwaitingPartnerTermination.isEmpty) {
-            log.debug("[{}] Remote downstream failed: {}", stageActorName, msg)
-            self.unwatch(sender)
-            // remote only sent this after unwatching so cancelling is ok
-            cancelStage(RemoteStreamRefActorTerminatedException(s"Remote downstream failed: $msg"))
-            sender ! StreamRefsProtocol.Ack
+          if (isValidPartnerOrUnbound(sender, "Illegal sender for RemoteStreamFailure")) {
+            // unless we already sent a completed/failed downstream and are awaiting Terminated as ack for that
+            if (finishedWithAwaitingPartnerTermination.isEmpty) {
+              log.debug("[{}] Remote downstream failed: {}", stageActorName, msg)
+              self.unwatch(sender)
+              // remote only sent this after unwatching so cancelling is ok
+              cancelStage(RemoteStreamRefActorTerminatedException(s"Remote downstream failed: $msg"))
+              sender ! StreamRefsProtocol.Ack
+            }
           }
 
         case (sender, msg) => // keep the compiler happy (stage actor receive is total)
@@ -302,39 +306,64 @@ private[stream] final class SinkRefStageImpl[In] private[pekko] (
         }
       }
 
-      @throws[InvalidPartnerActorException]
-      def observeAndValidateSender(partner: ActorRef, failureMsg: String): Unit = {
-        if (partnerRef.isEmpty) {
-          partnerRef = OptionVal(partner)
-          partner ! StreamRefsProtocol.OnSubscribeHandshake(self.ref)
-          cancelTimer(SubscriptionTimeoutTimerKey)
-          self.watch(partner)
-
-          completedBeforeRemoteConnected match {
-            case OptionVal.Some(scala.util.Failure(ex)) =>
-              log.warning(
-                "[{}] Stream already terminated with exception before remote side materialized, sending failure: {}",
-                stageActorName,
-                ex)
-              partner ! StreamRefsProtocol.RemoteStreamFailure(ex.getMessage)
-              finishedWithAwaitingPartnerTermination = OptionVal(Failure(ex))
-              setKeepGoing(true) // we will terminate once partner ref has Terminated (to avoid racing Terminated with completion message)
-
-            case OptionVal.Some(scala.util.Success(Done)) =>
-              log.warning("[{}] Stream already completed before remote side materialized, failing now.", stageActorName)
-              partner ! StreamRefsProtocol.RemoteStreamCompleted(remoteCumulativeDemandConsumed)
-              finishedWithAwaitingPartnerTermination = OptionVal(Success(Done))
-              setKeepGoing(true) // we will terminate once partner ref has Terminated (to avoid racing Terminated with completion message)
-
-            case _ =>
-              if (partner != getPartnerRef) {
-                val ex = InvalidPartnerActorException(partner, getPartnerRef, failureMsg)
-                partner ! StreamRefsProtocol.RemoteStreamFailure(ex.getMessage)
-                throw ex
-              } // else { ref is valid }
-          }
+      private def rejectUnexpectedPartner(
+          expectedPartner: ActorRef,
+          unexpectedSender: ActorRef,
+          failureMsg: String): Unit = {
+        val ex = InvalidPartnerActorException(expectedPartner, unexpectedSender, failureMsg)
+        log.warning("[{}] Rejecting unexpected sender: {}", stageActorName, ex.getMessage)
+        if (unexpectedSender != ActorRef.noSender) {
+          unexpectedSender ! StreamRefsProtocol.RemoteStreamFailure(ex.getMessage)
         }
       }
+
+      private def observeAndValidateSender(partner: ActorRef, failureMsg: String): Boolean = {
+        partnerRef match {
+          case OptionVal.Some(establishedPartner) =>
+            if (partner != establishedPartner) {
+              rejectUnexpectedPartner(establishedPartner, partner, failureMsg)
+              false
+            } else {
+              true
+            }
+
+          case _ =>
+            partnerRef = OptionVal.Some(partner)
+            partner ! StreamRefsProtocol.OnSubscribeHandshake(self.ref)
+            cancelTimer(SubscriptionTimeoutTimerKey)
+            self.watch(partner)
+
+            completedBeforeRemoteConnected match {
+              case OptionVal.Some(scala.util.Failure(ex)) =>
+                log.warning(
+                  "[{}] Stream already terminated with exception before remote side materialized, sending failure: {}",
+                  stageActorName,
+                  ex)
+                partner ! StreamRefsProtocol.RemoteStreamFailure(ex.getMessage)
+                finishedWithAwaitingPartnerTermination = OptionVal.Some(Failure(ex))
+                setKeepGoing(true) // we will terminate once partner ref has Terminated (to avoid racing Terminated with completion message)
+
+              case OptionVal.Some(scala.util.Success(Done)) =>
+                log.warning("[{}] Stream already completed before remote side materialized, failing now.",
+                  stageActorName)
+                partner ! StreamRefsProtocol.RemoteStreamCompleted(remoteCumulativeDemandConsumed)
+                finishedWithAwaitingPartnerTermination = OptionVal.Some(Success(Done))
+                setKeepGoing(true) // we will terminate once partner ref has Terminated (to avoid racing Terminated with completion message)
+
+              case _ =>
+            }
+            true
+        }
+      }
+
+      private def isValidPartnerOrUnbound(sender: ActorRef, failureMsg: String): Boolean =
+        partnerRef match {
+          case OptionVal.Some(establishedPartner) if sender != establishedPartner =>
+            rejectUnexpectedPartner(establishedPartner, sender, failureMsg)
+            false
+          case _ =>
+            true
+        }
 
       setHandler(in, this)
     }
