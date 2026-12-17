@@ -21,7 +21,6 @@ import scala.concurrent.{ Await, Future }
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.Done
 import pekko.stream.stage.AsyncCallback
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
