@@ -61,6 +61,50 @@ object ClusterSpec {
     """
 
   final case class GossipTo(address: Address)
+
+  private val startupGate = new java.util.concurrent.atomic.AtomicBoolean(false)
+  private val deferredStartupTasks =
+    new java.util.concurrent.ConcurrentLinkedQueue[(Runnable, java.util.concurrent.ExecutorService)]()
+
+  private def releaseStartupGate(): Unit = {
+    startupGate.set(false)
+    var next = deferredStartupTasks.poll()
+    while (next ne null) {
+      val (task, delegate) = next
+      if (!delegate.isShutdown) delegate.execute(task)
+      next = deferredStartupTasks.poll()
+    }
+  }
+
+  final class GatedExecutorServiceConfigurator(
+      config: com.typesafe.config.Config,
+      prerequisites: pekko.dispatch.DispatcherPrerequisites)
+      extends pekko.dispatch.ExecutorServiceConfigurator(config, prerequisites) {
+    override def createExecutorServiceFactory(
+        id: String,
+        threadFactory: java.util.concurrent.ThreadFactory): pekko.dispatch.ExecutorServiceFactory =
+      new pekko.dispatch.ExecutorServiceFactory {
+        override def createExecutorService: java.util.concurrent.ExecutorService = {
+          val delegate = java.util.concurrent.Executors.newSingleThreadExecutor(threadFactory)
+          new java.util.concurrent.AbstractExecutorService {
+            override def shutdown(): Unit = delegate.shutdown()
+            override def shutdownNow(): java.util.List[Runnable] = delegate.shutdownNow()
+            override def isShutdown: Boolean = delegate.isShutdown
+            override def isTerminated: Boolean = delegate.isTerminated
+            override def awaitTermination(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean =
+              delegate.awaitTermination(timeout, unit)
+            override def execute(command: Runnable): Unit = {
+              if (startupGate.get()) {
+                deferredStartupTasks.add((command, delegate))
+                if (!startupGate.get()) releaseStartupGate()
+              } else {
+                delegate.execute(command)
+              }
+            }
+          }
+        }
+      }
+  }
 }
 
 class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
@@ -493,6 +537,78 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         ref.receive(Welcome(peer, welcomeGossip))
         core.latestGossip.member(me).status should ===(MemberStatus.Leaving)
       } finally shutdown(sys2)
+    }
+
+    "run OnMemberStatusChangedListener Removed callback only once when MemberRemoved arrives before stop" in {
+      val sys2 = ActorSystem(
+        "OnMemberRemovedListener",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+        val listener = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => calls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener)
+        val selfRemoved = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero).copy(MemberStatus.Removed)
+        listener ! MemberRemoved(selfRemoved, MemberStatus.Exiting)
+        probe.expectTerminated(listener)
+        calls.get() should ===(1)
+
+        // Stopping before MemberRemoved arrives must still invoke the callback once in postStop
+        val stopOnlyCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+        val listener2 = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => stopOnlyCalls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener2)
+        sys2.stop(listener2)
+        probe.expectTerminated(listener2)
+        stopOnlyCalls.get() should ===(1)
+      } finally shutdown(sys2)
+    }
+
+    "not leak ClusterJmx MBean or ClusterReadView actor when Cluster startup fails" in {
+      var sysFail: ActorSystem = null
+      var mbeanName: ObjectName = null
+      try {
+        ClusterSpec.startupGate.set(true)
+        sysFail = ActorSystem(
+          "ClusterStartupFail",
+          ConfigFactory.parseString(s"""
+          pekko.actor.provider = cluster
+          pekko.actor.creation-timeout = 150ms
+          pekko.cluster.jmx.enabled = on
+          pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+          pekko.cluster.use-dispatcher = "blocked-cluster-dispatcher"
+          pekko.remote.classic.netty.tcp.port = 0
+          pekko.remote.artery.canonical.port = 0
+          pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+          pekko.coordinated-shutdown.terminate-actor-system = off
+          blocked-cluster-dispatcher {
+            type = Dispatcher
+            executor = "${classOf[ClusterSpec.GatedExecutorServiceConfigurator].getName}"
+          }
+          """))
+        val failedCluster = Cluster(sysFail)
+        failedCluster.isTerminated should ===(true)
+        mbeanName = new ObjectName(s"pekko:type=Cluster,port=${failedCluster.selfAddress.port.get}")
+        ManagementFactory.getPlatformMBeanServer.isRegistered(mbeanName) should ===(false)
+
+        val probe = TestProbe()(sysFail)
+        sysFail.actorSelection("/system/clusterEventBusListener").tell(Identify("rv"), probe.ref)
+        probe.expectMsg(ActorIdentity("rv", None))
+      } finally {
+        ClusterSpec.releaseStartupGate()
+        if (sysFail ne null) shutdown(sysFail)
+        if ((mbeanName ne null) && ManagementFactory.getPlatformMBeanServer.isRegistered(mbeanName))
+          ManagementFactory.getPlatformMBeanServer.unregisterMBean(mbeanName)
+      }
     }
 
     "leave via CoordinatedShutdown.run when member status is Joining" in {

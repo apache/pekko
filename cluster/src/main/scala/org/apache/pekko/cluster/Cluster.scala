@@ -17,6 +17,7 @@ import java.io.Closeable
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.varargs
 import scala.concurrent.Future
@@ -121,8 +122,10 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
 
   private val _isTerminated = new AtomicBoolean(false)
   private val log = Logging.withMarker(system, ClusterLogClass.ClusterCore)
-  // ClusterJmx is initialized as the last thing in the constructor
-  private var clusterJmx: Option[ClusterJmx] = None
+  private val jmxClosed = new Object
+  // null -> NotRegistered, ClusterJmx -> Registered, jmxClosed -> Closed
+  private val clusterJmxState = new AtomicReference[AnyRef](null)
+  private val readViewRef = new AtomicReference[ClusterReadView](null)
 
   logInfo("Starting up, Pekko version [{}] ...", system.settings.ConfigVersion)
 
@@ -230,17 +233,23 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   }
 
   private[cluster] val readView: ClusterReadView = new ClusterReadView(this)
+  readViewRef.set(readView)
+  if (isTerminated)
+    readView.close()
 
-  system.registerOnTermination(shutdown())
+  if (!isTerminated) {
+    system.registerOnTermination(shutdown())
 
-  if (JmxEnabled)
-    clusterJmx = {
+    if (JmxEnabled && clusterJmxState.get() == null) {
       val jmx = new ClusterJmx(this, log)
       jmx.createMBean()
-      Some(jmx)
+      if (!clusterJmxState.compareAndSet(null, jmx))
+        jmx.unregisterMBean()
     }
 
-  logInfo("Started up successfully")
+    if (!isTerminated)
+      logInfo("Started up successfully")
+  }
 
   // ======================================================
   // ===================== PUBLIC API =====================
@@ -502,12 +511,18 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
       system.stop(clusterDaemons)
 
       // readView might be null if init fails before it is created
-      if (readView ne null)
+      val rv = readViewRef.get()
+      if (rv ne null)
+        rv.close()
+      else if (readView ne null)
         readView.close()
 
       closeScheduler()
 
-      clusterJmx.foreach { _.unregisterMBean() }
+      clusterJmxState.getAndSet(jmxClosed) match {
+        case jmx: ClusterJmx => jmx.unregisterMBean()
+        case _               =>
+      }
 
       logInfo("Successfully shut down")
     }

@@ -66,7 +66,15 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
   val selfAddress: Address = cluster.selfAddress
 
   // create actor that subscribes to the cluster eventBus to update current read view state
-  private val eventBusListener: ActorRef = {
+  private val eventBusListener: ActorRef =
+    if (cluster.isTerminated) cluster.system.deadLetters
+    else {
+      val ref = createEventBusListener()
+      if (cluster.isTerminated) ref ! PoisonPill
+      ref
+    }
+
+  private def createEventBusListener(): ActorRef = {
     cluster.system
       .systemActorOf(Props(new Actor with RequiresMessageQueue[UnboundedMessageQueueSemantics] {
           override def preStart(): Unit = cluster.subscribe(this.self, classOf[ClusterDomainEvent])
@@ -256,7 +264,7 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
    * Unsubscribe to cluster events.
    */
   def close(): Unit = {
-    if (!eventBusListener.isTerminated)
+    if ((eventBusListener ne cluster.system.deadLetters) && !eventBusListener.isTerminated)
       eventBusListener ! PoisonPill
   }
 
