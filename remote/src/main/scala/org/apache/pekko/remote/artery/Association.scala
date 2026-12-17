@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
@@ -65,6 +66,7 @@ import pekko.stream.AbruptTerminationException
 import pekko.stream.KillSwitches
 import pekko.stream.Materializer
 import pekko.stream.SharedKillSwitch
+import pekko.stream.StreamDetachedException
 import pekko.stream.StreamTcpException
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.MergeHub
@@ -424,7 +426,10 @@ private[remote] class Association(
     updateOutboundCompression(c => c.changeClassManifestCompression(table))
 
   private def clearOutboundCompression(): Future[Done] =
-    updateOutboundCompression(c => c.clearCompression())
+    updateOutboundCompression(c =>
+      c.clearCompression().recover {
+        case _: StreamDetachedException => Done
+      }(ExecutionContext.parasitic))
 
   private def updateOutboundCompression(action: OutboundCompressionAccess => Future[Done]): Future[Done] = {
     implicit val ec = transport.system.dispatchers.internalDispatcher
@@ -1347,7 +1352,8 @@ private[remote] class Association(
 
     def lazyRestart(notifyPending: Boolean = true): Unit = {
       flightRecorder.transportRestartOutbound(remoteAddress, streamName)
-      outboundCompressionAccess = Vector.empty
+      if (queueIndex == OrdinaryQueueIndex)
+        outboundCompressionAccess = Vector.empty
       if (queueIndex == ControlQueueIndex) {
         materializing = new CountDownLatch(1)
         _outboundControlIngress = OptionVal.None
