@@ -13,7 +13,6 @@
 
 package org.apache.pekko.util
 
-import scala.annotation.tailrec
 import scala.collection.immutable.HashMap
 
 private[pekko] final case class WildcardIndex[T](
@@ -35,7 +34,7 @@ private[pekko] final case class WildcardIndex[T](
        }
      } else {
        val withSingleWildcard = wildcardTree.findWithSingleWildcard(elems.iterator)
-       if (withSingleWildcard.isEmpty) {
+       if (withSingleWildcard.data.isEmpty) {
          doubleWildcardTree.findWithTerminalDoubleWildcard(elems.iterator)
        } else {
          withSingleWildcard
@@ -56,7 +55,7 @@ private[pekko] final case class WildcardTree[T](
     children: Map[String, WildcardTree[T]] = HashMap[String, WildcardTree[T]](),
     wildcardSuffixChildren: Map[String, WildcardTree[T]] = HashMap[String, WildcardTree[T]]()) {
 
-  def isEmpty: Boolean = data.isEmpty && children.isEmpty
+  def isEmpty: Boolean = data.isEmpty && children.isEmpty && wildcardSuffixChildren.isEmpty
 
   def insert(elems: Iterator[String], d: T): WildcardTree[T] =
     if (!elems.hasNext) {
@@ -66,15 +65,58 @@ private[pekko] final case class WildcardTree[T](
       if (e != "**" && e.endsWith("**"))
         throw new IllegalArgumentException(
           "double wildcard can't be used as a suffix (e.g. /user/actor**), only as a full subPath element (e.g. /user/actor/**)")
-      else if (e != "*" && e != "**" && e.endsWith("*"))
+      else if (e != "*" && e != "**" && e.endsWith("*")) {
+        val prefix = e.stripSuffix("*")
         copy(
           wildcardSuffixChildren = wildcardSuffixChildren
-            .updated(e.stripSuffix("*"), wildcardSuffixChildren.getOrElse(e, WildcardTree[T]()).insert(elems, d)))
-      else
+            .updated(prefix, wildcardSuffixChildren.getOrElse(prefix, WildcardTree[T]()).insert(elems, d)))
+      } else
         copy(children = children.updated(e, children.getOrElse(e, WildcardTree[T]()).insert(elems, d)))
     }
 
-  @tailrec def findWithSingleWildcard(elems: Iterator[String]): WildcardTree[T] =
+  private def findMatchingSuffix(nextElement: String, elems: Iterator[String])(
+      search: (WildcardTree[T], Iterator[String]) => WildcardTree[T]): WildcardTree[T] = {
+    if (wildcardSuffixChildren.isEmpty) {
+      WildcardTree[T]()
+    } else {
+      var singleKey: String = null
+      var singleBranch: WildcardTree[T] = null
+      var matches: List[(String, WildcardTree[T])] = Nil
+
+      val it = wildcardSuffixChildren.iterator
+      while (it.hasNext) {
+        val (key, branch) = it.next()
+        if (nextElement.startsWith(key)) {
+          if (singleBranch eq null) {
+            singleKey = key
+            singleBranch = branch
+          } else {
+            if (matches.isEmpty) matches = (singleKey, singleBranch) :: Nil
+            matches = (key, branch) :: matches
+          }
+        }
+      }
+
+      if (singleBranch eq null) {
+        WildcardTree[T]()
+      } else if (matches.isEmpty) {
+        search(singleBranch, elems)
+      } else {
+        val rest = elems.toVector
+        // Distinct prefixes of the same element always have distinct lengths.
+        val ordered = matches.sortBy { case (key, _) => -key.length }
+        val branchIt = ordered.iterator
+        var found = WildcardTree[T]()
+        while (found.data.isEmpty && branchIt.hasNext) {
+          val (_, branch) = branchIt.next()
+          found = search(branch, rest.iterator)
+        }
+        found
+      }
+    }
+  }
+
+  def findWithSingleWildcard(elems: Iterator[String]): WildcardTree[T] =
     if (!elems.hasNext) this
     else {
       val nextElement = elems.next()
@@ -84,29 +126,28 @@ private[pekko] final case class WildcardTree[T](
           children.get("*") match {
             case Some(branch) => branch.findWithSingleWildcard(elems)
             case None         =>
-              val maybeWildcardSuffixMatchingBranch = wildcardSuffixChildren.collectFirst {
-                case (key, branch) if nextElement.startsWith(key) => branch
-              }
-              maybeWildcardSuffixMatchingBranch match {
-                case Some(branch) => branch.findWithSingleWildcard(elems)
-                case None         => WildcardTree[T]()
-              }
+              findMatchingSuffix(nextElement, elems)((branch, rest) => branch.findWithSingleWildcard(rest))
           }
       }
     }
 
-  @tailrec def findWithTerminalDoubleWildcard(
+  def findWithTerminalDoubleWildcard(
       elems: Iterator[String],
       alt: WildcardTree[T] = WildcardTree[T]()): WildcardTree[T] = {
-    if (!elems.hasNext) this
-    else {
+    if (!elems.hasNext) {
+      if (data.isDefined) this else alt
+    } else {
       val newAlt = children.getOrElse("**", alt)
-      children.get(elems.next()) match {
+      val nextElement = elems.next()
+      children.get(nextElement) match {
         case Some(branch) => branch.findWithTerminalDoubleWildcard(elems, newAlt)
         case None         =>
           children.get("*") match {
             case Some(branch) => branch.findWithTerminalDoubleWildcard(elems, newAlt)
-            case None         => newAlt
+            case None         =>
+              val suffixMatch = findMatchingSuffix(nextElement, elems)((branch, rest) =>
+                branch.findWithTerminalDoubleWildcard(rest, WildcardTree[T]()))
+              if (suffixMatch.data.isDefined) suffixMatch else newAlt
           }
       }
     }
