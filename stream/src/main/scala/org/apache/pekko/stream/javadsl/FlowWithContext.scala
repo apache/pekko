@@ -139,7 +139,47 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
    * @see [[pekko.stream.javadsl.Flow.withAttributes]]
    */
   override def withAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
-    viaScala(_.withAttributes(attr))
+    new FlowWithContext(delegate.withAttributes(attr))
+
+  /**
+   * Adds attributes to this graph while retaining the context DSL.
+   *
+   * @since 2.1.0
+   */
+  override def addAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(delegate.addAttributes(attr))
+
+  /**
+   * Adds a name while retaining the context DSL.
+   *
+   * @since 2.1.0
+   */
+  override def named(name: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(delegate.named(name))
+
+  /**
+   * Adds an asynchronous boundary while retaining the context DSL.
+   *
+   * @since 2.1.0
+   */
+  override def async: FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(delegate.async)
+
+  /**
+   * Adds an asynchronous boundary on the given dispatcher while retaining the context DSL.
+   *
+   * @since 2.1.0
+   */
+  override def async(dispatcher: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(delegate.async(dispatcher))
+
+  /**
+   * Adds an asynchronous boundary with the given dispatcher and input buffer size while retaining the context DSL.
+   *
+   * @since 2.1.0
+   */
+  override def async(dispatcher: String, inputBufferSize: Int): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
+    new FlowWithContext(delegate.async(dispatcher, inputBufferSize))
 
   /**
    * Context-preserving variant of [[pekko.stream.javadsl.Flow.mapError]].

@@ -38,6 +38,11 @@
   event to the matcher. It now passes the element. To keep matching `OnNext`, use `expectEventWithTimeoutPF`.
   For that event matcher, use `TestSubscriber.SubscriberEvent` instead of `Object` as the Java `PFBuilder` input type.
   ([PR4230](https://github.com/apache/pekko/pull/4230))
+* Streams: `SourceWithContext` and `FlowWithContext` in both the Scala and Java DSLs now narrow the return
+  types of `addAttributes`, `named`, and all `async` overloads so fluent chaining stays in the context DSL.
+  In the Java DSL, `FlowWithContext.withAttributes`, `addAttributes`, `named`, `async`, and `SourceWithContext.getAttributes`
+  now match the Scala DSL attribute scoping and precedence rules without adding extra `Pair` conversion stages.
+  ([PR3943](https://github.com/apache/pekko/pull/3943))
 * Streams: The bounded `Source.iterate` no longer emits the first value rejected by its predicate.
   For example, `Source.iterate(0)(_ < 2, _ + 1)` now emits `0, 1` instead of `0, 1, 2`.
   If the seed is rejected, the source is empty. The unbounded Java DSL overload is unchanged.
