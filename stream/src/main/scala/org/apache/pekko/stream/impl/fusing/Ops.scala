@@ -2456,6 +2456,7 @@ private[pekko] object TakeWithin {
 
   override def createLogic(attr: Attributes) =
     new GraphStageLogic(shape) with InHandler with OutHandler {
+      private val hasCustomEnclosingSupervision = InflightSources.hasCustomSupervision(attr)
       var attempt = 0
       private var javaRecoveryStream: java.util.stream.BaseStream[T, ?] = _
 
@@ -2497,9 +2498,11 @@ private[pekko] object TakeWithin {
                           attempt += 1
                           switchTo(source)
                       }
-                    case iterableSource: IterableSource[T @unchecked] =>
+                    case iterableSource: IterableSource[T @unchecked]
+                        if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
                       emitMultiple(out, iterableSource.elements, () => completeStage())
-                    case iteratorSource: IteratorSource[T @unchecked] =>
+                    case iteratorSource: IteratorSource[T @unchecked]
+                        if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
                       emitMultiple(out, iteratorSource.createIterator(), () => completeStage())
                     case rangeSource: RangeSource[T @unchecked] =>
                       emitMultiple(out, rangeSource.range.iterator.asInstanceOf[Iterator[T]], () => completeStage())
@@ -2535,7 +2538,9 @@ private[pekko] object TakeWithin {
           setHandler(self)
         }
 
-        Source.fromGraph(source).runWith(sinkIn.sink)(interpreter.subFusingMaterializer)
+        interpreter.subFusingMaterializer.materialize(
+          Source.fromGraph(source).to(sinkIn.sink),
+          defaultAttributes = attr)
         setHandler(out, sinkIn)
         if (isAvailable(out)) sinkIn.pull()
       }
