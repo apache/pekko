@@ -31,7 +31,7 @@ object NativeJournalTestIsolation {
   private val isolated = Seq("leveldb", "rocksdb")
 
   lazy val settings: Seq[Setting[?]] = Seq(
-    Test / testGrouping := {
+    Test / testGrouping := Def.uncached {
       (Test / testGrouping).value.flatMap { group =>
         val byLibrary = group.tests.groupBy(test => isolated.find(test.name.toLowerCase.contains))
         if (byLibrary.size <= 1) Seq(group)

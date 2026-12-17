@@ -12,22 +12,24 @@
  */
 
 import com.lightbend.paradox.sbt.ParadoxPlugin
-import com.lightbend.paradox.sbt.ParadoxPlugin.autoImport._
-import com.lightbend.paradox.apidoc.ApidocPlugin
-import com.lightbend.paradox.projectinfo.ParadoxProjectInfoPluginKeys.projectInfoVersion
-import org.apache.pekko
-import pekko.PekkoParadoxPlugin.autoImport._
-
-import sbt.Keys._
-import sbt._
+import com.lightbend.paradox.sbt.ParadoxPlugin.autoImport.*
+// TODO [sbt2-migration] ApidocPlugin not available in paradox 0.11.0-M4
+// import com.lightbend.paradox.apidoc.ApidocPlugin
+// TODO [sbt2-migration] Blocked on sbt-paradox-project-info sbt 2 support
+// import com.lightbend.paradox.projectinfo.ParadoxProjectInfoPluginKeys.projectInfoVersion
+import PekkoBuild.projectInfoVersion
+// TODO [sbt2-migration] Blocked on pekko-sbt-paradox sbt 2 support
+// import org.apache.pekko.PekkoParadoxPlugin.autoImport._
+import sbt.Keys.*
+import sbt.*
 import sbtlicensereport.SbtLicenseReport.autoImportImpl.dumpLicenseReportAggregate
 
-import scala.concurrent.duration._
+import scala.concurrent.duration.*
 
 object Paradox {
   val pekkoBaseURL = "https://pekko.apache.org"
   lazy val propertiesSettings = Seq(
-    Compile / paradoxProperties ++= Map(
+    Compile / paradoxProperties := Def.uncached { (Compile / paradoxProperties).value ++ Map(
       "canonical.base_url" -> s"$pekkoBaseURL/docs/pekko/current",
       "github.base_url" ->
       GitHub
@@ -76,7 +78,7 @@ object Paradox {
       "zstd_jni_version" -> Dependencies.zstdJniVersion,
       "bouncycastle_version" -> Dependencies.bouncyCastleVersion,
       "conscrypt_version" -> Dependencies.conscryptVersion,
-      "logback_version" -> Dependencies.logbackVersion))
+      "logback_version" -> Dependencies.logbackVersion) })
 
   lazy val rootsSettings = Seq(
     paradoxRoots := List(
@@ -84,8 +86,10 @@ object Paradox {
       // linked from fault-tolerance.md, not in the TOC
       "fault-tolerance-sample.html"))
 
-  lazy val themeSettings = Seq(
-    pekkoParadoxGithub := Some("https://github.com/apache/pekko"))
+  // TODO [sbt2-migration] Blocked on pekko-sbt-paradox sbt 2 support
+  // lazy val themeSettings = Seq(
+  //   pekkoParadoxGithub := Some("https://github.com/apache/pekko"))
+  lazy val themeSettings = Seq.empty
 
   // FIXME https://github.com/lightbend/paradox/issues/350
   // Exclusions from direct compilation for includes dirs/files not belonging in a TOC
@@ -107,7 +111,7 @@ object Paradox {
     Compile / paradoxMarkdownToHtml / sourceGenerators += Def.taskDyn {
       val targetFile = (Compile / paradox / sourceManaged).value / "project" / "license-report.md"
       (LocalRootProject / dumpLicenseReportAggregate).map { dir =>
-        IO.copy(List(dir / "pekko-root-licenses.md" -> targetFile)).toList
+        IO.copy(List(dir / "pekko-root-licenses.md" -> targetFile)).toSeq
       }
     }.taskValue)
 
@@ -120,7 +124,11 @@ object Paradox {
     themeSettings ++
     sourceGeneratorSettings ++
     Seq(
-      Compile / paradox / name := "Pekko",
-      ApidocPlugin.autoImport.apidocRootPackage := "org.apache.pekko",
-      Global / pekkoParadoxIncubatorNotice := None)
+      Compile / paradox / name :=
+        "Pekko"
+        // TODO [sbt2-migration] ApidocPlugin not available in paradox 0.11.0-M4
+        // ApidocPlugin.autoImport.apidocRootPackage := "org.apache.pekko",
+        // TODO [sbt2-migration] Blocked on pekko-sbt-paradox sbt 2 support
+        // Global / pekkoParadoxIncubatorNotice := None
+    )
 }
