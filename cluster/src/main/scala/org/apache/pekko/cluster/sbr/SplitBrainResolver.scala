@@ -213,6 +213,19 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   }
 
   private var releaseLeaseCondition: ReleaseLeaseCondition = NoLease
+  private var releasingLease: Boolean = false
+
+  private def updateReleaseLeaseCondition(downedNodes: Set[UniqueAddress]): Unit = {
+    releaseLeaseCondition = releaseLeaseCondition match {
+      case ReleaseLeaseCondition.WhenMembersRemoved(nodes) =>
+        ReleaseLeaseCondition.WhenMembersRemoved(nodes.union(downedNodes))
+      case _ =>
+        if (downedNodes.isEmpty)
+          ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
+        else
+          ReleaseLeaseCondition.WhenMembersRemoved(downedNodes)
+    }
+  }
 
   /** Helper to wrap updates to strategy info with, so that stable-after timer is reset and information is logged about state change */
   def mutateMemberInfo(resetStable: Boolean)(f: () => Unit): Unit = {
@@ -332,13 +345,19 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
         case decision: AcquireLeaseDecision =>
           strategy.lease match {
             case Some(lease) =>
-              if (lease.checkLease()) {
+              if (releasingLease) {
+                log.debug(
+                  "SBR waiting for in-flight lease release to complete before acting on decision [{}]",
+                  decision)
+              } else if (lease.checkLease()) {
                 log.info(
                   ClusterLogMarker.sbrLeaseAcquired(decision),
                   "SBR has acquired lease for decision [{}]",
                   decision)
-                actOnDecision(decision)
+                val downedNodes = actOnDecision(decision)
+                updateReleaseLeaseCondition(downedNodes)
               } else {
+                releaseLeaseCondition = NoLease
                 if (decision.acquireDelay == Duration.Zero)
                   acquireLease() // reply message is AcquireLeaseResult
                 else {
@@ -396,15 +415,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       if (holdingLease) {
         log.info(ClusterLogMarker.sbrLeaseAcquired(decision), "SBR acquired lease for decision [{}]", decision)
         val downedNodes = actOnDecision(decision)
-        releaseLeaseCondition = releaseLeaseCondition match {
-          case ReleaseLeaseCondition.WhenMembersRemoved(nodes) =>
-            ReleaseLeaseCondition.WhenMembersRemoved(nodes.union(downedNodes))
-          case _ =>
-            if (downedNodes.isEmpty)
-              ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
-            else
-              ReleaseLeaseCondition.WhenMembersRemoved(downedNodes)
-        }
+        updateReleaseLeaseCondition(downedNodes)
       } else {
         val reverseDecision = strategy.reverseDecision(decision)
         log.info(
@@ -419,13 +430,15 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       unstashAll()
       context.become(receive)
 
-    case ReleaseLeaseResult(_) => // superseded by new acquire release request
-    case Tick                  => // ignore ticks while waiting
-    case _                     =>
+    case ReleaseLeaseResult(_) =>
+      releasingLease = false // superseded by new acquire release request
+    case Tick => // ignore ticks while waiting
+    case _    =>
       stash()
   }
 
   private def releaseLeaseResult(released: Boolean): Unit = {
+    releasingLease = false
     releaseLeaseCondition match {
       case ReleaseLeaseCondition.WhenTimeElapsed(deadline) =>
         if (released && deadline.isOverdue()) {
@@ -639,7 +652,8 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private def releaseLease(): Unit = {
     implicit val ec: ExecutionContext = internalDispatcher
     strategy.lease.foreach { l =>
-      if (releaseLeaseCondition != NoLease) {
+      if (!releasingLease && releaseLeaseCondition != NoLease) {
+        releasingLease = true
         log.debug("SBR releasing lease")
         l.release().recover { case _ => false }.map(ReleaseLeaseResult.apply).pipeTo(self)
       }
