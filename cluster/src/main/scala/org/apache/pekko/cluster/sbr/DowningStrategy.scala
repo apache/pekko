@@ -194,14 +194,9 @@ import pekko.coordination.lease.scaladsl.Lease
     removeFromAllMembers(m)
     _allMembers += m
     if (m.status == MemberStatus.Down) {
-      val observedByDown = _reachability.recordsFrom(m.uniqueAddress).map(_.subject)
+      // Strip Down observer from _reachability while keeping subjects in _unreachable
+      // until positive ReachableMember evidence or MemberRemoved arrives.
       _reachability = _reachability.removeObservers(Set(m.uniqueAddress))
-      if (observedByDown.nonEmpty) {
-        val stillUnreachable = _reachability.allUnreachableOrTerminated
-        observedByDown.foreach { subject =>
-          if (!stillUnreachable.contains(subject)) _unreachable -= subject
-        }
-      }
     }
   }
 
@@ -210,14 +205,7 @@ import pekko.coordination.lease.scaladsl.Lease
 
     removeFromAllMembers(m)
     _unreachable -= m.uniqueAddress
-    val observedByRemoved = _reachability.recordsFrom(m.uniqueAddress).map(_.subject)
     _reachability = _reachability.remove(Set(m.uniqueAddress))
-    if (observedByRemoved.nonEmpty) {
-      val stillUnreachable = _reachability.allUnreachableOrTerminated
-      observedByRemoved.foreach { subject =>
-        if (!stillUnreachable.contains(subject)) _unreachable -= subject
-      }
-    }
   }
 
   private def removeFromAllMembers(m: Member): Unit = {
@@ -239,30 +227,16 @@ import pekko.coordination.lease.scaladsl.Lease
   }
 
   private[sbr] def setReachability(r: Reachability): Unit = {
-    val droppedFromDownedObservers = Set.newBuilder[UniqueAddress]
     // skip records with Reachability.Reachable, skip records from Downed observers, and skip records related to other DC
     _reachability = r.filterRecords { record =>
       val isNegative = record.status == Reachability.Unreachable || record.status == Reachability.Terminated
-      if (!isNegative || !isInSelfDc(record.subject)) false
-      else
-        _allMembers.find(_.uniqueAddress == record.observer) match {
-          case Some(obs) if obs.dataCenter == selfDc && obs.status != MemberStatus.Down => true
-          case Some(obs) if obs.dataCenter == selfDc && obs.status == MemberStatus.Down =>
-            droppedFromDownedObservers += record.subject
-            false
-          case _ => false
-        }
+      isNegative &&
+      isInSelfDc(record.subject) &&
+      _allMembers.exists(m =>
+        m.uniqueAddress == record.observer && m.dataCenter == selfDc && m.status != MemberStatus.Down)
     }
-    val stillUnreachable = _reachability.allUnreachableOrTerminated
-    stillUnreachable.foreach { subject =>
-      if (subject != selfUniqueAddress) _unreachable += subject
-    }
-    val droppedSubjects = droppedFromDownedObservers.result()
-    if (droppedSubjects.nonEmpty) {
-      droppedSubjects.foreach { subject =>
-        if (!stillUnreachable.contains(subject)) _unreachable -= subject
-      }
-    }
+    // Never remove subjects from _unreachable merely because an observer became Down;
+    // subjects stay unreachable until positive ReachableMember evidence or MemberRemoved arrives.
   }
 
   def seenBy: Set[Address] =
@@ -349,16 +323,47 @@ import pekko.coordination.lease.scaladsl.Lease
         val downableRecords =
           reachability.records.filter(r => downable.contains(r.observer) && downable.contains(r.subject))
         val sccIds = stronglyConnectedComponentIds(downableRecords)
-        val haveSeenCurrentGossip = indirectlyConnectedFromSeenCurrentGossip
-        // remove records between the indirectly connected
-        _reachability = reachability.filterRecords { r =>
-          // we only retain records for addresses that are still downable
-          downable.contains(r.observer) && downable.contains(r.subject) &&
-          // remove records within a strongly connected component (cycle) or between nodes that have seen current gossip
-          !((sccIds.contains(r.observer) && sccIds.get(r.observer) == sccIds.get(r.subject)) ||
-          (haveSeenCurrentGossip(r.observer) && haveSeenCurrentGossip(r.subject)))
+        val sccSizes = sccIds.valuesIterator.foldLeft(Map.empty[Int, Int]) { (acc, id) =>
+          acc.updated(id, acc.getOrElse(id, 0) + 1)
         }
-        _unreachable = reachability.allUnreachableOrTerminated
+        val intersectionOfObserversAndSubjects = indirectlyConnectedFromIntersectionOfObserversAndSubjects
+        val removedIndirectSubjects = scala.collection.mutable.Set.empty[UniqueAddress]
+        // remove records between the indirectly connected:
+        // 1) within a strongly connected component (cycle) on the same side of the seenBy boundary,
+        // 2) whose subject has seen current gossip (proving the subject is on the local gossip side), or
+        // 3) within a sparse acyclic indirect chain whose endpoints share the same seenBy status and are
+        //    not part of a cycle (preserving cross-partition edges across seenBy or distinct SCC cycles).
+        // Never remove a cross-seenBy edge to an unseen subject, and never drop an unseen subject from
+        // _unreachable — otherwise an unreachable remote partition member could be reclassified as reachable.
+        _reachability = reachability.filterRecords { r =>
+          val bothDownable = downable.contains(r.observer) && downable.contains(r.subject)
+          if (!bothDownable) false
+          else {
+            val sameSideSeenBy = seenBy(r.observer.address) == seenBy(r.subject.address)
+            val sameScc = sameSideSeenBy && sccIds.contains(r.observer) &&
+              sccIds.get(r.observer) == sccIds.get(r.subject)
+            val subjectHasSeen = seenBy(r.subject.address)
+            val acyclicSameSeen =
+              sameSideSeenBy &&
+              intersectionOfObserversAndSubjects(r.observer) &&
+              intersectionOfObserversAndSubjects(r.subject) &&
+              sccIds.get(r.observer).forall(id => sccSizes.getOrElse(id, 0) <= 1) &&
+              sccIds.get(r.subject).forall(id => sccSizes.getOrElse(id, 0) <= 1)
+            if (sameScc || subjectHasSeen || acyclicSameSeen) {
+              // Never reclassify an unseen originally-unreachable node as reachable when seenBy information
+              // is available; only subjects that have actually seen current gossip can be cleared from _unreachable.
+              // When no SeenChanged has been received yet (seenBy.isEmpty), fall back to clearing same-SCC subjects.
+              if (subjectHasSeen || (seenBy.isEmpty && sameScc))
+                removedIndirectSubjects += r.subject
+              false
+            } else true
+          }
+        }
+        val remainingUnreachable = reachability.allUnreachableOrTerminated
+        // Preserve any originally unreachable subject not provably on the local seenBy side
+        // (including subjects observed only by Down/Exiting observers or remote partition members).
+        val preservedFromNonIndirect = originalUnreachable.diff(removedIndirectSubjects.toSet)
+        _unreachable = remainingUnreachable.union(preservedFromNonIndirect)
 
         val additionalDecision = decide()
         if (additionalDecision.isIndirectlyConnected)
@@ -505,14 +510,22 @@ import pekko.coordination.lease.scaladsl.Lease
       DownAll
     else if (hasDownableIndirectlyConnected)
       DownIndirectlyConnected
-    else if (membersWithRole.size - unreachableMembersWithRole.size >= quorumSize)
-      DownUnreachable
-    else
+    else if (membersWithRole.size - unreachableMembersWithRole.size >= quorumSize) {
+      // Check for membership-change edge case: if Leaving members on this side could have
+      // transitioned to Exiting on the other side while unreachable Joining/WeaklyUp members
+      // transitioned to Up on the other side, both sides could believe they hold a valid quorum
+      // without exceeding quorumSize * 2 - 1 active members.
+      if (reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true).size < quorumSize &&
+        unreachableMembersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size >= quorumSize)
+        DownAll
+      else
+        DownUnreachable
+    } else
       DownReachable
   }
 
   def isTooManyMembers: Boolean =
-    membersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size > (quorumSize * 2 - 1)
+    membersWithRole.size > (quorumSize * 2 - 1)
 }
 
 /**

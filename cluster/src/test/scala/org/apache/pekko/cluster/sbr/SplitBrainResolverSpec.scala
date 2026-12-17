@@ -21,10 +21,12 @@ import pekko.actor.ActorRef
 import pekko.actor.Address
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Props
+import pekko.cluster.ClusterEvent.CurrentClusterState
 import pekko.cluster.ClusterEvent.LeaderChanged
 import pekko.cluster.ClusterEvent.MemberDowned
 import pekko.cluster.ClusterEvent.MemberExited
 import pekko.cluster.ClusterEvent.MemberJoined
+import pekko.cluster.ClusterEvent.MemberLeft
 import pekko.cluster.ClusterEvent.MemberRemoved
 import pekko.cluster.ClusterEvent.MemberUp
 import pekko.cluster.ClusterEvent.MemberWeaklyUp
@@ -233,27 +235,55 @@ class SplitBrainResolverSpec
     "handle joining" in {
       val setup = new Setup2(size = 3, None) {
         side1 = Set(memberA, memberB, joining(memberC))
-        side2 = Set(memberD, memberE)
+        side2 = Set(memberD, memberE, joining(memberF))
       }
       import setup._
-      // Joining not counted toward quorum (5 total members <= 2*3 - 1)
+      // Joining not counted
       strategy(side1).decide() should ===(DownReachable)
       strategy(side2).decide() should ===(DownReachable)
 
-      // if C becomes Up (5 total members <= 5)
+      // if C becomes Up
       side1 = Set(memberA, memberB, memberC)
       strategy(side1).decide() should ===(DownUnreachable)
       strategy(side2).decide() should ===(DownReachable)
 
-      // if a 6th member F is Joining, total including Joining exceeds quorumSize * 2 - 1 -> DownAll
-      side2 = Set(memberD, memberE, joining(memberF))
-      strategy(side1).decide() should ===(DownAll)
-      strategy(side2).decide() should ===(DownAll)
+      // if F becomes Up, C still Joining
+      side1 = Set(memberA, memberB, joining(memberC))
+      side2 = Set(memberD, memberE, memberF)
+      strategy(side1).decide() should ===(DownReachable)
+      strategy(side2).decide() should ===(DownUnreachable)
 
-      // if both C and F are Up, too many -> DownAll
+      // if both C and F become Up, too many
+      side1 = Set(memberA, memberB, memberC)
       side2 = Set(memberD, memberE, memberF)
       strategy(side1).decide() should ===(DownAll)
       strategy(side2).decide() should ===(DownAll)
+    }
+
+    "not down healthy cluster when a node crashes while a reachable replacement is joining" in {
+      // quorum-size = 3: 5 Up nodes, 1 crashed (memberE), 1 reachable replacement Joining (memberF)
+      val setup5 = new Setup2(size = 3, role = None) {
+        side1 = Set(memberA, memberB, memberC, memberD, joining(memberF))
+        side2 = Set(memberE)
+      }
+      setup5.strategy(setup5.side1).decide() should ===(DownUnreachable)
+      setup5.strategy(setup5.side1).nodesToDown() should ===(Set(memberE.uniqueAddress))
+
+      // Same with reachable WeaklyUp replacement
+      val setup5WeaklyUp = new Setup2(size = 3, role = None) {
+        side1 = Set(memberA, memberB, memberC, memberD, joining(memberF).copy(status = MemberStatus.WeaklyUp))
+        side2 = Set(memberE)
+      }
+      setup5WeaklyUp.strategy(setup5WeaklyUp.side1).decide() should ===(DownUnreachable)
+      setup5WeaklyUp.strategy(setup5WeaklyUp.side1).nodesToDown() should ===(Set(memberE.uniqueAddress))
+
+      // quorum-size = 2: 3 Up nodes, 1 crashed (memberC), 1 reachable replacement Joining (memberD)
+      val setup3 = new Setup2(size = 2, role = None) {
+        side1 = Set(memberA, memberB, joining(memberD))
+        side2 = Set(memberC)
+      }
+      setup3.strategy(setup3.side1).decide() should ===(DownUnreachable)
+      setup3.strategy(setup3.side1).nodesToDown() should ===(Set(memberC.uniqueAddress))
     }
 
     "handle leaving/exiting" in {
@@ -280,8 +310,9 @@ class SplitBrainResolverSpec
       import setup._
       strategy(side2).decide() should ===(DownUnreachable)
 
-      // On S1={A(Up), B(Leaving)}, B is still Leaving and D is still Joining (4 total members > 2*2 - 1 = 3).
-      // isTooManyMembers must count Joining D and return DownAll to prevent split-brain.
+      // On S1={A(Up), B(Leaving)}, B is still Leaving and D is still Joining.
+      // Because reachable without Leaving/Exiting is below quorumSize while unreachable including Joining
+      // reaches quorumSize, StaticQuorum must return DownAll to prevent split-brain.
       side1 = Set(memberA, leaving(memberB))
       side2 = Set(memberC, joining(memberD))
       strategy(side1).decide() should ===(DownAll)
@@ -729,6 +760,121 @@ class SplitBrainResolverSpec
         List(n10 -> n11, n11 -> n10))
       val downedKo = ko.nodesToDown()
       s1.map(_.uniqueAddress).toSet.subsetOf(downedKo) should ===(true)
+
+      // Case 5: Acyclic intra-S1 indirect edges (n4 -> n2 -> n3, all in seenBy) + cross-partition n3 -> n11 + n10 <-> n11.
+      val kmAcyclicS1 = new KeepMajority(selfDc, role = None, n1.uniqueAddress)
+      nodes.foreach(kmAcyclicS1.add)
+      kmAcyclicS1.setSeenBy(s1.map(_.address).toSet)
+      val n4 = nodes(3)
+      val acyclicS1Edges =
+        s2.take(5).map(target => n1 -> target).toList ++
+        List(n4 -> n2, n2 -> n3, n3 -> n11, n10 -> n11, n11 -> n10)
+      val rAcyclicS1 = createReachability(acyclicS1Edges)
+      kmAcyclicS1.setReachability(rAcyclicS1)
+      rAcyclicS1.allUnreachableOrTerminated.foreach { ua =>
+        nodes.find(_.uniqueAddress == ua).foreach(kmAcyclicS1.addUnreachable)
+      }
+      s1.map(_.uniqueAddress).toSet.subsetOf(kmAcyclicS1.nodesToDown()) should ===(true)
+    }
+
+    "resolve sparse acyclic indirect connectivity chains without falling back to DownAll" in {
+      // 12-node cluster with sparse acyclic chain n1 -> n2 -> n3 -> n4 where n2, n3, n4 have not seen current gossip.
+      val nodes = (1 to 12).map { i =>
+        new Member(
+          UniqueAddress(addressA.copy(host = Some(f"acyclic-$i%02d")), 0L),
+          upNumber = i,
+          MemberStatus.Up,
+          Set(ClusterSettings.DcRolePrefix + selfDc),
+          pekko.util.Version.Zero)
+      }
+      val km = new KeepMajority(selfDc, role = None, nodes.head.uniqueAddress)
+      nodes.foreach(km.add)
+      km.setSeenBy((nodes.head +: nodes.drop(4)).map(_.address).toSet)
+      val chainEdges = List(nodes(0) -> nodes(1), nodes(1) -> nodes(2), nodes(2) -> nodes(3))
+      val r = createReachability(chainEdges)
+      km.setReachability(r)
+      r.allUnreachableOrTerminated.foreach { ua =>
+        nodes.find(_.uniqueAddress == ua).foreach(km.addUnreachable)
+      }
+      km.decide() should ===(DownIndirectlyConnected)
+      km.nodesToDown() should ===(Set(nodes(1).uniqueAddress, nodes(2).uniqueAddress, nodes(3).uniqueAddress))
+
+      // Longer 5-node chain n1 -> n2 -> n3 -> n4 -> n5 should also down only n2..n5 without DownAll fallback.
+      val km5 = new KeepMajority(selfDc, role = None, nodes.head.uniqueAddress)
+      nodes.foreach(km5.add)
+      km5.setSeenBy((nodes.head +: nodes.drop(5)).map(_.address).toSet)
+      val chain5Edges = List(
+        nodes(0) -> nodes(1),
+        nodes(1) -> nodes(2),
+        nodes(2) -> nodes(3),
+        nodes(3) -> nodes(4))
+      val r5 = createReachability(chain5Edges)
+      km5.setReachability(r5)
+      r5.allUnreachableOrTerminated.foreach { ua =>
+        nodes.find(_.uniqueAddress == ua).foreach(km5.addUnreachable)
+      }
+      km5.decide() should ===(DownIndirectlyConnected)
+      km5.nodesToDown() should ===(
+        Set(nodes(1).uniqueAddress, nodes(2).uniqueAddress, nodes(3).uniqueAddress, nodes(4).uniqueAddress))
+    }
+
+    "keep subjects unreachable when their sole observer is downed during a partition until ReachableMember arrives" in {
+      // 11-node cluster: S1 = n1..n5 (minority, 5) | S2 = n6..n11 (majority, 6), n3 is sole observer of n11 on S1.
+      // Downing n3 on S1 must NOT count n11 as reachable (otherwise S1 sees 5 vs 5, wins tie-break, and split-brains).
+      val nodes = (1 to 11).map { i =>
+        new Member(
+          UniqueAddress(addressA.copy(host = Some(f"down-obs-$i%02d")), 0L),
+          upNumber = i,
+          MemberStatus.Up,
+          Set(ClusterSettings.DcRolePrefix + selfDc),
+          pekko.util.Version.Zero)
+      }
+      val s1 = nodes.take(5)
+      val s2 = nodes.drop(5)
+      val n1 = nodes(0)
+      val n2 = nodes(1)
+      val n3 = nodes(2)
+      val n4 = nodes(3)
+      val n10 = nodes(9)
+      val n11 = nodes(10)
+
+      // Case 1: Clean partition, n3 is downed on S1 -> S1 must still see 4 vs 6 and decide DownReachable
+      val km = new KeepMajority(selfDc, role = None, n1.uniqueAddress)
+      nodes.foreach(km.add)
+      km.setSeenBy(s1.map(_.address).toSet)
+      val edges = s2.take(5).map(target => n1 -> target).toList :+ (n3 -> n11)
+      val r = createReachability(edges)
+      km.setReachability(r)
+      s2.foreach(km.addUnreachable)
+
+      km.add(downed(n3))
+      km.unreachable should contain(n11.uniqueAddress)
+      km.decide() should ===(DownReachable)
+      km.nodesToDown() should ===(s1.filterNot(_ == n3).map(_.uniqueAddress).toSet)
+
+      // Subsequent ReachabilityChanged retaining n3(Down) -> n11 must still keep n11 unreachable
+      km.setReachability(r)
+      km.unreachable should contain(n11.uniqueAddress)
+      km.decide() should ===(DownReachable)
+
+      // Positive ReachableMember evidence removes n11 from unreachable
+      km.addReachable(n11)
+      km.unreachable should not contain n11.uniqueAddress
+
+      // Case 2: Combined with indirect connectivity (n2 <-> n4 on S1 and n10 <-> n11 on S2) while n3 is Down ->
+      // additionalNodesToDownWhenIndirectlyConnected must STILL keep n11 unreachable so S1 downs itself (no split-brain)
+      val kmIndirect = new KeepMajority(selfDc, role = None, n1.uniqueAddress)
+      nodes.foreach(kmIndirect.add)
+      kmIndirect.setSeenBy(s1.filterNot(_ == n3).map(_.address).toSet)
+      val indirectEdges =
+        s2.take(5).map(target => n1 -> target).toList ++
+        List(n3 -> n11, n2 -> n4, n4 -> n2, n10 -> n11, n11 -> n10)
+      val rIndirect = createReachability(indirectEdges)
+      kmIndirect.setReachability(rIndirect)
+      (s2 ++ Seq(n2, n4)).foreach(kmIndirect.addUnreachable)
+      kmIndirect.add(downed(n3))
+      val downedIndirect = kmIndirect.nodesToDown()
+      s1.filterNot(_ == n3).map(_.uniqueAddress).toSet.subsetOf(downedIndirect) should ===(true)
     }
 
   }
@@ -2070,8 +2216,9 @@ class SplitBrainResolverSpec
       stop()
     }
 
-    "not down healthy leader or peers due to stale reachability observed by an already Downed member" in {
-      // Case 1: Downed observer B had reported B -> self(A)
+    "not down healthy leader due to stale self-unreachability observed by an already Downed member while preserving peer unreachability until ReachableMember" in {
+      // Case 1: Downed observer B had reported B -> self(A); stripping Down observers from _reachability
+      // prevents healthy leader A from being dragged into indirectlyConnected and downing itself.
       new SetupKeepMajority(
         stableAfter = Duration.Zero,
         memberA.uniqueAddress,
@@ -2082,7 +2229,7 @@ class SplitBrainResolverSpec
         a ! SeenChanged(convergence = false, Set(memberA.address))
         a ! ReachabilityChanged(createReachability(List(memberB -> memberA)))
 
-        // Operator downs faulty memberB; its stale B -> A observation must be stripped
+        // Operator downs faulty memberB; its stale B -> A observation must be stripped from _reachability
         a ! MemberDowned(downed(memberB))
         EventFilter.warning(pattern = "SBR took decision", occurrences = 0).intercept {
           tick()
@@ -2092,7 +2239,8 @@ class SplitBrainResolverSpec
         stop()
       }
 
-      // Case 2: Downed observer B had reported B -> C and B -> D before MemberDowned(B)
+      // Case 2: Downed observer B had reported B -> C; downing B alone does NOT clear C from _unreachable
+      // until positive ReachableMember(C) arrives (preventing split-brain when B was the sole observer).
       new SetupKeepMajority(
         stableAfter = Duration.Zero,
         memberA.uniqueAddress,
@@ -2100,10 +2248,11 @@ class SplitBrainResolverSpec
         tickInterval = 100.seconds) {
         memberUp(memberA, memberB, memberC, memberD)
         leader(memberA)
-        unreachable(memberC, memberD)
-        a ! ReachabilityChanged(createReachability(List(memberB -> memberC, memberB -> memberD)))
+        unreachable(memberC)
+        a ! ReachabilityChanged(createReachability(List(memberB -> memberC)))
 
         a ! MemberDowned(downed(memberB))
+        a ! ReachableMember(memberC)
         EventFilter.warning(pattern = "SBR took decision", occurrences = 0).intercept {
           tick()
           tick()
@@ -2112,27 +2261,7 @@ class SplitBrainResolverSpec
         stop()
       }
 
-      // Case 3: InitialStateAsEvents replay ordering (MemberDowned(B) -> UnreachableMember(C, D) -> ReachabilityChanged)
-      new SetupKeepMajority(
-        stableAfter = Duration.Zero,
-        memberA.uniqueAddress,
-        role = None,
-        tickInterval = 100.seconds) {
-        memberUp(memberA, memberC, memberD)
-        a ! MemberDowned(downed(memberB))
-        leader(memberA)
-        unreachable(memberC, memberD)
-        a ! ReachabilityChanged(createReachability(List(memberB -> memberC, memberB -> memberD)))
-
-        EventFilter.warning(pattern = "SBR took decision", occurrences = 0).intercept {
-          tick()
-          tick()
-          expectNoDecision(200.millis)
-        }
-        stop()
-      }
-
-      // Case 4: Multi-observer {A -> C, B -> C}: downing B must NOT clear C because live observer A still observes C
+      // Case 3: Multi-observer {A -> C, B -> C}: downing B keeps C unreachable and downs C
       new SetupKeepMajority(
         stableAfter = Duration.Zero,
         memberA.uniqueAddress,
@@ -2149,81 +2278,7 @@ class SplitBrainResolverSpec
         stop()
       }
 
-      // Case 5: Downed observer B masks UnreachableMember(C) when A subsequently observes A -> C;
-      // ReachabilityChanged({B -> C, A -> C}) must restore C into _unreachable and reset stableDeadline
-      val maskedActor = TestActorRef(
-        new DowningTestActor(
-          stableAfter = 10.seconds,
-          new KeepMajority(selfDc, role = None, memberA.uniqueAddress),
-          testActor,
-          memberA.uniqueAddress,
-          selfDc,
-          downAllWhenUnstable = Duration.Zero,
-          tick = 100.seconds))
-      try {
-        List(memberA, memberB, memberC, memberD).foreach(m => maskedActor ! MemberUp(m))
-        maskedActor ! LeaderChanged(Some(memberA.address))
-        maskedActor ! UnreachableMember(memberC)
-        maskedActor ! ReachabilityChanged(createReachability(List(memberB -> memberC)))
-        maskedActor ! MemberDowned(downed(memberB))
-        maskedActor.underlyingActor.strategy.unreachable should ===(Set.empty[UniqueAddress])
-
-        // Simulate stableDeadline already expired during healthy period
-        maskedActor.underlyingActor.stableDeadline = Deadline.now - 1.second
-
-        // Now C actually fails and A marks A -> C; ClusterEvent suppresses UnreachableMember(C) due to B -> C
-        maskedActor ! ReachabilityChanged(createReachability(List(memberB -> memberC, memberA -> memberC)))
-        maskedActor.underlyingActor.strategy.unreachable should ===(Set(memberC.uniqueAddress))
-        // stableDeadline must be reset (no immediate down bypassing stable-after)
-        maskedActor.underlyingActor.stableDeadline.hasTimeLeft() should ===(true)
-        maskedActor ! SplitBrainResolver.Tick
-        expectNoMessage(200.millis)
-
-        // Once stable-after expires, C is properly downed
-        maskedActor.underlyingActor.stableDeadline = Deadline.now - 1.second
-        maskedActor ! SplitBrainResolver.Tick
-        expectMsg(DownCalled(memberC.address))
-      } finally {
-        system.stop(maskedActor)
-      }
-
-      // Case 6: Downed observer B masks ReachableMember(C) when A -> C heals while A -> D remains;
-      // ReachabilityChanged({B -> C, A -> D}) must remove C from _unreachable and reset stableDeadline
-      val healMaskedActor = TestActorRef(
-        new DowningTestActor(
-          stableAfter = 10.seconds,
-          new KeepMajority(selfDc, role = None, memberA.uniqueAddress),
-          testActor,
-          memberA.uniqueAddress,
-          selfDc,
-          downAllWhenUnstable = Duration.Zero,
-          tick = 100.seconds))
-      try {
-        List(memberA, memberB, memberC, memberD).foreach(m => healMaskedActor ! MemberUp(m))
-        healMaskedActor ! LeaderChanged(Some(memberA.address))
-        healMaskedActor ! UnreachableMember(memberC)
-        healMaskedActor ! UnreachableMember(memberD)
-        healMaskedActor ! ReachabilityChanged(
-          createReachability(List(memberB -> memberC, memberA -> memberC, memberA -> memberD)))
-        healMaskedActor ! MemberDowned(downed(memberB))
-        healMaskedActor.underlyingActor.stableDeadline = Deadline.now - 1.second
-
-        // A -> C heals, leaving only B(Down) -> C and A -> D (ClusterEvent suppresses ReachableMember(C))
-        healMaskedActor ! ReachabilityChanged(createReachability(List(memberB -> memberC, memberA -> memberD)))
-        healMaskedActor.underlyingActor.strategy.unreachable should ===(Set(memberD.uniqueAddress))
-        healMaskedActor.underlyingActor.stableDeadline.hasTimeLeft() should ===(true)
-        healMaskedActor ! SplitBrainResolver.Tick
-        expectNoMessage(200.millis)
-
-        healMaskedActor.underlyingActor.stableDeadline = Deadline.now - 1.second
-        healMaskedActor ! SplitBrainResolver.Tick
-        expectMsg(DownCalled(memberD.address))
-      } finally {
-        system.stop(healMaskedActor)
-      }
-
-      // Case 7: Removing an Exiting observer B that observed self(A) or peer(C) masked by Downed E
-      // must reset stableDeadline instead of bypassing stable-after
+      // Case 4: Removing an observer B that observed self(A) resets stableDeadline
       val removeObserverActor = TestActorRef(
         new DowningTestActor(
           stableAfter = 10.seconds,
@@ -2235,21 +2290,13 @@ class SplitBrainResolverSpec
           tick = 100.seconds))
       try {
         val bExiting = exiting(memberB)
-        val eDown = downed(memberE)
-        List(memberA, memberB, memberC, memberD, memberE).foreach(m => removeObserverActor ! MemberUp(m))
+        List(memberA, memberB, memberC, memberD).foreach(m => removeObserverActor ! MemberUp(m))
         removeObserverActor ! MemberExited(bExiting)
-        removeObserverActor ! MemberDowned(eDown)
         removeObserverActor ! LeaderChanged(Some(memberA.address))
-        removeObserverActor ! UnreachableMember(memberC)
-        removeObserverActor ! UnreachableMember(memberD)
-        removeObserverActor ! ReachabilityChanged(
-          createReachability(List(bExiting -> memberC, eDown -> memberC, memberA -> memberD)))
+        removeObserverActor ! ReachabilityChanged(createReachability(List(bExiting -> memberA)))
         removeObserverActor.underlyingActor.stableDeadline = Deadline.now - 1.second
 
-        // Remove B: B -> C is cleared, E(Down) -> C masks ReachableMember(C), effective unreachable shrinks to {D}
         removeObserverActor ! MemberRemoved(bExiting.copy(status = MemberStatus.Removed), MemberStatus.Exiting)
-        removeObserverActor ! ReachabilityChanged(createReachability(List(eDown -> memberC, memberA -> memberD)))
-        removeObserverActor.underlyingActor.strategy.unreachable should ===(Set(memberD.uniqueAddress))
         removeObserverActor.underlyingActor.stableDeadline.hasTimeLeft() should ===(true)
         removeObserverActor ! SplitBrainResolver.Tick
         expectNoMessage(200.millis)
@@ -2396,18 +2443,377 @@ class SplitBrainResolverSpec
       }
     }
 
-    "log warning on StaticQuorum when Joining or WeaklyUp member pushes cluster size above quorum-size * 2 - 1" in
+    "wait for initial cluster state and keep inherited LeaseMajority lease until Down members are removed after restart" in {
+      // Case 1: Downed member C is still in cluster after restart -> lease must NOT be released until C is removed
+      val sharedLease = new TestLease(testLeaseSettings, extSystem)
+      sharedLease.setNextCheckLeaseResult(true)
+      sharedLease.setNextReleaseResult(Future.successful(true))
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        sharedLease,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB)
+        a ! MemberDowned(downed(memberC))
+        unreachable(downed(memberC))
+        leader(memberA)
+
+        // Even with releaseAfter = Duration.Zero, lease must stay held while memberC is still Down
+        tick()
+        tick()
+        sharedLease.probe.expectNoMessage(200.millis)
+
+        // Once memberC is removed, lease is released after releaseAfter elapses
+        remove(downed(memberC))
+        awaitAssert {
+          tick()
+          sharedLease.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+        }
+        stop()
+      }
+
+      // Case 2: Waiting for CurrentClusterState barrier (mirrors SplitBrainResolver.preStart):
+      // Tick arriving between MemberUp(self) and MemberDowned(C) must NOT prematurely schedule release
+      val barrierLease = new TestLease(testLeaseSettings, extSystem)
+      barrierLease.setNextCheckLeaseResult(true)
+      barrierLease.setNextReleaseResult(Future.successful(true))
+      val actorRef = TestActorRef(
+        new DowningTestActor(
+          stableAfter = Duration.Zero,
+          new LeaseMajority(
+            selfDc,
+            role = None,
+            barrierLease,
+            acquireLeaseDelayForMinority = 20.millis,
+            releaseAfter = Duration.Zero,
+            memberA.uniqueAddress),
+          testActor,
+          memberA.uniqueAddress,
+          selfDc,
+          downAllWhenUnstable = Duration.Zero,
+          tick = 100.seconds))
+      try {
+        actorRef.underlyingActor.hasInheritedLeasePending should ===(true)
+        actorRef.underlyingActor.requestInitialClusterStateForInheritedLease()
+
+        // InitialStateAsEvents sends MemberUp(self) before MemberDowned(C)
+        actorRef ! MemberUp(memberA)
+        actorRef ! SplitBrainResolver.Tick
+        barrierLease.probe.expectNoMessage(200.millis)
+
+        actorRef ! MemberDowned(downed(memberC))
+        actorRef ! UnreachableMember(downed(memberC))
+        actorRef ! LeaderChanged(Some(memberA.address))
+        actorRef ! CurrentClusterState()
+
+        // Initial state barrier received with C still Down -> WhenMembersRemoved(Set(C)), still must NOT release
+        actorRef ! SplitBrainResolver.Tick
+        barrierLease.probe.expectNoMessage(200.millis)
+
+        // Removing C transitions to WhenTimeElapsed and releases the lease
+        actorRef ! MemberRemoved(downed(memberC).copy(status = MemberStatus.Removed), MemberStatus.Down)
+        awaitAssert {
+          actorRef ! SplitBrainResolver.Tick
+          barrierLease.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+        }
+      } finally {
+        system.stop(actorRef)
+      }
+    }
+
+    "time out a hung lease release so later lease decisions are not blocked and ignore stale release completion" in {
+      val shortOpTimeoutSettings = new LeaseSettings(
+        "pekko-sbr",
+        "test",
+        new TimeoutSettings(1.second, 2.minutes, 100.millis),
+        ConfigFactory.empty)
+      val hungLease = new TestLease(shortOpTimeoutSettings, extSystem)
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        hungLease,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB, memberC, memberD)
+        leader(memberA)
+        unreachable(memberB)
+        hungLease.setNextAcquireResult(Future.successful(true))
+        tick()
+        hungLease.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberB)
+
+        hungLease.setNextCheckLeaseResult(true)
+        remove(memberB)
+
+        // Start a hung release() that never completes before operationTimeout (100ms)
+        val hungReleasePromise = scala.concurrent.Promise[Boolean]()
+        hungLease.setNextReleaseResult(hungReleasePromise.future)
+        tick()
+        hungLease.probe.expectMsgType[TestLease.ReleaseReq]
+
+        // New incident arrives while release is hung; after operationTimeout fires, SBR unblocks
+        // and explicitly calls acquire() instead of trusting stale checkLease() == true
+        unreachable(memberC)
+        hungLease.setNextAcquireResult(Future.successful(true))
+        awaitAssert(
+          {
+            tick()
+            hungLease.probe.expectMsgType[TestLease.AcquireReq](200.millis)
+          },
+          max = 3.seconds)
+        expectDownCalled(memberC)
+        a ! MemberDowned(downed(memberC))
+
+        // Late completion of the stale hung release must NOT release or clear releaseLeaseCondition while C is still present
+        hungReleasePromise.success(true)
+        tick()
+        hungLease.probe.expectNoMessage(200.millis)
+
+        // Only after C is removed does SBR issue a fresh release
+        hungLease.setNextReleaseResult(Future.successful(true))
+        remove(memberC)
+        awaitAssert {
+          tick()
+          hungLease.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+        }
+        stop()
+      }
+    }
+
+    "require explicit acquire after a failed lease release instead of trusting checkLease() fast path" in {
+      val failingReleaseLease = new TestLease(testLeaseSettings, extSystem)
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        failingReleaseLease,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB, memberC, memberD)
+        leader(memberA)
+        unreachable(memberB)
+        failingReleaseLease.setNextAcquireResult(Future.successful(true))
+        tick()
+        failingReleaseLease.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberB)
+
+        failingReleaseLease.setNextCheckLeaseResult(true)
+        remove(memberB)
+
+        // release() fails with an async exception (e.g. LeaseTimeoutException from backend)
+        failingReleaseLease.setNextReleaseResult(Future.failed(new RuntimeException("lease operation timeout")))
+        tick()
+        failingReleaseLease.probe.expectMsgType[TestLease.ReleaseReq]
+
+        // Wait until the failed ReleaseLeaseAttemptResult(id, false) is processed, then trigger a new incident.
+        // Even though checkLease() still returns true, SBR must explicitly call acquire().
+        unreachable(memberC)
+        failingReleaseLease.setNextAcquireResult(Future.successful(true))
+        awaitAssert(
+          {
+            tick()
+            failingReleaseLease.probe.expectMsgType[TestLease.AcquireReq](200.millis)
+          },
+          max = 3.seconds)
+        expectDownCalled(memberC)
+        stop()
+      }
+    }
+
+    "release inherited LeaseMajority lease when restarting while self is Leaving or Exiting" in {
+      // Case 1: Leaving leader restarts while holding lease -> regains responsibility and releases lease
+      val leavingLease = new TestLease(testLeaseSettings, extSystem)
+      leavingLease.setNextCheckLeaseResult(true)
+      leavingLease.setNextReleaseResult(Future.successful(true))
+      val leavingStrategy = new LeaseMajority(
+        selfDc,
+        role = None,
+        leavingLease,
+        acquireLeaseDelayForMinority = 2.seconds,
+        releaseAfter = Duration.Zero,
+        selfUniqueAddress = memberA.uniqueAddress)
+      val leavingActor = TestActorRef(
+        new DowningTestActor(
+          stableAfter = Duration.Zero,
+          leavingStrategy,
+          testActor,
+          memberA.uniqueAddress,
+          selfDc,
+          downAllWhenUnstable = Duration.Zero,
+          tick = 100.seconds))
+      try {
+        leavingActor.underlyingActor.requestInitialClusterStateForInheritedLease()
+        leavingActor ! MemberLeft(leaving(memberA))
+        leavingActor ! MemberUp(memberB)
+        leavingActor ! MemberUp(memberC)
+        leavingActor ! LeaderChanged(Some(memberA.address))
+        leavingActor ! CurrentClusterState()
+        leavingActor.underlyingActor.isResponsible should ===(true)
+        awaitAssert {
+          leavingActor ! SplitBrainResolver.Tick
+          leavingLease.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+        }
+      } finally {
+        system.stop(leavingActor)
+      }
+
+      // Case 2: Exiting node restarts while holding lease -> releases lease without becoming responsible
+      val exitingLease = new TestLease(testLeaseSettings, extSystem)
+      exitingLease.setNextCheckLeaseResult(true)
+      exitingLease.setNextReleaseResult(Future.successful(true))
+      val exitingStrategy = new LeaseMajority(
+        selfDc,
+        role = None,
+        exitingLease,
+        acquireLeaseDelayForMinority = 2.seconds,
+        releaseAfter = Duration.Zero,
+        selfUniqueAddress = memberA.uniqueAddress)
+      val exitingActor = TestActorRef(
+        new DowningTestActor(
+          stableAfter = Duration.Zero,
+          exitingStrategy,
+          testActor,
+          memberA.uniqueAddress,
+          selfDc,
+          downAllWhenUnstable = Duration.Zero,
+          tick = 100.seconds))
+      try {
+        exitingActor.underlyingActor.requestInitialClusterStateForInheritedLease()
+        exitingActor ! MemberExited(exiting(memberA))
+        exitingActor ! MemberUp(memberB)
+        exitingActor ! MemberUp(memberC)
+        exitingActor ! CurrentClusterState()
+        exitingActor.underlyingActor.isResponsible should ===(false)
+        awaitAssert {
+          exitingActor ! SplitBrainResolver.Tick
+          exitingLease.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+        }
+      } finally {
+        system.stop(exitingActor)
+      }
+    }
+
+    "never reclassify unseen remote nodes as reachable across indirect-connectivity edge cases (no split-brain)" in {
+      val nodes = (1 to 12).map { i =>
+        new Member(
+          UniqueAddress(addressA.copy(host = Some(f"node-$i%02d")), 0L),
+          upNumber = 13 - i, // n11 / n12 oldest
+          MemberStatus.Up,
+          Set(ClusterSettings.DcRolePrefix + selfDc),
+          pekko.util.Version.Zero)
+      }
+      val n = (i: Int) => nodes(i - 1)
+      val s1 = (1 to 5).map(n).toSet
+      val s2 = (6 to 11).map(n).toSet
+      val all11 = s1 ++ s2
+
+      def runKeepMajority(members: Set[Member], seen: Set[Member], edges: List[(Member, Member)])
+          : Set[UniqueAddress] = {
+        val km = new KeepMajority(selfDc, role = None, selfUniqueAddress = n(1).uniqueAddress)
+        members.foreach(km.add)
+        val r = createReachability(edges)
+        km.setReachability(r)
+        edges.foreach { case (_, sub) => if (sub.uniqueAddress != n(1).uniqueAddress) km.addUnreachable(sub) }
+        km.setSeenBy(seen.map(_.address))
+        try km.nodesToDown()
+        catch { case _: IllegalStateException => km.nodesToDown(DownAll) }
+      }
+
+      val baseCross = List(n(1) -> n(6), n(1) -> n(7), n(1) -> n(8), n(1) -> n(9), n(1) -> n(10))
+
+      // Case 1: Leaked reverse edge n11->n04 + local n02->n03 must NOT drop cross-partition edge n03->n11
+      val downed1 = runKeepMajority(all11, s1, baseCross ++ List(n(3) -> n(11), n(2) -> n(3), n(11) -> n(4)))
+      s1.map(_.uniqueAddress).subsetOf(downed1) should ===(true)
+
+      // Case 2: Cross-seenBy bidirectional edge n03<->n11 must NOT drop n03->n11 or reclassify n11 as reachable
+      val downed2 = runKeepMajority(all11, s1, baseCross ++ List(n(3) -> n(11), n(11) -> n(3)))
+      s1.map(_.uniqueAddress).subsetOf(downed2) should ===(true)
+
+      // Case 3A: Remote unseen acyclic chain n06->n11->n10 must NOT reclassify n11 as reachable
+      val downed3a = runKeepMajority(all11, s1, baseCross ++ List(n(6) -> n(11), n(11) -> n(10)))
+      s1.map(_.uniqueAddress).subsetOf(downed3a) should ===(true)
+
+      // Case 3B: Partial seenBy on S1 (n03 unseen) + KeepOldest with oldest n11 unseen must NOT keep S1
+      val ko = new KeepOldest(selfDc, downIfAlone = true, role = None, selfUniqueAddress = n(1).uniqueAddress)
+      all11.foreach(ko.add)
+      val edges3b = baseCross ++ List(n(2) -> n(3), n(3) -> n(11), n(11) -> n(10))
+      ko.setReachability(createReachability(edges3b))
+      edges3b.foreach { case (_, sub) => ko.addUnreachable(sub) }
+      ko.setSeenBy((s1 - n(3)).map(_.address))
+      val downed3b =
+        try ko.nodesToDown()
+        catch { case _: IllegalStateException => ko.nodesToDown(DownAll) }
+      s1.map(_.uniqueAddress).subsetOf(downed3b) should ===(true)
+
+      // Case 4: Exiting observer n03(Exiting)->n11 combined with n10<->n11 must preserve n11 as unreachable
+      val s1WithExiting = Set(n(1), n(2), exiting(n(3)), n(4), n(5), n(12))
+      val activeS1 = Set(n(1), n(2), n(4), n(5), n(12))
+      val downed4 = runKeepMajority(
+        s1WithExiting ++ s2,
+        activeS1,
+        baseCross ++ List(exiting(n(3)) -> n(11), n(2) -> n(4), n(4) -> n(2), n(10) -> n(11), n(11) -> n(10)))
+      activeS1.map(_.uniqueAddress).subsetOf(downed4) should ===(true)
+
+      // Case 5: Removed Down observer B must not poison later clean partition with A<->C on healthy majority {A, C, D}
+      val km5 = new KeepMajority(selfDc, role = None, selfUniqueAddress = memberA.uniqueAddress)
+      List(memberA, memberB, memberC, memberD, memberE, memberF).foreach(km5.add)
+      km5.setReachability(createReachability(List(memberA -> memberC, memberB -> memberC)))
+      km5.addUnreachable(memberC)
+      km5.add(downed(memberB))
+      km5.remove(downed(memberB))
+      km5.setReachability(
+        createReachability(List(memberA -> memberC, memberC -> memberA, memberA -> memberE, memberA -> memberF)))
+      km5.addUnreachable(memberA)
+      km5.addUnreachable(memberE)
+      km5.addUnreachable(memberF)
+      km5.setSeenBy(Set(memberA.address, memberC.address, memberD.address))
+      km5.nodesToDown() should ===(Set(memberA, memberC, memberE, memberF).map(_.uniqueAddress))
+    }
+
+    "reset downAllWhenUnstable stats when self is Exiting and only observed by another Exiting node" in {
+      val strategy = new KeepMajority(selfDc, role = None, selfUniqueAddress = memberA.uniqueAddress)
+      val exitingActor = TestActorRef(
+        new DowningTestActor(
+          stableAfter = 10.millis,
+          strategy,
+          testActor,
+          memberA.uniqueAddress,
+          selfDc,
+          downAllWhenUnstable = 50.millis,
+          tick = 100.seconds))
+      try {
+        List(memberA, memberB, memberC, memberD).foreach(m => exitingActor ! MemberUp(m))
+        exitingActor ! MemberExited(exiting(memberA))
+        exitingActor ! MemberExited(exiting(memberB))
+        exitingActor ! ReachabilityChanged(createReachability(List(exiting(memberB) -> exiting(memberA))))
+        exitingActor ! UnreachableMember(exiting(memberA))
+        val deadline = Deadline.now + 100.millis
+        awaitAssert(deadline.isOverdue() should ===(true), max = 2.seconds)
+        EventFilter.warning(pattern = "SBR detected instability", occurrences = 0).intercept {
+          exitingActor ! SplitBrainResolver.Tick
+          expectNoMessage(100.millis)
+        }
+      } finally {
+        system.stop(exitingActor)
+      }
+    }
+
+    "not warn on StaticQuorum when a Joining replacement is added, and warn only when Up members exceed quorum-size * 2 - 1" in
     new SetupStaticQuorum(
       stableAfter = Duration.Zero,
       memberA.uniqueAddress,
       size = 2,
       role = None) {
       memberUp(memberA, memberB, memberC)
-      EventFilter.warning(pattern = "cluster size is \\[4\\].*not add more than \\[3\\]", occurrences = 1).intercept {
+      EventFilter.warning(pattern = "cluster size is \\[4\\].*not add more than \\[3\\]", occurrences = 0).intercept {
         a ! MemberJoined(joining(memberD))
+        a ! MemberWeaklyUp(joining(memberD).copy(status = MemberStatus.WeaklyUp))
       }
       EventFilter.warning(pattern = "cluster size is \\[4\\].*not add more than \\[3\\]", occurrences = 1).intercept {
-        a ! MemberWeaklyUp(joining(memberD).copy(status = MemberStatus.WeaklyUp))
+        memberUp(memberD)
       }
       stop()
     }

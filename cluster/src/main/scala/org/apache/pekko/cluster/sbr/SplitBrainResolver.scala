@@ -34,6 +34,7 @@ import pekko.cluster.ClusterEvent._
 import pekko.cluster.ClusterLogMarker
 import pekko.cluster.ClusterSettings.DataCenter
 import pekko.cluster.Member
+import pekko.cluster.MemberStatus
 import pekko.cluster.Reachability
 import pekko.cluster.UniqueAddress
 import pekko.cluster.sbr.DowningStrategy.Decision
@@ -64,6 +65,10 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
    * Response (result) of the release lease request.
    */
   final case class ReleaseLeaseResult(released: Boolean)
+
+  private[sbr] final case class ReleaseLeaseAttemptResult(id: Long, released: Boolean)
+  private[sbr] final case class ReleaseLeaseTimeout(id: Long)
+  private[sbr] case object ReleaseLeaseTimeoutKey
 
   /**
    * For delayed acquire of the lease.
@@ -128,6 +133,10 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
     // note that this is artery only
     context.system.eventStream.subscribe(self, classOf[ThisActorSystemQuarantinedEvent])
     super.preStart()
+    if (hasInheritedLeasePending) {
+      requestInitialClusterStateForInheritedLease()
+      cluster.sendCurrentClusterState(self)
+    }
   }
   override def postStop(): Unit = {
     cluster.unsubscribe(self)
@@ -208,28 +217,82 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
     reachabilityChangedStats = ReachabilityChangedStats(now, now, 0)
   }
 
+  private def isSelfDownOrExiting: Boolean =
+    strategy.allMembersInDC.exists(m =>
+      m.uniqueAddress == selfUniqueAddress &&
+      (m.status == MemberStatus.Down || m.status == MemberStatus.Exiting))
+
   private def resetReachabilityChangedStatsIfAllUnreachableDowned(): Unit = {
     if (!reachabilityChangedStats.isEmpty &&
       strategy.isAllUnreachableDownOrExiting &&
       !strategy.hasDownableIndirectlyConnected &&
-      !strategy.reachability.allUnreachableOrTerminated.contains(selfUniqueAddress)) {
+      (isSelfDownOrExiting || !strategy.reachability.allUnreachableOrTerminated.contains(selfUniqueAddress))) {
       log.debug("SBR resetting reachability stats, after all unreachable healed, downed or removed")
       resetReachabilityChangedStats()
     }
   }
 
   private var releaseLeaseCondition: ReleaseLeaseCondition = NoLease
-  private var releasingLease: Boolean = false
+  private var nextReleaseLeaseId: Long = 0L
+  private var inFlightReleaseLeaseId: Option[Long] = None
+  private var releaseLeaseUncertain: Boolean = false
+  private var inheritedLeasePending: Boolean = false
+  private var waitingForInitialStateForInheritedLease: Boolean = false
+
+  private def isReleasingLease: Boolean = inFlightReleaseLeaseId.isDefined
+
+  protected[sbr] def hasInheritedLeasePending: Boolean = inheritedLeasePending
+
+  protected[sbr] def requestInitialClusterStateForInheritedLease(): Unit = {
+    waitingForInitialStateForInheritedLease = true
+  }
+
+  private def selfReadyForInheritedLease: Boolean =
+    selfMemberAdded || strategy.allMembersInDC.exists(m =>
+      m.uniqueAddress == selfUniqueAddress && m.status == MemberStatus.Exiting)
+
+  private def downedOtherMembersInDc: Set[UniqueAddress] =
+    strategy.allMembersInDC.collect {
+      case m if m.status == MemberStatus.Down && m.uniqueAddress != selfUniqueAddress => m.uniqueAddress
+    }.toSet
+
+  private def resolveInheritedLeaseIfNeeded(): Unit = {
+    if (inheritedLeasePending && !waitingForInitialStateForInheritedLease && selfReadyForInheritedLease) {
+      inheritedLeasePending = false
+      if (releaseLeaseCondition == NoLease) {
+        val downedMembers = downedOtherMembersInDc
+        if (downedMembers.nonEmpty) {
+          log.info(
+            "SBR started while lease is already held and [{}] member(s) are Down; " +
+            "waiting for downed members [{}] to be removed before releasing lease",
+            downedMembers.size,
+            downedMembers.mkString(", "))
+          releaseLeaseCondition = ReleaseLeaseCondition.WhenMembersRemoved(downedMembers)
+        } else {
+          log.info(
+            "SBR started while lease is already held; scheduling lease release after [{} ms]",
+            releaseLeaseAfter.toMillis)
+          releaseLeaseCondition = ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
+        }
+      }
+    }
+  }
 
   private def updateReleaseLeaseCondition(downedNodes: Set[UniqueAddress]): Unit = {
+    val existingDowned =
+      if (inheritedLeasePending) downedOtherMembersInDc
+      else Set.empty[UniqueAddress]
+    inheritedLeasePending = false
+    waitingForInitialStateForInheritedLease = false
+    val combinedDowned = existingDowned.union(downedNodes)
     releaseLeaseCondition = releaseLeaseCondition match {
       case ReleaseLeaseCondition.WhenMembersRemoved(nodes) =>
-        ReleaseLeaseCondition.WhenMembersRemoved(nodes.union(downedNodes))
+        ReleaseLeaseCondition.WhenMembersRemoved(nodes.union(combinedDowned))
       case _ =>
-        if (downedNodes.isEmpty)
+        if (combinedDowned.isEmpty)
           ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
         else
-          ReleaseLeaseCondition.WhenMembersRemoved(downedNodes)
+          ReleaseLeaseCondition.WhenMembersRemoved(combinedDowned)
     }
   }
 
@@ -291,15 +354,14 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   override def preStart(): Unit = {
     super.preStart()
     if (releaseLeaseCondition == NoLease && strategy.lease.exists(_.checkLease())) {
+      inheritedLeasePending = true
       log.info(
-        "SBR started while lease is already held; scheduling lease release after [{} ms]",
-        releaseLeaseAfter.toMillis)
-      releaseLeaseCondition = ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
+        "SBR started while lease is already held; waiting for initial cluster state before scheduling lease release")
     }
   }
 
   override def postStop(): Unit = {
-    if (releaseLeaseCondition != NoLease) {
+    if (releaseLeaseCondition != NoLease || inheritedLeasePending) {
       log.info(
         "SBR is stopped and owns the lease. The lease will not be released until after the " +
         "lease heartbeat-timeout.")
@@ -308,6 +370,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   }
 
   def receive: Receive = {
+    case _: CurrentClusterState                     => currentClusterStateReceived()
     case SeenChanged(_, seenBy)                     => seenChanged(seenBy)
     case MemberJoined(m)                            => addJoining(m)
     case MemberWeaklyUp(m)                          => addWeaklyUp(m)
@@ -323,9 +386,16 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
     case ReachableDataCenter(dc)                    => reachableDataCenter(dc)
     case LeaderChanged(leaderOption)                => leaderChanged(leaderOption)
     case ReleaseLeaseResult(released)               => releaseLeaseResult(released)
+    case ReleaseLeaseAttemptResult(id, released)    => releaseLeaseAttemptResult(id, released)
+    case ReleaseLeaseTimeout(id)                    => releaseLeaseTimeout(id)
     case Tick                                       => tick()
     case ThisActorSystemQuarantinedEvent(_, remote) => thisActorSystemWasQuarantined(remote)
     case _: ClusterDomainEvent                      => // not interested in other events
+  }
+
+  private def currentClusterStateReceived(): Unit = {
+    waitingForInitialStateForInheritedLease = false
+    resolveInheritedLeaseIfNeeded()
   }
 
   private def leaderChanged(leaderOption: Option[Address]): Unit = {
@@ -356,17 +426,20 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       }
     }
 
+    resolveInheritedLeaseIfNeeded()
+
+    var waitingForLeaseAcquire = false
     if (isResponsible && (!strategy.isAllUnreachableDownOrExiting || strategy.hasDownableIndirectlyConnected) &&
       stableDeadline.isOverdue()) {
       strategy.decide() match {
         case decision: AcquireLeaseDecision =>
           strategy.lease match {
             case Some(lease) =>
-              if (releasingLease) {
+              if (isReleasingLease) {
                 log.debug(
                   "SBR waiting for in-flight lease release to complete before acting on decision [{}]",
                   decision)
-              } else if (lease.checkLease()) {
+              } else if (!releaseLeaseUncertain && lease.checkLease()) {
                 log.info(
                   ClusterLogMarker.sbrLeaseAcquired(decision),
                   "SBR has acquired lease for decision [{}]",
@@ -380,6 +453,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
                   log.debug("SBR delayed attempt to acquire lease for [{} ms]", decision.acquireDelay.toMillis)
                   timers.startSingleTimer(AcquireLease, AcquireLease, decision.acquireDelay)
                 }
+                waitingForLeaseAcquire = true
                 context.become(waitingForLease(decision))
               }
             case None =>
@@ -391,12 +465,14 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       }
     }
 
-    releaseLeaseCondition match {
-      case ReleaseLeaseCondition.WhenTimeElapsed(deadline) =>
-        if (deadline.isOverdue())
-          releaseLease() // reply message is ReleaseLeaseResult, which will update the releaseLeaseCondition
-      case _ =>
-      // no lease or first waiting for downed nodes to be removed
+    if (!waitingForLeaseAcquire) {
+      releaseLeaseCondition match {
+        case ReleaseLeaseCondition.WhenTimeElapsed(deadline) =>
+          if (deadline.isOverdue())
+            releaseLease() // reply message is ReleaseLeaseResult, which will update the releaseLeaseCondition
+        case _ =>
+        // no lease or first waiting for downed nodes to be removed
+      }
     }
   }
 
@@ -428,6 +504,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       acquireLease() // reply message is LeaseResult
 
     case AcquireLeaseResult(holdingLease) =>
+      releaseLeaseUncertain = false
       if (holdingLease) {
         log.info(ClusterLogMarker.sbrLeaseAcquired(decision), "SBR acquired lease for decision [{}]", decision)
         val downedNodes = actOnDecision(decision)
@@ -440,6 +517,8 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
           decision,
           reverseDecision)
         actOnDecision(reverseDecision)
+        inheritedLeasePending = false
+        waitingForInitialStateForInheritedLease = false
         releaseLeaseCondition = NoLease
       }
 
@@ -447,14 +526,49 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       context.become(receive)
 
     case ReleaseLeaseResult(_) =>
-      releasingLease = false // superseded by new acquire release request
+      inFlightReleaseLeaseId = None
+      timers.cancel(ReleaseLeaseTimeoutKey)
+    case ReleaseLeaseAttemptResult(id, _) =>
+      if (inFlightReleaseLeaseId.contains(id)) {
+        inFlightReleaseLeaseId = None
+        timers.cancel(ReleaseLeaseTimeoutKey)
+      }
+    case ReleaseLeaseTimeout(id) =>
+      if (inFlightReleaseLeaseId.contains(id)) {
+        inFlightReleaseLeaseId = None
+        releaseLeaseUncertain = true
+      }
     case Tick => // ignore ticks while waiting
     case _    =>
       stash()
   }
 
+  private def releaseLeaseAttemptResult(id: Long, released: Boolean): Unit = {
+    if (inFlightReleaseLeaseId.contains(id)) {
+      inFlightReleaseLeaseId = None
+      timers.cancel(ReleaseLeaseTimeoutKey)
+      releaseLeaseResult(released)
+    } else {
+      log.debug("Ignoring stale release lease result [{}] for attempt [{}]", released, id)
+    }
+  }
+
+  private def releaseLeaseTimeout(id: Long): Unit = {
+    if (inFlightReleaseLeaseId.contains(id)) {
+      log.warning(
+        "SBR lease release attempt [{}] timed out after [{} ms]",
+        id,
+        strategy.lease.map(_.settings.timeoutSettings.operationTimeout.toMillis).getOrElse(0L))
+      inFlightReleaseLeaseId = None
+      releaseLeaseUncertain = true
+      releaseLeaseResult(false)
+    }
+  }
+
   private def releaseLeaseResult(released: Boolean): Unit = {
-    releasingLease = false
+    inFlightReleaseLeaseId = None
+    timers.cancel(ReleaseLeaseTimeoutKey)
+    releaseLeaseUncertain = !released
     releaseLeaseCondition match {
       case ReleaseLeaseCondition.WhenTimeElapsed(deadline) =>
         if (released && deadline.isOverdue()) {
@@ -555,7 +669,6 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private[sbr] def reachabilityChanged(r: Reachability): Unit = {
     val selfObserversBefore =
       strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
-    val unreachableBefore = strategy.unreachable
     strategy.setReachability(r)
     val selfObserversAfter =
       strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
@@ -564,13 +677,6 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
         "SBR reachability of self changed from [{}] to [{}], resetting stable deadline",
         selfObserversBefore,
         selfObserversAfter)
-      resetStableDeadline()
-      updateReachabilityChangedStats()
-    } else if (strategy.unreachable != unreachableBefore) {
-      log.debug(
-        "SBR effective unreachable changed from [{}] to [{}], resetting stable deadline",
-        unreachableBefore,
-        strategy.unreachable)
       resetStableDeadline()
       updateReachabilityChangedStats()
     }
@@ -614,7 +720,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
             "The cluster size is [{}] and static-quorum.quorum-size is [{}]. You should not add " +
             "more than [{}] (static-quorum.size * 2 - 1) members to the cluster. If the exceeded cluster size " +
             "remains when a SBR decision is needed it will down all nodes.",
-            s.membersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size,
+            s.membersWithRole.size,
             s.quorumSize,
             s.quorumSize * 2 - 1)
       case _ => // ok
@@ -638,6 +744,9 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       log.debug("SBR leaving [{}]", m)
       mutateMemberInfo(resetStable = false) { () =>
         strategy.add(m)
+        if (m.uniqueAddress == selfUniqueAddress) mutateResponsibilityInfo { () =>
+          selfMemberAdded = true
+        }
       }
     }
   }
@@ -666,7 +775,6 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
     if (selfDc == m.dataCenter) {
       log.debug("SBR add Joining/WeaklyUp [{}]", m)
       strategy.add(m)
-      warnIfTooManyMembers()
     }
   }
 
@@ -687,11 +795,10 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
           log.debug("SBR remove [{}]", m)
           val selfObserversBefore =
             strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
-          val unreachableExcludingRemovedBefore = strategy.unreachable - m.uniqueAddress
           strategy.remove(m)
           val selfObserversAfter =
             strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
-          if (selfObserversAfter != selfObserversBefore || strategy.unreachable != unreachableExcludingRemovedBefore) {
+          if (selfObserversAfter != selfObserversBefore) {
             log.debug("SBR reachability changed on remove of [{}], resetting stable deadline", m)
             resetStableDeadline()
             updateReachabilityChangedStats()
@@ -717,10 +824,22 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private def releaseLease(): Unit = {
     implicit val ec: ExecutionContext = internalDispatcher
     strategy.lease.foreach { l =>
-      if (!releasingLease && releaseLeaseCondition != NoLease) {
-        releasingLease = true
+      if (!isReleasingLease && releaseLeaseCondition != NoLease) {
+        nextReleaseLeaseId += 1L
+        val id = nextReleaseLeaseId
+        inFlightReleaseLeaseId = Some(id)
+        val opTimeout = l.settings.timeoutSettings.operationTimeout
+        val timeout =
+          if (opTimeout > Duration.Zero) opTimeout
+          else if (l.settings.timeoutSettings.heartbeatTimeout > Duration.Zero)
+            l.settings.timeoutSettings.heartbeatTimeout
+          else releaseLeaseAfter.max(1.second)
+        timers.startSingleTimer(ReleaseLeaseTimeoutKey, ReleaseLeaseTimeout(id), timeout)
         log.debug("SBR releasing lease")
-        l.release().recover { case _ => false }.map(ReleaseLeaseResult.apply).pipeTo(self)
+        l.release()
+          .recover { case _ => false }
+          .map(ReleaseLeaseAttemptResult(id, _))
+          .pipeTo(self)
       }
     }
   }
