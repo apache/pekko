@@ -30,7 +30,7 @@ import pekko.stream.{ AbruptStageTerminationException, Attributes, Inlet, SinkSh
  */
 @InternalApi private[pekko] object CountSink
     extends GraphStageWithMaterializedValue[SinkShape[Any], Future[Long]] {
-  private val in = Inlet[Any]("seq.in")
+  private val in = Inlet[Any]("countSink.in")
   override def shape: SinkShape[Any] = SinkShape.of(in)
   override def toString: String = "CountSink"
   override protected def initialAttributes: Attributes = DefaultAttributes.countSink
