@@ -136,5 +136,102 @@ class JoinConfigCompatCheckClusterSpec extends PekkoSpec {
       checkInitJoin(oldConfig, ConfigUtil.adaptAkkaToPekkoConfig(newConfig)).getClass should ===(classOf[Invalid])
     }
 
+    "be invalid without throwing when toCheck is empty" in {
+      val actualConfig =
+        ConfigFactory.parseString("""
+        pekko.cluster.downing-provider-class = "org.apache.pekko.cluster.sbr.SplitBrainResolverProvider"
+        """).withFallback(system.settings.config)
+      joinConfigCompatChecker.check(ConfigFactory.empty(), actualConfig) shouldBe a[Invalid]
+    }
+
+    "be invalid without throwing when downing-provider-class is missing from toCheck" in {
+      val actualConfig =
+        ConfigFactory.parseString("""
+        pekko.cluster.downing-provider-class = "org.apache.pekko.cluster.sbr.SplitBrainResolverProvider"
+        """).withFallback(system.settings.config)
+      val toCheck = ConfigFactory.parseString("""pekko.version = "1.1.0" """)
+      joinConfigCompatChecker.check(toCheck, actualConfig) shouldBe a[Invalid]
+    }
+
+    "be invalid without throwing when downing-provider-class has wrong type or is null" in {
+      val actualConfig =
+        ConfigFactory.parseString("""
+        pekko.cluster.downing-provider-class = "org.apache.pekko.cluster.sbr.SplitBrainResolverProvider"
+        """).withFallback(system.settings.config)
+      val listVal = ConfigFactory.parseString("""pekko.cluster.downing-provider-class = [1, 2]""")
+      val objVal = ConfigFactory.parseString("""pekko.cluster.downing-provider-class = { nested = "x" }""")
+      val nullVal = ConfigFactory.parseString("""pekko.cluster.downing-provider-class = null""")
+      val scalarPrefixVal = ConfigFactory.parseString("""pekko = 123""")
+      val scalarClusterPrefixVal = ConfigFactory.parseString("""pekko.cluster = 123""")
+      val sbrWrongTypeVal = ConfigFactory.parseString("""
+        pekko.cluster.downing-provider-class = "org.apache.pekko.cluster.sbr.SplitBrainResolverProvider"
+        pekko.cluster.split-brain-resolver.active-strategy = [1, 2]
+      """)
+
+      joinConfigCompatChecker.check(listVal, actualConfig) shouldBe a[Invalid]
+      joinConfigCompatChecker.check(objVal, actualConfig) shouldBe a[Invalid]
+      joinConfigCompatChecker.check(nullVal, actualConfig) shouldBe a[Invalid]
+      joinConfigCompatChecker.check(scalarPrefixVal, actualConfig) shouldBe a[Invalid]
+      joinConfigCompatChecker.check(scalarClusterPrefixVal, actualConfig) shouldBe a[Invalid]
+      joinConfigCompatChecker.check(sbrWrongTypeVal, actualConfig) shouldBe a[Invalid]
+    }
+
+    "be invalid without throwing when downing-provider-class is missing from actualConfig" in {
+      val toCheck =
+        ConfigFactory.parseString("""
+        pekko.cluster.downing-provider-class = "org.apache.pekko.cluster.sbr.SplitBrainResolverProvider"
+        """)
+      joinConfigCompatChecker.check(toCheck, ConfigFactory.empty()) shouldBe a[Invalid]
+    }
+
+    "not leak sensitive nested subtrees on scalar parent-prefix probes or crash on malformed keys" in {
+      val seedConfig =
+        ConfigFactory.parseString("""
+        myapp.db.password = "top-secret"
+        myapp.other.host = "db.internal"
+        pekko.cluster.configuration-compatibility-check.sensitive-config-paths.myapp = ["myapp.db.password"]
+        """).withFallback(system.settings.config)
+      val seedSettings = new ClusterSettings(seedConfig, system.name)
+
+      // Scalar probe at parent path `myapp.db` must not extract the `myapp.db` ConfigObject containing `password`
+      val probeJoiningConfig = ConfigFactory.parseString("""
+        myapp.db = "probe"
+        myapp.other.host = "db.internal"
+      """)
+      val nonSensitiveKeys = JoinConfigCompatChecker.removeSensitiveKeys(probeJoiningConfig, seedSettings)
+      nonSensitiveKeys should contain("myapp.db")
+      val filteredReply = JoinConfigCompatChecker.filterWithKeys(nonSensitiveKeys, seedConfig)
+      filteredReply.hasPath("myapp.db.password") should ===(false)
+      filteredReply.hasPath("myapp.db") should ===(false)
+      filteredReply.getString("myapp.other.host") should ===("db.internal")
+
+      // Malformed path expressions in requiredKeys must be ignored without throwing ConfigException.BadPath
+      val malformedFiltered =
+        JoinConfigCompatChecker.filterWithKeys(
+          scala.collection.immutable.Seq("$bad..path", "\"unclosed", "myapp.other.host"),
+          seedConfig)
+      malformedFiltered.getString("myapp.other.host") should ===("db.internal")
+    }
+
+    "preserve object-valued requiredKeys while stripping nested sensitive keys on the sending side" in {
+      val localConfig =
+        ConfigFactory.parseString("""
+        myapp.weights.a = 1
+        myapp.weights.b = 2
+        myapp.weights.secret = "top-secret"
+        pekko.cluster.configuration-compatibility-check.sensitive-config-paths.myapp = ["myapp.weights.secret"]
+        """).withFallback(system.settings.config)
+      val localSettings = new ClusterSettings(localConfig, system.name)
+
+      val filtered =
+        JoinConfigCompatChecker.filterRequiredKeys(
+          scala.collection.immutable.Seq("myapp.weights"),
+          localConfig,
+          localSettings)
+      filtered.getInt("myapp.weights.a") should ===(1)
+      filtered.getInt("myapp.weights.b") should ===(2)
+      filtered.hasPath("myapp.weights.secret") should ===(false)
+    }
+
   }
 }

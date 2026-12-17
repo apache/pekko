@@ -20,7 +20,7 @@ import org.apache.pekko
 import pekko.actor.ExtendedActorSystem
 import pekko.annotation.{ DoNotInherit, InternalApi }
 
-import com.typesafe.config.{ Config, ConfigFactory, ConfigValue }
+import com.typesafe.config.{ Config, ConfigException, ConfigFactory, ConfigValue, ConfigValueType }
 
 abstract class JoinConfigCompatChecker {
 
@@ -99,20 +99,55 @@ object JoinConfigCompatChecker {
 
   /**
    * INTERNAL API
-   * Builds a new Config object containing only the required entries defined by `requiredKeys`
-   *
-   * This method is used from the joining side to prepare the [[com.typesafe.config.Config]] instance that will be sent over the wire.
-   * We don't send the full config to avoid unnecessary data transfer, but also to avoid leaking any sensitive
-   * information that users may have added to their configuration.
+   * Builds a new Config object containing only the non-object leaf entries defined by `requiredKeys`.
    */
   @InternalApi
   private[cluster] def filterWithKeys(requiredKeys: im.Seq[String], config: Config): Config = {
+    val filtered = scala.collection.mutable.Map.empty[String, ConfigValue]
+    requiredKeys.foreach { key =>
+      try {
+        if (config.hasPath(key)) {
+          val value = config.getValue(key)
+          // entrySet() only yields leaf values; skip OBJECT subtrees so a scalar parent-prefix probe
+          // cannot extract nested sensitive keys from `config`.
+          if (value.valueType() != ConfigValueType.OBJECT)
+            filtered.put(key, value)
+        }
+      } catch {
+        case _: ConfigException.BadPath | _: ConfigException.NotResolved =>
+        // ignore malformed or unresolved path expressions
+      }
+    }
+    ConfigFactory.parseMap(filtered.asJava)
+  }
 
-    val filtered = for {
-      key <- requiredKeys if config.hasPath(key)
-    } yield (key, config.getValue(key))
-
-    ConfigFactory.parseMap(filtered.toMap.asJava)
+  /**
+   * INTERNAL API
+   * Builds a new Config object from local `config` for the checker's `requiredKeys`,
+   * expanding any OBJECT-valued required keys into their leaf paths before removing sensitive keys.
+   */
+  @InternalApi
+  private[cluster] def filterRequiredKeys(
+      requiredKeys: im.Seq[String],
+      config: Config,
+      clusterSettings: ClusterSettings): Config = {
+    val leafKeys = im.Vector.newBuilder[String]
+    requiredKeys.foreach { key =>
+      try {
+        if (config.hasPath(key)) {
+          if (config.getValue(key).valueType() == ConfigValueType.OBJECT) {
+            config.withOnlyPath(key).entrySet().asScala.foreach(entry => leafKeys += entry.getKey)
+          } else {
+            leafKeys += key
+          }
+        }
+      } catch {
+        case _: ConfigException.BadPath | _: ConfigException.NotResolved =>
+        // ignore malformed or unresolved path expressions
+      }
+    }
+    val nonSensitiveKeys = removeSensitiveKeys(leafKeys.result(), clusterSettings)
+    filterWithKeys(nonSensitiveKeys, config)
   }
 
   /**
