@@ -111,5 +111,64 @@ class MembershipStateSpec extends AnyWordSpec with Matchers {
 
       membershipState.gossipTargetsForExitingMembers(theExiting) should ===(Set(a1, a2, a5, a6, a9))
     }
+
+    "not need gossip speedup in a healthy converged multi-DC cluster" in {
+      val gossip = Gossip(SortedSet(a1, a2, b1, b2))
+        .seen(a1.uniqueAddress)
+        .seen(a2.uniqueAddress)
+        .seen(b1.uniqueAddress)
+        .seen(b2.uniqueAddress)
+      val membershipState = MembershipState(gossip, a1.uniqueAddress, "dc-a", 2)
+
+      membershipState.isGossipSpeedupNeeded should ===(false)
+    }
+
+    "not need gossip speedup when only a remote-DC member is Down" in {
+      val b2Down = b2.copy(MemberStatus.Down)
+      val gossip = Gossip(SortedSet(a1, a2, b1, b2Down))
+        .seen(a1.uniqueAddress)
+        .seen(a2.uniqueAddress)
+        .seen(b1.uniqueAddress)
+      val membershipState = MembershipState(gossip, a1.uniqueAddress, "dc-a", 2)
+
+      membershipState.isGossipSpeedupNeeded should ===(false)
+    }
+
+    "need gossip speedup in a multi-DC cluster when a local-DC member is Down" in {
+      val a2Down = a2.copy(MemberStatus.Down)
+      val gossip = Gossip(SortedSet(a1, a2Down, b1, b2))
+        .seen(a1.uniqueAddress)
+        .seen(b1.uniqueAddress)
+        .seen(b2.uniqueAddress)
+      val membershipState = MembershipState(gossip, a1.uniqueAddress, "dc-a", 2)
+
+      membershipState.isGossipSpeedupNeeded should ===(true)
+    }
+
+    "need gossip speedup in a multi-DC cluster when fewer than half of local-DC members have seen the gossip" in {
+      val gossip = Gossip(SortedSet(a1, a2, a3, a4, b1, b2))
+        .seen(a1.uniqueAddress)
+        .seen(b1.uniqueAddress)
+        .seen(b2.uniqueAddress)
+      val membershipState = MembershipState(gossip, a1.uniqueAddress, "dc-a", 2)
+
+      membershipState.isGossipSpeedupNeeded should ===(true)
+    }
+
+    "compute gossip speedup accurately in a single-DC cluster" in {
+      val convergedGossip = Gossip(SortedSet(a1, a2, a3, a4))
+        .seen(a1.uniqueAddress)
+        .seen(a2.uniqueAddress)
+      MembershipState(convergedGossip, a1.uniqueAddress, "dc-a", 2).isGossipSpeedupNeeded should ===(false)
+
+      val unseenGossip = Gossip(SortedSet(a1, a2, a3, a4)).seen(a1.uniqueAddress)
+      MembershipState(unseenGossip, a1.uniqueAddress, "dc-a", 2).isGossipSpeedupNeeded should ===(true)
+
+      val downGossip = Gossip(SortedSet(a1, a2.copy(MemberStatus.Down), a3, a4))
+        .seen(a1.uniqueAddress)
+        .seen(a3.uniqueAddress)
+        .seen(a4.uniqueAddress)
+      MembershipState(downGossip, a1.uniqueAddress, "dc-a", 2).isGossipSpeedupNeeded should ===(true)
+    }
   }
 }

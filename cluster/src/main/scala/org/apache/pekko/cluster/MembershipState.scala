@@ -237,6 +237,16 @@ import pekko.cluster.MemberStatus._
       Set.empty
   }
 
+  def isGossipSpeedupNeeded: Boolean = {
+    if (latestGossip.isMultiDc) {
+      latestGossip.members.exists(m => m.status == Down && m.dataCenter == selfDc) ||
+      latestGossip.overview.seen.count(isInSameDc) < latestGossip.members.count(_.dataCenter == selfDc) / 2
+    } else {
+      latestGossip.members.exists(m => m.status == Down) ||
+      latestGossip.overview.seen.size < latestGossip.members.size / 2
+    }
+  }
+
 }
 
 /**
