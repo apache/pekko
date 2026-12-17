@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "class": "generated-docs",
+      "include": "^docs/src/main/(paradox|categories)/.*\\.[mM][dD]$"
+    },
+    {
+      "class": "prose",
+      "include": "\\.[mM][dD]$",
+      "exclude": "(^|/)src/"
+    },
+    {
+      "class": "prose",
+      "include": "^remote/src/test/resources/ssl/(pem/)?README\\.md$"
+    }
+  ]
+}
