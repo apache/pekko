@@ -325,10 +325,19 @@ class SplitBrainResolverSpec
       assertDowning(side1 ++ side2)
     }
 
-    "not count joining node, but down it: {B, D} | {Aj, C} => {B, D}" in new Setup2(role = None) {
+    "not count joining node, but down it: {B, D} | {C, Ej} => {B, D}" in new Setup2(role = None) {
+      side1 = Set(memberB, memberD)
+      side2 = Set(memberC, joining(memberE))
+      assertDowning(side2)
+    }
+
+    "detect edge case when unreachable joining node has lowest address: {B, D} | {Aj, C}" in new Setup2(role = None) {
       side1 = Set(memberB, memberD)
       side2 = Set(joining(memberA), memberC)
-      assertDowning(side2)
+      // If Aj became Up on side2 simultaneously with the partition, {A, C} would win the 2-2 tie via lowest address A,
+      // so side1 must conservatively DownAll while side2 downs itself.
+      strategy(side1).decide() should ===(DownAll)
+      strategy(side2).decide() should ===(DownReachable)
     }
 
     "down minority partition and joining node: {A, Bj} | {C, D, E} => {C, D, E}" in new Setup2(role = None) {
@@ -426,6 +435,37 @@ class SplitBrainResolverSpec
       decision2 should ===(DownUnreachable)
       // A is already Exiting so not downed
       strategy2.nodesToDown(decision2) should ===(side1Nodes - memberA.uniqueAddress)
+    }
+
+    "detect edge case when remote lowest-address member is Leaving and another remote member is Joining" in {
+      val setup = new Setup2(role = None) {
+        // Pre-partition converged state: {A(Up, leader), B(Up), C(Up), D(Joining)}
+        // Partition S1={A, D} | S2={B, C}. Leader A promotes D -> Up on S1.
+        side1 = Set(memberA, memberD)
+        side2 = Set(memberB, memberC)
+      }
+      import setup._
+      // S1 sees equal sizes (2 == 2) with lowest address A reachable -> DownUnreachable
+      strategy(side1).decide() should ===(DownUnreachable)
+
+      // On S2, D is still Joining and local leave(A) marked A Leaving.
+      // Edge-case check must include unreachable Leaving/Joining members in ms so tie-break sees lowest A unreachable.
+      side1 = Set(leaving(memberA), joining(memberD))
+      strategy(side2).decide() should ===(DownAll)
+    }
+
+    "detect edge case when remote lowest-address member with matching role is Joining" in {
+      val setup = new Setup2(role = Some("role2")) {
+        // C and D have role2; A has no role2 and is the lowest-address DC leader on S1 promoting C(Joining) -> Up.
+        side1 = Set(memberA, memberC)
+        side2 = Set(memberD)
+      }
+      import setup._
+      strategy(side1).decide() should ===(DownUnreachable)
+
+      // On S2, C is still Joining. Edge-case check must include unreachable Joining C in ms for tie-break.
+      side1 = Set(memberA, joining(memberC))
+      strategy(side2).decide() should ===(DownAll)
     }
 
     "down indirectly connected: {(A, B)} => {}" in new Setup2(role = None) {
@@ -771,6 +811,39 @@ class SplitBrainResolverSpec
       // joining A shouldn't matter when downIfAlone = false
       strategy(side1).decide() should ===(DownUnreachable)
       strategy(side2).decide() should ===(DownReachable)
+    }
+
+    "detect edge case when local Joining member would inflate own-side count under downIfAlone" in {
+      val setup = new Setup2(role = None) {
+        // Pre-partition: {E(Up, oldest, leader), B(Up), C(Leaving)}. S1={E} moves C -> Exiting.
+        side1 = Set(memberE)
+        side2 = Set(memberB, exiting(memberC))
+      }
+      import setup._
+      // S1 sees 1 vs 1 -> keeps oldest E
+      strategy(side1).decide() should ===(DownUnreachable)
+
+      // On S2, C is still Leaving and newly joined D is Joining.
+      // Edge-case check must NOT count local Joining D on S2's own side (otherwise S2 sees 2 vs 1 -> split-brain).
+      side2 = Set(memberB, leaving(memberC), joining(memberD))
+      strategy(side2).decide() should ===(DownAll)
+    }
+
+    "detect edge case when remote Leaving member is still Up on other side under downIfAlone" in {
+      val setup = new Setup2(role = None) {
+        // Pre-partition: {E(Up, oldest), D(Leaving), B(Up, leader), C(Up)}. S2={B, C} moves D -> Exiting.
+        side1 = Set(memberE, exiting(memberD))
+        side2 = Set(memberB, memberC)
+      }
+      import setup._
+      // S2 sees oldest E alone (1 vs 2) -> DownUnreachable
+      strategy(side2).decide() should ===(DownUnreachable)
+
+      // On S1, D is still Leaving and local leave(C) marked remote C Leaving.
+      // Edge-case check must still count unreachable Leaving C on S2 (so S1 sees 1 vs 2 -> DownAll, no split-brain).
+      side1 = Set(memberE, leaving(memberD))
+      side2 = Set(memberB, leaving(memberC))
+      strategy(side1).decide() should ===(DownAll)
     }
 
     "down indirectly connected: {(A, B), C} => {C}" in new Setup2 {
