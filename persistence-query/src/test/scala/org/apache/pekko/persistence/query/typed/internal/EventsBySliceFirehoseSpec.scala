@@ -397,6 +397,28 @@ class EventsBySliceFirehoseSpec
       // EventsBySliceFirehose extension after the firehose has been shutdown
     }
 
+    "deduplicate firehose copy of event delivered during catchup only" in new Setup {
+      override def pluginId = "events-by-slice-firehose-with-deduplication"
+
+      // env0 is delivered by catchup while still in CatchUpOnly mode
+      catchupPublisher.sendNext(allEnvelopes(0))
+      outProbe.request(10)
+      outProbe.expectNext(allEnvelopes(0))
+
+      // firehose copy of env1 only sets the offset, catchup env1 switches to Both
+      firehosePublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNoMessage()
+      catchupPublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNext(allEnvelopes(1))
+
+      // the firehose copy of the CatchUpOnly-era env0 must not be emitted again
+      firehosePublisher.sendNext(allEnvelopes(0))
+      outProbe.expectNoMessage() // deduplicate
+
+      firehosePublisher.sendNext(allEnvelopes(2))
+      outProbe.expectNext(allEnvelopes(2))
+    }
+
     "deduplicate when emitting from both" in new Setup {
       override def pluginId = "events-by-slice-firehose-with-deduplication"
 

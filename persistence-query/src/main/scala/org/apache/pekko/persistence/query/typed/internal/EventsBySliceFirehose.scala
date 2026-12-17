@@ -689,7 +689,10 @@ import com.typesafe.config.Config
               if (!tryPushFirehoseValue(deduplicate = true))
                 tryPushCatchupValue(deduplicate = true)
             case CatchUpOnly =>
-              tryPushCatchupValue(deduplicate = false)
+              // Record catchup pushes in the deduplication cache so that the firehose
+              // copy of an event delivered before switching to Both mode is recognized
+              // as a duplicate when it arrives after the switch.
+              tryPushCatchupValue(deduplicate = true)
           }
         }
 
