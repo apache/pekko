@@ -1339,16 +1339,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   def gossipSpeedupTick(): Unit =
     if (isGossipSpeedupNeeded) gossip()
 
-  def isGossipSpeedupNeeded: Boolean = {
-    if (latestGossip.isMultiDc) {
-      latestGossip.members.exists(m => m.status == Down || m.dataCenter == cluster.selfDataCenter) ||
-      latestGossip.overview.seen
-        .count(membershipState.isInSameDc) < latestGossip.members.count(_.dataCenter == cluster.selfDataCenter) / 2
-    } else {
-      latestGossip.members.exists(m => m.status == Down) ||
-      latestGossip.overview.seen.size < latestGossip.members.size / 2
-    }
-  }
+  def isGossipSpeedupNeeded: Boolean =
+    membershipState.isGossipSpeedupNeeded
 
   /**
    * Sends full gossip to `n` other random members.
