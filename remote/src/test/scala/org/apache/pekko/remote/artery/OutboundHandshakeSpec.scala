@@ -280,6 +280,51 @@ class OutboundHandshakePendingMessageSpec extends OutboundHandshakeSpecBase("""
         }
       } finally downstream.cancel()
     }
+
+    "retry HandshakeReq immediately when downstream pulls after a backpressured retry tick" in {
+      val inboundContext = new TestInboundContext(localAddress = addressA)
+      val outboundContext = inboundContext.association(addressB.address)
+      val (_, downstream) = setupStream(outboundContext, retryInterval = 1.second)
+
+      try {
+        downstream.request(1)
+        downstream.expectNext(HandshakeReq(addressA, addressB.address))
+
+        // Downstream has no demand (e.g. TCP RestartFlow is in backoff) when HandshakeRetryTick fires.
+        advanceHandshakeTimer()
+
+        // Pulling must push the overdue retry HandshakeReq immediately without waiting another retryInterval.
+        downstream.request(1)
+        downstream.expectNext(HandshakeReq(addressA, addressB.address))
+
+        // Multiple ticks while backpressured must coalesce into a single retry HandshakeReq.
+        advanceHandshakeTimer()
+        advanceHandshakeTimer()
+        advanceHandshakeTimer()
+        downstream.request(2)
+        downstream.expectNext(HandshakeReq(addressA, addressB.address))
+        downstream.expectNoMessage(100.millis)
+      } finally downstream.cancel()
+    }
+
+    "not send a deferred retry HandshakeReq after handshake completes" in {
+      val inboundContext = new TestInboundContext(localAddress = addressA)
+      val outboundContext = inboundContext.association(addressB.address)
+      val (upstream, downstream) = setupStream(outboundContext, retryInterval = 1.second)
+
+      try {
+        downstream.request(1)
+        downstream.expectNext(HandshakeReq(addressA, addressB.address))
+
+        // Tick fires while backpressured, then handshake completes before downstream pulls again.
+        advanceHandshakeTimer()
+        inboundContext.completeHandshake(addressB)
+
+        upstream.sendNext("msg1")
+        downstream.request(1)
+        downstream.expectNext("msg1")
+      } finally downstream.cancel()
+    }
   }
 
 }

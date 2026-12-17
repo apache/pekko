@@ -18,13 +18,17 @@
 package org.apache.pekko.remote.artery
 
 import scala.annotation.tailrec
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
 import scala.concurrent.duration._
+import scala.util.Failure
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
+import pekko.actor.ActorRef
 import pekko.actor.AllDeadLetters
 import pekko.actor.ExtendedActorSystem
 import pekko.dispatch.sysmsg.DeathWatchNotification
@@ -33,10 +37,12 @@ import pekko.remote.RemoteActorRefProvider
 import pekko.remote.UniqueAddress
 import pekko.remote.artery.Encoder.OutboundCompressionAccess
 import pekko.remote.artery.OutboundHandshake.HandshakeReq
+import pekko.remote.artery.compress.CompressionTable
 import pekko.stream.Attributes
 import pekko.stream.FlowShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
+import pekko.stream.StreamDetachedException
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
@@ -74,7 +80,10 @@ class OutboundHandshakeAssociationSpec
   private case class Output(streamId: Int, downstream: TestSubscriber.Probe[EnvelopeBuffer])
   private case class Encoded(streamId: Int, message: AnyRef)
 
-  private class ControlledTransport(deferFirstCompletion: Boolean, failFirstStart: Boolean)
+  private class ControlledTransport(
+      deferFirstCompletion: Boolean,
+      failFirstStart: Boolean,
+      deferOrdinaryCompletion: Boolean = false)
       extends ArteryTransport(
         system.asInstanceOf[ExtendedActorSystem],
         RARP(system).provider.asInstanceOf[RemoteActorRefProvider]) {
@@ -82,8 +91,12 @@ class OutboundHandshakeAssociationSpec
 
     val outputs = TestProbe()(system)
     val encoded = TestProbe()(system)
+    val compressionCleared = TestProbe()(system)
+    val encoderStopped = TestProbe()(system)
+    val rawClearResult = TestProbe()(system)
     val completionGate = Promise[Done]()
     private var firstControl = true
+    private var firstOrdinary = true
     private var failStart = failFirstStart
 
     override protected def startTransport(): Unit = ()
@@ -103,6 +116,22 @@ class OutboundHandshakeAssociationSpec
           envelope
         }
         .viaMat(super.createEncoder(pool, streamId))(Keep.right)
+        .watchTermination(Keep.both)
+        .mapMaterializedValue { case (delegate, terminated) =>
+          terminated.onComplete(_ => encoderStopped.ref ! streamId)(ExecutionContext.parasitic)
+          new OutboundCompressionAccess {
+            override def changeActorRefCompression(table: CompressionTable[ActorRef]): Future[Done] =
+              delegate.changeActorRefCompression(table)
+            override def changeClassManifestCompression(table: CompressionTable[String]): Future[Done] =
+              delegate.changeClassManifestCompression(table)
+            override def clearCompression(): Future[Done] = {
+              compressionCleared.ref ! streamId
+              val result = delegate.clearCompression()
+              result.onComplete(r => rawClearResult.ref ! (streamId, r))(ExecutionContext.parasitic)
+              result
+            }
+          }
+        }
 
     override def outboundTestFlow(context: OutboundContext): Flow[OutboundEnvelope, OutboundEnvelope, NotUsed] =
       if (failStart) {
@@ -125,8 +154,11 @@ class OutboundHandshakeAssociationSpec
         context: OutboundContext,
         streamId: Int,
         pool: EnvelopeBufferPool): Sink[EnvelopeBuffer, Future[Done]] = {
-      val deferCompletion = streamId == ArteryTransport.ControlStreamId && firstControl && deferFirstCompletion
+      val deferControl = streamId == ArteryTransport.ControlStreamId && firstControl && deferFirstCompletion
       if (streamId == ArteryTransport.ControlStreamId) firstControl = false
+      val deferOrdinary = streamId == ArteryTransport.OrdinaryStreamId && firstOrdinary && deferOrdinaryCompletion
+      if (streamId == ArteryTransport.OrdinaryStreamId) firstOrdinary = false
+      val deferCompletion = deferControl || deferOrdinary
       Flow[EnvelopeBuffer]
         .watchTermination(Keep.right)
         .toMat(TestSink[EnvelopeBuffer]()(system))(Keep.both)
@@ -157,8 +189,11 @@ class OutboundHandshakeAssociationSpec
     }
   }
 
-  private class Fixture(deferFirstCompletion: Boolean = false, failFirstStart: Boolean = false) {
-    val transport = new ControlledTransport(deferFirstCompletion, failFirstStart)
+  private class Fixture(
+      deferFirstCompletion: Boolean = false,
+      failFirstStart: Boolean = false,
+      deferOrdinaryCompletion: Boolean = false) {
+    val transport = new ControlledTransport(deferFirstCompletion, failFirstStart, deferOrdinaryCompletion)
     val deadLetters = TestProbe()
     val quarantines = TestProbe()
     system.eventStream.subscribe(deadLetters.ref, classOf[AllDeadLetters])
@@ -540,6 +575,49 @@ class OutboundHandshakeAssociationSpec
           f.association.associationState.isQuarantined() should ===(false)
         } finally f.close()
       }
+    }
+
+    "complete handshake even when a stopping ordinary stream encoder has already detached" in {
+      val f = new Fixture(deferOrdinaryCompletion = true)
+      try {
+        // Cancel the ordinary stream and wait until its Encoder stage has actually stopped/detached,
+        // while deferring stream completion so lazyRestart has not yet cleared outboundCompressionAccess.
+        f.ordinary.downstream.cancel()
+        f.transport.encoderStopped.expectMsg(ArteryTransport.OrdinaryStreamId)
+        f.association.completeHandshake(peer).futureValue should ===(Done)
+        f.transport.rawClearResult.expectMsgType[(Int, Try[Done])] match {
+          case (ArteryTransport.OrdinaryStreamId,
+                Failure(_: StreamDetachedException)) => // expected
+          case other =>
+            fail(s"Expected StreamDetachedException from detached Encoder, got $other")
+        }
+        f.association.associationState.uniqueRemoteAddress() should ===(Some(peer))
+
+        f.transport.completionGate.success(Done)
+        awaitAssert {
+          f.association.isStreamActive(Association.OrdinaryQueueIndex) should ===(false)
+        }
+      } finally f.close()
+    }
+
+    "keep clearing ordinary stream compression after control stream restarts" in {
+      val f = new Fixture
+      try {
+        f.association.completeHandshake(peer).futureValue should ===(Done)
+        f.transport.compressionCleared.expectMsg(ArteryTransport.OrdinaryStreamId)
+
+        // Stop the control stream and wait for its lazyRestart while the ordinary stream stays active.
+        f.control.downstream.cancel()
+        awaitAssert {
+          f.association.isStreamActive(Association.ControlQueueIndex) should ===(false)
+        }
+        f.association.isStreamActive(Association.OrdinaryQueueIndex) should ===(true)
+
+        // When the peer restarts with a new UID, completeHandshake must still clear compression on the live ordinary Encoder.
+        val nextPeer = peer.copy(uid = peer.uid + 1)
+        f.association.completeHandshake(nextPeer).futureValue should ===(Done)
+        f.transport.compressionCleared.expectMsg(ArteryTransport.OrdinaryStreamId)
+      } finally f.close()
     }
   }
 }
