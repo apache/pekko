@@ -30,8 +30,7 @@ import pekko.NotUsed
 import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOptionJava, ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 object SubFlow {
@@ -171,7 +170,7 @@ final class SubFlow[In, Out, Mat](
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns `Optional`
+   * '''Emits when''' the mapping function returns a non-empty `Optional`
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -182,9 +181,7 @@ final class SubFlow[In, Out, Mat](
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): SubFlow[In, T, Mat] =
-    new SubFlow(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new SubFlow(delegate.via(new MapOptionJava[Out, T](f)))
 
   /**
    * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
