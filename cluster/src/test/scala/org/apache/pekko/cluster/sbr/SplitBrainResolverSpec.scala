@@ -1227,7 +1227,8 @@ class SplitBrainResolverSpec
         role: Option[String],
         val testLease: TestLease,
         downAllWhenUnstable: FiniteDuration = Duration.Zero,
-        tickInterval: FiniteDuration = Duration.Zero)
+        tickInterval: FiniteDuration = Duration.Zero,
+        releaseAfter: FiniteDuration = 10.seconds)
         extends Setup(
           stableAfter,
           new LeaseMajority(
@@ -1235,7 +1236,7 @@ class SplitBrainResolverSpec
             role,
             testLease,
             acquireLeaseDelayForMinority = 20.millis,
-            releaseAfter = 10.seconds,
+            releaseAfter = releaseAfter,
             selfUniqueAddress),
           selfUniqueAddress,
           downAllWhenUnstable,
@@ -1808,6 +1809,121 @@ class SplitBrainResolverSpec
       tick()
       // all reachable + all indirectly connected
       expectDownCalled(memberA, memberB, memberC)
+      stop()
+    }
+
+    "update releaseLeaseCondition when acting via checkLease fast path so lease is not released in the same tick" in
+    new SetupLeaseMajority(
+      stableAfter = Duration.Zero,
+      memberA.uniqueAddress,
+      role = None,
+      new TestLease(testLeaseSettings, extSystem),
+      tickInterval = 100.seconds,
+      releaseAfter = Duration.Zero) {
+      memberUp(memberA, memberB, memberC, memberD)
+      leader(memberA)
+      unreachable(memberB)
+      testLease.setNextAcquireResult(Future.successful(true))
+      tick()
+      testLease.probe.expectMsgType[TestLease.AcquireReq]
+      expectDownCalled(memberB)
+
+      // Lease is held; removing B transitions releaseLeaseCondition to WhenTimeElapsed(overdue)
+      testLease.setNextCheckLeaseResult(true)
+      remove(memberB)
+
+      // Second incident occurs and takes checkLease() == true fast path
+      unreachable(memberC)
+      tick()
+      expectDownCalled(memberC)
+
+      // Must NOT release the lease while memberC has not been removed yet
+      testLease.probe.expectNoMessage(200.millis)
+
+      // Once memberC is removed and releaseAfter elapses, the next tick releases the lease
+      remove(memberC)
+      tick()
+      testLease.probe.expectMsgType[TestLease.ReleaseReq]
+      stop()
+    }
+
+    "not fire concurrent releaseLease in the same tick when checkLease returns false after an overdue release deadline" in
+    new SetupLeaseMajority(
+      stableAfter = Duration.Zero,
+      memberA.uniqueAddress,
+      role = None,
+      new TestLease(testLeaseSettings, extSystem),
+      tickInterval = 100.seconds,
+      releaseAfter = Duration.Zero) {
+      memberUp(memberA, memberB, memberC, memberD)
+      leader(memberA)
+      unreachable(memberB)
+      testLease.setNextAcquireResult(Future.successful(true))
+      tick()
+      testLease.probe.expectMsgType[TestLease.AcquireReq]
+      expectDownCalled(memberB)
+
+      // Removing memberB arms WhenTimeElapsed(overdue), then external lease loss drops checkLease() to false
+      testLease.setNextCheckLeaseResult(false)
+      remove(memberB)
+
+      // Next incident arrives on the same tick before the overdue release ran: must only acquire, never release
+      unreachable(memberC)
+      val acquirePromise = scala.concurrent.Promise[Boolean]()
+      testLease.setNextAcquireResult(acquirePromise.future)
+      tick()
+      testLease.probe.expectMsgType[TestLease.AcquireReq]
+      testLease.probe.expectNoMessage(150.millis)
+
+      acquirePromise.success(true)
+      expectDownCalled(memberC)
+      stop()
+    }
+
+    "not act via checkLease fast path or duplicate release calls while lease release is in flight" in
+    new SetupLeaseMajority(
+      stableAfter = Duration.Zero,
+      memberA.uniqueAddress,
+      role = None,
+      new TestLease(testLeaseSettings, extSystem),
+      tickInterval = 100.seconds,
+      releaseAfter = Duration.Zero) {
+      memberUp(memberA, memberB, memberC, memberD)
+      leader(memberA)
+      unreachable(memberB)
+      testLease.setNextAcquireResult(Future.successful(true))
+      tick()
+      testLease.probe.expectMsgType[TestLease.AcquireReq]
+      expectDownCalled(memberB)
+
+      testLease.setNextCheckLeaseResult(true)
+      remove(memberB)
+
+      // Hold the async release in flight while checkLease() still reports true
+      val releasePromise = scala.concurrent.Promise[Boolean]()
+      testLease.setNextReleaseResult(releasePromise.future)
+      tick()
+      testLease.probe.expectMsgType[TestLease.ReleaseReq]
+
+      // Another tick while release is in flight must not trigger duplicate release()
+      tick()
+      testLease.probe.expectNoMessage(150.millis)
+
+      // Second incident arrives while release is still in flight; must wait instead of taking checkLease() fast path
+      unreachable(memberC)
+      tick()
+      expectNoDecision(200.millis)
+
+      // Once the in-flight release finishes, the next tick explicitly acquires the lease before downing memberC
+      testLease.setNextCheckLeaseResult(false)
+      testLease.setNextAcquireResult(Future.successful(true))
+      releasePromise.success(true)
+      // Allow ReleaseLeaseResult to be processed before ticking
+      awaitAssert {
+        tick()
+        testLease.probe.expectMsgType[TestLease.AcquireReq](200.millis)
+      }
+      expectDownCalled(memberC)
       stop()
     }
 
