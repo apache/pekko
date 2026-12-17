@@ -21,7 +21,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.{ SSLContext, SSLEngine, SSLSession }
 
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
 import scala.util.{ Success, Try }
 
@@ -34,7 +34,7 @@ import pekko.stream.scaladsl._
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
-import pekko.testkit.TestDuration
+import pekko.testkit.{ TestDuration, TestProbe }
 import pekko.util.ByteString
 
 import com.typesafe.config.ConfigFactory
@@ -95,12 +95,37 @@ abstract class AbstractTlsGraphStageEdgeCasesSpec(protocol: String)
 
   s"TlsGraphStage with $protocol" must {
 
-    "expose async boundary and input buffer attributes for the production path" in {
-      val attributes = TlsGraphStage.StreamTlsAttributes
+    for ((label, overrideSize) <- Seq("materializer default" -> None, "stage override" -> Some(3))) {
+      s"bound plaintext read-ahead by the $label until the handshake completes" in {
+        val pulled = TestProbe()
+        val peerReady = Promise[Flow[ByteString, ByteString, NotUsed]]()
+        val server = BidiFlow.fromGraph(new TlsGraphStage(() => engine(Server), _ => Success(()), IgnoreComplete))
+        val configured = overrideSize.fold(server)(size => server.addAttributes(Attributes.inputBuffer(1, size)))
+        val limit =
+          overrideSize.getOrElse(system.settings.config.getInt("pekko.stream.materializer.max-input-buffer-size"))
+        val input = Vector.tabulate(limit * 2 + 1)(i => ByteString(s"$i;"))
+        val expected = input.foldLeft(ByteString.empty)(_ ++ _)
+        // Fuse the source with the stage so we measure its plaintext queue, not an asynchronous input boundary.
+        // The real client's handshake cannot reach the server until the return path is opened.
+        val gate = BidiFlow.fromFlows(Flow[ByteString], Flow.futureFlow(peerReady.future))
+        val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+        val result = Source(input.zipWithIndex)
+          .map { case (bytes, index) =>
+            pulled.ref ! index
+            SendBytes(bytes)
+          }
+          .via(configured.atop(gate).atop(graphStageBidi(Client).reversed).join(echo))
+          .collect { case SessionBytes(_, bytes) => bytes }
+          .scan(ByteString.empty)(_ ++ _)
+          .filter(_.size >= expected.size)
+          .runWith(Sink.head)
 
-      attributes.contains(Attributes.AsyncBoundary) shouldBe true
-      attributes.get[Attributes.InputBuffer] shouldBe Some(
-        Attributes.InputBuffer(TlsGraphStage.InputBufferInitialSize, TlsGraphStage.InputBufferMaxSize))
+        try {
+          (0 until limit).foreach(i => pulled.expectMsg(i))
+          pulled.expectNoMessage(100.millis)
+        } finally peerReady.trySuccess(Flow[ByteString])
+        Await.result(result, 10.seconds.dilated) shouldBe expected
+      }
     }
 
     "name ports according to the plaintext and cipher sides" in {

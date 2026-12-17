@@ -13,26 +13,34 @@
 
 package org.apache.pekko.stream.io
 
+import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.util.concurrent.TimeoutException
 import javax.net.ssl._
+import javax.security.auth.x500.X500Principal
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.concurrent.{ Future, Promise }
 import scala.util.{ Failure, Random, Success }
 
+import org.scalatest.matchers.should.Matchers
+import org.scalatest.wordspec.AnyWordSpec
+
 import org.apache.pekko
+import pekko.io.{ Tcp => IoTcp, TcpBufferPool }
 import pekko.pattern.{ after => later }
 import pekko.stream.TLSProtocol._
 import pekko.stream._
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
-import pekko.stream.impl.io.{ TlsGraphStage, TlsModule }
+import pekko.stream.impl.io.{ TlsGraphStage, TlsModule, TlsUtils }
 import pekko.stream.scaladsl._
 import pekko.stream.stage._
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
+import pekko.testkit.PekkoSpec
 import pekko.testkit.TestDuration
 import pekko.testkit.WithLogCapturing
 import pekko.util.ByteString
@@ -118,6 +126,160 @@ object TlsSpec {
 
 class TlsSpec extends AbstractTlsSpec(useLegacyActor = true)
 class TlsGraphStageSpec extends AbstractTlsSpec(useLegacyActor = false)
+
+class TlsGraphStageWithoutTcpSpec
+    extends PekkoSpec("""
+      pekko.io.tcp.direct-buffer-size = 32 KiB
+      pekko.io.tcp.direct-buffer-pool-limit = 1
+      """) {
+
+  "In-memory TLS" must {
+    "use the configured shared pool without starting the TCP extension" in {
+      system.hasExtension(IoTcp) shouldBe false
+      system.hasExtension(TcpBufferPool) shouldBe false
+      implicit val materializer: Materializer = SystemMaterializer(system).materializer
+
+      val context = TlsSpec.initSslContext("TLSv1.2")
+      def stage(client: Boolean, closing: TLSClosing) =
+        BidiFlow.fromGraph(new TlsGraphStage(
+          () => {
+            val engine = context.createSSLEngine()
+            engine.setUseClientMode(client)
+            engine.setEnabledProtocols(Array("TLSv1.2"))
+            engine
+          },
+          _ => Success(()),
+          closing))
+
+      val client = stage(client = true, closing = IgnoreComplete)
+      val server = stage(client = false, closing = IgnoreCancel)
+      val payload = ByteString("Q")
+      val echo = Flow[SslTlsInbound].map {
+        case SessionBytes(_, bytes) => SendBytes(bytes)
+        case SessionTruncated       => fail("unexpected truncated request")
+      }.take(1)
+      val replies = assertAllStagesStopped {
+        val result = Source.single(SendBytes(payload)).via(client.atop(server.reversed).join(echo)).runWith(Sink.seq)
+        Await.result(result, 8.seconds.dilated)
+      }
+      replies.map {
+        case SessionBytes(_, bytes) => bytes
+        case SessionTruncated       => fail("unexpected truncated response")
+      } shouldBe Seq(payload)
+
+      system.hasExtension(IoTcp) shouldBe false
+      system.hasExtension(TcpBufferPool) shouldBe true
+      val shared = TcpBufferPool(system)
+      shared.bufferSize shouldBe (32 * 1024)
+      val pool = shared.bufferPool
+      val first = pool.acquire()
+      val second = pool.acquire()
+      first.capacity() shouldBe (32 * 1024)
+      second.capacity() shouldBe (32 * 1024)
+      pool.release(first)
+      pool.release(second)
+      val reused = pool.acquire()
+      val fresh = pool.acquire()
+      try {
+        (reused should be).theSameInstanceAs(first)
+        fresh should not be theSameInstanceAs(second)
+      } finally {
+        pool.release(reused)
+        pool.release(fresh)
+      }
+      (IoTcp(system).bufferPool should be).theSameInstanceAs(pool)
+      system.hasExtension(IoTcp) shouldBe true
+    }
+  }
+}
+
+class TlsInboundHandshakeCapacitySpec extends AnyWordSpec with Matchers {
+  "TLS inbound handshake capacity" must {
+    "use a larger provider estimate without shrinking a sufficient buffer" in {
+      val session = TlsSpec.initSslContext("TLSv1.3").createSSLEngine().getSession
+      val packetSize = session.getPacketBufferSize
+      val applicationSize = session.getApplicationBufferSize
+
+      TlsUtils.inboundHandshakeCapacity(1, session)(fail("the lookup is supported"))(_.getPacketBufferSize) shouldBe
+      packetSize
+      TlsUtils.inboundHandshakeCapacity(1, session)(fail("the lookup is supported"))(
+        _.getApplicationBufferSize) shouldBe applicationSize
+      TlsUtils.inboundHandshakeCapacity(packetSize + 1, session)(fail("the lookup is supported"))(
+        _.getPacketBufferSize) shouldBe (packetSize + 1)
+      TlsUtils.inboundHandshakeCapacity(applicationSize, session)(fail("the lookup is supported"))(
+        _.getApplicationBufferSize) shouldBe applicationSize
+    }
+
+    "keep the current capacity when the optional lookup is absent or unsupported" in {
+      def unexpectedEstimate(session: SSLSession): Int = fail(s"unexpected size lookup: $session")
+
+      TlsUtils.inboundHandshakeCapacity(64, null)(fail("a missing session is not an unsupported lookup"))(
+        unexpectedEstimate) shouldBe 64
+      var unsupported = false
+      TlsUtils.inboundHandshakeCapacity(96, throw new UnsupportedOperationException) {
+        unsupported = true
+      }(unexpectedEstimate) shouldBe 96
+      unsupported shouldBe true
+    }
+  }
+}
+
+class TlsEngineProgressBudgetSpec extends AnyWordSpec with Matchers {
+  "TLS engine progress budget" must {
+    "allow the documented budget of empty steps and fail on the next step" in {
+      val budget = TlsGraphStage.MaxInlineEngineProgressAttempts
+      val lastAllowed = (1 to budget).foldLeft(0) { (count, step) =>
+        val next = TlsGraphStage.nextEmptyEngineStep(count)
+        next shouldBe step
+        next
+      }
+      val failure = intercept[IllegalStateException] {
+        TlsGraphStage.nextEmptyEngineStep(lastAllowed)
+      }
+      failure.getMessage shouldBe "SSLEngine repeatedly completed operations without moving bytes"
+    }
+  }
+}
+
+class TlsTransportOutputBufferSpec extends AnyWordSpec with Matchers {
+  "TLS transport output expansion" must {
+    "use the provider estimate when it exceeds geometric growth" in {
+      val old = ByteBuffer.allocateDirect(8)
+      val capacity = TlsUtils.nextTransportOutputCapacity(old.capacity(), 24)
+      val expanded = TlsUtils.expandWriteBuffer(old, capacity, ByteBuffer.allocate)
+      expanded.capacity() shouldBe 24
+      expanded.position() shouldBe 0
+      expanded.limit() shouldBe 24
+    }
+
+    for (direct <- Seq(false, true)) {
+      val kind = if (direct) "direct" else "heap"
+      s"retain geometric growth and carry over only already written bytes from a $kind buffer" in {
+        val old = if (direct) ByteBuffer.allocateDirect(8) else ByteBuffer.allocate(8)
+        old.put(Array[Byte](1, 2, 3))
+        val capacity = TlsUtils.nextTransportOutputCapacity(old.capacity(), 9)
+        val expanded = TlsUtils.expandWriteBuffer(old, capacity, ByteBuffer.allocate)
+        expanded.capacity() shouldBe 16
+        expanded.isDirect shouldBe false
+        expanded.position() shouldBe 3
+        expanded.put(Array[Byte](4, 5))
+        expanded.flip()
+        val bytes = new Array[Byte](expanded.remaining())
+        expanded.get(bytes)
+        bytes.toList shouldBe List[Byte](1, 2, 3, 4, 5)
+      }
+    }
+
+    "reject capacity arithmetic overflow before allocating" in {
+      val ex = intercept[IllegalStateException] {
+        TlsUtils.nextTransportOutputCapacity(
+          Int.MaxValue / 2 + 1,
+          fail("the provider estimate isn't needed when capacity cannot be doubled"))
+      }
+      ex.getMessage should include("Cannot grow TLS transport output buffer")
+    }
+  }
+}
 
 abstract class AbstractTlsSpec(useLegacyActor: Boolean)
     extends StreamSpec(TlsSpec.configOverrides)
@@ -610,6 +772,125 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
             })
             .runWith(Sink.last)
         Await.result(f, 8.second.dilated).utf8String should be(scenario.output.utf8String)
+      }
+
+      if (!useLegacyActor) {
+        "report one truncation after receiving a response when the local transport ends" in {
+          val disconnect = KillSwitches.shared("local-transport-eof")
+          val payload = ByteString("complete response")
+          val transport = BidiFlow.fromFlows(Flow[ByteString], disconnect.flow[ByteString])
+          val echo = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+          val loopback = clientTls(IgnoreComplete).atop(transport).atop(serverTls(IgnoreComplete).reversed).join(echo)
+
+          val output = Source.single[SslTlsOutbound](SendBytes(payload))
+            .via(loopback)
+            .statefulMapConcat { () =>
+              var receivedSize = 0
+              event => {
+                event match {
+                  case SessionBytes(_, bytes) =>
+                    receivedSize += bytes.size
+                    if (receivedSize >= payload.size) disconnect.shutdown()
+                  case _ =>
+                }
+                event :: Nil
+              }
+            }
+            .runWith(Sink.seq)
+
+          val events =
+            try Await.result(output, 8.seconds.dilated)
+            finally disconnect.shutdown()
+          events.collect { case SessionBytes(_, bytes) => bytes }.foldLeft(ByteString.empty)(_ ++ _) shouldBe payload
+          events.count(_ == SessionTruncated) shouldBe 1
+          events.lastOption shouldBe Some(SessionTruncated)
+        }
+      }
+
+      for (clientAuth <- Seq(false, true)) {
+        s"expose the peer identity on application bytes when client authentication is $clientAuth" in {
+          val server = tlsBidi(() => {
+              val engine = createSSLEngine(sslContext, Server)
+              engine.setNeedClientAuth(clientAuth)
+              engine
+            }, closing = IgnoreCancel)
+          val request = ByteString("Q")
+          val response = ByteString("A")
+          val respond = Flow[SslTlsInbound]
+            .collect { case bytes: SessionBytes => bytes }
+            .take(1)
+            .alsoToMat(Sink.head[SessionBytes])(Keep.right)
+            .map(_ => SendBytes(response))
+
+          val (received, replies) = Source.single(SendBytes(request))
+            .viaMat(clientTls(IgnoreComplete).atop(server.reversed).joinMat(respond)(Keep.right))(Keep.right)
+            .toMat(Sink.seq)(Keep.both)
+            .run()
+          val incoming = Await.result(received, 8.seconds.dilated)
+          val events = Await.result(replies, 8.seconds.dilated)
+          val identity = new X500Principal("CN=pekko-remote, O=Apache, ST=Delaware, C=US")
+          incoming.bytes shouldBe request
+          incoming.session.getProtocol shouldBe protocol
+          if (clientAuth)
+            incoming.session.getPeerPrincipal shouldBe identity
+          else
+            intercept[SSLPeerUnverifiedException](incoming.session.getPeerPrincipal)
+          events.map {
+            case SessionBytes(session, bytes) => (session.getPeerPrincipal, bytes)
+            case SessionTruncated             => fail("unexpected truncated response")
+          } shouldBe Seq((identity, response))
+        }
+      }
+
+      if (protocol == "TLSv1.2") {
+        "verify the session before delivering application data on a resumed connection" in {
+          val clientContext = initSslContext(protocol)
+          val serverContext = initSslContext(protocol)
+
+          def exchange(payload: ByteString, port: Int, allowNewSession: Boolean): ByteString = {
+            val verified = Promise[ByteString]()
+            val client = tlsBidi(
+              () => {
+                val engine = createSSLEngine2(
+                  clientContext,
+                  Client,
+                  hostnameVerification = true,
+                  hostInfo = Some(("pekko-remote", port)))
+                engine.setEnableSessionCreation(allowNewSession)
+                engine
+              },
+              verifySession = session => {
+                verified.trySuccess(ByteString(session.getId))
+                Success(())
+              },
+              closing = IgnoreComplete)
+            val server = tlsBidi(() => createSSLEngine(serverContext, Server), closing = IgnoreCancel)
+            val echo = Flow[SslTlsInbound].map {
+              case SessionBytes(_, bytes) => SendBytes(bytes)
+              case SessionTruncated       => fail("unexpected truncated request")
+            }.take(1)
+
+            val result = Source.single(SendBytes(payload))
+              .via(client.atop(server.reversed).join(echo))
+              .map {
+                case SessionBytes(session, bytes) =>
+                  val id = ByteString(session.getId)
+                  verified.future.value shouldBe Some(Success(id))
+                  (bytes, id)
+                case SessionTruncated => fail("unexpected truncated response")
+              }
+              .runWith(Sink.seq)
+            val replies = Await.result(result, 8.seconds.dilated)
+            replies.map(_._1) shouldBe Seq(payload)
+            replies.head._2
+          }
+
+          val initial = exchange(ByteString("A"), port = 8443, allowNewSession = true)
+          initial should not be empty
+          // This TLS 1.2 connection can succeed only by resuming the cached session.
+          exchange(ByteString("B"), port = 8443, allowNewSession = false) shouldBe initial
+          exchange(ByteString("C"), port = 8444, allowNewSession = true) should not be initial
+        }
       }
 
       "verify hostname" in {
