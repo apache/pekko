@@ -224,8 +224,72 @@ class DeployerSpec extends PekkoSpec(DeployerSpec.deployerConf) {
     "be able to use double wildcards" in {
       assertRouting("/double/wildcardmatch", RandomPool(1), "/double/**")
       assertRouting("/double/wildcardmatch/anothermatch", RandomPool(1), "/double/**")
+      assertRouting("/double/more", RandomPool(1), "/double/**")
       assertRouting("/double/more/anothermatch", RoundRobinPool(1), "/double/more/**")
       assertNoRouting("/double")
+    }
+
+    "be able to use trailing suffix wildcards and respect literal and full-wildcard precedence" in {
+      val suffixConf = ConfigFactory
+        .parseString(
+          """
+          pekko.actor.deployment {
+            "/foo*/bar" {
+              router = random-pool
+            }
+            "/foobar*/bar" {
+              router = round-robin-pool
+            }
+            "/foobar*/baz" {
+              router = broadcast-pool
+            }
+            "/lit/exact/x" {
+              router = random-pool
+            }
+            "/lit/e*/y" {
+              router = round-robin-pool
+            }
+            "/wild/*/x" {
+              router = random-pool
+            }
+            "/wild/a*/y" {
+              router = round-robin-pool
+            }
+            "/level/*" {
+              router = random-pool
+            }
+            "/level/a*" {
+              router = round-robin-pool
+            }
+          }
+          """,
+          ConfigParseOptions.defaults)
+        .withFallback(PekkoSpec.testConf)
+
+      val sys = ActorSystem("suffix-wildcards", suffixConf)
+      try {
+        val deployer = sys.asInstanceOf[ExtendedActorSystem].provider.deployer
+        def lookupPath(service: String): Option[String] =
+          deployer.lookup(service.split("/").drop(1)).map(_.path)
+
+        // Trailing suffix wildcards match with longest-prefix preference and backtracking
+        lookupPath("/foo1/bar") should ===(Some("/foo*/bar"))
+        lookupPath("/foobar1/bar") should ===(Some("/foobar*/bar"))
+        lookupPath("/foobar1/baz") should ===(Some("/foobar*/baz"))
+        lookupPath("/foo1/baz") should ===(None)
+
+        // Exact literal and full-section '*' siblings intentionally take precedence without backtracking into suffix branches
+        lookupPath("/lit/exact/x") should ===(Some("/lit/exact/x"))
+        lookupPath("/lit/exact/y") should ===(None)
+        lookupPath("/lit/extra/y") should ===(Some("/lit/e*/y"))
+
+        lookupPath("/wild/abc/x") should ===(Some("/wild/*/x"))
+        lookupPath("/wild/abc/y") should ===(None)
+
+        lookupPath("/level/abc") should ===(Some("/level/*"))
+      } finally {
+        shutdown(sys)
+      }
     }
 
     "have correct router mappings" in {
