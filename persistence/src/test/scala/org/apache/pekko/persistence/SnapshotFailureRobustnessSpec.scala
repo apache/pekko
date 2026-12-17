@@ -31,6 +31,7 @@ import com.typesafe.config.Config
 object SnapshotFailureRobustnessSpec {
 
   case class Cmd(payload: String)
+  case class SaveCurrentSnapshot(payload: String)
   case class DeleteSnapshot(seqNr: Int)
   case class DeleteSnapshots(criteria: SnapshotSelectionCriteria)
 
@@ -105,6 +106,52 @@ object SnapshotFailureRobustnessSpec {
       Future.failed(new IOException("Failed to delete snapshot for some reason!"))
     }
   }
+  case class CleanupCompleted(metadata: SnapshotMetadata)
+
+  class SaveThrowingLocalSnapshotStore(config: Config) extends LocalSnapshotStore(config) {
+    override def save(metadata: SnapshotMetadata, snapshot: Any): Unit = {
+      if (snapshot == "throw-on-save") {
+        throw new IOException("Simulated snapshot save failure")
+      } else super.save(metadata, snapshot)
+    }
+
+    override def deleteAsync(metadata: SnapshotMetadata): Future[Unit] = {
+      val f = super.deleteAsync(metadata)
+      f.onComplete(_ => context.system.eventStream.publish(CleanupCompleted(metadata)))(context.dispatcher)
+      f
+    }
+  }
+
+  class SaveThrowingTestPersistentActor(name: String, probe: ActorRef) extends NamedPersistentActor(name) {
+    override def snapshotPluginId: String =
+      "pekko.persistence.snapshot-store.local-save-throw"
+
+    override def receiveRecover: Receive = {
+      case SnapshotOffer(md, s) => probe ! ((md, s))
+      case other                => probe ! other
+    }
+
+    override def receiveCommand = {
+      case Cmd(payload)                 => persist(payload)(_ => saveSnapshot(payload))
+      case SaveCurrentSnapshot(payload) => saveSnapshot(payload)
+      case other                        => probe ! other
+    }
+  }
+
+  class LoadFromSaveThrowingStorePersistentActor(name: String, probe: ActorRef) extends NamedPersistentActor(name) {
+    override def snapshotPluginId: String =
+      "pekko.persistence.snapshot-store.local-save-throw"
+
+    override def receiveRecover: Receive = {
+      case SnapshotOffer(md, s) => probe ! ((md, s))
+      case payload: String      => probe ! s"$payload-$lastSequenceNr"
+      case other                => probe ! other
+    }
+
+    override def receiveCommand = {
+      case other => probe ! other
+    }
+  }
 }
 
 class SnapshotFailureRobustnessSpec
@@ -117,6 +164,8 @@ class SnapshotFailureRobustnessSpec
   pekko.persistence.snapshot-store.local.class = "org.apache.pekko.persistence.SnapshotFailureRobustnessSpec$$FailingLocalSnapshotStore"
   pekko.persistence.snapshot-store.local-delete-fail = $${pekko.persistence.snapshot-store.local}
   pekko.persistence.snapshot-store.local-delete-fail.class = "org.apache.pekko.persistence.SnapshotFailureRobustnessSpec$$DeleteFailingLocalSnapshotStore"
+  pekko.persistence.snapshot-store.local-save-throw = $${pekko.persistence.snapshot-store.local}
+  pekko.persistence.snapshot-store.local-save-throw.class = "org.apache.pekko.persistence.SnapshotFailureRobustnessSpec$$SaveThrowingLocalSnapshotStore"
   """)))
     with ImplicitSender {
 
@@ -212,6 +261,47 @@ class SnapshotFailureRobustnessSpec
         case DeleteSnapshotsFailure(_, cause) =>
           // ok, expected failure
           cause.getMessage should include("Failed to delete")
+      }
+    }
+
+    "preserve previous good snapshot at the same sequenceNr when a subsequent save fails" in {
+      val persistenceId = name
+      val cleanupProbe = pekko.testkit.TestProbe()
+      system.eventStream.subscribe(cleanupProbe.ref, classOf[CleanupCompleted])
+      try {
+        val p = system.actorOf(Props(classOf[SaveThrowingTestPersistentActor], persistenceId, testActor))
+
+        expectMsg(RecoveryCompleted)
+        p ! Cmd("good")
+        val savedMd = expectMsgType[SaveSnapshotSuccess].metadata
+        savedMd.persistenceId should ===(persistenceId)
+        savedMd.sequenceNr should ===(1L)
+        savedMd.timestamp should be > 0L
+
+        // Ensure the failed re-save gets a distinct millisecond timestamp
+        awaitAssert(System.currentTimeMillis() should be > savedMd.timestamp, 1.second, 1.millis)
+
+        p ! SaveCurrentSnapshot("throw-on-save")
+        val failed = expectMsgType[SaveSnapshotFailure]
+        failed.metadata.persistenceId should ===(persistenceId)
+        failed.metadata.sequenceNr should ===(1L)
+        failed.metadata.timestamp should be > savedMd.timestamp
+        failed.cause.getMessage should include("Simulated snapshot save failure")
+
+        // Deterministically wait for failure cleanup (deleteAsync) to finish
+        val cleaned = cleanupProbe.expectMsgType[CleanupCompleted]
+        cleaned.metadata should ===(failed.metadata)
+
+        // Recovering a fresh actor must still receive the previous good snapshot
+        system.actorOf(Props(classOf[LoadFromSaveThrowingStorePersistentActor], persistenceId, testActor))
+        expectMsgPF() {
+          case (SnapshotMetadata(`persistenceId`, 1L, ts), state) =>
+            ts should ===(savedMd.timestamp)
+            state should ===("good")
+        }
+        expectMsg(RecoveryCompleted)
+      } finally {
+        system.eventStream.unsubscribe(cleanupProbe.ref)
       }
     }
   }
