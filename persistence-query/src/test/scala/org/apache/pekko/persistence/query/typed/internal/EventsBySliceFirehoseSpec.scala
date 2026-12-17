@@ -436,6 +436,84 @@ class EventsBySliceFirehoseSpec
       firehosePublisher.sendNext(env6)
       outProbe.expectNext(env6)
     }
+
+    "deduplicate events delivered by catchup before switching to both" in new Setup {
+      override def pluginId = "events-by-slice-firehose-with-deduplication"
+
+      val now = clock.instant()
+      val env0: EventEnvelope[Any] = EventEnvelope[Any](
+        TimestampOffset(now, Map("EntityA|a" -> 1L)),
+        "EntityA|a",
+        1L,
+        "a1",
+        now.toEpochMilli,
+        entityType,
+        persistence.sliceForPersistenceId("EntityA|a"),
+        filtered = false,
+        source = "",
+        tags = Set.empty[String])
+      val env1: EventEnvelope[Any] = EventEnvelope[Any](
+        TimestampOffset(now, Map("EntityA|b" -> 1L)),
+        "EntityA|b",
+        1L,
+        "b1",
+        now.toEpochMilli,
+        entityType,
+        persistence.sliceForPersistenceId("EntityA|b"),
+        filtered = false,
+        source = "",
+        tags = Set.empty[String])
+
+      outProbe.request(10)
+
+      // env0 delivered by catchup while still in CatchUpOnly
+      catchupPublisher.sendNext(env0)
+      outProbe.expectNext(env0)
+
+      // firehose advances offset with env1, catchup catches up on env1 -> switches to Both
+      firehosePublisher.sendNext(env1)
+      outProbe.expectNoMessage()
+      catchupPublisher.sendNext(env1)
+      outProbe.expectNext(env1)
+
+      // firehose copy of env0 arrives in Both mode and must be deduplicated
+      firehosePublisher.sendNext(env0)
+      outProbe.expectNoMessage()
+
+      val env2 = createEnvelope(PersistenceId(entityType, "c"), 1, "c1")
+      firehosePublisher.sendNext(env2)
+      outProbe.expectNext(env2)
+    }
+
+    "deduplicate final catchup event when switching from both to firehose only" in new Setup {
+      override def pluginId = "events-by-slice-firehose-with-deduplication"
+
+      outProbe.request(10)
+
+      catchupPublisher.sendNext(allEnvelopes(0))
+      outProbe.expectNext(allEnvelopes(0))
+
+      firehosePublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNoMessage()
+
+      catchupPublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNext(allEnvelopes(1)) // now in Both mode
+
+      clock.tick(JDuration.ofSeconds(60))
+      val env5 = createEnvelope(PersistenceId(entityType, "a"), 2, "a2")
+      // firehose delivers env5 first in Both mode
+      firehosePublisher.sendNext(env5)
+      outProbe.expectNext(env5)
+
+      // catchup delivers the same env5, triggering Both -> FirehoseOnly; must not emit duplicate
+      catchupPublisher.sendNext(env5)
+      outProbe.expectNoMessage()
+
+      // subsequent firehose events continue normally
+      val env6 = createEnvelope(PersistenceId(entityType, "a"), 3, "a3")
+      firehosePublisher.sendNext(env6)
+      outProbe.expectNext(env6)
+    }
   }
 
 }
