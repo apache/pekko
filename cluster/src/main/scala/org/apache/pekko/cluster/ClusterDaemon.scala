@@ -366,6 +366,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
   val vclockNode = VectorClock.Node(Gossip.vclockName(selfUniqueAddress))
   val gossipTargetSelector = new GossipTargetSelector(
+    GossipDifferentViewProbability,
     ReduceGossipDifferentViewProbability,
     cluster.settings.MultiDataCenter.CrossDcGossipProbability)
 
