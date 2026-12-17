@@ -471,7 +471,7 @@ object ClusterEvent {
     if (newState eq oldState) Nil
     else {
       val newGossip = newState.latestGossip
-      oldState.dcReachabilityNoOutsideNodes.allUnreachable.iterator
+      oldState.dcReachabilityNoOutsideNodes.allUnreachableOrTerminated.iterator
         .collect {
           case node
               if newGossip.hasMember(node) && newState.dcReachabilityNoOutsideNodes.isReachable(
@@ -491,7 +491,7 @@ object ClusterEvent {
     }
 
     val reachabilityForOtherDc = state.dcReachabilityWithoutObservationsWithin.remove(unrelatedDcNodes)
-    reachabilityForOtherDc.allUnreachable.isEmpty
+    reachabilityForOtherDc.allUnreachableOrTerminated.isEmpty
   }
 
   /**
