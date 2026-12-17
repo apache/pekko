@@ -242,6 +242,98 @@ class ClusterDomainEventSpec extends AnyWordSpec with Matchers with BeforeAndAft
 
     }
 
+    "treat Terminated cross-DC observations as unreachable data center" in {
+      val dc2A = TestMember(Address("pekko", "sys", "dc2A", 7355), Up, Set.empty[String], "dc2")
+      val dc3A = TestMember(Address("pekko", "sys", "dc3A", 7355), Up, Set.empty[String], "dc3")
+      val members = SortedSet(aUp, bUp, dc2A, dc3A)
+
+      val gInit = Gossip(members, overview = GossipOverview(reachability = Reachability.empty))
+      val gDirectTerm = Gossip(
+        members,
+        overview = GossipOverview(reachability = Reachability.empty.terminated(aUp.uniqueAddress, dc2A.uniqueAddress)))
+
+      // Direct quarantine -> UnreachableDataCenter
+      isDataCenterReachable(state(gDirectTerm, aUp.uniqueAddress))("dc2") should ===(false)
+      diffUnreachableDataCenter(state(gInit, aUp.uniqueAddress), state(gDirectTerm, aUp.uniqueAddress)) should ===(
+        Seq(UnreachableDataCenter("dc2")))
+
+      // Escalating Unreachable -> Terminated (same observer or another observer) must not emit spurious ReachableDataCenter
+      val rUnreach = Reachability.empty.unreachable(aUp.uniqueAddress, dc2A.uniqueAddress)
+      val gUnreach = Gossip(members, overview = GossipOverview(reachability = rUnreach))
+      val gEscalateSame = Gossip(
+        members,
+        overview = GossipOverview(reachability = rUnreach.terminated(aUp.uniqueAddress, dc2A.uniqueAddress)))
+      val gEscalateOther = Gossip(
+        members,
+        overview = GossipOverview(reachability = rUnreach.terminated(bUp.uniqueAddress, dc2A.uniqueAddress)))
+
+      isDataCenterReachable(state(gEscalateSame, aUp.uniqueAddress))("dc2") should ===(false)
+      diffReachableDataCenter(state(gUnreach, aUp.uniqueAddress), state(gEscalateSame, aUp.uniqueAddress)) should ===(
+        Seq.empty[ReachableDataCenter])
+      isDataCenterReachable(state(gEscalateOther, aUp.uniqueAddress))("dc2") should ===(false)
+      diffReachableDataCenter(state(gUnreach, aUp.uniqueAddress), state(gEscalateOther, aUp.uniqueAddress)) should ===(
+        Seq.empty[ReachableDataCenter])
+
+      // Removing the Terminated remote member makes the data center reachable again
+      val gRemoved = gDirectTerm.remove(dc2A.uniqueAddress, 1L)
+      isDataCenterReachable(state(gRemoved, aUp.uniqueAddress))("dc2") should ===(true)
+      diffReachableDataCenter(state(gDirectTerm, aUp.uniqueAddress), state(gRemoved, aUp.uniqueAddress)) should ===(
+        Seq(ReachableDataCenter("dc2")))
+
+      // Removing dc2's only Terminated member in a 3-DC cluster only recovers dc2, keeping dc3 unreachable
+      val rBothTerm = Reachability.empty
+        .terminated(aUp.uniqueAddress, dc2A.uniqueAddress)
+        .terminated(aUp.uniqueAddress, dc3A.uniqueAddress)
+      val gBothTerm = Gossip(members, overview = GossipOverview(reachability = rBothTerm))
+      val gDc2Removed = gBothTerm.remove(dc2A.uniqueAddress, 1L)
+      isDataCenterReachable(state(gDc2Removed, aUp.uniqueAddress))("dc2") should ===(true)
+      isDataCenterReachable(state(gDc2Removed, aUp.uniqueAddress))("dc3") should ===(false)
+      diffReachableDataCenter(state(gBothTerm, aUp.uniqueAddress), state(gDc2Removed, aUp.uniqueAddress)) should ===(
+        Seq(ReachableDataCenter("dc2")))
+
+      // Explicit Reachable record retained alongside an unrelated DC observation must still report reachable
+      val rMixed = Reachability.empty
+        .unreachable(aUp.uniqueAddress, dc2A.uniqueAddress)
+        .unreachable(aUp.uniqueAddress, dc3A.uniqueAddress)
+        .reachable(aUp.uniqueAddress, dc2A.uniqueAddress)
+      val gMixed = Gossip(members, overview = GossipOverview(reachability = rMixed))
+      isDataCenterReachable(state(gMixed, aUp.uniqueAddress))("dc2") should ===(true)
+      isDataCenterReachable(state(gMixed, aUp.uniqueAddress))("dc3") should ===(false)
+    }
+
+    "produce ReachableMember when an observer with a Terminated record is removed" in {
+      val g0 = Gossip(members = SortedSet(aUp, bUp, cUp))
+      val g1 = Gossip(
+        members = SortedSet(aUp, bUp, cUp),
+        overview = GossipOverview(reachability = Reachability.empty.terminated(bUp.uniqueAddress, cUp.uniqueAddress)))
+
+      diffUnreachable(state(g0, aUp.uniqueAddress), state(g1, aUp.uniqueAddress)) should ===(
+        Seq(UnreachableMember(cUp)))
+
+      // Observer bUp removed: cUp is live and reachable again -> must emit ReachableMember(cUp)
+      val g2 = g1.remove(bUp.uniqueAddress, 1L)
+      diffReachable(state(g1, aUp.uniqueAddress), state(g2, aUp.uniqueAddress)) should ===(Seq(ReachableMember(cUp)))
+
+      // Subject cUp itself removed: must not emit ReachableMember(cUp)
+      val g3 = g1.remove(cUp.uniqueAddress, 1L)
+      diffReachable(state(g1, aUp.uniqueAddress), state(g3, aUp.uniqueAddress)) should ===(Seq.empty[ReachableMember])
+
+      // Multi-observer (bUp -> cUp Terminated, aUp -> cUp Unreachable): removing bUp must not emit ReachableMember
+      // until aUp also marks cUp Reachable
+      val rMulti = Reachability.empty
+        .terminated(bUp.uniqueAddress, cUp.uniqueAddress)
+        .unreachable(aUp.uniqueAddress, cUp.uniqueAddress)
+      val gMulti = Gossip(members = SortedSet(aUp, bUp, cUp), overview = GossipOverview(reachability = rMulti))
+      val gMultiBRemoved = gMulti.remove(bUp.uniqueAddress, 1L)
+      diffReachable(state(gMulti, aUp.uniqueAddress), state(gMultiBRemoved, aUp.uniqueAddress)) should ===(
+        Seq.empty[ReachableMember])
+      val gMultiRecovered = gMultiBRemoved.copy(
+        overview = gMultiBRemoved.overview.copy(
+          reachability = gMultiBRemoved.overview.reachability.reachable(aUp.uniqueAddress, cUp.uniqueAddress)))
+      diffReachable(state(gMultiBRemoved, aUp.uniqueAddress), state(gMultiRecovered, aUp.uniqueAddress)) should ===(
+        Seq(ReachableMember(cUp)))
+    }
+
     "be produced for members becoming reachable after unreachable" in {
       val reachability1 = Reachability.empty
         .unreachable(aUp.uniqueAddress, cUp.uniqueAddress)

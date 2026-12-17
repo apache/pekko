@@ -471,7 +471,7 @@ object ClusterEvent {
     if (newState eq oldState) Nil
     else {
       val newGossip = newState.latestGossip
-      oldState.dcReachabilityNoOutsideNodes.allUnreachable.iterator
+      oldState.dcReachabilityNoOutsideNodes.allUnreachableOrTerminated.iterator
         .collect {
           case node
               if newGossip.hasMember(node) && newState.dcReachabilityNoOutsideNodes.isReachable(
@@ -485,14 +485,9 @@ object ClusterEvent {
    * Internal API
    */
   @InternalApi
-  private[cluster] def isDataCenterReachable(state: MembershipState)(otherDc: DataCenter): Boolean = {
-    val unrelatedDcNodes = state.latestGossip.members.collect {
-      case m if m.dataCenter != otherDc && m.dataCenter != state.selfDc => m.uniqueAddress
-    }
-
-    val reachabilityForOtherDc = state.dcReachabilityWithoutObservationsWithin.remove(unrelatedDcNodes)
-    reachabilityForOtherDc.allUnreachable.isEmpty
-  }
+  private[cluster] def isDataCenterReachable(state: MembershipState)(otherDc: DataCenter): Boolean =
+    !state.dcReachabilityWithoutObservationsWithin.allUnreachableOrTerminated.exists(node =>
+      state.latestGossip.member(node).dataCenter == otherDc)
 
   /**
    * INTERNAL API
@@ -705,7 +700,7 @@ private[cluster] final class ClusterDomainEventPublisher
 
     val unreachableDataCenters: Set[DataCenter] =
       if (!membershipState.latestGossip.isMultiDc) Set.empty
-      else membershipState.latestGossip.allDataCenters.filterNot(isDataCenterReachable(membershipState))
+      else (membershipState.latestGossip.allDataCenters - selfDc).filterNot(isDataCenterReachable(membershipState))
 
     val state = new CurrentClusterState(
       members = membershipState.latestGossip.members,
