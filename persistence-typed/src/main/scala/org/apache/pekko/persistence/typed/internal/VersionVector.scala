@@ -232,9 +232,8 @@ private[pekko] sealed abstract class VersionVector {
   @InternalApi private[pekko] override def size: Int = 1
 
   override def increment(k: String): VersionVector = {
-    val v = version + 1
-    if (k == key) copy(version = v)
-    else ManyVersionVector(TreeMap(key -> version, k -> v))
+    if (k == key) copy(version = version + 1)
+    else ManyVersionVector(TreeMap(key -> version, k -> (Timestamp.Zero + 1)))
   }
 
   override def updated(k: String, v: Long): VersionVector = {
