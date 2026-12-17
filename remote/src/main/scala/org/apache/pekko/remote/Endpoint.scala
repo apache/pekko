@@ -812,7 +812,7 @@ private[remote] class EndpointWriter(
   }
 
   def becomeWritingOrSendBufferedMessages(): Unit =
-    if (buffer.isEmpty)
+    if (buffer.isEmpty && prioBuffer.isEmpty)
       context.become(writing)
     else {
       context.become(buffering)
