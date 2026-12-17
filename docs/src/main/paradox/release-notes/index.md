@@ -70,6 +70,7 @@
   and the legacy TLS engine is unchanged. The graph stage also bounds synchronous provider work to 1,024 delegated
   tasks per processing pass; exceeding that budget fails the stream. This does not time out individual provider
   callbacks. ([PR3871](https://github.com/apache/pekko/pull/3871))
+* Stream TLS: Add opt-in `pekko.stream.materializer.tls.idle-transport-buffer-return` (default `off`) to return empty pooled direct transport buffer pairs to the buffer pool while a `TlsGraphStage` session is idle, and allocate the application write buffer lazily on the first non-empty write. ([PR3933](https://github.com/apache/pekko/pull/3933))
 
 @@@ index
 
