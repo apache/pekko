@@ -725,11 +725,19 @@ private[pekko] class ShardRegion(
     member.hasRole(targetDcRole) && settings.coordinatorSingletonRole.forall(member.hasRole)
 
   /**
-   * When leaving the coordinator singleton is started rather quickly on next
-   * oldest node and therefore it is good to send the Register and GracefulShutdownReq to
-   * the likely locations of the coordinator.
+   * Returns likely coordinator host candidates in strict preference order (index 0 = highest priority).
+   *
+   * Because `membersByAge` is sorted oldest-first and `select` prepends each non-`Up` (`Leaving`/`Exiting`)
+   * member until it reaches and prepends the first `Up` member, the resulting list has:
+   *   - index 0 (rank 0): the oldest `Up` member (the active or handover-target singleton host), or the
+   *     youngest departing member if no `Up` member exists;
+   *   - index 1..k (rank > 0): older departing (`Leaving`/`Exiting`) members in reverse age order.
+   *
+   * Do not alter this ordering without updating `candidateRank`, `needsSuccessorDiscovery`,
+   * `registrationTargets`, `changeMembers`, and `RegisterAck` acceptance, all of which rely on
+   * lower rank meaning a newer/more-preferred coordinator location.
    */
-  def coordinatorSelection: List[ActorSelection] = {
+  private def coordinatorMembers(members: immutable.SortedSet[Member]): List[Member] = {
     @tailrec def select(result: List[Member], remaining: immutable.SortedSet[Member]): List[Member] = {
       if (remaining.isEmpty)
         result
@@ -742,7 +750,67 @@ private[pekko] class ShardRegion(
       }
     }
 
-    select(Nil, membersByAge).map(m => context.actorSelection(RootActorPath(m.address).toString + coordinatorPath))
+    select(Nil, members)
+  }
+
+  private def coordinatorAddress(ref: ActorRef): Address =
+    if (ref.path.address.hasLocalScope) cluster.selfAddress else ref.path.address
+
+  private def candidateRank(ref: ActorRef, candidates: List[Member]): Int = {
+    val address = coordinatorAddress(ref)
+    candidates.indexWhere(_.address == address)
+  }
+
+  /**
+   * True while bound to a coordinator that is no longer the top-ranked candidate (rank != 0),
+   * e.g. the oldest host transitioned to `Leaving`/`Exiting` and an `Up` successor is now at rank 0.
+   * While true, `Retry` and `RegisterRetry` keep probing higher-priority candidates without dropping
+   * the currently usable departing coordinator binding.
+   */
+  private def needsSuccessorDiscovery(candidates: List[Member]): Boolean =
+    coordinator match {
+      case Some(coord) => candidates.nonEmpty && candidateRank(coord, candidates) != 0
+      case None        => false
+    }
+
+  /**
+   * Pairwise candidate comparison that checks both `uniqueAddress` and `status`.
+   * Standard `Member.equals` compares only `uniqueAddress` and ignores `MemberStatus`, so plain
+   * equality would miss `Up -> Leaving -> Exiting` transitions on the oldest host.
+   */
+  @tailrec private def sameCandidates(before: List[Member], after: List[Member]): Boolean =
+    (before, after) match {
+      case (Nil, Nil)         => true
+      case (b :: bt, a :: at) =>
+        b.uniqueAddress == a.uniqueAddress && b.status == a.status && sameCandidates(bt, at)
+      case _ => false
+    }
+
+  /**
+   * When leaving the coordinator singleton is started rather quickly on next
+   * oldest node and therefore it is good to send the Register and GracefulShutdownReq to
+   * the likely locations of the coordinator.
+   */
+  def coordinatorSelection: List[ActorSelection] =
+    coordinatorMembers(membersByAge).map(m =>
+      context.actorSelection(RootActorPath(m.address).toString + coordinatorPath))
+
+  /**
+   * Members to probe during registration. When already bound to a departing coordinator at `rank > 0`,
+   * only probe strictly higher-priority candidates (`candidates.take(rank)`) to avoid spamming the
+   * departing host while discovering its successor.
+   */
+  private def registrationTargets: List[Member] = {
+    val candidates = coordinatorMembers(membersByAge)
+    coordinator match {
+      case Some(coord) =>
+        val rank = candidateRank(coord, candidates)
+        if (rank > 0) candidates.take(rank)
+        else if (rank == 0) Nil
+        else candidates
+      case None =>
+        candidates
+    }
   }
 
   var coordinator: Option[ActorRef] = None
@@ -750,16 +818,42 @@ private[pekko] class ShardRegion(
   def changeMembers(newMembers: immutable.SortedSet[Member]): Unit = {
     val before = membersByAge.headOption
     val after = newMembers.headOption
+    val beforeCandidates = coordinatorMembers(membersByAge)
+    val afterCandidates = coordinatorMembers(newMembers)
+    val candidatesChanged = !sameCandidates(beforeCandidates, afterCandidates)
     membersByAge = newMembers
-    if (before != after) {
-      if (log.isDebugEnabled)
-        log.debug(
-          "{}: Coordinator moved from [{}] to [{}]",
-          typeName,
-          before.map(_.address).getOrElse(""),
-          after.map(_.address).getOrElse(""))
-      coordinator = None
-      startRegistration()
+    if (before != after && log.isDebugEnabled)
+      log.debug(
+        "{}: Coordinator moved from [{}] to [{}]",
+        typeName,
+        before.map(_.address).getOrElse(""),
+        after.map(_.address).getOrElse(""))
+
+    coordinator match {
+      case Some(coord) =>
+        val rank = candidateRank(coord, afterCandidates)
+        if (rank < 0) {
+          // Bound coordinator is no longer an eligible candidate (e.g. MemberRemoved).
+          // Guard with membership/candidate change so an empty initial CurrentClusterState
+          // does not clear a binding injected before cluster membership is populated.
+          if (before != after || candidatesChanged) {
+            context.unwatch(coord)
+            coordinator = None
+            startRegistration()
+          }
+        } else if (rank == 0) {
+          // Already bound to the top-ranked candidate (e.g. confirmed Up successor when an
+          // older departing host is removed): keep the live binding and stop probing.
+          finishRegistration()
+        } else if (candidatesChanged) {
+          // Bound to a departing coordinator (`rank > 0`) and candidates changed: keep the
+          // departing binding usable for in-flight traffic while proactively probing successors.
+          startRegistration()
+        }
+      case None =>
+        if (before != after || candidatesChanged) {
+          startRegistration()
+        }
     }
   }
 
@@ -859,10 +953,44 @@ private[pekko] class ShardRegion(
       }
 
     case RegisterAck(coord) =>
-      context.watch(coord)
-      coordinator = Some(coord)
-      finishRegistration()
-      tryRequestShardBufferHomes()
+      // Only accept an ack from an eligible candidate that is at least as preferred as the current
+      // coordinator (`incomingRank <= currentRank`). This rejects late/stale acks from departing or
+      // removed hosts after switching to a rank-0 successor, while still allowing replacement by a
+      // newer coordinator incarnation on the same address (`incomingRank == currentRank`).
+      val candidates = coordinatorMembers(membersByAge)
+      val incomingRank = candidateRank(coord, candidates)
+      val accept = coordinator match {
+        case None =>
+          candidates.isEmpty || incomingRank >= 0
+        case Some(current) if current == coord =>
+          candidates.isEmpty || incomingRank >= 0
+        case Some(current) =>
+          if (candidates.isEmpty) true
+          else if (incomingRank < 0) false
+          else {
+            val currentRank = candidateRank(current, candidates)
+            currentRank < 0 || incomingRank <= currentRank
+          }
+      }
+      if (accept) {
+        coordinator.foreach { current =>
+          if (current != coord) context.unwatch(current)
+        }
+        context.watch(coord)
+        coordinator = Some(coord)
+        // Only stop registration retries once bound to the top-ranked candidate; if a freshly
+        // started region/proxy gets an ack from a departing host (`rank > 0`) first, keep probing
+        // so it switches as soon as the successor coordinator starts.
+        if (!needsSuccessorDiscovery(candidates))
+          finishRegistration()
+        tryRequestShardBufferHomes()
+      } else if (log.isDebugEnabled) {
+        log.debug(
+          "{}: Ignoring stale RegisterAck from [{}] while coordinator is [{}]",
+          typeName,
+          coord,
+          coordinator)
+      }
 
     case BeginHandOff(shard) =>
       log.debug("{}: BeginHandOff shard [{}]", typeName, shard)
@@ -925,6 +1053,7 @@ private[pekko] class ShardRegion(
         // Note: we do try to deliver buffered messages even in the middle of
         // a graceful shutdown every message that we manage to deliver is a win
         tryRequestShardBufferHomes()
+        if (needsSuccessorDiscovery(coordinatorMembers(membersByAge))) register()
       }
 
       // eventually, also re-trigger a graceful shutdown if one is in progress
@@ -932,7 +1061,7 @@ private[pekko] class ShardRegion(
       tryCompleteGracefulShutdownIfInProgress()
 
     case RegisterRetry =>
-      if (coordinator.isEmpty) {
+      if (coordinator.isEmpty || needsSuccessorDiscovery(coordinatorMembers(membersByAge))) {
         register()
         scheduleNextRegistration()
       }
@@ -1146,13 +1275,15 @@ private[pekko] class ShardRegion(
   }
 
   def register(): Unit = {
-    val actorSelections = coordinatorSelection
+    val targets = registrationTargets
+    val actorSelections = targets.map(m => context.actorSelection(RootActorPath(m.address).toString + coordinatorPath))
     actorSelections.foreach(_ ! registrationMessage)
     if (shardBuffers.nonEmpty && retryCount >= 5) {
-      if (actorSelections.nonEmpty) {
+      if (targets.nonEmpty) {
+        val target = targets.head
         val coordinatorMessage =
-          if (cluster.state.unreachable(membersByAge.head)) s"Coordinator [${membersByAge.head}] is unreachable."
-          else s"Coordinator [${membersByAge.head}] is reachable."
+          if (cluster.state.unreachable(target)) s"Coordinator [$target] is unreachable."
+          else s"Coordinator [$target] is reachable."
         val bufferSize = shardBuffers.totalSize
         if (bufferSize > 0) {
           if (log.isWarningEnabled) {
@@ -1170,7 +1301,7 @@ private[pekko] class ShardRegion(
             actorSelections.mkString(", "),
             coordinatorMessage)
         }
-      } else {
+      } else if (coordinator.isEmpty) {
         // Members start off as "Removed"
         val partOfCluster = cluster.selfMember.status != MemberStatus.Removed
         val possibleReason =
