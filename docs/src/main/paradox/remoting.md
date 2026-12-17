@@ -248,9 +248,12 @@ Serializability of all Props can be tested by setting the configuration item
 You can use asterisks as wildcard matches for the actor path sections, so you could specify:
 `/*/sampleActor` and that would match all `sampleActor` on that level in the hierarchy.
 You can also use wildcard in the last position to match all actors at a certain level:
-`/someParent/*`. Non-wildcard matches always have higher priority to match than wildcards, so:
-`/foo/bar` is considered **more specific** than `/foo/*` and only the highest priority match is used.
-Please note that it **cannot** be used to partially match section, like this: `/foo*/bar`, `/f*o/bar` etc.
+`/someParent/*`. Trailing suffix wildcards on a section are also supported, such as `/foo*/bar`
+or `/someParent/actor*`; when multiple suffix patterns match a section, the longest matching
+prefix wins. Exact non-wildcard matches and full-section `*` matches take precedence over suffix
+wildcards (so `/foo/bar` is **more specific** than `/foo/*`, which in turn takes precedence over
+`/foo*/bar`), and only the highest priority match is used. Please note that non-trailing partial
+wildcards within a section, like `/f*o/bar` or `/*foo/bar`, are **not** supported as wildcards.
 
 @@@
 
