@@ -405,6 +405,96 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       } finally shutdown(sys2)
     }
 
+    "honor Leave(self) received before Welcome and transition immediately to Leaving upon late Welcome" in {
+      val sys2 = ActorSystem(
+        "LeaveBeforeWelcomeCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+
+        // Start tryingToJoin toward peer
+        ref.receive(ClusterUserAction.JoinTo(peer.address))
+
+        // Leave(self) arrives before Welcome
+        ref.receive(ClusterUserAction.Leave(c.selfAddress))
+
+        // Subsequent JoinSeedNodes must be ignored once leaving before join
+        ref.receive(JoinSeedNodes(Vector(peer.address, c.selfAddress)))
+        core.seedNodeProcess should ===(None)
+
+        // In-flight Welcome arrives from peer with self in Joining
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(me, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+
+        ref.receive(Welcome(peer, welcomeGossip))
+        core.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+      } finally shutdown(sys2)
+    }
+
+    "stop seedNodeProcess and abort further joins when joinSeedNodesWasUnsuccessful triggers" in {
+      val sys2 = ActorSystem(
+        "UnsuccessfulJoinCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.cluster.shutdown-after-unsuccessful-join-seed-nodes = 10s
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+
+        ref.receive(JoinSeedNodes(Vector(peer.address, c.selfAddress)))
+        core.seedNodeProcess should be(defined)
+
+        // Expire shutdown-after-unsuccessful-join-seed-nodes deadline
+        core.joinSeedNodesDeadline = Some(Deadline.now - 1.second)
+        ref.receive(LeaderActionsTick)
+
+        core.seedNodeProcess should ===(None)
+        core.joinSeedNodesDeadline should ===(None)
+
+        // Late JoinTo from a stopping seed process must be ignored, and late Welcome must leave immediately
+        ref.receive(ClusterUserAction.JoinTo(peer.address))
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(me, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+        ref.receive(Welcome(peer, welcomeGossip))
+        core.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+      } finally shutdown(sys2)
+    }
+
     "leave via CoordinatedShutdown.run when member status is Joining" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",

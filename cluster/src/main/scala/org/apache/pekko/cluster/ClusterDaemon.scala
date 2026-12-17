@@ -399,6 +399,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   var leaderActionCounter = 0
   var selfDownCounter = 0
   var preparingForShutdown = false
+  private var selfLeavingBeforeJoin = false
 
   var exitingTasksInProgress = false
 
@@ -516,10 +517,14 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         logInfo("Received InitJoin message from [{}], but this node is not initialized yet", sender())
         sender() ! InitJoinNack(selfAddress)
       case ClusterUserAction.JoinTo(address) =>
-        join(address)
+        if (!selfLeavingBeforeJoin) join(address)
       case JoinSeedNodes(newSeedNodes) =>
-        resetJoinSeedNodesDeadline()
-        joinSeedNodes(newSeedNodes)
+        if (!selfLeavingBeforeJoin) {
+          resetJoinSeedNodesDeadline()
+          joinSeedNodes(newSeedNodes)
+        }
+      case ClusterUserAction.Leave(address) =>
+        if (address == selfAddress) leaveBeforeJoin()
       case ClusterUserAction.SetAppVersionLater =>
         setAppVersionLater()
       case ClusterUserAction.SetAppVersion(version) =>
@@ -541,12 +546,18 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         logInfo("Received InitJoin message from [{}], but this node is not a member yet", sender())
         sender() ! InitJoinNack(selfAddress)
       case ClusterUserAction.JoinTo(address) =>
-        becomeUninitialized()
-        join(address)
+        if (!selfLeavingBeforeJoin) {
+          becomeUninitialized()
+          join(address)
+        }
       case JoinSeedNodes(newSeedNodes) =>
-        resetJoinSeedNodesDeadline()
-        becomeUninitialized()
-        joinSeedNodes(newSeedNodes)
+        if (!selfLeavingBeforeJoin) {
+          resetJoinSeedNodesDeadline()
+          becomeUninitialized()
+          joinSeedNodes(newSeedNodes)
+        }
+      case ClusterUserAction.Leave(address) =>
+        if (address == selfAddress) leaveBeforeJoin()
       case ClusterUserAction.SetAppVersionLater =>
         setAppVersionLater()
       case ClusterUserAction.SetAppVersion(version) =>
@@ -584,13 +595,19 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     }
   }
 
+  private def leaveBeforeJoin(): Unit = {
+    selfLeavingBeforeJoin = true
+    joinSeedNodesDeadline = None
+    becomeUninitialized()
+  }
+
   private def joinSeedNodesWasUnsuccessful(): Unit = {
     logWarning(
       "Joining of seed-nodes [{}] was unsuccessful after configured " +
       "shutdown-after-unsuccessful-join-seed-nodes [{}]. Running CoordinatedShutdown.",
       seedNodes.mkString(", "),
       ShutdownAfterUnsuccessfulJoinSeedNodes)
-    joinSeedNodesDeadline = None
+    leaveBeforeJoin()
     CoordinatedShutdown(context.system).run(CoordinatedShutdown.ClusterJoinUnsuccessfulReason)
   }
 
@@ -983,9 +1000,11 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       assertLatestGossip()
       publishMembershipState()
       detectPrepareForShutdown()
+      becomeInitialized()
+      if (selfLeavingBeforeJoin)
+        leaving(selfAddress)
       if (from != selfUniqueAddress)
         gossipTo(from, sender())
-      becomeInitialized()
     }
   }
 
