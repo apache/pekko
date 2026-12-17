@@ -514,6 +514,75 @@ class EventsBySliceFirehoseSpec
       firehosePublisher.sendNext(env6)
       outProbe.expectNext(env6)
     }
+
+    "drop buffered firehose event already delivered by catchup when switching to firehose only" in new Setup {
+      override def pluginId = "events-by-slice-firehose-with-deduplication"
+
+      // exact demand, so that later events are buffered in the stage
+      outProbe.request(2)
+
+      catchupPublisher.sendNext(allEnvelopes(0))
+      outProbe.expectNext(allEnvelopes(0))
+
+      firehosePublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNoMessage()
+
+      catchupPublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNext(allEnvelopes(1)) // now in Both mode, and no more demand
+
+      // firehose copy of an event that was delivered by catchup is buffered, since there is no demand
+      firehosePublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNoMessage()
+
+      // catchup triggers Both -> FirehoseOnly while the firehose event is still buffered
+      clock.tick(JDuration.ofSeconds(60))
+      val env5 = createEnvelope(PersistenceId(entityType, "a"), 2, "a2")
+      catchupPublisher.sendNext(env5)
+      catchupPublisher.expectCancellation() // switched to FirehoseOnly
+
+      outProbe.request(10)
+      outProbe.expectNext(env5)
+      outProbe.expectNoMessage() // the buffered firehose event was a duplicate
+
+      // subsequent firehose events continue normally
+      val env6 = createEnvelope(PersistenceId(entityType, "a"), 3, "a3")
+      firehosePublisher.sendNext(env6)
+      outProbe.expectNext(env6)
+    }
+
+    "emit once when the same event is buffered from firehose and is the final catchup event" in new Setup {
+      override def pluginId = "events-by-slice-firehose-with-deduplication"
+
+      // exact demand, so that later events are buffered in the stage
+      outProbe.request(2)
+
+      catchupPublisher.sendNext(allEnvelopes(0))
+      outProbe.expectNext(allEnvelopes(0))
+
+      firehosePublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNoMessage()
+
+      catchupPublisher.sendNext(allEnvelopes(1))
+      outProbe.expectNext(allEnvelopes(1)) // now in Both mode, and no more demand
+
+      clock.tick(JDuration.ofSeconds(60))
+      val env5 = createEnvelope(PersistenceId(entityType, "a"), 2, "a2")
+      firehosePublisher.sendNext(env5) // buffered, since there is no demand
+      outProbe.expectNoMessage()
+
+      // catchup delivers the same env5, triggering Both -> FirehoseOnly
+      catchupPublisher.sendNext(env5)
+      catchupPublisher.expectCancellation() // switched to FirehoseOnly
+
+      outProbe.request(10)
+      outProbe.expectNext(env5)
+      outProbe.expectNoMessage() // only emitted once
+
+      // subsequent firehose events continue normally
+      val env6 = createEnvelope(PersistenceId(entityType, "a"), 3, "a3")
+      firehosePublisher.sendNext(env6)
+      outProbe.expectNext(env6)
+    }
   }
 
 }
