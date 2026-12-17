@@ -238,12 +238,31 @@ import pekko.cluster.MemberStatus._
   }
 
   def isGossipSpeedupNeeded: Boolean = {
-    if (latestGossip.isMultiDc) {
-      latestGossip.members.exists(m => m.status == Down && m.dataCenter == selfDc) ||
-      latestGossip.overview.seen.count(isInSameDc) < latestGossip.members.count(_.dataCenter == selfDc) / 2
+    if (latestGossip.members.size <= 1) false
+    else if (latestGossip.isMultiDc) {
+      var hasLocalDown = false
+      var localMembers = 0
+      var localSeen = 0
+      var hasLocalConvergenceMember = false
+      val iter = latestGossip.members.iterator
+      while (iter.hasNext && !hasLocalDown) {
+        val m = iter.next()
+        if (m.dataCenter == selfDc) {
+          if (m.status == Down) hasLocalDown = true
+          else {
+            localMembers += 1
+            if (latestGossip.seenByNode(m.uniqueAddress)) localSeen += 1
+            if (convergenceMemberStatus(m.status)) hasLocalConvergenceMember = true
+          }
+        }
+      }
+      hasLocalDown || (
+        if (hasLocalConvergenceMember) localSeen * 2 < localMembers
+        else latestGossip.overview.seen.size * 2 < latestGossip.members.size
+      )
     } else {
       latestGossip.members.exists(m => m.status == Down) ||
-      latestGossip.overview.seen.size < latestGossip.members.size / 2
+      latestGossip.overview.seen.size * 2 < latestGossip.members.size
     }
   }
 
@@ -257,6 +276,7 @@ import pekko.cluster.MemberStatus._
     reduceGossipDifferentViewProbability: Int,
     crossDcGossipProbability: Double) {
 
+  // for binary compatibility
   def this(reduceGossipDifferentViewProbability: Double, crossDcGossipProbability: Double) =
     this(0.8, reduceGossipDifferentViewProbability.toInt, crossDcGossipProbability)
 

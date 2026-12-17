@@ -211,6 +211,17 @@ class ClusterDomainEventPublisherSpec
       subscriber.expectNoMessage()
     }
 
+    "report Terminated cross-DC observation in CurrentClusterState snapshot" in {
+      val gTerm = Gossip(
+        members = SortedSet(aUp, bExiting, cUp, dUp, eUp),
+        overview = GossipOverview(reachability = Reachability.empty.terminated(aUp.uniqueAddress, eUp.uniqueAddress)))
+      val subscriber = TestProbe()
+      publisher ! PublishChanges(state(gTerm, aUp.uniqueAddress))
+      publisher ! Subscribe(subscriber.ref, InitialStateAsSnapshot, Set(classOf[DataCenterReachabilityEvent]))
+      val snapshot = subscriber.expectMsgType[CurrentClusterState]
+      snapshot.unreachableDataCenters should ===(Set(OtherDataCenter))
+    }
+
     "support unsubscribe" in {
       val subscriber = TestProbe()
       publisher ! Subscribe(subscriber.ref, InitialStateAsSnapshot, Set(classOf[MemberEvent]))

@@ -248,6 +248,16 @@ class GossipTargetSelectorSpec extends AnyWordSpec with Matchers {
       legacySelector.adjusted(10) should ===(0.8 +- 1e-6)
       legacySelector.adjusted(800) should ===(0.44 +- 1e-6)
       legacySelector.adjusted(1200) should ===(0.08 +- 1e-6)
+
+      // Zero threshold must not divide by zero and must clamp to minP = p / 10
+      val zeroThresholdSelector = new TestSelector(0.8, 0, 0.2)
+      zeroThresholdSelector.adjusted(1) should ===(0.08 +- 1e-6)
+      zeroThresholdSelector.adjusted(100) should ===(0.08 +- 1e-6)
+
+      // p = 1.0 reduces to 0.1 at or above 3x threshold
+      val maxProbSelector = new TestSelector(1.0, 400, 0.2)
+      maxProbSelector.adjusted(400) should ===(1.0 +- 1e-6)
+      maxProbSelector.adjusted(1200) should ===(0.1 +- 1e-6)
     }
 
     "never prefer nodes with different view when gossipDifferentViewProbability is 0.0" in {
@@ -259,6 +269,20 @@ class GossipTargetSelectorSpec extends AnyWordSpec with Matchers {
         MembershipState(Gossip(SortedSet(aDc1, bDc1, cDc1)).seen(bDc1), aDc1, aDc1.dataCenter, crossDcConnections = 5)
 
       selector.gossipTargets(state) should ===(Vector[UniqueAddress](bDc1, cDc1))
+
+      // Multi-DC local gossip fallback also respects gossipDifferentViewProbability = 0.0
+      val multiDcLocalSelector = new GossipTargetSelector(
+        gossipDifferentViewProbability = 0.0,
+        reduceGossipDifferentViewProbability = 400,
+        crossDcGossipProbability = 0.2) {
+        override protected def selectDcLocalNodes(state: MembershipState): Boolean = true
+      }
+      val multiDcState = MembershipState(
+        Gossip(SortedSet(aDc1, bDc1, cDc1, eDc2)).seen(bDc1),
+        aDc1,
+        aDc1.dataCenter,
+        crossDcConnections = 5)
+      multiDcLocalSelector.gossipTargets(multiDcState) should ===(Vector[UniqueAddress](bDc1, cDc1))
     }
 
     "always prefer nodes with different view when gossipDifferentViewProbability is 1.0 within threshold" in {
