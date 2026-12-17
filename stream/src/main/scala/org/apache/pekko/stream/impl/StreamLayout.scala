@@ -433,11 +433,16 @@ import org.reactivestreams.Subscription
               println(
                 s"VirtualPublisher#${VirtualProcessor.this.hashCode}WrappedSubscription($real).bufferDemand($n) passthrough")
             real.request(n)
-          } else if (!compareAndSet(current, Buffering(current.demand + n))) {
-            if (VirtualProcessor.Debug)
-              println(
-                s"VirtualPublisher#${VirtualProcessor.this.hashCode}WrappedSubscription($real).bufferDemand($n) buffering")
-            bufferDemand(n)
+          } else {
+            val totalDemand = current.demand + n
+            // Long overflow, Reactive Streams Spec 3.17: effectively unbounded
+            val nextDemand = if (totalDemand < 0L) Long.MaxValue else totalDemand
+            if (!compareAndSet(current, Buffering(nextDemand))) {
+              if (VirtualProcessor.Debug)
+                println(
+                  s"VirtualPublisher#${VirtualProcessor.this.hashCode}WrappedSubscription($real).bufferDemand($n) buffering")
+              bufferDemand(n)
+            }
           }
         }
         bufferDemand(n)
