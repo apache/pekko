@@ -832,5 +832,19 @@ class ClusterShardingSettingsSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "reject a snapshot-after that is not positive" in {
+      val baseConfig = ConfigFactory.load().getConfig("pekko.cluster.sharding")
+      ClusterShardingSettings(
+        ConfigFactory.parseString("snapshot-after = 1").withFallback(baseConfig)
+      ).tuningParameters.snapshotAfter shouldBe 1
+
+      Seq(0, -1).foreach { value =>
+        intercept[IllegalArgumentException] {
+          ClusterShardingSettings(
+            ConfigFactory.parseString(s"snapshot-after = $value").withFallback(baseConfig))
+        }.getMessage should include("snapshot-after")
+      }
+    }
+
   }
 }
