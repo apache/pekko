@@ -16,6 +16,7 @@ package org.apache.pekko.pattern
 import org.apache.pekko
 import pekko.actor.{ Actor, ActorRef, Props }
 import pekko.annotation.InternalApi
+import pekko.pattern.internal.AutoResetRestartCount
 
 /**
  * INTERNAL API
@@ -48,7 +49,9 @@ import pekko.annotation.InternalApi
       reset match {
         case AutoReset(resetBackoff) =>
           if (restartCount > 0)
-            context.system.scheduler.scheduleOnce(resetBackoff, self, ResetRestartCount(restartCount))
+            child.foreach { c =>
+              context.system.scheduler.scheduleOnce(resetBackoff, self, AutoResetRestartCount(c, restartCount))
+            }
         case _ => // ignore
       }
 
@@ -56,6 +59,11 @@ import pekko.annotation.InternalApi
       reset match {
         case ManualReset => restartCount = 0
         case msg         => unhandled(msg)
+      }
+
+    case AutoResetRestartCount(seenChild, seenRestartCount) =>
+      if (child.contains(seenChild) && seenRestartCount == restartCount && restartCount > 0) {
+        restartCount = 0
       }
 
     case ResetRestartCount(seenRestartCount) =>
