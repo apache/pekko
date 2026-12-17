@@ -185,7 +185,8 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         "1",
         _ => Props(new ControlledStopEntity(stopProbe.ref)),
         settings)
-      watch(shard)
+      val shardTermProbe = TestProbe()
+      shardTermProbe.watch(shard)
 
       val client = TestProbe()
       shard.tell(EntityEnvelope("1", "hello"), client.ref)
@@ -206,7 +207,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         entity ! AllowStop
         worker1.expectMsg(ShardStopped("1"))
         worker2.expectMsg(ShardStopped("1"))
-        expectTerminated(shard)
+        shardTermProbe.expectTerminated(shard)
       } finally {
         system.eventStream.unsubscribe(unhandledProbe.ref)
       }
@@ -273,7 +274,8 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         "1",
         _ => Props(new ControlledStopEntity(stopProbe.ref)),
         settings)
-      watch(shard)
+      val shardTermProbe = TestProbe()
+      shardTermProbe.watch(shard)
 
       val lease = awaitAssert(testLeaseExt.getTestLease(s"$leaseName-1"))
       lease.initialPromise.success(true)
@@ -286,15 +288,17 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
       val worker2 = TestProbe()
       shard.tell(HandOff("1"), worker1.ref)
       val entity = stopProbe.expectMsgType[StopReceived].entity
-      watch(entity)
+      // separate probe because the order of the Terminated messages from the entity and its parent shard is not guaranteed
+      val entityTermProbe = TestProbe()
+      entityTermProbe.watch(entity)
       shard.tell(HandOff("1"), worker2.ref)
 
       EventFilter.error(start = s"$typeName: Shard id [1] lease lost", occurrences = 1).intercept {
         lease.getCurrentCallback().apply(None)
         worker1.expectMsg(ShardStopped("1"))
         worker2.expectMsg(ShardStopped("1"))
-        expectTerminated(entity)
-        expectTerminated(shard)
+        entityTermProbe.expectTerminated(entity)
+        shardTermProbe.expectTerminated(shard)
       }
     }
 
@@ -307,7 +311,8 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         "1",
         _ => Props(new ControlledStopEntity(stopProbe.ref)),
         settings)
-      watch(shard)
+      val shardTermProbe = TestProbe()
+      shardTermProbe.watch(shard)
 
       val client = TestProbe()
       shard.tell(EntityEnvelope("1", "hello"), client.ref)
@@ -324,7 +329,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
 
       worker1.expectMsg(ShardStopped("1"))
       worker2.expectMsg(ShardStopped("1"))
-      expectTerminated(shard)
+      shardTermProbe.expectTerminated(shard)
     }
   }
 
@@ -401,7 +406,8 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         val idProbe = TestProbe()
         system.actorSelection(region.path / "1").tell(Identify("old"), idProbe.ref)
         val oldShard = idProbe.expectMsgType[ActorIdentity].ref.get
-        watch(oldShard)
+        val shardTermProbe = TestProbe()
+        shardTermProbe.watch(oldShard)
 
         val worker = TestProbe()
         region.tell(BeginHandOff("1"), worker.ref)
@@ -415,7 +421,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
 
         oldEntity ! AllowStop
         worker.expectMsg(ShardStopped("1"))
-        expectTerminated(oldShard)
+        shardTermProbe.expectTerminated(oldShard)
 
         // Replacement shard must start immediately without needing a retry tick or client message
         awaitAssert({
@@ -506,7 +512,8 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
         val idProbe = TestProbe()
         system.actorSelection(region.path / "1").tell(Identify("old"), idProbe.ref)
         val oldShard = idProbe.expectMsgType[ActorIdentity].ref.get
-        watch(oldShard)
+        val shardTermProbe = TestProbe()
+        shardTermProbe.watch(oldShard)
 
         val worker = TestProbe()
         region.tell(BeginHandOff("1"), worker.ref)
@@ -522,7 +529,7 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
 
         oldEntity ! AllowStop
         worker.expectMsg(ShardStopped("1"))
-        expectTerminated(oldShard)
+        shardTermProbe.expectTerminated(oldShard)
         lease.probe.expectMsg(TestLease.ReleaseReq(owner))
 
         // Wait for replacement shard to start and request the lease
