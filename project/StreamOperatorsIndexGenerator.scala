@@ -215,7 +215,10 @@ object StreamOperatorsIndexGenerator extends AutoPlugin {
           .sortBy(_._2)
           .map {
             case (element, method, md, description) =>
-              s"""|$element|<a name="${method.toLowerCase}"></a>@ref[${methodToShow(method)}]($md)|$description|"""
+              // Preserve the existing Source/Flow watchTermination fragment.
+              val anchor =
+                if (element == "Sink" && method == "watchTermination") "sink-watchtermination" else method.toLowerCase
+              s"""|$element|<a name="$anchor"></a>@ref[${methodToShow(method)}]($md)|$description|"""
           }
           .mkString("\n"))
 

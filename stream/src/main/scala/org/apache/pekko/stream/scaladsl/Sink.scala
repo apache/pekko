@@ -26,7 +26,7 @@ import pekko.annotation.InternalApi
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl._
-import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink }
+import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink, WatchedSink }
 import pekko.stream.stage._
 import pekko.{ Done, NotUsed, util }
 
@@ -81,6 +81,38 @@ final class Sink[-In, +Mat](override val traversalBuilder: LinearTraversalBuilde
     val (sub, mat) = Source.asSubscriber.toMat(this)(Keep.both).run()
     (mat, Sink.fromSubscriber(sub))
   }
+
+  /**
+   * Wraps this sink so that in addition to the original materialized value a `Future[Done]` is materialized
+   * that completes when this sink has fully terminated: it completes with success after this sink's `postStop`
+   * lifecycle hook and internal cleanup run, or fails if a stage in the wrapped sink fails. Unlike
+   * [[Flow#watchTermination]], which only observes termination before the sink, this allows waiting for any
+   * cleanup or final commits performed by the sink itself.
+   *
+   * Supports sinks built from GraphStages and `Sink.cancelled`, including `Sink.foreach`, `Sink.fold`,
+   * `Sink.combine` (even with an empty collection) and GraphDSL graphs of supported stages.
+   * Waits for all their stages to stop. A watched `Sink.cancelled` requests cancellation on startup
+   * according to the stream's cancellation strategy; the watch does not wait for upstream stages
+   * outside the sink to observe it.
+   * Sinks containing other module types throw an [[IllegalArgumentException]]. These include
+   * `Sink.fromSubscriber`, the sink returned by `preMaterialize`, and `Sink.asPublisher(fanout = false)`.
+   *
+   * The termination future fails if a stage fails, including failures in `postStop`, or if the stream
+   * is abruptly terminated. An upstream failure handled by the wrapped sink does not fail this future.
+   * Cancellation with a non-failure cause completes it successfully; cancellation with a failure cause fails it.
+   * The original materialized value remains the way to observe results and errors handled by the sink itself.
+   *
+   * It observes only stages already present in this sink's graph. Sinks created later by `Sink.lazySink`,
+   * `Sink.fromMaterializer`, or substream operators are not observed, even when they run in the same actor.
+   * Apply `watchTermination` inside the factory to observe a dynamically created sink. Independently
+   * materialized streams and asynchronous work that outlives a stage's lifecycle hooks are not awaited.
+   *
+   * Use `Keep.right` for termination alone or `Keep.both` to retain the sink's result as well.
+   *
+   * @since 2.1.0
+   */
+  def watchTermination[Mat2](matF: (Mat, Future[Done]) => Mat2): Sink[In, Mat2] =
+    WatchedSink(this, matF)
 
   /**
    * Replace the attributes of this [[Sink]] with the given ones. If this Sink is a composite
