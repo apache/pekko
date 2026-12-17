@@ -175,7 +175,7 @@ class FlowPublisherSinkSpec
       } finally start.trySuccess(Done)
     }
 
-    "send onSubscribe before rejection to a detached pending subscriber when the first registration fails" in {
+    "admit a detached pending subscriber in the same batch when an earlier registration throws from onSubscribe" in {
       val events = TestProbe()
       val (input, publisher) = Source
         .maybe[Int]
@@ -205,8 +205,11 @@ class FlowPublisherSinkSpec
         resume.countDown()
 
         events.expectMsg("failing onSubscribe")
-        events.expectMsgPF() { case ("next", _: JFlow.Subscription) => () }
-        events.expectMsgPF() { case ("next", _: IllegalStateException) => () }
+        val nextSub = events.expectMsgPF() { case ("next", s: JFlow.Subscription) => s }
+        nextSub.request(1)
+        input.success(Some(42))
+        events.expectMsg("next" -> 42)
+        events.expectMsg("next" -> Done)
         events.expectNoMessage(100.millis)
       } finally {
         resume.countDown()
