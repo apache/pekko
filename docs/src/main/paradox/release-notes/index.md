@@ -70,6 +70,12 @@
   and the legacy TLS engine is unchanged. The graph stage also bounds synchronous provider work to 1,024 delegated
   tasks per processing pass; exceeding that budget fails the stream. This does not time out individual provider
   callbacks. ([PR3871](https://github.com/apache/pekko/pull/3871))
+* Cluster Sharding: `pekko.cluster.sharding.snapshot-after` is now validated to be greater than `0` when
+  creating classic or typed `ClusterShardingSettings.TuningParameters` (throwing `IllegalArgumentException`
+  for `0` or negative values). Previously, `snapshot-after = 0` caused division-by-zero failures only when
+  event-sourced persistence was used, while being ignored in `ddata`-only setups; configurations with
+  `snapshot-after <= 0` will now fail fast at settings creation regardless of store mode.
+  ([PR4458](https://github.com/apache/pekko/pull/4458))
 
 @@@ index
 

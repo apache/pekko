@@ -883,6 +883,7 @@ object ClusterShardingSettings {
       entityRecoveryStrategy == "all" || entityRecoveryStrategy == "constant",
       s"Unknown 'entity-recovery-strategy' [$entityRecoveryStrategy], valid values are 'all' or 'constant'")
     require(bufferSize > 0, s"'buffer-size' must be greater than 0, was [$bufferSize]")
+    require(snapshotAfter > 0, s"'snapshot-after' must be greater than 0, was [$snapshotAfter]")
   }
 }
 
