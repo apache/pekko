@@ -17,8 +17,9 @@ package tcp
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
+import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
@@ -70,6 +71,12 @@ private[remote] object ArteryTcpTransport {
   private val successUnit = Success(())
 
   private object PostHandshakeRestartsExhausted extends RuntimeException with NoStackTrace
+
+  private final case class PostHandshakeBudgetState(
+      restarts: Int = 0,
+      resetDeadlineNanos: Long = Long.MaxValue,
+      lastDecidedAttempt: Int = 0,
+      lastAttemptDecision: Boolean = true)
 
   def optionToTry(opt: Option[Throwable]): Try[Unit] = opt match {
     case None    => successUnit
@@ -162,32 +169,40 @@ private[remote] class ArteryTcpTransport(
       val restartCount = new AtomicInteger(0)
       val maxRestartsWithinNanos = settings.Advanced.OutboundRestartBackoff.toNanos
       val postHandshakeMaxRestarts = 3
-      val postHandshakeRestarts = new AtomicInteger(0)
-      val postHandshakeResetDeadlineNanos = new AtomicLong(Long.MaxValue)
-      var lastDecidedAttempt = 0
-      var lastAttemptDecision = true
+      val budgetState = new AtomicReference(PostHandshakeBudgetState())
 
-      def allowNonControlRestart(): Boolean =
-        if (outboundContext.associationState.uniqueRemoteAddress().isEmpty) true
+      @tailrec
+      def recordAttemptConnected(attemptId: Int): Unit = {
+        val cur = budgetState.get()
+        if (cur.lastDecidedAttempt < attemptId && restartCount.get() == attemptId) {
+          val next = cur.copy(resetDeadlineNanos = System.nanoTime() + maxRestartsWithinNanos)
+          if (!budgetState.compareAndSet(cur, next)) recordAttemptConnected(attemptId)
+        }
+      }
+
+      @tailrec
+      def allowAttemptRestart(attemptId: Int): Boolean = {
+        val cur = budgetState.get()
+        if (cur.lastDecidedAttempt == attemptId) cur.lastAttemptDecision
+        else if (cur.lastDecidedAttempt > attemptId) false
         else {
-          val deadline = postHandshakeResetDeadlineNanos.get()
-          if (deadline != Long.MaxValue && System.nanoTime() - deadline >= 0L) {
-            postHandshakeRestarts.set(0)
-            postHandshakeResetDeadlineNanos.set(Long.MaxValue)
-          }
-          postHandshakeRestarts.getAndIncrement() < postHandshakeMaxRestarts
+          val (nextRestarts, allowed) =
+            if (outboundContext.associationState.uniqueRemoteAddress().isEmpty) (cur.restarts, true)
+            else {
+              val baseRestarts =
+                if (cur.resetDeadlineNanos != Long.MaxValue && System.nanoTime() - cur.resetDeadlineNanos >= 0L) 0
+                else cur.restarts
+              (baseRestarts + 1, baseRestarts < postHandshakeMaxRestarts)
+            }
+          val next = PostHandshakeBudgetState(
+            restarts = nextRestarts,
+            resetDeadlineNanos = Long.MaxValue,
+            lastDecidedAttempt = attemptId,
+            lastAttemptDecision = allowed)
+          if (budgetState.compareAndSet(cur, next)) allowed
+          else allowAttemptRestart(attemptId)
         }
-
-      def allowAttemptRestart(attemptId: Int): Boolean =
-        restartCount.synchronized {
-          if (lastDecidedAttempt == attemptId) lastAttemptDecision
-          else {
-            val allowed = allowNonControlRestart()
-            lastDecidedAttempt = attemptId
-            lastAttemptDecision = allowed
-            allowed
-          }
-        }
+      }
 
       def logConnect(): Unit = {
         if (log.isDebugEnabled)
@@ -226,9 +241,9 @@ private[remote] class ArteryTcpTransport(
               Flow[ByteString]
                 .prepend(Source.single(TcpFraming.encodeConnectionHeader(settings.Advanced.TcpMagic, streamId)))
                 .via(connectionFlow.mapMaterializedValue { connected =>
-                  connected.foreach(_ =>
-                    postHandshakeResetDeadlineNanos.set(System.nanoTime() + maxRestartsWithinNanos))(
-                    ExecutionContext.parasitic)
+                  if (streamId != ControlStreamId) {
+                    connected.foreach(_ => recordAttemptConnected(attemptId))(ExecutionContext.parasitic)
+                  }
                   NotUsed
                 })
             }))
@@ -248,7 +263,8 @@ private[remote] class ArteryTcpTransport(
           else
             // RestartFlow.onUpstreamFinish does not consult settings.restartOn, and TLS-TCP with IgnoreComplete
             // can turn ConnectException into clean stream completion. Enforce the same post-handshake restart budget.
-            base.concat(Source.lazySource { () =>
+            // Use concatLazy (non-detached) so the lazySource runs only after `base` completes, never eagerly in preStart.
+            base.concatLazy(Source.lazySource { () =>
               if (shutdownSignalSeen.get() || allowAttemptRestart(attemptId)) Source.empty
               else Source.failed(PostHandshakeRestartsExhausted)
             })

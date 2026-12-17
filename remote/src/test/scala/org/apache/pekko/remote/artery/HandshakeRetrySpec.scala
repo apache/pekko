@@ -38,8 +38,8 @@ object HandshakeRetrySpec {
      pekko.remote.artery.advanced.aeron.image-liveness-timeout = 7s
   """).withFallback(ArterySpecSupport.defaultConfig)
 
-  val tcpBackoffConfig = ConfigFactory.parseString(s"""
-     pekko.remote.artery.transport = tcp
+  def tcpBackoffConfig(transport: String) = ConfigFactory.parseString(s"""
+     pekko.remote.artery.transport = $transport
      pekko.remote.artery.advanced.handshake-timeout = 10s
      pekko.remote.artery.advanced.handshake-retry-interval = 100ms
      pekko.remote.artery.advanced.outbound-restart-backoff = 100ms
@@ -85,11 +85,11 @@ class HandshakeRetrySpec extends ArteryMultiNodeSpec(HandshakeRetrySpec.commonCo
 
 }
 
-class HandshakeRetryTcpBackoffSpec
-    extends ArteryMultiNodeSpec(HandshakeRetrySpec.tcpBackoffConfig)
+abstract class AbstractHandshakeRetryTcpBackoffSpec(transportName: String)
+    extends ArteryMultiNodeSpec(HandshakeRetrySpec.tcpBackoffConfig(transportName))
     with ImplicitSender {
 
-  "Artery TCP outbound handshake" must {
+  s"Artery $transportName outbound handshake" must {
 
     "keep retrying across more than 3 connect failures during handshake-timeout without message loss" in {
       val portB = freePort()
@@ -116,17 +116,20 @@ class HandshakeRetryTcpBackoffSpec
         new TestOutboundContext(transport.localAddress, remoteAddress, new TestControlMessageSubject)
       outboundContext.associationState.completeUniqueRemoteAddress(UniqueAddress(remoteAddress, 42L))
 
-      val (_, completed) = Source
-        .tick(20.millis, 20.millis, OutboundEnvelope(OptionVal.None, "ping", OptionVal.None))
-        .toMat(transport.outbound(outboundContext))(Keep.right)
+      val (tick, (_, completed)) = Source
+        .tick(20.millis, 20.millis, ())
+        .map(_ => OutboundEnvelope(OptionVal.None, "ping", OptionVal.None))
+        .toMat(transport.outbound(outboundContext))(Keep.both)
         .run()
 
-      Await.result(completed.transform(Success(_))(system.dispatcher), 10.seconds) match {
-        case Failure(ex)   => ex shouldBe a[StreamTcpException]
-        case Success(Done) =>
-          // TLS-TCP with IgnoreComplete can turn ConnectException into clean stream completion.
-          transport.settings.Transport should ===(ArterySettings.TlsTcp)
-      }
+      try {
+        Await.result(completed.transform(Success(_))(system.dispatcher), 10.seconds) match {
+          case Failure(ex)   => ex shouldBe a[StreamTcpException]
+          case Success(Done) =>
+            // TLS-TCP with IgnoreComplete can turn ConnectException into clean stream completion.
+            transport.settings.Transport should ===(ArterySettings.TlsTcp)
+        }
+      } finally tick.cancel()
     }
 
     "stop ordinary TCP stream after 3 connect failures even when messages arrive slower than outbound-restart-backoff" in {
@@ -138,18 +141,65 @@ class HandshakeRetryTcpBackoffSpec
       outboundContext.associationState.completeUniqueRemoteAddress(UniqueAddress(remoteAddress, 43L))
 
       // 250ms tick exceeds outbound-restart-backoff (100ms), exercising idle Flow.lazyFlow gaps between retries.
-      val (_, completed) = Source
-        .tick(0.millis, 250.millis, OutboundEnvelope(OptionVal.None, "slow-ping", OptionVal.None))
-        .toMat(transport.outbound(outboundContext))(Keep.right)
+      val (tick, (_, completed)) = Source
+        .tick(0.millis, 250.millis, ())
+        .map(_ => OutboundEnvelope(OptionVal.None, "slow-ping", OptionVal.None))
+        .toMat(transport.outbound(outboundContext))(Keep.both)
         .run()
 
-      Await.result(completed.transform(Success(_))(system.dispatcher), 10.seconds) match {
-        case Failure(ex)   => ex shouldBe a[StreamTcpException]
-        case Success(Done) =>
-          transport.settings.Transport should ===(ArterySettings.TlsTcp)
+      try {
+        Await.result(completed.transform(Success(_))(system.dispatcher), 10.seconds) match {
+          case Failure(ex)   => ex shouldBe a[StreamTcpException]
+          case Success(Done) =>
+            transport.settings.Transport should ===(ArterySettings.TlsTcp)
+        }
+      } finally tick.cancel()
+    }
+
+    "stop ordinary TCP stream after 3 restarts when the peer accepts and then closes each connection" in {
+      val server = new java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("localhost"))
+      val accepted = new java.util.concurrent.atomic.AtomicInteger(0)
+      val acceptor = new Thread(() =>
+        try
+          while (true) {
+            val socket = server.accept()
+            accepted.incrementAndGet()
+            socket.close()
+          }
+        catch { case _: java.io.IOException => () })
+      acceptor.setDaemon(true)
+      acceptor.start()
+      try {
+        // Use a 500ms backoff window so connect->close latency stays well below the reset deadline under CI load.
+        val clientSystem =
+          newRemoteSystem(extraConfig = Some("pekko.remote.artery.advanced.outbound-restart-backoff = 500ms"))
+        val transport = RARP(clientSystem).provider.transport.asInstanceOf[ArteryTransport]
+        val remoteAddress = Address("pekko", "closingSystem", "localhost", server.getLocalPort)
+        val outboundContext =
+          new TestOutboundContext(transport.localAddress, remoteAddress, new TestControlMessageSubject)
+        outboundContext.associationState.completeUniqueRemoteAddress(UniqueAddress(remoteAddress, 44L))
+
+        val (tick, (_, completed)) = Source
+          .tick(20.millis, 20.millis, ())
+          .map(_ => OutboundEnvelope(OptionVal.None, "ping", OptionVal.None))
+          .toMat(transport.outbound(outboundContext))(Keep.both)
+          .run()(pekko.stream.SystemMaterializer(clientSystem).materializer)
+
+        try {
+          // Only termination matters: it can be a clean completion or a connection reset.
+          Await.ready(completed, 15.seconds)
+          accepted.get() should ===(4)
+        } finally tick.cancel()
+      } finally {
+        server.close()
+        acceptor.join(5000)
       }
     }
 
   }
 
 }
+
+class HandshakeRetryTcpBackoffSpec extends AbstractHandshakeRetryTcpBackoffSpec("tcp")
+
+class HandshakeRetryTlsTcpBackoffSpec extends AbstractHandshakeRetryTcpBackoffSpec("tls-tcp")
