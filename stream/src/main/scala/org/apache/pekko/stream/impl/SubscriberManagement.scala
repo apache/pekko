@@ -233,12 +233,36 @@ private[pekko] trait SubscriberManagement[T] extends ResizableMultiReaderRingBuf
    * Register a new subscriber.
    */
   protected def registerSubscriber(subscriber: Subscriber[? >: T]): Unit = endOfStream match {
-    case NotReached if subscriptions.exists(_.subscriber == subscriber) =>
-      ReactiveStreamsCompliance.rejectDuplicateSubscriber(subscriber)
-    case NotReached                   => addSubscription(subscriber)
-    case Completed if buffer.nonEmpty => addSubscription(subscriber)
-    case eos                          => eos(subscriber)
+    case NotReached                   => registerOrRejectDuplicate(subscriber)
+    case Completed if buffer.nonEmpty => registerOrRejectDuplicate(subscriber)
+    case eos                          =>
+      try {
+        ReactiveStreamsCompliance.tryOnSubscribe(subscriber, CancelledSubscription)
+        eos(subscriber)
+      } catch {
+        case _: ReactiveStreamsCompliance.SpecViolation => ()
+      }
   }
+
+  private def registerOrRejectDuplicate(subscriber: Subscriber[? >: T]): Unit =
+    subscriptions.find(s => sameSubscriber(s.subscriber, subscriber)) match {
+      case Some(previous) =>
+        try ReactiveStreamsCompliance.rejectDuplicateSubscriber(previous.subscriber)
+        catch {
+          // An exception from this subscriber must not terminate the other subscriptions.
+          case _: ReactiveStreamsCompliance.SpecViolation => ()
+        } finally unregisterSubscriptionInternal(previous)
+      case None => addSubscription(subscriber)
+    }
+
+  private def unwrapSubscriber(subscriber: Subscriber[? >: T]): Any =
+    subscriber match {
+      case adapter: JavaFlowSubscriberToRsAdapter[?] => adapter.delegate
+      case other                                     => other
+    }
+
+  private def sameSubscriber(existing: Subscriber[? >: T], incoming: Subscriber[? >: T]): Boolean =
+    unwrapSubscriber(existing) == unwrapSubscriber(incoming)
 
   private def addSubscription(subscriber: Subscriber[? >: T]): Unit = {
     import ReactiveStreamsCompliance._

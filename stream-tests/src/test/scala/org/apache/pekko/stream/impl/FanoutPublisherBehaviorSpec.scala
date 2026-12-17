@@ -36,7 +36,10 @@ import pekko.stream.{
   Materializer,
   StreamSubscriptionTimeoutTerminationMode
 }
-import pekko.testkit.EventFilter
+import pekko.Done
+import pekko.testkit.{ EventFilter, TestProbe }
+
+import org.reactivestreams.{ Subscriber, Subscription }
 
 class FanoutPublisherBehaviorSpec extends StreamSpec {
 
@@ -260,6 +263,130 @@ class FanoutPublisherBehaviorSpec extends StreamSpec {
       subscriber.expectNext(42)
       upstream.sendComplete()
       subscriber.expectComplete()
+    }
+
+    "retire a duplicate Reactive Streams subscriber without stalling healthy peers" in {
+      val upstream = TestPublisher.probe[Int]()
+      val publisher = Source
+        .fromPublisher(upstream)
+        .runWith(Sink.asPublisher(true).withAttributes(Attributes.inputBuffer(1, 2)))
+      val duplicate = TestSubscriber.manualProbe[Int]()
+      val peer = TestSubscriber.manualProbe[Int]()
+
+      publisher.subscribe(duplicate)
+      val duplicateSub = duplicate.expectSubscription()
+      publisher.subscribe(peer)
+      val peerSub = peer.expectSubscription()
+
+      // Duplicate subscription retires the original cursor so peer can drain past maxBufferSize.
+      publisher.subscribe(duplicate)
+      duplicate.expectError() shouldBe an[IllegalStateException]
+      duplicateSub.request(1)
+
+      peerSub.request(6)
+      for (n <- 1 to 6) {
+        upstream.sendNext(n)
+        peer.expectNext(n)
+      }
+      upstream.sendComplete()
+      peer.expectComplete()
+      duplicate.expectNoMessage(100.millis)
+    }
+
+    "reject and retire a duplicate Reactive Streams subscriber while draining after completion" in {
+      val upstream = TestPublisher.probe[Int]()
+      val publisher = Source
+        .fromPublisher(upstream)
+        .runWith(Sink.asPublisher(true).withAttributes(Attributes.inputBuffer(4, 4)))
+      val fast = TestSubscriber.manualProbe[Int]()
+      val duplicate = TestSubscriber.manualProbe[Int]()
+
+      publisher.subscribe(fast)
+      val fastSub = fast.expectSubscription()
+      publisher.subscribe(duplicate)
+      val duplicateSub = duplicate.expectSubscription()
+
+      fastSub.request(2)
+      upstream.sendNext(1)
+      upstream.sendNext(2)
+      upstream.sendComplete()
+      fast.expectNext(1)
+      fast.expectNext(2)
+      fast.expectComplete()
+
+      publisher.subscribe(duplicate)
+      duplicate.expectError() shouldBe an[IllegalStateException]
+      duplicateSub.request(2)
+      duplicate.expectNoMessage(100.millis)
+
+      // Retiring the last draining subscriber shuts down consistently with NormalShutdownReason.
+      val late = TestSubscriber.manualProbe[Int]()
+      publisher.subscribe(late)
+      late.expectSubscriptionAndError() should ===(ActorPublisher.NormalShutdownReason)
+    }
+
+    "reject an equal Reactive Streams subscriber based on object equality without stalling peers" in {
+      final case class EqualSubscriber(id: Int)(val probe: TestSubscriber.ManualProbe[Int]) extends Subscriber[Int] {
+        override def onSubscribe(s: Subscription): Unit = probe.onSubscribe(s)
+        override def onNext(t: Int): Unit = probe.onNext(t)
+        override def onError(t: Throwable): Unit = probe.onError(t)
+        override def onComplete(): Unit = probe.onComplete()
+      }
+      val upstream = TestPublisher.probe[Int]()
+      val publisher = Source
+        .fromPublisher(upstream)
+        .runWith(Sink.asPublisher(true).withAttributes(Attributes.inputBuffer(1, 2)))
+      val first = EqualSubscriber(1)(TestSubscriber.manualProbe[Int]())
+      val equalDup = EqualSubscriber(1)(TestSubscriber.manualProbe[Int]())
+      val peer = EqualSubscriber(2)(TestSubscriber.manualProbe[Int]())
+      first should equal(equalDup)
+
+      publisher.subscribe(first)
+      val firstSub = first.probe.expectSubscription()
+      publisher.subscribe(peer)
+      val peerSub = peer.probe.expectSubscription()
+
+      publisher.subscribe(equalDup)
+      first.probe.expectError() shouldBe an[IllegalStateException]
+      firstSub.request(1)
+
+      peerSub.request(4)
+      for (n <- 1 to 4) {
+        upstream.sendNext(n)
+        peer.probe.expectNext(n)
+      }
+      upstream.sendComplete()
+      peer.probe.expectComplete()
+      equalDup.probe.expectNoMessage(100.millis)
+    }
+
+    "keep healthy peers running when a duplicate Reactive Streams subscriber throws from onError" in {
+      val events = TestProbe()
+      val (input, publisher) = Source.maybe[Int].toMat(Sink.asPublisher[Int](true))(Keep.both).run()
+      val failing = new Subscriber[Int] {
+        override def onSubscribe(s: Subscription): Unit = events.ref ! ("failing", s)
+        override def onNext(t: Int): Unit = events.ref ! ("failing", t)
+        override def onComplete(): Unit = events.ref ! ("failing", Done)
+        override def onError(t: Throwable): Unit = {
+          events.ref ! ("failing", t)
+          throw new IllegalStateException("test callback")
+        }
+      }
+      val peer = TestSubscriber.manualProbe[Int]()
+      try {
+        publisher.subscribe(failing)
+        events.expectMsgPF() { case ("failing", _: Subscription) => () }
+        publisher.subscribe(peer)
+        val peerSub = peer.expectSubscription()
+
+        publisher.subscribe(failing)
+        events.expectMsgPF() { case ("failing", _: IllegalStateException) => () }
+
+        peerSub.request(1)
+        input.success(Some(42))
+        peer.expectNext(42)
+        peer.expectComplete()
+      } finally input.trySuccess(None)
     }
 
   }
