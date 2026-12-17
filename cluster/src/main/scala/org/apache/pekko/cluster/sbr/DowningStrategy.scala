@@ -459,16 +459,14 @@ import pekko.coordination.lease.scaladsl.Lease
    */
   private def majorityDecisionWhenIncludingMembershipChangesEdgeCase(): Decision = {
     // for this side we count as few as could be possible (excluding joining, excluding leaving)
-    val ms = membersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true)
+    val thisSide = reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true)
+    // for other side we count as many as could be possible (including joining, including leaving)
+    val otherSide = unreachableMembersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false)
+    val ms = thisSide.union(otherSide)
     if (ms.isEmpty) {
       DownAll
     } else {
-      val thisSideReachableSize =
-        reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true).size
-      // for other side we count as many as could be possible (including joining, including leaving)
-      val otherSideUnreachableSize =
-        unreachableMembersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size
-      majorityDecision(thisSideReachableSize, otherSideUnreachableSize, ms.head)
+      majorityDecision(thisSide.size, otherSide.size, ms.head)
     }
   }
 
@@ -554,18 +552,17 @@ import pekko.coordination.lease.scaladsl.Lease
    * and thereby flip the alone test.
    */
   private def oldestDecisionWhenIncludingMembershipChangesEdgeCase(): Decision = {
-    val ms = membersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true)
+    // for this side we count as few as could be possible (excluding joining, excluding leaving)
+    val thisSide = reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true)
+    // for other side we count as many as could be possible (including leaving, and joining/weaklyUp when downIfAlone)
+    val otherSide = unreachableMembersWithRole(includingPossiblyUp = downIfAlone, excludingPossiblyExiting = false)
+    val ms = thisSide.union(otherSide)
     if (ms.isEmpty) {
       DownAll
     } else {
       val oldest = ms.head
       val oldestIsReachable = !unreachable(oldest)
-      // Joining and WeaklyUp are only relevant when downIfAlone = true
-      val includingPossiblyUp = downIfAlone
-      val reachableCount = reachableMembersWithRole(includingPossiblyUp, excludingPossiblyExiting = true).size
-      val unreachableCount = unreachableMembersWithRole(includingPossiblyUp, excludingPossiblyExiting = true).size
-
-      oldestDecision(oldestIsReachable, reachableCount, unreachableCount)
+      oldestDecision(oldestIsReachable, thisSide.size, otherSide.size)
     }
   }
 }
