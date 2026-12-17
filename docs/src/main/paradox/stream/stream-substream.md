@@ -149,8 +149,8 @@ This prints out the following output.
 concurrent substreams as they become available and **do not preserve ordering across substreams**.
 If a substream created by `splitWhen` or `splitAfter` contains an asynchronous boundary or a
 separate dispatcher (such as `ActorAttributes.IODispatcher`), a smaller or faster later substream
-can overtake an earlier one. Use `concatSubstreams` whenever downstream logic depends on substream
-order (for example, before zipping substream results with sequential indices or part numbers).
+can overtake an earlier one. With `splitWhen` or `splitAfter`, use `concatSubstreams` when downstream logic depends on
+substream order (for example, before zipping substream results with sequential indices or part numbers).
 
 @@@
 
