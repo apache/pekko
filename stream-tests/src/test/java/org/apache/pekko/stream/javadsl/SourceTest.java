@@ -1969,6 +1969,25 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void maybeFailsOnMaterializerShutdown() {
+    final var materializer = Materializer.createMaterializer(system);
+    final CompletableFuture<Optional<Integer>> future;
+    try {
+      final var result =
+          Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(materializer);
+      future = result.first();
+      result.second().ensureSubscription();
+      assertFalse(future.isDone());
+    } finally {
+      materializer.shutdown();
+    }
+
+    final var failure =
+        assertThrows(ExecutionException.class, () -> future.get(3, TimeUnit.SECONDS));
+    assertInstanceOf(AbruptStageTerminationException.class, failure.getCause());
+  }
+
+  @Test
   public void mustBeAbleToUseIdleInject() throws Exception {
     Integer result =
         Source.<Integer>maybe()

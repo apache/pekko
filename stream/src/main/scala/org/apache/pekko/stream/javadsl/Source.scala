@@ -28,6 +28,7 @@ import scala.jdk.FutureConverters._
 import scala.jdk.OptionConverters._
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
+import scala.util.{ Failure, Success }
 
 import org.jspecify.annotations.Nullable
 
@@ -75,7 +76,10 @@ object Source {
     new Source(scaladsl.Source.maybe[T].mapMaterializedValue { (scalaOptionPromise: Promise[Option[T]]) =>
       val javaOptionPromise = new CompletableFuture[Optional[T]]()
       scalaOptionPromise.completeWith(javaOptionPromise.asScala.map(_.toScala)(parasitic))
-      scalaOptionPromise.future.foreach(v => javaOptionPromise.complete(v.toJava))(parasitic)
+      scalaOptionPromise.future.onComplete {
+        case Success(v)  => javaOptionPromise.complete(v.toJava)
+        case Failure(ex) => javaOptionPromise.completeExceptionally(ex)
+      }(parasitic)
 
       javaOptionPromise
     })
