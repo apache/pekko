@@ -193,6 +193,16 @@ import pekko.coordination.lease.scaladsl.Lease
 
     removeFromAllMembers(m)
     _allMembers += m
+    if (m.status == MemberStatus.Down) {
+      val observedByDown = _reachability.recordsFrom(m.uniqueAddress).map(_.subject)
+      _reachability = _reachability.removeObservers(Set(m.uniqueAddress))
+      if (observedByDown.nonEmpty) {
+        val stillUnreachable = _reachability.allUnreachableOrTerminated
+        observedByDown.foreach { subject =>
+          if (!stillUnreachable.contains(subject)) _unreachable -= subject
+        }
+      }
+    }
   }
 
   def remove(m: Member): Unit = {
@@ -200,6 +210,14 @@ import pekko.coordination.lease.scaladsl.Lease
 
     removeFromAllMembers(m)
     _unreachable -= m.uniqueAddress
+    val observedByRemoved = _reachability.recordsFrom(m.uniqueAddress).map(_.subject)
+    _reachability = _reachability.remove(Set(m.uniqueAddress))
+    if (observedByRemoved.nonEmpty) {
+      val stillUnreachable = _reachability.allUnreachableOrTerminated
+      observedByRemoved.foreach { subject =>
+        if (!stillUnreachable.contains(subject)) _unreachable -= subject
+      }
+    }
   }
 
   private def removeFromAllMembers(m: Member): Unit = {
@@ -221,10 +239,30 @@ import pekko.coordination.lease.scaladsl.Lease
   }
 
   private[sbr] def setReachability(r: Reachability): Unit = {
-    // skip records with Reachability.Reachable, and skip records related to other DC
-    _reachability = r.filterRecords(record =>
-      (record.status == Reachability.Unreachable || record.status == Reachability.Terminated) &&
-      isInSelfDc(record.observer) && isInSelfDc(record.subject))
+    val droppedFromDownedObservers = Set.newBuilder[UniqueAddress]
+    // skip records with Reachability.Reachable, skip records from Downed observers, and skip records related to other DC
+    _reachability = r.filterRecords { record =>
+      val isNegative = record.status == Reachability.Unreachable || record.status == Reachability.Terminated
+      if (!isNegative || !isInSelfDc(record.subject)) false
+      else
+        _allMembers.find(_.uniqueAddress == record.observer) match {
+          case Some(obs) if obs.dataCenter == selfDc && obs.status != MemberStatus.Down => true
+          case Some(obs) if obs.dataCenter == selfDc && obs.status == MemberStatus.Down =>
+            droppedFromDownedObservers += record.subject
+            false
+          case _ => false
+        }
+    }
+    val stillUnreachable = _reachability.allUnreachableOrTerminated
+    stillUnreachable.foreach { subject =>
+      if (subject != selfUniqueAddress) _unreachable += subject
+    }
+    val droppedSubjects = droppedFromDownedObservers.result()
+    if (droppedSubjects.nonEmpty) {
+      droppedSubjects.foreach { subject =>
+        if (!stillUnreachable.contains(subject)) _unreachable -= subject
+      }
+    }
   }
 
   def seenBy: Set[Address] =
@@ -263,6 +301,12 @@ import pekko.coordination.lease.scaladsl.Lease
   }
 
   def hasIndirectlyConnected: Boolean = indirectlyConnected.nonEmpty
+
+  private[sbr] def hasDownableIndirectlyConnected: Boolean = {
+    val ic = indirectlyConnected
+    ic.nonEmpty && _allMembers.exists(m =>
+      m.status != MemberStatus.Down && m.status != MemberStatus.Exiting && ic.contains(m.uniqueAddress))
+  }
 
   def unreachableButNotIndirectlyConnected: Set[UniqueAddress] = unreachable.diff(indirectlyConnected)
 
@@ -459,7 +503,7 @@ import pekko.coordination.lease.scaladsl.Lease
   override def decide(): Decision = {
     if (isTooManyMembers)
       DownAll
-    else if (hasIndirectlyConnected)
+    else if (hasDownableIndirectlyConnected)
       DownIndirectlyConnected
     else if (membersWithRole.size - unreachableMembersWithRole.size >= quorumSize)
       DownUnreachable
@@ -493,7 +537,7 @@ import pekko.coordination.lease.scaladsl.Lease
   import DowningStrategy._
 
   override def decide(): Decision = {
-    if (hasIndirectlyConnected)
+    if (hasDownableIndirectlyConnected)
       DownIndirectlyConnected
     else {
       val ms = membersWithRole
@@ -584,7 +628,7 @@ import pekko.coordination.lease.scaladsl.Lease
   override def ordering: Ordering[Member] = Member.ageOrdering
 
   override def decide(): Decision = {
-    if (hasIndirectlyConnected)
+    if (hasDownableIndirectlyConnected)
       DownIndirectlyConnected
     else {
       val ms = membersWithRole
@@ -687,7 +731,7 @@ import pekko.coordination.lease.scaladsl.Lease
   override val lease: Option[Lease] = Some(_lease)
 
   override def decide(): Decision = {
-    if (hasIndirectlyConnected)
+    if (hasDownableIndirectlyConnected)
       AcquireLeaseAndDownIndirectlyConnected(Duration.Zero)
     else
       AcquireLeaseAndDownUnreachable(acquireLeaseDelay)

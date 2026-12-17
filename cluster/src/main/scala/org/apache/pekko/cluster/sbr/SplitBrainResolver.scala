@@ -211,7 +211,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private def resetReachabilityChangedStatsIfAllUnreachableDowned(): Unit = {
     if (!reachabilityChangedStats.isEmpty &&
       strategy.isAllUnreachableDownOrExiting &&
-      !strategy.hasIndirectlyConnected &&
+      !strategy.hasDownableIndirectlyConnected &&
       !strategy.reachability.allUnreachableOrTerminated.contains(selfUniqueAddress)) {
       log.debug("SBR resetting reachability stats, after all unreachable healed, downed or removed")
       resetReachabilityChangedStats()
@@ -288,6 +288,16 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
 
   private var unreachableDataCenters = Set.empty[DataCenter]
 
+  override def preStart(): Unit = {
+    super.preStart()
+    if (releaseLeaseCondition == NoLease && strategy.lease.exists(_.checkLease())) {
+      log.info(
+        "SBR started while lease is already held; scheduling lease release after [{} ms]",
+        releaseLeaseAfter.toMillis)
+      releaseLeaseCondition = ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
+    }
+  }
+
   override def postStop(): Unit = {
     if (releaseLeaseCondition != NoLease) {
       log.info(
@@ -346,7 +356,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       }
     }
 
-    if (isResponsible && (!strategy.isAllUnreachableDownOrExiting || strategy.hasIndirectlyConnected) &&
+    if (isResponsible && (!strategy.isAllUnreachableDownOrExiting || strategy.hasDownableIndirectlyConnected) &&
       stableDeadline.isOverdue()) {
       strategy.decide() match {
         case decision: AcquireLeaseDecision =>
@@ -364,7 +374,6 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
                 val downedNodes = actOnDecision(decision)
                 updateReleaseLeaseCondition(downedNodes)
               } else {
-                releaseLeaseCondition = NoLease
                 if (decision.acquireDelay == Duration.Zero)
                   acquireLease() // reply message is AcquireLeaseResult
                 else {
@@ -546,6 +555,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private[sbr] def reachabilityChanged(r: Reachability): Unit = {
     val selfObserversBefore =
       strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
+    val unreachableBefore = strategy.unreachable
     strategy.setReachability(r)
     val selfObserversAfter =
       strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
@@ -556,8 +566,15 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
         selfObserversAfter)
       resetStableDeadline()
       updateReachabilityChangedStats()
-      resetReachabilityChangedStatsIfAllUnreachableDowned()
+    } else if (strategy.unreachable != unreachableBefore) {
+      log.debug(
+        "SBR effective unreachable changed from [{}] to [{}], resetting stable deadline",
+        unreachableBefore,
+        strategy.unreachable)
+      resetStableDeadline()
+      updateReachabilityChangedStats()
     }
+    resetReachabilityChangedStatsIfAllUnreachableDowned()
   }
 
   private def updateReachabilityChangedStats(): Unit = {
@@ -586,7 +603,22 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
 
   def seenChanged(seenBy: Set[Address]): Unit = {
     strategy.setSeenBy(seenBy)
+    resetReachabilityChangedStatsIfAllUnreachableDowned()
   }
+
+  private def warnIfTooManyMembers(): Unit =
+    strategy match {
+      case s: StaticQuorum =>
+        if (s.isTooManyMembers)
+          log.warning(
+            "The cluster size is [{}] and static-quorum.quorum-size is [{}]. You should not add " +
+            "more than [{}] (static-quorum.size * 2 - 1) members to the cluster. If the exceeded cluster size " +
+            "remains when a SBR decision is needed it will down all nodes.",
+            s.membersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size,
+            s.quorumSize,
+            s.quorumSize * 2 - 1)
+      case _ => // ok
+    }
 
   def addUp(m: Member): Unit = {
     if (selfDc == m.dataCenter) {
@@ -597,18 +629,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
           selfMemberAdded = true
         }
       }
-      strategy match {
-        case s: StaticQuorum =>
-          if (s.isTooManyMembers)
-            log.warning(
-              "The cluster size is [{}] and static-quorum.quorum-size is [{}]. You should not add " +
-              "more than [{}] (static-quorum.size * 2 - 1) members to the cluster. If the exceeded cluster size " +
-              "remains when a SBR decision is needed it will down all nodes.",
-              s.membersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size,
-              s.quorumSize,
-              s.quorumSize * 2 - 1)
-        case _ => // ok
-      }
+      warnIfTooManyMembers()
     }
   }
 
@@ -645,6 +666,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
     if (selfDc == m.dataCenter) {
       log.debug("SBR add Joining/WeaklyUp [{}]", m)
       strategy.add(m)
+      warnIfTooManyMembers()
     }
   }
 
@@ -663,7 +685,17 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       else
         mutateMemberInfo(resetStable = false) { () =>
           log.debug("SBR remove [{}]", m)
+          val selfObserversBefore =
+            strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
+          val unreachableExcludingRemovedBefore = strategy.unreachable - m.uniqueAddress
           strategy.remove(m)
+          val selfObserversAfter =
+            strategy.reachability.records.collect { case rec if rec.subject == selfUniqueAddress => rec.observer }.toSet
+          if (selfObserversAfter != selfObserversBefore || strategy.unreachable != unreachableExcludingRemovedBefore) {
+            log.debug("SBR reachability changed on remove of [{}], resetting stable deadline", m)
+            resetStableDeadline()
+            updateReachabilityChangedStats()
+          }
 
           resetReachabilityChangedStatsIfAllUnreachableDowned()
 
