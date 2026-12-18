@@ -173,11 +173,11 @@ private final case class SavedIslandData(
     phase: PhaseIsland[Any])
 
 @InternalApi private[pekko] class IslandTracking(
-    val phases: Map[IslandTag, Phase[Any]],
-    val settings: ActorMaterializerSettings,
+    phases: Map[IslandTag, Phase[Any]],
+    settings: ActorMaterializerSettings,
     attributes: Attributes,
     defaultPhase: Phase[Any],
-    val materializer: PhasedFusingActorMaterializer,
+    materializer: PhasedFusingActorMaterializer,
     islandNamePrefix: String) {
 
   import PhasedFusingActorMaterializer.Debug
