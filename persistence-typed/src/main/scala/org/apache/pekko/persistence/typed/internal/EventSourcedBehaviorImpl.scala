@@ -327,7 +327,11 @@ private[pekko] final case class EventSourcedBehaviorImpl[Command, Event, State](
   final case class RecoveryTickEvent(snapshot: Boolean) extends InternalProtocol
   final case class IncomingCommand[C](c: C) extends InternalProtocol
 
-  final case class ReplicatedEventEnvelope[E](event: ReplicatedEvent[E], ack: ActorRef[ReplicatedEventAck.type])
+  final case class ReplicatedEventEnvelope[E](
+      event: ReplicatedEvent[E],
+      ack: ActorRef[ReplicatedEventAck.type],
+      sourceReplica: pekko.util.OptionVal[ReplicaId] = pekko.util.OptionVal.None,
+      sourceSequenceNr: Long = 0L)
       extends InternalProtocol
 
 }

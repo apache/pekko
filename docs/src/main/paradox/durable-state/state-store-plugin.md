@@ -41,6 +41,18 @@ Scala
 Java
 :  @@snip [MyJavaStateStore.java](/docs/src/main/java/docs/persistence/state/MyJavaStateStore.java) { #state-store-plugin-api }
 
+A durable state store plugin may also extend `DurableStateUpdateWithChangeEventStore` to store an additional change event
+together with each update and delete. This is required for
+@ref:[change events](../typed/durable-state/persistence.md#change-events) of a `DurableStateBehavior`.
+
+`DurableStateUpdateWithChangeEventStore` is an interface and the methods to be implemented are:
+
+Scala
+:  @@snip [MyStateStore.scala](/docs/src/main/scala/docs/persistence/state/MyStateStore.scala) { #plugin-api-change-event }
+
+Java
+:  @@snip [MyChangeEventJavaStateStore.java](/docs/src/main/java/docs/persistence/state/MyChangeEventJavaStateStore.java) { #state-store-plugin-api }
+
 ## State Store provider
 
 A `DurableStateStoreProvider` needs to be implemented to be able to create the plugin itself:

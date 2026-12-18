@@ -95,6 +95,16 @@ object ReplicatedEventSourcingSpec {
       AllReplicas,
       PersistenceTestKitReadJournal.Identifier)(replicationContext => eventSourcedBehavior(replicationContext, probe))
 
+  def testBehaviorWithReplicas(
+      entityId: String,
+      replicaId: String,
+      replicas: Set[ReplicaId],
+      probe: Option[ActorRef[EventAndContext]] = None): Behavior[Command] =
+    ReplicatedEventSourcing.commonJournalConfig(
+      ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId(replicaId)),
+      replicas,
+      PersistenceTestKitReadJournal.Identifier)(replicationContext => eventSourcedBehavior(replicationContext, probe))
+
 }
 
 case class EventAndContext(event: Any, origin: ReplicaId, recoveryRunning: Boolean, concurrent: Boolean)
@@ -447,6 +457,121 @@ class ReplicatedEventSourcingSpec
         }
       }
 
+    }
+
+    "replicate events indirectly via another replica" in {
+      // R1 and R3 don't know about each other, so events between them only flow via R2
+      val entityId = nextEntityId
+      val probe = createTestProbe[Done]()
+      val eventProbeR3 = createTestProbe[EventAndContext]()
+      val r1 = spawn(testBehaviorWithReplicas(entityId, "R1", Set(ReplicaId("R1"), ReplicaId("R2"))))
+      spawn(testBehaviorWithReplicas(entityId, "R2", AllReplicas))
+      val r3 = spawn(
+        testBehaviorWithReplicas(entityId, "R3", Set(ReplicaId("R2"), ReplicaId("R3")), Some(eventProbeR3.ref)))
+
+      r1 ! StoreMe("from r1", probe.ref)
+      probe.expectMessage(Done)
+      eventProbeR3.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r1", ReplicaId("R1"), recoveryRunning = false, concurrent = false)
+
+      r3 ! StoreMe("from r3", probe.ref)
+      probe.expectMessage(Done)
+      eventProbeR3.expectMessageType[EventAndContext].event shouldEqual "from r3"
+      eventually {
+        val stateProbe = createTestProbe[State]()
+        r1 ! GetState(stateProbe.ref)
+        stateProbe.expectMessageType[State].all.toSet shouldEqual Set("from r1", "from r3")
+      }
+    }
+
+    "not skip indirect events when direct PublishedEvent arrives with higher relay sequence number" in {
+      val testkit = PersistenceTestKit(system)
+      val entityId = nextEntityId
+      val probe = createTestProbe[Done]()
+      val stateProbe = createTestProbe[State]()
+      val r1 = spawn(testBehaviorWithReplicas(entityId, "R1", Set(ReplicaId("R1"), ReplicaId("R2"))))
+      val r2 = spawn(testBehaviorWithReplicas(entityId, "R2", AllReplicas))
+
+      // R2 seqNr 1 is an indirect event originating from R1
+      r1 ! StoreMe("from r1", probe.ref)
+      probe.expectMessage(Done)
+      eventually {
+        r2 ! GetState(stateProbe.ref)
+        stateProbe.expectMessageType[State].all shouldEqual List("from r1")
+      }
+
+      // R2 seqNr 2 is a local write originating from R2
+      r2 ! StoreMe("from r2", probe.ref)
+      probe.expectMessage(Done)
+
+      // Delay R3's initial query stream read from R2 so direct PublishedEvent(R2, seqNr = 2) arrives first
+      testkit.failNextNReads(ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId.id,
+        1)
+      val eventProbeR3 = createTestProbe[EventAndContext]()
+      val r3 =
+        spawn(testBehaviorWithReplicas(entityId, "R3", Set(ReplicaId("R2"), ReplicaId("R3")), Some(eventProbeR3.ref)))
+      r3 ! GetState(stateProbe.ref)
+      stateProbe.expectMessage(State(Nil))
+
+      r3.asInstanceOf[ActorRef[Any]] ! internal.PublishedEventImpl(
+        ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId,
+        2L,
+        "from r2",
+        System.currentTimeMillis(),
+        Some(
+          new internal.ReplicatedPublishedEventMetaData(
+            ReplicaId("R2"),
+            internal.VersionVector.empty.updated("R1", 1L).updated("R2", 2L))),
+        Some(probe.ref))
+      probe.expectMessage(Done)
+
+      // R3 must defer R2 seqNr 2 until R2 seqNr 1 ("from r1") is consumed in causal order
+      eventProbeR3.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r1", ReplicaId("R1"), recoveryRunning = false, concurrent = false)
+      eventProbeR3.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r2", ReplicaId("R2"), recoveryRunning = false, concurrent = false)
+
+      r3 ! GetState(stateProbe.ref)
+      stateProbe.expectMessageType[State].all shouldEqual List("from r2", "from r1")
+
+      // Passive/relay journal watermark for R2 must advance to 2L so stream restarts do not replay from 1L
+      val seqNrProbe = createTestProbe[Long]()
+      r3.asInstanceOf[ActorRef[Any]] ! internal.EventSourcedBehaviorImpl.GetSeenSequenceNr(
+        ReplicaId("R2"),
+        seqNrProbe.ref)
+      seqNrProbe.expectMessage(2L)
+    }
+
+    "preserve local version vector across recovery for concurrency detection" in {
+      val entityId = nextEntityId
+      val probe = createTestProbe[Done]()
+      val stateProbe = createTestProbe[State]()
+      val replicas = Set(ReplicaId("R1"), ReplicaId("R2"))
+      val r1 = spawn(testBehaviorWithReplicas(entityId, "R1", replicas))
+
+      r1 ! StoreMe("from r1", probe.ref)
+      probe.expectMessage(Done)
+      r1 ! Stop
+      probe.expectTerminated(r1)
+
+      val eventProbeR1 = createTestProbe[EventAndContext]()
+      val r1Recovered = spawn(testBehaviorWithReplicas(entityId, "R1", replicas, Some(eventProbeR1.ref)))
+      eventProbeR1.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r1", ReplicaId("R1"), recoveryRunning = true, concurrent = false)
+      r1Recovered ! GetState(stateProbe.ref)
+      stateProbe.expectMessage(State(List("from r1")))
+
+      // Concurrent write from R2 (which had not seen R1 -> 1L) must be detected as concurrent = true
+      r1Recovered.asInstanceOf[ActorRef[Any]] ! internal.PublishedEventImpl(
+        ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId,
+        1L,
+        "from r2",
+        System.currentTimeMillis(),
+        Some(new internal.ReplicatedPublishedEventMetaData(ReplicaId("R2"), internal.VersionVector("R2", 1L))),
+        None)
+
+      eventProbeR1.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r2", ReplicaId("R2"), recoveryRunning = false, concurrent = true)
     }
 
     "restart replication stream" in {

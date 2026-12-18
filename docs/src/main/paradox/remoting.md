@@ -252,8 +252,12 @@ You can also use wildcard in the last position to match all actors at a certain 
 or `/someParent/actor*`; when multiple suffix patterns match a section, the longest matching
 prefix wins. Exact non-wildcard matches and full-section `*` matches take precedence over suffix
 wildcards (so `/foo/bar` is **more specific** than `/foo/*`, which in turn takes precedence over
-`/foo*/bar`), and only the highest priority match is used. Please note that non-trailing partial
-wildcards within a section, like `/f*o/bar` or `/*foo/bar`, are **not** supported as wildcards.
+`/foo*/bar`), and only the highest priority match is used. This choice is made section by section:
+once a section has matched exactly or with a full-section `*`, suffix wildcards for that section are
+not tried, even if the rest of the path then fails to match. For example, with `/*/x` and `/a*/y`
+configured, `/abc/y` matches neither of them, because `abc` is matched by `*` first.
+Please note that non-trailing partial wildcards within a section, like `/f*o/bar` or `/*foo/bar`,
+are **not** supported as wildcards.
 
 @@@
 

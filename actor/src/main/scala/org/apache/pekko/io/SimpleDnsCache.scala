@@ -62,11 +62,26 @@ class SimpleDnsCache extends Dns with PeriodicCacheCleanup with NoSerializationV
     cacheRef.get().get(key)
   }
 
+  /**
+   * INTERNAL API
+   */
+  @InternalApi
   @tailrec
-  private[io] final def put(key: (String, RequestType), records: Resolved, ttl: CachePolicy): Unit = {
+  private[pekko] final def put(key: (String, RequestType), records: Resolved, ttl: CachePolicy): Unit = {
     val c = cacheRef.get()
     if (!cacheRef.compareAndSet(c, c.put(key, records, ttl)))
       put(key, records, ttl)
+  }
+
+  /**
+   * INTERNAL API: Remove the cached entry for the given key, if any, so that the next lookup is resolved again.
+   */
+  @InternalApi
+  @tailrec
+  private[pekko] final def drop(key: (String, RequestType)): Unit = {
+    val c = cacheRef.get()
+    if (!cacheRef.compareAndSet(c, c.drop(key)))
+      drop(key)
   }
 
   @tailrec
@@ -104,6 +119,9 @@ object SimpleDnsCache {
       new Cache[K, V](queue + new ExpiryEntry[K](name, until), cache + (name -> CacheEntry(answer, until)), clock)
     }
 
+    def drop(name: K): Cache[K, V] =
+      new Cache[K, V](queue.filterNot(_.name == name), cache - name, clock)
+
     def cleanup(): Cache[K, V] = {
       val now = clock()
       var q = queue
@@ -137,5 +155,30 @@ object SimpleDnsCache {
    */
   @InternalApi
   private[io] def expiryEntryOrdering[K](): Ordering[ExpiryEntry[K]] =
-    (x: ExpiryEntry[K], y: ExpiryEntry[K]) => x.until.compareTo(y.until)
+    (x: ExpiryEntry[K], y: ExpiryEntry[K]) => {
+      val cmpUntil = java.lang.Long.compare(x.until, y.until)
+      if (cmpUntil != 0) cmpUntil
+      else if (x.name == y.name) 0
+      else {
+        def requestTypeRank(rt: RequestType): Int = rt match {
+          case DnsProtocol.Srv              => 0
+          case DnsProtocol.Ip(false, false) => 1
+          case DnsProtocol.Ip(false, true)  => 2
+          case DnsProtocol.Ip(true, false)  => 3
+          case DnsProtocol.Ip(true, true)   => 4
+        }
+        (x.name, y.name) match {
+          case ((n1: String, r1: RequestType), (n2: String, r2: RequestType)) =>
+            val cmpName = n1.compareTo(n2)
+            if (cmpName != 0) cmpName
+            else Integer.compare(requestTypeRank(r1), requestTypeRank(r2))
+          case (c1: Comparable[?], c2) if x.name.getClass == y.name.getClass =>
+            c1.asInstanceOf[Comparable[Any]].compareTo(c2)
+          case _ =>
+            val cmpHash = Integer.compare(x.name.hashCode(), y.name.hashCode())
+            if (cmpHash != 0) cmpHash
+            else x.name.toString.compareTo(y.name.toString)
+        }
+      }
+    }
 }

@@ -40,6 +40,10 @@ public class CompileOnlyTest {
             Duration.ofSeconds(1));
     // #full
 
+    // #discard-cache
+    serviceDiscovery.lookup(Lookup.create("pekko.io").withDiscardCache(), Duration.ofSeconds(1));
+    // #discard-cache
+
     // not-used warning
     lookup.thenAccept(System.out::println);
   }

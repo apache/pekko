@@ -341,7 +341,7 @@ object Sink {
    * the stream.
    */
   def foreach[T](f: T => Unit): Sink[T, Future[Done]] =
-    Flow[T].map(f).toMat(Sink.ignore)(Keep.right).named("foreachSink")
+    fromGraph(new ForeachSink(f))
 
   /**
    * A `Sink` that will invoke the given procedure asynchronously for each received element. The sink is materialized

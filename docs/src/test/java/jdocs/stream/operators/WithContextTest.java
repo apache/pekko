@@ -25,6 +25,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import jdocs.AbstractJavaTest;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
@@ -32,6 +34,10 @@ import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.stream.javadsl.*;
 // #imports
+// #restartImports
+import org.apache.pekko.japi.function.Creator;
+import org.apache.pekko.stream.RestartSettings;
+// #restartImports
 import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -221,5 +227,95 @@ public class WithContextTest extends AbstractJavaTest {
     assertEquals(Pair.create("flow", 7L), flowRun.first());
     assertEquals(
         Pair.create("order!", 4), flowRun.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void documentRestartSourceWithContextWithBackoff() throws Exception {
+    // #restartSourceWithContextWithBackoff
+    record Offset(long value) {}
+
+    AtomicLong nextOffset = new AtomicLong(1);
+
+    // each attempt reads the next two records, with their offsets as context, and then completes
+    Creator<SourceWithContext<String, Offset, NotUsed>> readBatch =
+        () -> {
+          long first = nextOffset.getAndAdd(2);
+          return SourceWithContext.fromPairs(
+              Source.from(
+                  List.of(
+                      Pair.create("record-" + first, new Offset(first)),
+                      Pair.create("record-" + (first + 1), new Offset(first + 1)))));
+        };
+
+    RestartSettings settings =
+        RestartSettings.create(Duration.ofMillis(100), Duration.ofSeconds(1), 0.1);
+
+    // the creator is called for the first attempt and again each time the wrapped source
+    // completes or fails
+    SourceWithContext<String, Offset, NotUsed> records =
+        RestartSourceWithContext.withBackoff(settings, readBatch);
+
+    CompletionStage<List<Pair<String, Offset>>> result =
+        records.take(5).runWith(Sink.seq(), system);
+    // #restartSourceWithContextWithBackoff
+
+    assertEquals(
+        List.of(
+            Pair.create("record-1", new Offset(1)),
+            Pair.create("record-2", new Offset(2)),
+            Pair.create("record-3", new Offset(3)),
+            Pair.create("record-4", new Offset(4)),
+            Pair.create("record-5", new Offset(5))),
+        result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void documentRestartSourceWithContextOnFailuresWithBackoff() throws Exception {
+    // #restartSourceWithContextOnFailuresWithBackoff
+    record Offset(long value) {}
+
+    AtomicInteger attempts = new AtomicInteger();
+
+    // each attempt reads the records "a", "b" and "c" with their offsets as context,
+    // the first attempt loses its connection when it reads "c"
+    Creator<SourceWithContext<String, Offset, NotUsed>> readRecords =
+        () -> {
+          int attempt = attempts.incrementAndGet();
+          return SourceWithContext.fromPairs(
+                  Source.from(
+                      List.of(
+                          Pair.create("a", new Offset(1)),
+                          Pair.create("b", new Offset(2)),
+                          Pair.create("c", new Offset(3)))))
+              .map(
+                  elem -> {
+                    if (attempt == 1 && elem.equals("c")) {
+                      throw new RuntimeException("Connection lost");
+                    }
+                    return elem;
+                  });
+        };
+
+    RestartSettings settings =
+        RestartSettings.create(Duration.ofMillis(100), Duration.ofSeconds(1), 0.1);
+
+    // the creator is called for the first attempt and again each time the wrapped source fails
+    SourceWithContext<String, Offset, NotUsed> records =
+        RestartSourceWithContext.onFailuresWithBackoff(settings, readRecords);
+
+    // regular operators apply to the record without seeing its offset
+    CompletionStage<List<Pair<String, Offset>>> result =
+        records.map(elem -> elem.toUpperCase()).runWith(Sink.seq(), system);
+    // #restartSourceWithContextOnFailuresWithBackoff
+
+    // the second attempt reads from the start again, and the stream completes when it completes
+    assertEquals(
+        List.of(
+            Pair.create("A", new Offset(1)),
+            Pair.create("B", new Offset(2)),
+            Pair.create("A", new Offset(1)),
+            Pair.create("B", new Offset(2)),
+            Pair.create("C", new Offset(3))),
+        result.toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 }

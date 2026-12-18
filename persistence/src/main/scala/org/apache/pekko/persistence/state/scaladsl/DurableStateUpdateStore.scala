@@ -22,6 +22,8 @@ import pekko.Done
  * API for updating durable state objects.
  *
  * For Java API see [[pekko.persistence.state.javadsl.DurableStateUpdateStore]].
+ *
+ * See also [[DurableStateUpdateWithChangeEventStore]]
  */
 trait DurableStateUpdateStore[A] extends DurableStateStore[A] {
 
