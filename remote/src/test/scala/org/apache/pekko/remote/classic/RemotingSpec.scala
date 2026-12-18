@@ -659,24 +659,22 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
 
         // Now we initiate an emulated inbound connection to the real system
         val inboundHandleProbe = TestProbe()
-        val inboundHandle = Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds)
+        val inboundHandle = Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
         inboundHandle.readHandlerPromise.success(new AssociationHandle.HandleEventListener {
           override def notify(ev: HandleEvent): Unit = inboundHandleProbe.ref ! ev
         })
-
-        awaitAssert {
-          registry.getRemoteReadHandlerFor(inboundHandle.asInstanceOf[TestAssociationHandle]).get
-        }
 
         val handshakePacket =
           PekkoPduProtobufCodec.constructAssociate(HandshakeInfo(rawRemoteAddress, uid = 0))
         val brokenPacket = PekkoPduProtobufCodec.constructPayload(ByteString(0, 1, 2, 3, 4, 5, 6))
 
         // Finish the inbound handshake so now it is handed up to Remoting
-        inboundHandle.write(handshakePacket)
+        awaitAssert {
+          inboundHandle.write(handshakePacket) should ===(true)
+        }
         // Now bork the connection with a malformed packet that can only signal an error if the Endpoint is already registered
         // but not while it is stashed
-        inboundHandle.write(brokenPacket)
+        inboundHandle.write(brokenPacket) should ===(true)
 
         // No disassociation now, the connection is still stashed
         inboundHandleProbe.expectNoMessage(1.second)
@@ -779,7 +777,8 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
         def establishPassiveAssociation(): (TestAssociationHandle, TestProbe) = {
           val inboundHandleProbe = TestProbe()
           val inboundHandle =
-            Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds).asInstanceOf[TestAssociationHandle]
+            Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
+              .asInstanceOf[TestAssociationHandle]
           inboundHandle.readHandlerPromise.success(new AssociationHandle.HandleEventListener {
             override def notify(ev: HandleEvent): Unit = inboundHandleProbe.ref ! ev
           })
@@ -935,20 +934,18 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
 
         // Now we initiate an emulated inbound connection to the real system
         val inboundHandleProbe = TestProbe()
-        val inboundHandle = Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds)
+        val inboundHandle = Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
         inboundHandle.readHandlerPromise.success(new AssociationHandle.HandleEventListener {
           override def notify(ev: HandleEvent): Unit = inboundHandleProbe.ref ! ev
         })
-
-        awaitAssert {
-          registry.getRemoteReadHandlerFor(inboundHandle.asInstanceOf[TestAssociationHandle]).get
-        }
 
         val handshakePacket =
           PekkoPduProtobufCodec.constructAssociate(HandshakeInfo(rawRemoteAddress, uid = remoteUID))
 
         // Finish the inbound handshake so now it is handed up to Remoting
-        inboundHandle.write(handshakePacket)
+        awaitAssert {
+          inboundHandle.write(handshakePacket) should ===(true)
+        }
 
         // No disassociation now, the connection is still stashed
         inboundHandleProbe.expectNoMessage(1.second)
