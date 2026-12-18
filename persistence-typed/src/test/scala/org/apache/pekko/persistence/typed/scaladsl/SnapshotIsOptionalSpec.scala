@@ -20,6 +20,7 @@ import com.fasterxml.jackson.annotation.JsonCreator
 
 import org.apache.pekko
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
+import pekko.actor.testkit.typed.scaladsl.LoggingTestKit
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.typed.ActorRef
 import pekko.persistence.typed.PersistenceId
@@ -101,8 +102,13 @@ class SnapshotIsOptionalSpec
       val pid = nextPid()
 
       val stateProbe1 = createTestProbe[State1]()
-      val ref = spawn(
-        behavior(pid, stateProbe1.ref).withRetention(RetentionCriteria.snapshotEvery(10, 3).withDeleteEventsOnSnapshot))
+      val ref = LoggingTestKit
+        .error("Retention criteria with delete events can't be used together with snapshot-is-optional=true.")
+        .expect {
+          spawn(
+            behavior(pid, stateProbe1.ref).withRetention(
+              RetentionCriteria.snapshotEvery(10, 3).withDeleteEventsOnSnapshot))
+        }
       createTestProbe().expectTerminated(ref)
     }
 
