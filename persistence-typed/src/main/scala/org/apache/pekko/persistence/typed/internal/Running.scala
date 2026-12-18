@@ -274,6 +274,39 @@ private[pekko] object Running {
       e.originSequenceNr <= state.seenPerReplica.getOrElse(e.originReplica, 0L)
     }
 
+    private def isCausallyReadyForDirectApply(
+        state: Running.RunningState[S, C],
+        replication: ReplicationSetup,
+        originReplicaId: ReplicaId,
+        eventVersion: VersionVector,
+        eventSeqNr: Long,
+        expectedSeqNr: Long): Boolean = {
+      val selfReplicaId = replication.replicaId.id
+      val selfVersion = state.version.versionAt(selfReplicaId)
+      val causallyReady = eventVersion.versionsIterator.forall {
+        case (replica, ver) =>
+          if (replica == originReplicaId.id) true
+          else if (replica == selfReplicaId) ver <= selfVersion
+          else ver <= state.seenPerReplica.getOrElse(ReplicaId(replica), 0L)
+      }
+      if (!causallyReady) false
+      else if (eventSeqNr <= expectedSeqNr) true
+      else {
+        val gap = eventSeqNr - expectedSeqNr
+        val maxExplainableGap =
+          if (eventVersion.isEmpty) selfVersion
+          else {
+            eventVersion.versionsIterator.foldLeft(0L) {
+              case (acc, (replica, ver)) =>
+                if (replica == originReplicaId.id) acc
+                else if (replica == selfReplicaId) acc + math.min(ver, selfVersion)
+                else acc + math.min(ver, state.seenPerReplica.getOrElse(ReplicaId(replica), 0L))
+            }
+          }
+        gap <= maxExplainableGap
+      }
+    }
+
     def onMessage(msg: InternalProtocol): Behavior[InternalProtocol] = msg match {
       case IncomingCommand(c: C @unchecked) if setup.settings.recurseWhenUnstashingReadOnlyCommands =>
         onCommand(state, c)
@@ -453,6 +486,23 @@ private[pekko] object Running {
               originReplicaId,
               expectedLossySequenceNr)
           }
+          this
+        } else if (state.replicationControl.contains(originReplicaId) &&
+          !isCausallyReadyForDirectApply(state, replication, originReplicaId, replicatedMetadata.version,
+            event.sequenceNumber, expectedLossySequenceNr)) {
+          // Active query stream exists for originReplicaId and its journal contains unseen causal/indirect
+          // predecessors ahead of this event; acknowledge and defer to the query stream to preserve causal
+          // order and avoid skipping indirect events across passivation/recovery.
+          if (log.isDebugEnabled) {
+            log.debugN(
+              "Deferring published replicated event with seqNr [{}] from replica [{}] to query stream " +
+              "(version: {}, seen: {})",
+              event.sequenceNumber,
+              originReplicaId,
+              replicatedMetadata.version,
+              state.seenPerReplica)
+          }
+          event.replyTo.foreach(_ ! pekko.Done)
           this
         } else {
           if (log.isTraceEnabled) {

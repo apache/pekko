@@ -507,7 +507,9 @@ class ReplicatedEventSourcingSpec
       // Delay R3's initial query stream read from R2 so direct PublishedEvent(R2, seqNr = 2) arrives first
       testkit.failNextNReads(ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId.id,
         1)
-      val r3 = spawn(testBehaviorWithReplicas(entityId, "R3", Set(ReplicaId("R2"), ReplicaId("R3"))))
+      val eventProbeR3 = createTestProbe[EventAndContext]()
+      val r3 =
+        spawn(testBehaviorWithReplicas(entityId, "R3", Set(ReplicaId("R2"), ReplicaId("R3")), Some(eventProbeR3.ref)))
       r3 ! GetState(stateProbe.ref)
       stateProbe.expectMessage(State(Nil))
 
@@ -516,15 +518,21 @@ class ReplicatedEventSourcingSpec
         2L,
         "from r2",
         System.currentTimeMillis(),
-        Some(new internal.ReplicatedPublishedEventMetaData(ReplicaId("R2"), internal.VersionVector.empty)),
+        Some(
+          new internal.ReplicatedPublishedEventMetaData(
+            ReplicaId("R2"),
+            internal.VersionVector.empty.updated("R1", 1L).updated("R2", 2L))),
         Some(probe.ref))
       probe.expectMessage(Done)
 
-      // R3 must still consume R2 seqNr 1 ("from r1") once R2's query stream recovers
-      eventually {
-        r3 ! GetState(stateProbe.ref)
-        stateProbe.expectMessageType[State].all.toSet shouldEqual Set("from r1", "from r2")
-      }
+      // R3 must defer R2 seqNr 2 until R2 seqNr 1 ("from r1") is consumed in causal order
+      eventProbeR3.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r1", ReplicaId("R1"), recoveryRunning = false, concurrent = false)
+      eventProbeR3.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r2", ReplicaId("R2"), recoveryRunning = false, concurrent = false)
+
+      r3 ! GetState(stateProbe.ref)
+      stateProbe.expectMessageType[State].all shouldEqual List("from r2", "from r1")
 
       // Passive/relay journal watermark for R2 must advance to 2L so stream restarts do not replay from 1L
       val seqNrProbe = createTestProbe[Long]()
@@ -532,6 +540,38 @@ class ReplicatedEventSourcingSpec
         ReplicaId("R2"),
         seqNrProbe.ref)
       seqNrProbe.expectMessage(2L)
+    }
+
+    "preserve local version vector across recovery for concurrency detection" in {
+      val entityId = nextEntityId
+      val probe = createTestProbe[Done]()
+      val stateProbe = createTestProbe[State]()
+      val replicas = Set(ReplicaId("R1"), ReplicaId("R2"))
+      val r1 = spawn(testBehaviorWithReplicas(entityId, "R1", replicas))
+
+      r1 ! StoreMe("from r1", probe.ref)
+      probe.expectMessage(Done)
+      r1 ! Stop
+      probe.expectTerminated(r1)
+
+      val eventProbeR1 = createTestProbe[EventAndContext]()
+      val r1Recovered = spawn(testBehaviorWithReplicas(entityId, "R1", replicas, Some(eventProbeR1.ref)))
+      eventProbeR1.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r1", ReplicaId("R1"), recoveryRunning = true, concurrent = false)
+      r1Recovered ! GetState(stateProbe.ref)
+      stateProbe.expectMessage(State(List("from r1")))
+
+      // Concurrent write from R2 (which had not seen R1 -> 1L) must be detected as concurrent = true
+      r1Recovered.asInstanceOf[ActorRef[Any]] ! internal.PublishedEventImpl(
+        ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId,
+        1L,
+        "from r2",
+        System.currentTimeMillis(),
+        Some(new internal.ReplicatedPublishedEventMetaData(ReplicaId("R2"), internal.VersionVector("R2", 1L))),
+        None)
+
+      eventProbeR1.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r2", ReplicaId("R2"), recoveryRunning = false, concurrent = true)
     }
 
     "restart replication stream" in {
