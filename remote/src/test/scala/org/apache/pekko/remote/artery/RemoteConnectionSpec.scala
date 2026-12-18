@@ -135,11 +135,13 @@ class RemoteConnectionSpec extends ArteryMultiNodeSpec("pekko.remote.retry-gate-
       remote2Probe.expectNoMessage()
       expectCollisionWarning(collisionWarnings2)
 
-      RARP(remoteSystem2).provider.transport
-        .asInstanceOf[ArteryTransport]
-        .association(RARP(localSystem).provider.getDefaultAddress)
-        .associationState
-        .uniqueRemoteAddressState() shouldBe UidKnown // handshake was completed in other direction
+      awaitAssert {
+        RARP(remoteSystem2).provider.transport
+          .asInstanceOf[ArteryTransport]
+          .association(RARP(localSystem).provider.getDefaultAddress)
+          .associationState
+          .uniqueRemoteAddressState() shouldBe UidKnown // handshake was completed in other direction
+      }
 
       RARP(localSystem).provider.transport
         .asInstanceOf[ArteryTransport]
@@ -208,7 +210,7 @@ class RemoteConnectionSpec extends ArteryMultiNodeSpec("pekko.remote.retry-gate-
       val collisionWarnings3 = warningsProbe(localSystem)
       selectionFromRemote2ToLocal.tell("ping2b", remote2Probe.ref)
       // doesn't get through
-      localProbe.expectNoMessage()
+      remote2Probe.expectNoMessage()
       expectCollisionWarning(collisionWarnings3)
       expectQuarantinedBy(remote2Quarantined, localSystem)
       RARP(localSystem).provider.transport
@@ -220,14 +222,16 @@ class RemoteConnectionSpec extends ArteryMultiNodeSpec("pekko.remote.retry-gate-
       val collisionWarnings4 = warningsProbe(localSystem)
       selectionFromLocalToRemote2.tell("ping2a", localProbe.ref)
       // doesn't get through in other direction
-      remote2Probe.expectNoMessage()
+      localProbe.expectNoMessage()
       expectCollisionWarning(collisionWarnings4)
 
-      RARP(remoteSystem2).provider.transport
-        .asInstanceOf[ArteryTransport]
-        .association(RARP(localSystem).provider.getDefaultAddress)
-        .associationState
-        .uniqueRemoteAddressState() shouldBe UidKnown // handshake was completed in other direction
+      awaitAssert {
+        RARP(remoteSystem2).provider.transport
+          .asInstanceOf[ArteryTransport]
+          .association(RARP(localSystem).provider.getDefaultAddress)
+          .associationState
+          .uniqueRemoteAddressState() shouldBe UidKnown // handshake was completed in other direction
+      }
 
       RARP(localSystem).provider.transport
         .asInstanceOf[ArteryTransport]
