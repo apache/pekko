@@ -216,5 +216,54 @@ class ChangeEventSpec extends ScalaTestWithActorTestKit(ChangeEventSpec.conf) wi
         }
       probe.expectTerminated(ref)
     }
+
+    "persist delete change event when deleting from initial emptyState" in {
+      val replyProbe = TestProbe[Done]()
+      val probe = TestProbe[String]()
+      val pid = PersistenceId("Test", "p6")
+
+      val ref = spawn(behaviorWithChangeEvent(pid, probe.ref))
+      ref ! Delete(replyProbe.ref)
+      probe.expectMessage("delete:  => DEL")
+      replyProbe.expectMessage(Done)
+
+      val query = DurableStateStoreRegistry(system)
+        .durableStateStoreFor[DurableStateStore[Any]](PersistenceTestKitDurableStateStorePlugin.PluginId)
+        .asInstanceOf[CurrentEventsBySliceQuery]
+      val sliceRange = query.sliceRanges(1).head
+      val envelopes = query
+        .currentEventsBySlices[String](pid.entityTypeHint, sliceRange.min, sliceRange.max, Offset.noOffset)
+        .filter(_.persistenceId == pid.id)
+        .runWith(Sink.seq)
+        .futureValue
+
+      envelopes.map(_.event) shouldBe Vector("DEL")
+      envelopes.map(_.sequenceNr) shouldBe Vector(1L)
+    }
+
+    "reject null change event returned by handler" in {
+      val replyProbe = TestProbe[Done]()
+      val pid = PersistenceId("Test", "p7")
+      val nullHandler = ChangeEventHandler[Command, String, String](
+        updateHandler = (_, _, _) => null,
+        deleteHandler = (_, _) => null)
+      val behavior = DurableStateBehavior[Command, String](
+        pid,
+        emptyState = "",
+        commandHandler = (state, command) =>
+          command match {
+            case Update(value, replyTo) => Effect.persist(state + value).thenReply(replyTo)(_ => Done)
+            case Delete(replyTo)        => Effect.delete[String]().thenReply(replyTo)(_ => Done)
+          }).withChangeEventHandler(nullHandler)
+
+      val ref = spawn(behavior)
+      LoggingTestKit
+        .error[NullPointerException]
+        .withMessageContains("ChangeEventHandler.updateHandler must not return null")
+        .expect {
+          ref ! Update("a", replyProbe.ref)
+        }
+      replyProbe.expectTerminated(ref)
+    }
   }
 }

@@ -172,9 +172,6 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
           storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
         case None if changeEvent.isDefined =>
           val globalOffset = lastGlobalOffset.incrementAndGet()
-          val deletedRecord = Record[A](globalOffset, persistenceId, revision, None, "")
-          store = store + (persistenceId -> deletedRecord)
-          publisher ! deletedRecord
           storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
         case None => // ignore
       }
@@ -343,22 +340,25 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       entityType: String,
       minSlice: Int,
       maxSlice: Int,
-      offset: Offset): Source[EventEnvelope[Event], NotUsed] =
-    this.synchronized {
-      val matches = changeEventFilter(entityType, minSlice, maxSlice, offset)
-
-      Source(changeEvents.filter(matches))
-        .concat(changeEventSource.filter(matches))
-        .statefulMap(() => EarliestOffset)((globalOffsetSeen, env) => {
-            val envOffset = changeEventOffset(env)
-            if (envOffset > globalOffsetSeen) {
-              (envOffset, Some(env.asInstanceOf[EventEnvelope[Event]]))
-            } else {
-              (globalOffsetSeen, None)
-            }
-          }, _ => None)
-        .collect { case Some(env) => env }
-    }
+      offset: Offset): Source[EventEnvelope[Event], NotUsed] = {
+    val matches = changeEventFilter(entityType, minSlice, maxSlice, offset)
+    Source
+      .lazily { () =>
+        val current = this.synchronized(changeEvents.filter(matches))
+        Source(current)
+          .concat(changeEventSource.filter(matches))
+          .statefulMap(() => EarliestOffset)((globalOffsetSeen, env) => {
+              val envOffset = changeEventOffset(env)
+              if (envOffset > globalOffsetSeen) {
+                (envOffset, Some(env.asInstanceOf[EventEnvelope[Event]]))
+              } else {
+                (globalOffsetSeen, None)
+              }
+            }, _ => None)
+          .collect { case Some(env) => env }
+      }
+      .mapMaterializedValue(_ => NotUsed)
+  }
 
 }
 
