@@ -15,7 +15,6 @@ package org.apache.pekko.remote.transport
 
 import java.util.concurrent.{ ConcurrentHashMap, CopyOnWriteArrayList }
 import java.util.concurrent.atomic.AtomicLong
-import java.util.function.BiFunction
 
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
@@ -144,6 +143,8 @@ class TestTransport(
       case Some(listener) =>
         listener.notify(InboundPayload(params._2))
         Future.successful(true)
+      case None if registry.isTrackedHandle(params._1) =>
+        Future.successful(false)
       case None =>
         Future.failed(new IllegalStateException("No association present"))
     }
@@ -206,7 +207,7 @@ object TestTransport {
     val key: (Address, Address) = localHandle.key
     @volatile var internalListeners: Option[(HandleEventListener, HandleEventListener)] = None
     @volatile var publishedListeners: Option[(HandleEventListener, HandleEventListener)] = None
-    var disassociated: Boolean = false
+    @volatile var disassociated: Boolean = false
   }
 
   /**
@@ -329,18 +330,14 @@ object TestTransport {
     private val listenersTable = new ConcurrentHashMap[(Address, Address), (HandleEventListener, HandleEventListener)]()
     private val activeBindings = new ConcurrentHashMap[(Address, Address), Vector[PairBinding]]()
     private val generation = new AtomicLong(0L)
+    private val stateLock = new AnyRef
 
-    private def updateActiveBindings(
-        key: (Address, Address))(f: Vector[PairBinding] => Vector[PairBinding]): Unit = {
-      activeBindings.compute(
-        key,
-        new BiFunction[(Address, Address), Vector[PairBinding], Vector[PairBinding]] {
-          override def apply(k: (Address, Address), current: Vector[PairBinding]): Vector[PairBinding] = {
-            val updated = f(if (current eq null) Vector.empty else current)
-            if (updated.isEmpty) null else updated
-          }
-        })
-      ()
+    private def invalidateBinding(binding: PairBinding): Unit = {
+      binding.disassociated = true
+      binding.localHandle.writable = false
+      binding.remoteHandle.writable = false
+      binding.internalListeners = None
+      binding.publishedListeners = None
     }
 
     /**
@@ -425,9 +422,11 @@ object TestTransport {
      *   The future containing the listeners that will be responsible for handling the events of the two endpoints of the
      *   association. Elements in the pair must be in the same order as the addresses in the key parameter.
      */
-    def registerListenerPair(key: (Address, Address), listeners: (HandleEventListener, HandleEventListener)): Unit = {
-      listenersTable.put(key, listeners)
-    }
+    def registerListenerPair(key: (Address, Address), listeners: (HandleEventListener, HandleEventListener)): Unit =
+      stateLock.synchronized {
+        listenersTable.put(key, listeners)
+        ()
+      }
 
     /**
      * Removes an association.
@@ -437,7 +436,9 @@ object TestTransport {
      *   The original entries.
      */
     def deregisterAssociation(key: (Address, Address)): Option[(HandleEventListener, HandleEventListener)] =
-      Option(listenersTable.remove(key))
+      stateLock.synchronized {
+        Option(listenersTable.remove(key))
+      }
 
     /**
      * Tests if an association was registered.
@@ -473,6 +474,13 @@ object TestTransport {
      * INTERNAL API
      */
     @InternalApi
+    private[transport] def isTrackedHandle(handle: TestAssociationHandle): Boolean =
+      handle.pairBinding.exists(_.registry eq this)
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
     private[transport] def trackHandlePair(
         localHandle: TestAssociationHandle,
         remoteHandle: TestAssociationHandle): Unit = {
@@ -490,23 +498,28 @@ object TestTransport {
         listeners: (HandleEventListener, HandleEventListener)): Unit = {
       localHandle.pairBinding match {
         case Some(binding) if binding.registry eq this =>
-          updateActiveBindings(binding.key) { current =>
-            if (binding.generation == generation.get()) {
-              binding.synchronized {
-                if (!binding.disassociated) {
-                  binding.internalListeners = Some(listeners)
-                  binding.remoteHandle.writable = true
-                  binding.localHandle.writable = true
-                  registerListenerPair(binding.key, listeners)
-                  binding.publishedListeners = Some(listeners)
-                  if (current.exists(_ eq binding)) current else current :+ binding
-                } else current
-              }
-            } else current
+          stateLock.synchronized {
+            if (binding.generation != generation.get()) {
+              invalidateBinding(binding)
+            } else if (!binding.disassociated && binding.internalListeners.isEmpty) {
+              // Publish in strict JMM happens-before order so lock-free readers observing
+              // `localHandle.writable`, `getRemoteReadHandlerFor`, or `existsAssociation`
+              // always see bidirectional readiness and registered handle listeners.
+              binding.internalListeners = Some(listeners)
+              binding.remoteHandle.writable = true
+              binding.localHandle.writable = true
+              binding.publishedListeners = Some(listeners)
+              val current = Option(activeBindings.get(binding.key)).getOrElse(Vector.empty)
+              val updated = if (current.exists(_ eq binding)) current else current :+ binding
+              activeBindings.put(binding.key, updated)
+              listenersTable.put(binding.key, listeners)
+            }
           }
         case _ =>
-          localHandle.writable = true
-          registerListenerPair(localHandle.key, listeners)
+          stateLock.synchronized {
+            localHandle.writable = true
+            listenersTable.put(localHandle.key, listeners)
+          }
       }
     }
 
@@ -533,48 +546,35 @@ object TestTransport {
     private[transport] def disassociateHandle(handle: TestAssociationHandle): Unit = {
       handle.pairBinding match {
         case Some(binding) if binding.registry eq this =>
-          if (binding.generation != generation.get()) {
-            binding.synchronized {
-              binding.disassociated = true
-              binding.localHandle.writable = false
-              binding.remoteHandle.writable = false
-              binding.internalListeners = None
-              binding.publishedListeners = None
-            }
-          } else {
-            var listenersToNotify: Option[(HandleEventListener, HandleEventListener)] = None
-            updateActiveBindings(binding.key) { current =>
+          var listenersToNotify: Option[(HandleEventListener, HandleEventListener)] = None
+          stateLock.synchronized {
+            if (binding.generation != generation.get()) {
+              invalidateBinding(binding)
+            } else {
+              val current = Option(activeBindings.get(binding.key)).getOrElse(Vector.empty)
               val remaining = current.filterNot(_ eq binding)
-              binding.synchronized {
-                if (!binding.disassociated) {
-                  binding.disassociated = true
-                  binding.localHandle.writable = false
-                  binding.remoteHandle.writable = false
-                  val previous = binding.internalListeners
-                  binding.internalListeners = None
-                  binding.publishedListeners = None
-                  if (binding.generation == generation.get()) {
-                    previous.foreach { pair =>
-                      remaining.lastOption match {
-                        case Some(active) =>
-                          // Safe without an extra lock: every entry in `activeBindings` for `binding.key`
-                          // is mutated exclusively inside `updateActiveBindings(binding.key)`.
-                          active.publishedListeners.foreach { activePair =>
-                            listenersTable.put(binding.key, activePair)
-                          }
-                        case None =>
-                          listenersTable.remove(binding.key, pair)
-                      }
+              val previous = if (!binding.disassociated) binding.internalListeners else None
+              if (!binding.disassociated) {
+                invalidateBinding(binding)
+              }
+              if (remaining.isEmpty) activeBindings.remove(binding.key)
+              else activeBindings.put(binding.key, remaining)
+
+              previous.foreach { pair =>
+                remaining.lastOption match {
+                  case Some(active) =>
+                    active.publishedListeners.foreach { activePair =>
+                      listenersTable.replace(binding.key, pair, activePair)
                     }
-                    listenersToNotify = previous
-                  }
+                  case None =>
+                    listenersTable.remove(binding.key, pair)
                 }
               }
-              remaining
+              listenersToNotify = previous
             }
-            listenersToNotify.foreach { pair =>
-              remoteListenerRelativeTo(handle, pair).notify(Disassociated(AssociationHandle.Unknown))
-            }
+          }
+          listenersToNotify.foreach { pair =>
+            remoteListenerRelativeTo(handle, pair).notify(Disassociated(AssociationHandle.Unknown))
           }
         case _ =>
           deregisterAssociation(handle.key).foreach {
@@ -587,14 +587,15 @@ object TestTransport {
      * INTERNAL API
      */
     @InternalApi
-    private[pekko] def activeBindingCount: Int = {
-      var count = 0
-      val it = activeBindings.values().iterator()
-      while (it.hasNext) {
-        count += it.next().size
+    private[pekko] def activeBindingCount: Int =
+      stateLock.synchronized {
+        var count = 0
+        val it = activeBindings.values().iterator()
+        while (it.hasNext) {
+          count += it.next().size
+        }
+        count
       }
-      count
-    }
 
     /**
      * Returns the Transport bound to the given address.
@@ -608,17 +609,18 @@ object TestTransport {
     /**
      * Resets the state of the registry. ''Warning!'' This method is not atomic.
      */
-    def reset(): Unit = {
-      generation.incrementAndGet()
-      clearLog()
-      transportTable.clear()
-      val keys = activeBindings.keySet().iterator()
-      while (keys.hasNext) {
-        updateActiveBindings(keys.next())(_ => Vector.empty)
+    def reset(): Unit =
+      stateLock.synchronized {
+        generation.incrementAndGet()
+        clearLog()
+        transportTable.clear()
+        val it = activeBindings.values().iterator()
+        while (it.hasNext) {
+          it.next().foreach(invalidateBinding)
+        }
+        activeBindings.clear()
+        listenersTable.clear()
       }
-      activeBindings.clear()
-      listenersTable.clear()
-    }
   }
 
 }

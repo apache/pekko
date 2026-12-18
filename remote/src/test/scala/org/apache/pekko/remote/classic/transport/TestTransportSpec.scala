@@ -252,9 +252,49 @@ class TestTransportSpec extends PekkoSpec with DefaultTimeout with ImplicitSende
       val probeB4 = TestProbe()
       handleB4.readHandlerPromise.success(ActorHandleEventListener(probeB4.ref))
       val handleA4 = Await.result(assoc4Future, timeout.duration)
+      val rawHandleA4 = handleA4.asInstanceOf[pekko.remote.transport.TestAssociationHandle]
       handleA4.disassociate("aborted before local reader registered", log)
       handleA4.readHandlerPromise.success(ActorHandleEventListener(probeA4.ref))
       probeB4.expectNoMessage(100.millis)
+      registry.existsAssociation(addressA, addressB) should ===(false)
+      registry.activeBindingCount should ===(0)
+
+      // Concurrent write racing past `if (writable)` with disassociate must return false instead of throwing,
+      // and reset() must invalidate active handle writability and fence stale-generation activations.
+      rawHandleA4.writable = true
+      handleA4.write(ByteString("after-close-race")) should ===(false)
+
+      val assoc5Future = transportA.associate(addressB)
+      val handleB5 = inboundProbeB.expectMsgPF(timeout.duration) {
+        case InboundAssociation(handle) if handle.remoteAddress == addressA => handle
+      }
+      val probeA5 = TestProbe()
+      val probeB5 = TestProbe()
+      handleB5.readHandlerPromise.success(ActorHandleEventListener(probeB5.ref))
+      val handleA5 = Await.result(assoc5Future, timeout.duration)
+      handleA5.readHandlerPromise.success(ActorHandleEventListener(probeA5.ref))
+      val rawHandleA5 = handleA5.asInstanceOf[pekko.remote.transport.TestAssociationHandle]
+      val rawHandleB5 = handleB5.asInstanceOf[pekko.remote.transport.TestAssociationHandle]
+      awaitCond(registry.existsAssociation(addressA, addressB))
+
+      val assoc6Future = transportA.associate(addressB)
+      val handleB6 = inboundProbeB.expectMsgPF(timeout.duration) {
+        case InboundAssociation(handle) if handle.remoteAddress == addressA => handle
+      }
+      val probeA6 = TestProbe()
+      val probeB6 = TestProbe()
+      handleB6.readHandlerPromise.success(ActorHandleEventListener(probeB6.ref))
+      val handleA6 = Await.result(assoc6Future, timeout.duration)
+
+      registry.reset()
+      rawHandleA5.writable should ===(false)
+      rawHandleB5.writable should ===(false)
+      rawHandleA5.writable = true
+      handleA5.write(ByteString("after-reset-race")) should ===(false)
+
+      // Completing pre-reset local reader promise after reset() must not publish into the new generation.
+      handleA6.readHandlerPromise.success(ActorHandleEventListener(probeA6.ref))
+      probeB6.expectNoMessage(100.millis)
       registry.existsAssociation(addressA, addressB) should ===(false)
       registry.activeBindingCount should ===(0)
     }
