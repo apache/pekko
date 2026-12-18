@@ -126,7 +126,8 @@ private[pekko] object EventWriter {
         Write] {
 
     /**
-     * For binary compatibility, the event is not a snapshot event.
+     * For binary compatibility, the event is not a snapshot event and gaps are only filled
+     * if `fill-sequence-number-gaps` is enabled.
      */
     def apply(
         persistenceId: Pid,
@@ -135,25 +136,62 @@ private[pekko] object EventWriter {
         metadata: Option[Any],
         tags: Set[String],
         replyTo: ActorRef[StatusReply[WriteAck]]): Write =
-      new Write(persistenceId, sequenceNumber, event, isSnapshotEvent = false, metadata, tags, replyTo)
+      new Write(
+        persistenceId,
+        sequenceNumber,
+        event,
+        isSnapshotEvent = false,
+        fillSequenceNumberGaps = false,
+        metadata,
+        tags,
+        replyTo)
+
+    /**
+     * For binary compatibility, gaps are only filled if `fill-sequence-number-gaps` is enabled
+     * or the event is a snapshot event.
+     */
+    def apply(
+        persistenceId: Pid,
+        sequenceNumber: SeqNr,
+        event: Any,
+        isSnapshotEvent: Boolean,
+        metadata: Option[Any],
+        tags: Set[String],
+        replyTo: ActorRef[StatusReply[WriteAck]]): Write =
+      new Write(
+        persistenceId,
+        sequenceNumber,
+        event,
+        isSnapshotEvent,
+        fillSequenceNumberGaps = false,
+        metadata,
+        tags,
+        replyTo)
   }
 
   /**
    * @param isSnapshotEvent when `true` gaps before the event will be filled with `FilteredPayload` even
-   *                        if `fill-sequence-number-gaps` is disabled
+   *                        if gap filling is not enabled
+   * @param fillSequenceNumberGaps when `true` gaps in the sequence numbers of the persistence id will be
+   *                               filled with `FilteredPayload`. This makes it possible to use the same
+   *                               `EventWriter` for producers that expect gaps and producers that don't.
+   *                               It is not supposed to change for a given persistence id. Gaps are also
+   *                               filled, for all writes, if `fill-sequence-number-gaps` is enabled.
    */
   final case class Write(
       persistenceId: Pid,
       sequenceNumber: SeqNr,
       event: Any,
       isSnapshotEvent: Boolean,
+      fillSequenceNumberGaps: Boolean,
       metadata: Option[Any],
       tags: Set[String],
       replyTo: ActorRef[StatusReply[WriteAck]])
       extends Command {
 
     /**
-     * For binary compatibility, the event is not a snapshot event.
+     * For binary compatibility, the event is not a snapshot event and gaps are only filled
+     * if `fill-sequence-number-gaps` is enabled.
      */
     def this(
         persistenceId: Pid,
@@ -162,7 +200,37 @@ private[pekko] object EventWriter {
         metadata: Option[Any],
         tags: Set[String],
         replyTo: ActorRef[StatusReply[WriteAck]]) =
-      this(persistenceId, sequenceNumber, event, isSnapshotEvent = false, metadata, tags, replyTo)
+      this(
+        persistenceId,
+        sequenceNumber,
+        event,
+        isSnapshotEvent = false,
+        fillSequenceNumberGaps = false,
+        metadata,
+        tags,
+        replyTo)
+
+    /**
+     * For binary compatibility, gaps are only filled if `fill-sequence-number-gaps` is enabled
+     * or the event is a snapshot event.
+     */
+    def this(
+        persistenceId: Pid,
+        sequenceNumber: SeqNr,
+        event: Any,
+        isSnapshotEvent: Boolean,
+        metadata: Option[Any],
+        tags: Set[String],
+        replyTo: ActorRef[StatusReply[WriteAck]]) =
+      this(
+        persistenceId,
+        sequenceNumber,
+        event,
+        isSnapshotEvent,
+        fillSequenceNumberGaps = false,
+        metadata,
+        tags,
+        replyTo)
   }
   final case class WriteAck(persistenceId: Pid, sequenceNumber: SeqNr)
 
@@ -179,14 +247,17 @@ private[pekko] object EventWriter {
   }
 
   /**
-   * A write waiting for the highest sequence number lookup, with whether it is a snapshot event.
+   * A write waiting for the highest sequence number lookup, with whether it is a snapshot event
+   * and whether it asked for gaps to be filled.
    */
   private final case class PendingLookup(
       repr: PersistentRepr,
       replyTo: ActorRef[StatusReply[WriteAck]],
-      isSnapshotEvent: Boolean)
+      isSnapshotEvent: Boolean,
+      fillSequenceNumberGaps: Boolean)
 
   /**
+   * @param fillSequenceNumberGaps `true` once a write for the persistence id asked for gaps to be filled
    * @param duplicateWaiters callers that sent a sequence number that is already pending in
    *                         `waitingForReply` or `waitingForWrite`, they get the same outcome as that write
    */
@@ -196,6 +267,7 @@ private[pekko] object EventWriter {
       writeErrorHandlingInProgress: Boolean = false,
       currentTransactionId: Int = 0,
       latestSeqNr: SeqNr = -1L,
+      fillSequenceNumberGaps: Boolean,
       usedTimestamp: Long = 0L,
       waitingForSeqNrLookup: Vector[PendingLookup] = Vector.empty,
       duplicateWaiters: Map[SeqNr, Vector[ActorRef[StatusReply[WriteAck]]]] = Map.empty) {
@@ -254,7 +326,6 @@ private[pekko] object EventWriter {
         // duplicate key violations are expected, and would otherwise trip the journal circuit breaker
         var bypassCircuitBreaker = true
         implicit val askTimeout: Timeout = settings.askTimeout
-        import settings.fillSequenceNumberGaps
 
         def journalWriteFailed(cause: Throwable): Throwable =
           new IllegalStateException("Journal write failed", cause)
@@ -287,7 +358,8 @@ private[pekko] object EventWriter {
             // more waiting replyTo before we could batch it or scrap the entry
             perPidWriteState = perPidWriteState.updated(pid, newStateForPid)
           } else {
-            if (newStateForPid.waitingForWrite.isEmpty && fillSequenceNumberGaps) {
+            // note that cache eviction is different for fillSequenceNumberGaps and isSnapshotEvent
+            if (newStateForPid.waitingForWrite.isEmpty && newStateForPid.fillSequenceNumberGaps) {
               perPidWriteState = perPidWriteState.updated(pid, newStateForPid)
               evictLeastRecentlyUsedPids()
             } else if (newStateForPid.waitingForWrite.isEmpty) {
@@ -487,6 +559,7 @@ private[pekko] object EventWriter {
             repr: PersistentRepr,
             replyTo: ActorRef[StatusReply[WriteAck]],
             isSnapshotEvent: Boolean,
+            fillSequenceNumberGaps: Boolean,
             calledAfterMaxSeqNr: Boolean): Unit = {
           val persistenceId = repr.persistenceId
           val sequenceNumber = repr.sequenceNr
@@ -498,15 +571,28 @@ private[pekko] object EventWriter {
                   askMaxSeqNr(persistenceId, reason)
                   StateForPid(
                     waitingForReply = Map.empty,
-                    waitingForSeqNrLookup = Vector(PendingLookup(repr, replyTo, isSnapshotEvent)))
+                    waitingForSeqNrLookup =
+                      Vector(PendingLookup(repr, replyTo, isSnapshotEvent, fillSequenceNumberGaps)),
+                    fillSequenceNumberGaps = fillSequenceNumberGaps)
                 } else {
                   sendToJournal(1, Vector(repr))
-                  StateForPid(Map((repr.sequenceNr, (repr, replyTo))), currentTransactionId = 1)
+                  StateForPid(
+                    Map((repr.sequenceNr, (repr, replyTo))),
+                    currentTransactionId = 1,
+                    fillSequenceNumberGaps = fillSequenceNumberGaps)
                 }
 
-              case Some(state) =>
+              case Some(existingState) =>
+                // For a given persistenceId the fillSequenceNumberGaps is not supposed to change,
+                // but we keep `true` if it has been set to `true`.
+                // isSnapshotEvent and fillSequenceNumberGaps are handled in very similar way, but there is a
+                // difference in the way latest sequence number is cached (see handleUpdatedStateForPid).
+                val state =
+                  if (fillSequenceNumberGaps && !existingState.fillSequenceNumberGaps)
+                    existingState.copy(fillSequenceNumberGaps = true)
+                  else existingState
                 val expectedSeqNr =
-                  if (fillSequenceNumberGaps || isSnapshotEvent) state.nextExpectedSeqNr
+                  if (state.fillSequenceNumberGaps || isSnapshotEvent) state.nextExpectedSeqNr
                   else repr.sequenceNr
 
                 if (state.seqNrlookupInProgress) {
@@ -515,7 +601,11 @@ private[pekko] object EventWriter {
                     persistenceId,
                     sequenceNumber)
                   state.copy(waitingForSeqNrLookup =
-                    state.waitingForSeqNrLookup :+ PendingLookup(repr, replyTo, isSnapshotEvent))
+                    state.waitingForSeqNrLookup :+ PendingLookup(
+                      repr,
+                      replyTo,
+                      isSnapshotEvent,
+                      fillSequenceNumberGaps))
                 } else if (sequenceNumber == expectedSeqNr) {
                   if (state.idle) {
                     sendToJournal(state.currentTransactionId + 1, Vector(repr))
@@ -552,9 +642,10 @@ private[pekko] object EventWriter {
                   }
                 } else { // sequenceNumber > expectedSeqNr
                   require(
-                    fillSequenceNumberGaps || isSnapshotEvent,
+                    state.fillSequenceNumberGaps || isSnapshotEvent,
                     s"Unexpected sequence number gap, expected [$expectedSeqNr], received [$sequenceNumber]. " +
-                    "Enable pekko.persistence.typed.event-writer.fill-sequence-number-gaps config if gaps are " +
+                    "Set fillSequenceNumberGaps in the write or enable the " +
+                    "pekko.persistence.typed.event-writer.fill-sequence-number-gaps config if gaps are " +
                     "expected and should be filled with FilteredPayload.")
 
                   if (!state.idle && state.waitingForWriteExceedingMaxBatchSize(settings.maxBatchSize)) {
@@ -608,7 +699,11 @@ private[pekko] object EventWriter {
                       persistenceId,
                       sequenceNumber)
                     state.copy(waitingForSeqNrLookup =
-                      state.waitingForSeqNrLookup :+ PendingLookup(repr, replyTo, isSnapshotEvent))
+                      state.waitingForSeqNrLookup :+ PendingLookup(
+                        repr,
+                        replyTo,
+                        isSnapshotEvent,
+                        fillSequenceNumberGaps))
                   }
 
                 }
@@ -617,7 +712,15 @@ private[pekko] object EventWriter {
         }
 
         Behaviors.receiveMessage {
-          case Write(persistenceId, sequenceNumber, event, isSnapshotEvent, metadata, tags, replyTo) =>
+          case Write(
+                persistenceId,
+                sequenceNumber,
+                event,
+                isSnapshotEvent,
+                fillSequenceNumberGaps,
+                metadata,
+                tags,
+                replyTo) =>
             val payload = if (tags.isEmpty) event else Tagged(event, tags)
             val repr = PersistentRepr(
               payload,
@@ -632,7 +735,13 @@ private[pekko] object EventWriter {
               case _          => repr
             }
 
-            handleWrite(reprWithMeta, replyTo, isSnapshotEvent, calledAfterMaxSeqNr = false)
+            handleWrite(
+              reprWithMeta,
+              replyTo,
+              isSnapshotEvent,
+              // the config enables it for all writes, also those that didn't ask for it
+              fillSequenceNumberGaps = fillSequenceNumberGaps || settings.fillSequenceNumberGaps,
+              calledAfterMaxSeqNr = false)
             Behaviors.same
 
           case MaxSeqNrForPid(pid, maxSeqNr, AskMaxSeqNrReason.WriteFailure(errorDesc)) =>
@@ -708,10 +817,15 @@ private[pekko] object EventWriter {
                     latestSeqNr = maxSeqNr,
                     usedTimestamp = System.currentTimeMillis(),
                     waitingForSeqNrLookup = Vector.empty))
-                // each queued write keeps its own snapshot event flag, the lookup reason only
-                // belongs to the write that triggered it
+                // each queued write keeps its own snapshot event and fill gaps flags, the lookup reason
+                // only belongs to the write that triggered it
                 waiting.foreach { pending =>
-                  handleWrite(pending.repr, pending.replyTo, pending.isSnapshotEvent, calledAfterMaxSeqNr = true)
+                  handleWrite(
+                    pending.repr,
+                    pending.replyTo,
+                    pending.isSnapshotEvent,
+                    pending.fillSequenceNumberGaps,
+                    calledAfterMaxSeqNr = true)
                 }
                 // all queued writes may have been duplicates, then nothing is in flight and the
                 // idle state must go through the cache eviction like after a completed write

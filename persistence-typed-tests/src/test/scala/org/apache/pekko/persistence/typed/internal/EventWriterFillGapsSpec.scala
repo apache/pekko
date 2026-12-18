@@ -22,6 +22,7 @@ import org.apache.pekko
 import pekko.actor.testkit.typed.TestException
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
+import pekko.actor.typed.ActorRef
 import pekko.pattern.StatusReply
 import pekko.persistence.AtomicWrite
 import pekko.persistence.JournalProtocol
@@ -42,10 +43,11 @@ class EventWriterFillGapsSpec
     with AnyWordSpecLike
     with LogCapturing {
 
+  // gap filling is asked for in each write, not enabled in the settings
   val settings = EventWriter.EventWriterSettings(
     10,
     5.seconds,
-    fillSequenceNumberGaps = true,
+    fillSequenceNumberGaps = false,
     latestSequenceNumberCacheCapacity = 100)
   implicit val ec: ExecutionContext = testKit.system.executionContext
 
@@ -388,7 +390,15 @@ class EventWriterFillGapsSpec
       (1 to 1000).map { pidN =>
         Future {
           for (n <- 1 to 20) {
-            writer ! EventWriter.Write(s"A|pid$pidN", n.toLong, n.toString, false, None, Set.empty, probe.ref)
+            writer ! EventWriter.Write(
+              s"A|pid$pidN",
+              n.toLong,
+              n.toString,
+              isSnapshotEvent = false,
+              fillSequenceNumberGaps = true,
+              None,
+              Set.empty,
+              probe.ref)
           }
         }
       }
@@ -409,7 +419,15 @@ class EventWriterFillGapsSpec
               else false
 
             if (!gap)
-              writer ! EventWriter.Write(s"B|pid$pidN", n.toLong, n.toString, false, None, Set.empty, probe.ref)
+              writer ! EventWriter.Write(
+                s"B|pid$pidN",
+                n.toLong,
+                n.toString,
+                isSnapshotEvent = false,
+                fillSequenceNumberGaps = true,
+                None,
+                Set.empty,
+                probe.ref)
           }
         }
       }
@@ -451,7 +469,7 @@ class EventWriterFillGapsSpec
     "not acknowledge a duplicate before the pending write succeeds" in new TestSetup {
       val duplicateProbe = createTestProbe[StatusReply[EventWriter.WriteAck]]()
       sendWrite(1)
-      writer ! EventWriter.Write(pid1, 1L, "1", false, None, Set.empty, duplicateProbe.ref)
+      sendWrite(1, replyTo = duplicateProbe.ref)
       duplicateProbe.expectNoMessage(100.millis)
 
       journalAckWrite(expectedSequenceNumbers = Vector(1L))
@@ -462,7 +480,7 @@ class EventWriterFillGapsSpec
     "fail a duplicate when the pending write fails" in new TestSetup {
       val duplicateProbe = createTestProbe[StatusReply[EventWriter.WriteAck]]()
       sendWrite(1)
-      writer ! EventWriter.Write(pid1, 1L, "1", false, None, Set.empty, duplicateProbe.ref)
+      sendWrite(1, replyTo = duplicateProbe.ref)
       duplicateProbe.expectNoMessage(100.millis)
 
       journalFailWrite("write failed")
@@ -489,14 +507,70 @@ class EventWriterFillGapsSpec
     }
   }
 
+  "The event writer used by producers that expect gaps and producers that don't" should {
+
+    "only fill gaps for the persistence ids of writes that ask for it" in new TestSetup {
+      val pid2 = "pid2"
+
+      sendWrite(3)
+      journalHighestSeqNr(0)
+      journalAckWrite(expectedSequenceNumbers = Vector(1L, 2L, 3L))
+      clientExpectSuccess(1)
+
+      // no lookup of the highest sequence number and no gap fillers
+      sendWriteNotAskingToFillGaps(3, pid2)
+      journalAckWrite(pid2, expectedSequenceNumbers = Vector(3L))
+      clientExpectSuccess(1)
+
+      sendWriteNotAskingToFillGaps(7, pid2)
+      journalAckWrite(pid2, expectedSequenceNumbers = Vector(7L))
+      clientExpectSuccess(1)
+
+      sendWrite(6)
+      journalHighestSeqNr(3)
+      journalAckWrite(expectedSequenceNumbers = Vector(4L, 5L, 6L))
+      clientExpectSuccess(1)
+    }
+
+    "fill gaps for writes that don't ask for it when enabled in the settings" in new TestSetup {
+      override def writerSettings = settings.copy(fillSequenceNumberGaps = true)
+
+      sendWriteNotAskingToFillGaps(3)
+      journalHighestSeqNr(0)
+      journalAckWrite(expectedSequenceNumbers = Vector(1L, 2L, 3L))
+      clientExpectSuccess(1)
+
+      sendWriteNotAskingToFillGaps(6)
+      journalHighestSeqNr(3)
+      journalAckWrite(expectedSequenceNumbers = Vector(4L, 5L, 6L))
+      clientExpectSuccess(1)
+    }
+  }
+
   trait TestSetup {
     def pid1 = "pid1"
     def writerSettings: EventWriter.EventWriterSettings = settings
     val fakeJournal = createTestProbe[JournalProtocol.Message]()
     val writer = spawn(EventWriter(fakeJournal.ref, writerSettings))
     val clientProbe = createTestProbe[StatusReply[EventWriter.WriteAck]]()
-    def sendWrite(seqNr: Long, pid: String = pid1): Unit = {
-      writer ! EventWriter.Write(pid, seqNr, seqNr.toString, false, None, Set.empty, clientProbe.ref)
+    def sendWrite(
+        seqNr: Long,
+        pid: String = pid1,
+        replyTo: ActorRef[StatusReply[EventWriter.WriteAck]] = clientProbe.ref): Unit = {
+      writer ! EventWriter.Write(
+        pid,
+        seqNr,
+        seqNr.toString,
+        isSnapshotEvent = false,
+        fillSequenceNumberGaps = true,
+        None,
+        Set.empty,
+        replyTo)
+    }
+
+    /** Write from a producer that doesn't expect gaps, with the `Write` shape that has no fill gaps flag. */
+    def sendWriteNotAskingToFillGaps(seqNr: Long, pid: String = pid1): Unit = {
+      writer ! EventWriter.Write(pid, seqNr, seqNr.toString, isSnapshotEvent = false, None, Set.empty, clientProbe.ref)
     }
     def journalAckWrite(pid: String = pid1, expectedSequenceNumbers: Vector[Long] = Vector.empty): Int = {
       val write = fakeJournal.expectMessageType[JournalProtocol.WriteMessages]
