@@ -1070,7 +1070,7 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
               sawQuarantinedPdu && sawDisassociated
             case _: AssociationHandle.Disassociated =>
               sawDisassociated = true
-              true
+              sawQuarantinedPdu && sawDisassociated
           }
           sawQuarantinedPdu should ===(true)
         }
@@ -1150,15 +1150,37 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
         val (_, staleUid1ReplayProbe) = openRawInbound(uid1)
         expectQuarantinedDisassociation(staleUid1ReplayProbe)
 
+        // Quarantining an older UID (uid0 = 20) while uid2's writable endpoint is active must record uid0
+        // and reject late uid0 inbound connections without disturbing uid2.
+        val uid0 = 20
+        RARP(thisSystem).provider.quarantine(remoteAddress, Some(uid0.toLong), "test-quarantine-old-uid0")
+        lifecycleProbe.fishForMessage(3.seconds.dilated, "QuarantinedEvent for uid0") {
+          case QuarantinedEvent(`remoteAddress`, id) if id == uid0.toLong => true
+          case _                                                          => false
+        }
+        val (_, quarantinedUid0Probe) = openRawInbound(uid0)
+        expectQuarantinedDisassociation(quarantinedUid0Probe)
+        passiveHandle2.write(payload("still-alive-uid2")) should ===(true)
+        receiverProbe.expectMsg("still-alive-uid2")
+
         // 4. Quarantine uid2, then immediately attempt an inbound TakeOver with quarantined uid2:
-        //    must be rejected with Disassociate(Quarantined) rather than reviving uid2.
+        //    must be rejected with Disassociate(Quarantined) rather than reviving uid2, while
+        //    previously fenced/quarantined uid0 and uid1 also remain rejected.
         RARP(thisSystem).provider.quarantine(remoteAddress, Some(uid2.toLong), "test-quarantine-4494")
+        lifecycleProbe.fishForMessage(3.seconds.dilated, "QuarantinedEvent for uid2") {
+          case QuarantinedEvent(`remoteAddress`, id) if id == uid2.toLong => true
+          case _                                                          => false
+        }
         passiveProbe2.fishForMessage(3.seconds.dilated, "quarantined passiveHandle2 stopped") {
           case _: AssociationHandle.Disassociated => true
           case _                                  => false
         }
         val (quarantinedReplayHandle, quarantinedReplayProbe) = openRawInbound(uid2)
         expectQuarantinedDisassociation(quarantinedReplayProbe)
+        val (_, staleUid1AfterUid2QuarantineProbe) = openRawInbound(uid1)
+        expectQuarantinedDisassociation(staleUid1AfterUid2QuarantineProbe)
+        val (_, quarantinedUid0AfterUid2QuarantineProbe) = openRawInbound(uid0)
+        expectQuarantinedDisassociation(quarantinedUid0AfterUid2QuarantineProbe)
         quarantinedReplayHandle.write(payload("dropped-after-quarantine"))
         receiverProbe.expectNoMessage(200.millis)
       } finally {

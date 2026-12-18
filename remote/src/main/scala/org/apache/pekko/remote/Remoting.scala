@@ -392,10 +392,18 @@ private[remote] object EndpointManager {
   // Not threadsafe -- only to be used in HeadActor
   class EndpointRegistry {
     private var addressToRefuseUid = HashMap[Address, (Int, Deadline)]()
+    private var addressToRefusedUids = HashMap[Address, HashMap[Int, Deadline]]()
+    private var addressToQuarantinedUid = HashMap[Address, (Int, Deadline)]()
     private var addressToWritable = HashMap[Address, EndpointPolicy]()
     private var writableToAddress = HashMap[ActorRef, Address]()
     private var addressToReadonly = HashMap[Address, (ActorRef, Int)]()
     private var readonlyToAddress = HashMap[ActorRef, Address]()
+
+    private def recordRefusedUid(address: Address, uid: Int, timeOfRelease: Deadline): Unit = {
+      addressToRefuseUid = addressToRefuseUid.updated(address, (uid, timeOfRelease))
+      val perAddress = addressToRefusedUids.getOrElse(address, HashMap.empty).updated(uid, timeOfRelease)
+      addressToRefusedUids = addressToRefusedUids.updated(address, perAddress)
+    }
 
     def registerWritableEndpoint(address: Address, uid: Option[Int], endpoint: ActorRef): ActorRef =
       addressToWritable.get(address) match {
@@ -403,7 +411,10 @@ private[remote] object EndpointManager {
           throw new IllegalArgumentException(s"Attempting to overwrite existing endpoint [$e] with [$endpoint]")
         case _ =>
           // note that this overwrites Quarantine marker,
-          // but that is ok since we keep the quarantined uid in addressToRefuseUid
+          // but that is ok since we keep the quarantined uid in addressToRefuseUid / addressToRefusedUids.
+          // Clear the probe-restore quarantine marker only once a new UID is confirmed.
+          if (uid.isDefined)
+            addressToQuarantinedUid -= address
           addressToWritable += address -> Pass(endpoint, uid)
           writableToAddress += endpoint -> address
           endpoint
@@ -411,14 +422,15 @@ private[remote] object EndpointManager {
 
     def registerWritableEndpointUid(remoteAddress: Address, uid: Int): Unit = {
       addressToWritable.get(remoteAddress) match {
-        case Some(Pass(ep, _)) => addressToWritable += remoteAddress -> Pass(ep, Some(uid))
-        case _                 =>
+        case Some(Pass(ep, _)) =>
+          addressToWritable += remoteAddress -> Pass(ep, Some(uid))
+          addressToQuarantinedUid -= remoteAddress
+        case _ =>
       }
     }
 
-    def registerWritableEndpointRefuseUid(remoteAddress: Address, refuseUid: Int, timeOfRelease: Deadline): Unit = {
-      addressToRefuseUid = addressToRefuseUid.updated(remoteAddress, (refuseUid, timeOfRelease))
-    }
+    def registerWritableEndpointRefuseUid(remoteAddress: Address, refuseUid: Int, timeOfRelease: Deadline): Unit =
+      recordRefusedUid(remoteAddress, refuseUid, timeOfRelease)
 
     def registerReadOnlyEndpoint(address: Address, endpoint: ActorRef, uid: Int): ActorRef = {
       addressToReadonly.get(address).foreach {
@@ -427,6 +439,7 @@ private[remote] object EndpointManager {
       }
       addressToReadonly += address -> ((endpoint, uid))
       readonlyToAddress += endpoint -> address
+      addressToQuarantinedUid -= address
       endpoint
     }
 
@@ -468,7 +481,7 @@ private[remote] object EndpointManager {
       // known fact that it is quarantined.
       case Some(Quarantined(`uid`, _)) => true
       case _                           =>
-        addressToRefuseUid.get(address).exists { case (refuseUid, _) => refuseUid == uid }
+        addressToRefusedUids.get(address).exists(_.contains(uid))
     }
 
     def refuseUid(address: Address): Option[Int] = writableEndpointWithPolicyFor(address) match {
@@ -476,6 +489,12 @@ private[remote] object EndpointManager {
       // known fact that it is quarantined.
       case Some(Quarantined(uid, _)) => Some(uid)
       case _                         => addressToRefuseUid.get(address).map { case (refuseUid, _) => refuseUid }
+    }
+
+    def quarantinedUidToRestore(address: Address): Option[Int] = writableEndpointWithPolicyFor(address) match {
+      case Some(Quarantined(uid, _)) => Some(uid)
+      case Some(Pass(_, Some(_)))    => None
+      case _                         => addressToQuarantinedUid.get(address).map { case (uid, _) => uid }
     }
 
     /**
@@ -506,11 +525,14 @@ private[remote] object EndpointManager {
 
     def markAsQuarantined(address: Address, uid: Int, timeOfRelease: Deadline): Unit = {
       addressToWritable += address -> Quarantined(uid, timeOfRelease)
-      addressToRefuseUid = addressToRefuseUid.updated(address, (uid, timeOfRelease))
+      recordRefusedUid(address, uid, timeOfRelease)
+      addressToQuarantinedUid = addressToQuarantinedUid.updated(address, (uid, timeOfRelease))
     }
 
-    def removePolicy(address: Address): Unit =
+    def removePolicy(address: Address): Unit = {
       addressToWritable -= address
+      addressToQuarantinedUid -= address
+    }
 
     def allEndpoints: collection.Iterable[ActorRef] = writableToAddress.keys ++ readonlyToAddress.keys
 
@@ -525,9 +547,24 @@ private[remote] object EndpointManager {
         case entry @ (_, _: Pass) => entry
       }
 
-      addressToRefuseUid = addressToRefuseUid.collect {
+      addressToRefusedUids = addressToRefusedUids.foldLeft(HashMap.empty[Address, HashMap[Int, Deadline]]) {
+        case (acc, (address, refusedByUid)) =>
+          val active = refusedByUid.filter { case (_, timeOfRelease) => timeOfRelease.hasTimeLeft() }
+          if (active.nonEmpty) acc.updated(address, active) else acc
+      }
+
+      addressToRefuseUid = addressToRefuseUid.foldLeft(HashMap.empty[Address, (Int, Deadline)]) {
+        case (acc, (address, current @ (_, timeOfRelease))) =>
+          if (timeOfRelease.hasTimeLeft()) acc.updated(address, current)
+          else
+            addressToRefusedUids.get(address) match {
+              case Some(active) if active.nonEmpty => acc.updated(address, active.maxBy(_._2))
+              case _                               => acc
+            }
+      }
+
+      addressToQuarantinedUid = addressToQuarantinedUid.collect {
         case entry @ (_, (_, timeOfRelease)) if timeOfRelease.hasTimeLeft() =>
-          // // Quarantined/refuseUid removed when no time left
           entry
       }
     }
@@ -573,15 +610,17 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
     stashed.foreach(handleInboundAssociation(_, writerIsIdle))
   }
 
-  def keepQuarantinedOr(remoteAddress: Address)(body: => Unit): Unit = endpoints.refuseUid(remoteAddress) match {
-    case Some(uid) =>
-      log.info(
-        "Quarantined address [{}] is still unreachable or has not been restarted. Keeping it quarantined.",
-        remoteAddress)
-      // Restoring Quarantine marker overwritten by a Pass(endpoint, refuseUid) pair while probing remote system.
-      endpoints.markAsQuarantined(remoteAddress, uid, Deadline.now + settings.QuarantineDuration)
-    case None => body
-  }
+  def keepQuarantinedOr(remoteAddress: Address)(body: => Unit): Unit =
+    endpoints.quarantinedUidToRestore(remoteAddress) match {
+      case Some(uid) =>
+        log.info(
+          "Quarantined address [{}] is still unreachable or has not been restarted. Keeping it quarantined.",
+          remoteAddress)
+        // Restoring Quarantine marker overwritten by a Pass(endpoint, None) probe while probing remote system.
+        endpoints.unregisterEndpoint(sender())
+        endpoints.markAsQuarantined(remoteAddress, uid, Deadline.now + settings.QuarantineDuration)
+      case None => body
+    }
 
   override val supervisorStrategy = {
     def hopeless(e: HopelessAssociation): SupervisorStrategy.Directive = e match {
@@ -729,19 +768,30 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
               endpoints.unregisterEndpoint(endpoint)
               context.stop(endpoint)
             // or it does not match with the UID to be quarantined
-            case None if !endpoints.refuseUid(address).contains(quarantineUid) =>
+            case None if !endpoints.isQuarantined(address, quarantineUid) =>
               // the quarantine uid may be got fresh by cluster gossip, so update refuseUid for late handle when the writer got uid
               endpoints.registerWritableEndpointRefuseUid(
                 address,
                 quarantineUid,
                 Deadline.now + settings.QuarantineDuration)
-            case _ => // the quarantine uid has lost the race with some failure, do nothing
+            case Some(_) if !endpoints.isQuarantined(address, quarantineUid) =>
+              // Writable endpoint is already bound to a different incarnation; keep it running,
+              // but record quarantineUid as refused so late or partitioned associations from
+              // quarantineUid cannot connect and displace the active incarnation (#4494).
+              endpoints.registerWritableEndpointRefuseUid(
+                address,
+                quarantineUid,
+                Deadline.now + settings.QuarantineDuration)
+              eventPublisher.notifyListeners(QuarantinedEvent(address, quarantineUid.toLong))
+            case _ => // the quarantine uid is already recorded, do nothing
           }
         case (Some(Quarantined(uid, _)), Some(quarantineUid)) if uid == quarantineUid => // the UID to be quarantined already exists, do nothing
         case (_, Some(quarantineUid))                                                 =>
-          // the current state is gated or quarantined, and we know the UID, update
+          // the current state is gated, quarantined with another UID, or empty, and we know the UID, update
+          val alreadyQuarantined = endpoints.isQuarantined(address, quarantineUid)
           endpoints.markAsQuarantined(address, quarantineUid, Deadline.now + settings.QuarantineDuration)
-          eventPublisher.notifyListeners(QuarantinedEvent(address, quarantineUid.toLong))
+          if (!alreadyQuarantined)
+            eventPublisher.notifyListeners(QuarantinedEvent(address, quarantineUid.toLong))
         case _ => // the current state is Gated, WasGated or Quarantined, and we don't know the UID, do nothing.
       }
 
@@ -793,10 +843,9 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
     case EndpointWriter.TookOver(endpoint, handle) =>
       completePendingReaderTakeOver(takingOverFrom = endpoint, withHandle = handle)
     case ReliableDeliverySupervisor.GotUid(uid, remoteAddress) =>
-      val refuseUidOption = endpoints.refuseUid(remoteAddress)
       endpoints.writableEndpointWithPolicyFor(remoteAddress) match {
         case Some(Pass(endpoint, _)) if endpoint == sender() =>
-          if (refuseUidOption.contains(uid)) {
+          if (endpoints.isQuarantined(remoteAddress, uid)) {
             endpoints.markAsQuarantined(remoteAddress, uid, Deadline.now + settings.QuarantineDuration)
             endpoints.unregisterEndpoint(endpoint)
             stopQuarantinedInbound(remoteAddress, Some(uid))
@@ -883,14 +932,20 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
     }
 
     // Stop all matching stashed connections
-    stashedInbound = stashedInbound.map {
-      case (writer, associations) =>
-        writer -> associations.filter { assoc =>
+    stashedInbound = stashedInbound.foldLeft(Map.empty[ActorRef, Vector[InboundAssociation]]) {
+      case (acc, (writer, associations)) =>
+        val remaining = associations.filter { assoc =>
           val handle = assoc.association.asInstanceOf[PekkoProtocolHandle]
           val drop = matchesQuarantine(handle)
-          if (drop) handle.disassociate("the stashed inbound handle was quarantined", log)
+          if (drop) {
+            if (uidToQuarantineOption.isDefined)
+              handle.disassociate(AssociationHandle.Quarantined, log)
+            else
+              handle.disassociate("the stashed inbound handle was gated due to quarantine with unknown UID", log)
+          }
           !drop
         }
+        if (remaining.nonEmpty) acc.updated(writer, remaining) else acc
     }
   }
 
@@ -1067,6 +1122,16 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
       pendingReadHandoffs -= takingOverFrom
       if (endpoints.isQuarantined(handle.remoteAddress, handle.handshakeInfo.uid)) {
         handle.disassociate(AssociationHandle.Quarantined, log)
+        resumeReadingFrom.foreach { writer =>
+          endpoints.writableEndpointWithPolicyFor(handle.remoteAddress) match {
+            case Some(Pass(`writer`, Some(uid))) if endpoints.isQuarantined(handle.remoteAddress, uid) =>
+              endpoints.unregisterEndpoint(writer)
+              context.stop(writer)
+            case Some(Pass(`writer`, _)) =>
+              writer ! EndpointWriter.ResumeReading
+            case _ =>
+          }
+        }
         false
       } else {
         eventPublisher.notifyListeners(AssociatedEvent(handle.localAddress, handle.remoteAddress, inbound = true))
