@@ -144,4 +144,27 @@ class LookupSpec extends AnyWordSpec with Matchers with OptionValues {
     }
 
   }
+
+  "Lookup.withDiscardCache" should {
+
+    "be false by default" in {
+      Lookup("cats.com").discardCache shouldBe false
+      Lookup.parseSrv("_portName._protocol.serviceName.local").discardCache shouldBe false
+    }
+
+    "be kept when other fields are set" in {
+      val lookup = Lookup("cats.com").withDiscardCache.withPortName("dog").withProtocol("snake")
+      lookup.discardCache shouldBe true
+      lookup.portName shouldBe Some("dog")
+      lookup.protocol shouldBe Some("snake")
+
+      Lookup("cats.com").withPortName("dog").withDiscardCache.portName shouldBe Some("dog")
+    }
+
+    "not be part of equals and hashCode" in {
+      val lookup = Lookup("cats.com").withPortName("dog")
+      lookup.withDiscardCache shouldEqual lookup
+      lookup.withDiscardCache.hashCode shouldEqual lookup.hashCode
+    }
+  }
 }
