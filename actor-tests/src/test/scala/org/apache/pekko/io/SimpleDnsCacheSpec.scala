@@ -96,6 +96,33 @@ class SimpleDnsCacheSpec extends AnyWordSpec with Matchers {
       cache.cached(DnsProtocol.Resolve("test.local")) should ===(Some(cacheEntry1))
     }
 
+    "sweep out all expired entries sharing the same expiry timestamp on cleanup()" in {
+      val localClock = new AtomicLong(0)
+      val cache: SimpleDnsCache = new SimpleDnsCache() {
+        override protected def clock() = localClock.get
+      }
+      val ttl = Ttl.fromPositive(5000.millis)
+      val entry1 =
+        DnsProtocol.Resolved("test.local", Seq(ARecord("test.local", ttl, InetAddress.getByName("127.0.0.1"))))
+      val entry2 =
+        DnsProtocol.Resolved("example.com", Seq(ARecord("example.com", ttl, InetAddress.getByName("127.0.0.1"))))
+      val entry3 =
+        DnsProtocol.Resolved("example.com", Seq.empty)
+
+      cache.put(("test.local", Ip()), entry1, ttl)
+      cache.put(("example.com", Ip()), entry2, ttl)
+      cache.put(("example.com", DnsProtocol.Srv), entry3, ttl)
+
+      localClock.set(5000)
+      cache.cleanup()
+
+      // Rewind clock to verify every colliding key was actually removed from the underlying map
+      localClock.set(0)
+      cache.cached(DnsProtocol.Resolve("test.local", Ip())) should ===(None)
+      cache.cached(DnsProtocol.Resolve("example.com", Ip())) should ===(None)
+      cache.cached(DnsProtocol.Resolve("example.com", DnsProtocol.Srv)) should ===(None)
+    }
+
   }
 
   // TODO test that the old protocol is converted correctly
