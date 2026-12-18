@@ -134,20 +134,16 @@ instance of at least one of the supplied `Class` objects; the
 received object will be returned. Note that this does a conformance check,
 if you need the class to be equal you need to verify that afterwards.
 * @scala[`expectMsgAllOf[T](d: Duration, obj: T*): Seq[T]`]@java[`public List<Object> expectMsgAllOf(Duration max, Object... msg)`]
-   Several objects matching the size of the supplied object array must be
-received within the given time, and for each of the given objects there
-must exist at least one among the received ones which equals (compared with
-@scala[`==`]@java[`equals()`]) it. The full sequence of received objects is returned in
-the order received.
+   The expected messages must arrive within the given time, in any order.
+Each value must appear exactly as many times as you list it. The method compares
+values using @scala[`==`]@java[`equals()`] and returns the messages in the order received.
 
 @@@ div { .group-scala }
 
 * `expectMsgAllClassOf[T](d: Duration, c: Class[_ <: T]*): Seq[T]`
-   Several objects matching the size of the supplied `Class` array
-must be received within the given time, and for each of the given classes
-there must exist at least one among the received objects whose class equals
-(compared with `==`) it (this is *not* a conformance check). The full
-sequence of received objects is returned.
+   The messages must arrive within the given time, in any order.
+Each runtime class must appear exactly as many times as you list it.
+Subclasses do not count as matches. The method returns the messages in the order received.
 * `expectMsgAllConformingOf[T](d: Duration, c: Class[_ <: T]*): Seq[T]`
    Several objects matching the size of the supplied `Class` array
 must be received within the given time, and for each of the given classes
