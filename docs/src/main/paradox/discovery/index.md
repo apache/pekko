@@ -102,6 +102,19 @@ Scala
 Java
 :   @@snip[snip](/docs/src/test/java/jdocs/discovery/DnsDiscoveryDocTest.java){ #lookup-dns }
 
+DNS discovery serves lookups from the async DNS cache while the cached records are valid, according to their TTL and
+the `pekko.io.dns.async-dns` cache settings. To force a new resolution even if the cached result has not expired, for
+example to refresh the list of service instances periodically, use `withDiscardCache` on the `Lookup`. This drops the
+cached result for that lookup before resolving it again:
+
+Scala
+:  @@snip [CompileOnlySpec.scala](/discovery/src/test/scala/doc/org/apache/pekko/discovery/CompileOnlySpec.scala) { #discard-cache }
+
+Java
+:  @@snip [CompileOnlyTest.java](/discovery/src/test/java/jdoc/org/apache/pekko/discovery/CompileOnlyTest.java) { #discard-cache }
+
+Other discovery methods may ignore `withDiscardCache`.
+
 ### DNS records used
 
 DNS discovery will use either A/AAAA records or SRV records depending on whether a `Simple` or `Full` lookup is issued.

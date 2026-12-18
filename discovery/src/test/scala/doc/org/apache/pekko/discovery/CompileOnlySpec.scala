@@ -46,6 +46,10 @@ object CompileOnlySpec {
     serviceDiscovery.lookup(Lookup("pekko.io").withPortName("remoting").withProtocol("tcp"), 1.second)
   // #full
 
+  // #discard-cache
+  serviceDiscovery.lookup(Lookup("pekko.io").withDiscardCache, 1.second)
+  // #discard-cache
+
   // compiler
   lookup.foreach(println)
 

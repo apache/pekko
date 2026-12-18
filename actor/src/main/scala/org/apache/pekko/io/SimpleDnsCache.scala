@@ -62,11 +62,26 @@ class SimpleDnsCache extends Dns with PeriodicCacheCleanup with NoSerializationV
     cacheRef.get().get(key)
   }
 
+  /**
+   * INTERNAL API
+   */
+  @InternalApi
   @tailrec
-  private[io] final def put(key: (String, RequestType), records: Resolved, ttl: CachePolicy): Unit = {
+  private[pekko] final def put(key: (String, RequestType), records: Resolved, ttl: CachePolicy): Unit = {
     val c = cacheRef.get()
     if (!cacheRef.compareAndSet(c, c.put(key, records, ttl)))
       put(key, records, ttl)
+  }
+
+  /**
+   * INTERNAL API: Remove the cached entry for the given key, if any, so that the next lookup is resolved again.
+   */
+  @InternalApi
+  @tailrec
+  private[pekko] final def drop(key: (String, RequestType)): Unit = {
+    val c = cacheRef.get()
+    if (!cacheRef.compareAndSet(c, c.drop(key)))
+      drop(key)
   }
 
   @tailrec
@@ -103,6 +118,9 @@ object SimpleDnsCache {
 
       new Cache[K, V](queue + new ExpiryEntry[K](name, until), cache + (name -> CacheEntry(answer, until)), clock)
     }
+
+    def drop(name: K): Cache[K, V] =
+      new Cache[K, V](queue.filterNot(_.name == name), cache - name, clock)
 
     def cleanup(): Cache[K, V] = {
       val now = clock()

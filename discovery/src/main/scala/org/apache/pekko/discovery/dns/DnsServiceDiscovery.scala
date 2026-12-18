@@ -107,7 +107,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     case Success(other) =>
       log.error("Expected AsyncDnsCache but got [{}]", other.getClass.getName)
     case Failure(e) =>
-      log.error(e, "Couldn't retrieve DNS cache: {}")
+      log.error(e, "Couldn't retrieve DNS cache")
   }
 
   private def cleanIpString(ipString: String): String =
@@ -141,7 +141,12 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
 
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        cache.get((srvRequest, mode)) match {
+        val requestAndMode = (srvRequest, mode)
+        if (lookup.discardCache) {
+          log.debug("Dropping cache for {} ({})", srvRequest, mode)
+          cache.drop(requestAndMode)
+        }
+        cache.get(requestAndMode) match {
           case Some(resolved) =>
             log.debug("{} lookup cached: {}", mode, resolved)
             Future.successful(srvRecordsToResolved(srvRequest, resolved))
@@ -188,7 +193,12 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
 
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        cache.get((lookup.serviceName, mode)) match {
+        val requestAndMode = (lookup.serviceName, mode)
+        if (lookup.discardCache) {
+          log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
+          cache.drop(requestAndMode)
+        }
+        cache.get(requestAndMode) match {
           case Some(resolved) =>
             log.debug("{} lookup cached: {}", mode, resolved)
             Future.successful(ipRecordsToResolved(resolved))
