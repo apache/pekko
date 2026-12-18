@@ -52,13 +52,13 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
 
   def waitingLeaveCompleted(replyTo: ActorRef): Receive = {
     case s: CurrentClusterState =>
-      if (s.members.isEmpty) {
-        // not joined yet
-        done(replyTo)
-      } else if (s.members.exists(m =>
-          m.uniqueAddress == cluster.selfUniqueAddress &&
-          (m.status == Leaving || m.status == Exiting || m.status == Down))) {
-        done(replyTo)
+      s.members.find(_.uniqueAddress == cluster.selfUniqueAddress) match {
+        case None =>
+          // not joined yet (or already removed)
+          done(replyTo)
+        case Some(m) if m.status == Leaving || m.status == Exiting || m.status == Down =>
+          done(replyTo)
+        case _ => // wait for MemberLeft, MemberDowned, or MemberRemoved
       }
     case MemberLeft(m) =>
       if (m.uniqueAddress == cluster.selfUniqueAddress)
