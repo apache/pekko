@@ -484,6 +484,56 @@ class ReplicatedEventSourcingSpec
       }
     }
 
+    "not skip indirect events when direct PublishedEvent arrives with higher relay sequence number" in {
+      val testkit = PersistenceTestKit(system)
+      val entityId = nextEntityId
+      val probe = createTestProbe[Done]()
+      val stateProbe = createTestProbe[State]()
+      val r1 = spawn(testBehaviorWithReplicas(entityId, "R1", Set(ReplicaId("R1"), ReplicaId("R2"))))
+      val r2 = spawn(testBehaviorWithReplicas(entityId, "R2", AllReplicas))
+
+      // R2 seqNr 1 is an indirect event originating from R1
+      r1 ! StoreMe("from r1", probe.ref)
+      probe.expectMessage(Done)
+      eventually {
+        r2 ! GetState(stateProbe.ref)
+        stateProbe.expectMessageType[State].all shouldEqual List("from r1")
+      }
+
+      // R2 seqNr 2 is a local write originating from R2
+      r2 ! StoreMe("from r2", probe.ref)
+      probe.expectMessage(Done)
+
+      // Delay R3's initial query stream read from R2 so direct PublishedEvent(R2, seqNr = 2) arrives first
+      testkit.failNextNReads(ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId.id,
+        1)
+      val r3 = spawn(testBehaviorWithReplicas(entityId, "R3", Set(ReplicaId("R2"), ReplicaId("R3"))))
+      r3 ! GetState(stateProbe.ref)
+      stateProbe.expectMessage(State(Nil))
+
+      r3.asInstanceOf[ActorRef[Any]] ! internal.PublishedEventImpl(
+        ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId("R2")).persistenceId,
+        2L,
+        "from r2",
+        System.currentTimeMillis(),
+        Some(new internal.ReplicatedPublishedEventMetaData(ReplicaId("R2"), internal.VersionVector.empty)),
+        Some(probe.ref))
+      probe.expectMessage(Done)
+
+      // R3 must still consume R2 seqNr 1 ("from r1") once R2's query stream recovers
+      eventually {
+        r3 ! GetState(stateProbe.ref)
+        stateProbe.expectMessageType[State].all.toSet shouldEqual Set("from r1", "from r2")
+      }
+
+      // Passive/relay journal watermark for R2 must advance to 2L so stream restarts do not replay from 1L
+      val seqNrProbe = createTestProbe[Long]()
+      r3.asInstanceOf[ActorRef[Any]] ! internal.EventSourcedBehaviorImpl.GetSeenSequenceNr(
+        ReplicaId("R2"),
+        seqNrProbe.ref)
+      seqNrProbe.expectMessage(2L)
+    }
+
     "restart replication stream" in {
       val testkit = PersistenceTestKit(system)
       val entityId = nextEntityId

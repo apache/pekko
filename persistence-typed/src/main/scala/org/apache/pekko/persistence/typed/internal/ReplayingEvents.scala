@@ -317,7 +317,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
           receivedPoisonPill = state.receivedPoisonPill,
           state.version,
           seenPerReplica = state.seenSeqNrPerReplica,
-          replicationControl = Map.empty)
+          replicationControl = Map.empty,
+          journalSeqNrPerReplica = state.seenSeqNrPerReplica)
         val running = new Running(setup.setMdcPhase(PersistenceMdc.RunningCmds))
         val initialRunningState = setup.replication match {
           case Some(replication)

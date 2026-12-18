@@ -120,7 +120,16 @@ private[pekko] object Running {
       version: VersionVector,
       seenPerReplica: Map[ReplicaId, Long],
       replicationControl: Map[ReplicaId, ReplicationStreamControl],
-      unstashRecurrenceState: UnstashRecurrenceState[State, Command] = new UnstashRecurrenceState[State, Command]) {
+      unstashRecurrenceState: UnstashRecurrenceState[State, Command] = new UnstashRecurrenceState[State, Command],
+      journalSeqNrPerReplica: Map[ReplicaId, Long] = Map.empty) {
+
+    def journalSeqNr(replica: ReplicaId): Long =
+      journalSeqNrPerReplica.getOrElse(replica, 0L)
+
+    def updateJournalSeqNr(replica: ReplicaId, sourceSeqNr: Long): RunningState[State, Command] =
+      if (sourceSeqNr > journalSeqNr(replica))
+        copy(journalSeqNrPerReplica = journalSeqNrPerReplica.updated(replica, sourceSeqNr))
+      else this
 
     def nextSequenceNr(): RunningState[State, Command] =
       copy(seqNr = seqNr + 1)
@@ -193,7 +202,7 @@ private[pekko] object Running {
                   meta.originReplica,
                   meta.originSequenceNr,
                   meta.version)
-              ReplicatedEventEnvelope(re, replyTo)
+              ReplicatedEventEnvelope(re, replyTo, OptionVal.Some(replicaId), eventEnvelope.sequenceNr)
             }
             .recoverWithRetries(1,
               {
@@ -355,19 +364,24 @@ private[pekko] object Running {
         envelope.event.originReplica,
         envelope.event.originSequenceNr,
         state.seenPerReplica)
+      val nextState = envelope.sourceReplica match {
+        case OptionVal.Some(srcReplica) => state.updateJournalSeqNr(srcReplica, envelope.sourceSequenceNr)
+        case _                          => state
+      }
       envelope.ack ! ReplicatedEventAck
       if (envelope.event.originReplica != replication.replicaId && !alreadySeen(envelope.event)) {
         setup.internalLogger.debug(
           "Saving event [{}] from [{}] as first time",
           envelope.event.originSequenceNr,
           envelope.event.originReplica)
-        handleExternalReplicatedEventPersist(replication, envelope.event, None)
+        handleExternalReplicatedEventPersist(nextState, replication, envelope.event, None)
       } else {
         setup.internalLogger.debug(
           "Filtering event [{}] from [{}] as it was already seen",
           envelope.event.originSequenceNr,
           envelope.event.originReplica)
-        tryUnstashOne(this)
+        val nextBehavior = if (nextState eq state) this else new HandlingCommands(nextState)
+        tryUnstashOne(nextBehavior)
       }
     }
 
@@ -415,6 +429,8 @@ private[pekko] object Running {
         this
       } else {
         val seenSequenceNr = state.seenPerReplica.getOrElse(originReplicaId, 0L)
+        val journalSequenceNr = state.journalSeqNr(originReplicaId)
+        val expectedLossySequenceNr = math.max(seenSequenceNr, journalSequenceNr) + 1
         if (seenSequenceNr >= event.sequenceNumber) {
           // already seen/deduplication
           if (log.isDebugEnabled)
@@ -425,7 +441,7 @@ private[pekko] object Running {
               state.seenPerReplica)
           event.replyTo.foreach(_ ! pekko.Done)
           this
-        } else if (event.lossyTransport && event.sequenceNumber != (seenSequenceNr + 1)) {
+        } else if (event.lossyTransport && event.sequenceNumber != expectedLossySequenceNr) {
           // Lossy transport/opportunistic replication cannot allow gaps in sequence
           // numbers (message lost or query and direct replication out of sync, should heal up by itself
           // once the query catches up)
@@ -435,7 +451,7 @@ private[pekko] object Running {
               "because expected replication seqNr was [{}] ",
               event.sequenceNumber,
               originReplicaId,
-              seenSequenceNr + 1)
+              expectedLossySequenceNr)
           }
           this
         } else {
@@ -448,10 +464,18 @@ private[pekko] object Running {
               event.sequenceNumber)
           }
 
-          // fast forward stream for source replica
-          state.replicationControl.get(originReplicaId).foreach(_.fastForward(event.sequenceNumber))
+          // Only fast-forward the query stream when contiguous with our read watermark for originReplicaId;
+          // otherwise intermediate sequence numbers in originReplicaId's journal may hold unconsumed indirect events.
+          val nextState =
+            if (event.sequenceNumber == journalSequenceNr + 1) {
+              state.replicationControl.get(originReplicaId).foreach(_.fastForward(event.sequenceNumber))
+              state.updateJournalSeqNr(originReplicaId, event.sequenceNumber)
+            } else {
+              state
+            }
 
           handleExternalReplicatedEventPersist(
+            nextState,
             replication,
             ReplicatedEvent(
               event.event.asInstanceOf[E],
@@ -471,30 +495,31 @@ private[pekko] object Running {
     }
 
     def onGetSeenSequenceNr(get: GetSeenSequenceNr): Behavior[InternalProtocol] = {
-      get.replyTo ! state.seenPerReplica.getOrElse(get.replica, 0L)
+      get.replyTo ! state.journalSeqNr(get.replica)
       this
     }
 
     private def handleExternalReplicatedEventPersist(
+        currentState: RunningState[S, C],
         replication: ReplicationSetup,
         event: ReplicatedEvent[E],
         ackToOnPersisted: Option[pekko.actor.typed.ActorRef[pekko.Done]]): Behavior[InternalProtocol] = {
-      _currentSequenceNumber = state.seqNr + 1
-      val isConcurrent: Boolean = event.originVersion <> state.version
-      val updatedVersion = event.originVersion.merge(state.version)
+      _currentSequenceNumber = currentState.seqNr + 1
+      val isConcurrent: Boolean = event.originVersion <> currentState.version
+      val updatedVersion = event.originVersion.merge(currentState.version)
 
       if (setup.internalLogger.isDebugEnabled())
         setup.internalLogger.debugN(
           "Processing event [{}] with version [{}]. Local version: {}. Updated version {}. Concurrent? {}",
           Logging.simpleName(event.event.getClass),
           event.originVersion,
-          state.version,
+          currentState.version,
           updatedVersion,
           isConcurrent)
 
       replication.setContext(recoveryRunning = false, event.originReplica, concurrent = isConcurrent)
 
-      val stateAfterApply = state.applyEvent(setup, event.event)
+      val stateAfterApply = currentState.applyEvent(setup, event.event)
       val eventToPersist = adaptEvent(stateAfterApply.state, event.event)
       val eventAdapterManifest = setup.eventAdapter.manifest(event.event)
 
@@ -761,7 +786,7 @@ private[pekko] object Running {
     }
 
     def onGetSeenSequenceNr(get: GetSeenSequenceNr): PersistingEvents = {
-      get.replyTo ! state.seenPerReplica.getOrElse(get.replica, 0L)
+      get.replyTo ! visibleState.journalSeqNr(get.replica)
       this
     }
 
