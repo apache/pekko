@@ -1189,6 +1189,209 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
       }
     }
 
+    "tear down and fence stale read-only incarnation on outbound GotUid when passive connections are disabled, and preserve live outbound probe across read-only shutdown" in {
+      val uid1 = 31
+      val uid2 = 32
+      val uid3 = 33
+      val receiverName = "gotuid-nonpassive-receiver"
+
+      val config = ConfigFactory.parseString("""
+        pekko.remote.classic.enabled-transports = ["pekko.remote.classic.netty.tcp"]
+        pekko.remote.classic.netty.tcp.hostname = "localhost"
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.classic.use-passive-connections = off
+        pekko.remote.classic.retry-gate-closed-for = 5s
+        pekko.remote.classic.log-remote-lifecycle-events = on
+        """).withFallback(remoteSystem.settings.config)
+      val thisSystem = ActorSystem("gotuid-nonpassive-system1", config)
+      muteSystem(thisSystem)
+
+      val remoteTransport = new pekko.remote.transport.netty.NettyTransport(
+        thisSystem.asInstanceOf[ExtendedActorSystem],
+        ConfigFactory.parseString("""
+          hostname = "localhost"
+          port = 0
+          """).withFallback(thisSystem.settings.config.getConfig("pekko.remote.classic.netty.tcp")))
+
+      try {
+        val localAddress = RARP(thisSystem).provider.getDefaultAddress
+        val rawLocalAddress = localAddress.copy(protocol = "tcp")
+
+        val remoteTransportProbe = TestProbe()
+        val (boundRemoteRaw, listenerPromise) = Await.result(remoteTransport.listen, 3.seconds.dilated)
+        val rawRemoteAddress = boundRemoteRaw.copy(system = "gotuid-nonpassive-system2")
+        val remoteAddress = rawRemoteAddress.copy(protocol = "pekko.tcp")
+        listenerPromise.success(new Transport.AssociationEventListener {
+          override def notify(ev: Transport.AssociationEvent): Unit =
+            remoteTransportProbe.ref ! ev
+        })
+
+        val receiverProbe = TestProbe()(thisSystem)
+        thisSystem.actorOf(
+          Props(new Actor {
+            def receive = {
+              case message => receiverProbe.ref ! message
+            }
+          }).withDeploy(Deploy.local),
+          receiverName)
+
+        val lifecycleProbe = TestProbe()(thisSystem)
+        thisSystem.eventStream.subscribe(lifecycleProbe.ref, classOf[QuarantinedEvent])
+
+        def handshakePacket(uid: Int): ByteString =
+          PekkoPduProtobufCodec.constructAssociate(HandshakeInfo(rawRemoteAddress, uid))
+
+        def payload(message: String): ByteString = {
+          val serializedMessage =
+            MessageSerializer.serialize(thisSystem.asInstanceOf[ExtendedActorSystem], message)
+          val recipient = new EmptyLocalActorRef(
+            thisSystem.asInstanceOf[ExtendedActorSystem].provider,
+            RootActorPath(localAddress) / "user" / receiverName,
+            thisSystem.eventStream)
+
+          PekkoPduProtobufCodec.constructPayload(
+            PekkoPduProtobufCodec.constructMessage(
+              localAddress,
+              recipient,
+              serializedMessage,
+              OptionVal.None,
+              seqOption = None))
+        }
+
+        def openRawInbound(uid: Int): (AssociationHandle, TestProbe) = {
+          val probe = TestProbe()
+          val handle = Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
+          handle.readHandlerPromise.success(new HandleEventListener {
+            override def notify(ev: HandleEvent): Unit = probe.ref ! ev
+          })
+          handle.write(handshakePacket(uid)) should ===(true)
+          handle -> probe
+        }
+
+        def expectHandshakeReply(probe: TestProbe): Unit =
+          probe.fishForMessage(3.seconds.dilated, "Associate handshake reply") {
+            case AssociationHandle.InboundPayload(bytes) =>
+              PekkoPduProtobufCodec.decodePdu(bytes) match {
+                case _: PekkoPduCodec.Associate => true
+                case _                          => false
+              }
+            case _ => false
+          }
+
+        def expectQuarantinedDisassociation(probe: TestProbe): Unit = {
+          var sawQuarantinedPdu = false
+          var sawDisassociated = false
+          probe.fishForMessage(3.seconds.dilated, "Disassociate(Quarantined) and channel close") {
+            case AssociationHandle.InboundPayload(bytes) =>
+              PekkoPduProtobufCodec.decodePdu(bytes) match {
+                case PekkoPduCodec.Disassociate(AssociationHandle.Quarantined) =>
+                  sawQuarantinedPdu = true
+                case _ =>
+              }
+              sawQuarantinedPdu && sawDisassociated
+            case _: AssociationHandle.Disassociated =>
+              sawDisassociated = true
+              sawQuarantinedPdu && sawDisassociated
+          }
+          sawQuarantinedPdu should ===(true)
+        }
+
+        // 1. Inbound association from uid1 registers read-only endpoint (ro1, uid1) without a writable endpoint.
+        val (roHandle1, roProbe1) = openRawInbound(uid1)
+        expectHandshakeReply(roProbe1)
+        roHandle1.write(payload("from-uid1")) should ===(true)
+        receiverProbe.expectMsg("from-uid1")
+
+        // 2. Outbound Send connects to restarted remote incarnation uid2 (GotUid(uid2)):
+        //    must stop & unregister stale (ro1, uid1), fence uid1 without QuarantinedEvent,
+        //    and reject late uid1 inbound reconnects so dual-incarnation split-brain cannot occur.
+        val remoteReceiverSelection =
+          thisSystem.actorSelection(ActorPath.fromString(remoteAddress.toString + "/user/echo"))
+        remoteReceiverSelection.tell("outbound-1", system.deadLetters)
+        val outboundAccepted2 = remoteTransportProbe.expectMsgType[Transport.InboundAssociation](3.seconds.dilated)
+        val outboundProbe2 = TestProbe()
+        outboundAccepted2.association.readHandlerPromise.success(new HandleEventListener {
+          override def notify(ev: HandleEvent): Unit = outboundProbe2.ref ! ev
+        })
+        expectHandshakeReply(outboundProbe2)
+        outboundAccepted2.association.write(handshakePacket(uid2)) should ===(true)
+
+        roProbe1.fishForMessage(3.seconds.dilated, "stale read-only uid1 torn down on GotUid(uid2)") {
+          case _: AssociationHandle.Disassociated => true
+          case _                                  => false
+        }
+        lifecycleProbe.expectNoMessage(200.millis)
+
+        val (_, lateUid1Probe) = openRawInbound(uid1)
+        expectQuarantinedDisassociation(lateUid1Probe)
+
+        val (roHandle2, roProbe2) = openRawInbound(uid2)
+        expectHandshakeReply(roProbe2)
+        roHandle2.write(payload("from-uid2")) should ===(true)
+        receiverProbe.expectMsg("from-uid2")
+
+        // 3. Quarantine uid2 (emitting a single QuarantinedEvent), open an inbound read-only connection
+        //    from restarted uid3, start an outbound probe (Pass(_, None)), and shut down roHandle3 before
+        //    the outbound probe completes its handshake: ShutDownAssociation on the read-only endpoint
+        //    must NOT clobber or restore uid2's quarantine over the live outbound probe.
+        RARP(thisSystem).provider.quarantine(remoteAddress, Some(uid2.toLong), "quarantine-uid2")
+        lifecycleProbe.fishForMessage(3.seconds.dilated, "QuarantinedEvent for uid2") {
+          case QuarantinedEvent(`remoteAddress`, id) if id == uid2.toLong => true
+          case _                                                          => false
+        }
+        roProbe2.fishForMessage(3.seconds.dilated, "quarantined roHandle2 disassociated") {
+          case _: AssociationHandle.Disassociated => true
+          case _                                  => false
+        }
+
+        val (roHandle3, roProbe3) = openRawInbound(uid3)
+        expectHandshakeReply(roProbe3)
+
+        remoteReceiverSelection.tell("outbound-probe-to-uid3", system.deadLetters)
+        val outboundAccepted3 = remoteTransportProbe.expectMsgType[Transport.InboundAssociation](3.seconds.dilated)
+        val outboundProbe3 = TestProbe()
+        outboundAccepted3.association.readHandlerPromise.success(new HandleEventListener {
+          override def notify(ev: HandleEvent): Unit = outboundProbe3.ref ! ev
+        })
+        expectHandshakeReply(outboundProbe3)
+
+        // Late cluster gossip quarantines an older incarnation uid0 while roHandle3(uid3) and unconfirmed
+        // outbound probe Pass(_, None) are both live, then roHandle3 closes with Disassociate(Shutdown):
+        // neither Quarantine(uid0) nor ShutDownAssociation on roHandle3 may clobber the live outbound probe.
+        val uid0 = 30
+        RARP(thisSystem).provider.quarantine(remoteAddress, Some(uid0.toLong), "late-gossip-uid0")
+        lifecycleProbe.fishForMessage(3.seconds.dilated, "QuarantinedEvent for uid0") {
+          case QuarantinedEvent(`remoteAddress`, id) if id == uid0.toLong => true
+          case _                                                          => false
+        }
+
+        // Remote closes roHandle3 cleanly with Disassociate(Shutdown) while outboundAccepted3 is still unconfirmed
+        roHandle3.write(PekkoPduProtobufCodec.constructDisassociate(AssociationHandle.Shutdown))
+        roProbe3.fishForMessage(3.seconds.dilated, "roHandle3 closed after Shutdown PDU") {
+          case _: AssociationHandle.Disassociated => true
+          case _                                  => false
+        }
+
+        // Complete handshake on outboundAccepted3 and verify the live outbound writer still delivers payloads
+        outboundAccepted3.association.write(handshakePacket(uid3)) should ===(true)
+        awaitAssert {
+          remoteReceiverSelection.tell("delivered-over-uid3", system.deadLetters)
+          val receivedPayload = outboundProbe3.fishForMessage(500.millis.dilated, "outbound payload over uid3") {
+            case AssociationHandle.InboundPayload(bytes) =>
+              PekkoPduProtobufCodec.decodePdu(bytes) match {
+                case _: PekkoPduCodec.Payload => true
+                case _                        => false
+              }
+            case _ => false
+          }
+          receivedPayload should not be null
+        }
+      } finally {
+        Await.ready(remoteTransport.shutdown(), 3.seconds.dilated)
+        shutdown(thisSystem)
+      }
+    }
+
     // classic Netty rethrows the raw java.net.BindException from ActorSystem startup, so look for it in
     // the cause chain rather than relying on the message text
     @tailrec

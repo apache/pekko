@@ -225,6 +225,59 @@ class EndpointRegistrySpec extends PekkoSpec {
       reg.isQuarantined(address2, 99) should ===(true)
     }
 
+    "distinguish explicit quarantine from stale-UID fencing and suppress probe-restore when a confirmed read-only incarnation is active" in {
+      val reg = new EndpointRegistry
+      val expired = Deadline.now - 1.second
+      val activeDeadline = Deadline.now + 30.minutes
+
+      // Explicit quarantine marks both isQuarantined and isExplicitlyQuarantined, whereas fencing only marks isQuarantined.
+      reg.markAsQuarantined(address1, 42, activeDeadline)
+      reg.registerWritableEndpointRefuseUid(address1, 43, activeDeadline)
+      reg.markUidAsQuarantined(address1, 41, expired)
+      reg.isQuarantined(address1, 41) should ===(true)
+      reg.isExplicitlyQuarantined(address1, 41) should ===(true)
+      reg.isQuarantined(address1, 42) should ===(true)
+      reg.isExplicitlyQuarantined(address1, 42) should ===(true)
+      reg.isQuarantined(address1, 43) should ===(true)
+      reg.isExplicitlyQuarantined(address1, 43) should ===(false)
+
+      reg.prune()
+      reg.isQuarantined(address1, 41) should ===(false)
+      reg.isExplicitlyQuarantined(address1, 41) should ===(false)
+      reg.isExplicitlyQuarantined(address1, 42) should ===(true)
+
+      // When a confirmed read-only incarnation is active (e.g. use-passive-connections = off),
+      // markUidAsQuarantined for an older UID must not arm probe-restore or disturb the read-only endpoint.
+      reg.removePolicy(address1)
+      reg.registerReadOnlyEndpoint(address1, actorA, 44)
+      reg.markUidAsQuarantined(address1, 40, activeDeadline)
+      reg.isExplicitlyQuarantined(address1, 40) should ===(true)
+      reg.quarantinedUidToRestore(address1) should ===(None)
+      reg.registerWritableEndpoint(address1, None, actorB)
+      reg.quarantinedUidToRestore(address1) should ===(None)
+    }
+
+    "maintain writableToAddress bijection when markAsQuarantined or removePolicy overwrites an existing Pass policy" in {
+      val reg = new EndpointRegistry
+      val activeDeadline = Deadline.now + 30.minutes
+
+      reg.registerWritableEndpoint(address1, None, actorA)
+      reg.isWritable(actorA) should ===(true)
+      reg.addressForWriter(actorA) should ===(Some(address1))
+
+      reg.markAsQuarantined(address1, 42, activeDeadline)
+      reg.isWritable(actorA) should ===(false)
+      reg.addressForWriter(actorA) should ===(None)
+      reg.writableEndpointWithPolicyFor(address1) should ===(Some(Quarantined(42, activeDeadline)))
+
+      reg.registerWritableEndpoint(address2, None, actorB)
+      reg.isWritable(actorB) should ===(true)
+      reg.removePolicy(address2)
+      reg.isWritable(actorB) should ===(false)
+      reg.addressForWriter(actorB) should ===(None)
+      reg.writableEndpointWithPolicyFor(address2) should ===(None)
+    }
+
   }
 
 }
