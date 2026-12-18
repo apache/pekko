@@ -505,6 +505,36 @@ class EventWriterFillGapsSpec
       journalAckWrite(expectedSequenceNumbers = Vector(1L, 2L, 3L, 4L))
       clientExpectSuccess(1)
     }
+
+    "re-fill gaps from journal highest sequence number for queued batch writes after in-flight rejection" in
+    new TestSetup {
+      sendWrite(1)
+      // queued into waitingForWrite while seqNr 1 is in flight
+      sendWrite(3)
+
+      journalRejectWrite("transient rejection") should ===(1)
+      clientExpectError(1, "Journal rejected write")
+
+      // queued write 3 must re-query maxSeqNr and fill seqNr 1 as well as 2
+      journalHighestSeqNr(0)
+      journalAckWrite(expectedSequenceNumbers = Vector(1L, 2L, 3L))
+      clientExpectSuccess(1)
+    }
+
+    "re-fill gaps from journal highest sequence number for queued batch writes after in-flight failure" in
+    new TestSetup {
+      sendWrite(1)
+      // queued into waitingForWrite while seqNr 1 is in flight
+      sendWrite(3)
+
+      journalFailWrite("write failed") should ===(1)
+      journalHighestSeqNr(0)
+      clientExpectError(1, "Journal write failed")
+
+      // queued write 3 must fill seqNr 1 as well as 2 using the looked-up maxSeqNr = 0
+      journalAckWrite(expectedSequenceNumbers = Vector(1L, 2L, 3L))
+      clientExpectSuccess(1)
+    }
   }
 
   "The event writer used by producers that expect gaps and producers that don't" should {

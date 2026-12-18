@@ -263,7 +263,7 @@ private[pekko] object EventWriter {
    */
   private case class StateForPid(
       waitingForReply: Map[SeqNr, (PersistentRepr, ActorRef[StatusReply[WriteAck]])],
-      waitingForWrite: Vector[(PersistentRepr, ActorRef[StatusReply[WriteAck]])] = Vector.empty,
+      waitingForWrite: Vector[(PersistentRepr, ActorRef[StatusReply[WriteAck]], Boolean)] = Vector.empty,
       writeErrorHandlingInProgress: Boolean = false,
       currentTransactionId: Int = 0,
       latestSeqNr: SeqNr = -1L,
@@ -288,7 +288,7 @@ private[pekko] object EventWriter {
         latestSeqNr + 1
 
     def isPending(seqNr: SeqNr): Boolean =
-      waitingForReply.contains(seqNr) || waitingForWrite.exists { case (repr, _) => repr.sequenceNr == seqNr }
+      waitingForReply.contains(seqNr) || waitingForWrite.exists { case (repr, _, _) => repr.sequenceNr == seqNr }
 
     /**
      * Replies to the waiting caller of `seqNr` and to its duplicate callers, and forgets the duplicate callers.
@@ -305,7 +305,7 @@ private[pekko] object EventWriter {
 
     def waitingForWriteExceedingMaxBatchSize(batchSize: Int): Boolean =
       waitingForWrite.size >= batchSize &&
-      waitingForWrite.count { case (repr, _) => repr.payload != FilteredPayload } >= batchSize
+      waitingForWrite.count { case (repr, _, _) => repr.payload != FilteredPayload } >= batchSize
   }
 
   def apply(journalPluginId: String, settings: EventWriterSettings): Behavior[Command] =
@@ -367,7 +367,7 @@ private[pekko] object EventWriter {
             } else {
               // batch waiting for pid
               val newReplyTo = newStateForPid.waitingForWrite.map {
-                case (repr, replyTo) => (repr.sequenceNr, (repr, replyTo))
+                case (repr, replyTo, _) => (repr.sequenceNr, (repr, replyTo))
               }.toMap
               val updatedState =
                 newStateForPid.copy(
@@ -384,7 +384,7 @@ private[pekko] object EventWriter {
                   newStateForPid.waitingForWrite.last._1.sequenceNr,
                   updatedState.currentTransactionId)
 
-              val batch = newStateForPid.waitingForWrite.map { case (repr, _) => repr }
+              val batch = newStateForPid.waitingForWrite.map { case (repr, _, _) => repr }
               sendToJournal(updatedState.currentTransactionId, batch)
               perPidWriteState = perPidWriteState.updated(pid, updatedState)
 
@@ -472,7 +472,7 @@ private[pekko] object EventWriter {
                           .replyTo(sequenceNr, StatusReply.success(WriteAck(pid, sequenceNr)))
                           .copy(
                             waitingForReply = stateForPid.waitingForReply - sequenceNr,
-                            latestSeqNr = sequenceNr,
+                            latestSeqNr = math.max(stateForPid.latestSeqNr, sequenceNr),
                             usedTimestamp = System.currentTimeMillis())
                         handleUpdatedStateForPid(pid, newState)
                     }
@@ -540,7 +540,32 @@ private[pekko] object EventWriter {
                     sequenceNr,
                     cause.getMessage)
                   val newState = state.replyTo(sequenceNr, StatusReply.error(journalWriteRejected(cause)))
-                  handleUpdatedStateForPid(pid, newState.copy(waitingForReply = newState.waitingForReply - sequenceNr))
+                  val remainingWaiting = newState.waitingForReply - sequenceNr
+                  if (remainingWaiting.isEmpty && newState.waitingForWrite.nonEmpty &&
+                    (newState.fillSequenceNumberGaps || newState.waitingForWrite.exists(_._3))) {
+                    val pendingLookups = newState.waitingForWrite.collect {
+                      case (repr, replyTo, isSnap) if repr.payload != FilteredPayload =>
+                        PendingLookup(repr, replyTo, isSnap, newState.fillSequenceNumberGaps)
+                    }
+                    if (pendingLookups.nonEmpty) {
+                      val reason =
+                        if (pendingLookups.head.isSnapshotEvent) AskMaxSeqNrReason.SnapshotEvent
+                        else AskMaxSeqNrReason.FillGaps
+                      askMaxSeqNr(pid, reason)
+                      perPidWriteState = perPidWriteState.updated(
+                        pid,
+                        newState.copy(
+                          waitingForReply = Map.empty,
+                          waitingForWrite = Vector.empty,
+                          waitingForSeqNrLookup = newState.waitingForSeqNrLookup ++ pendingLookups))
+                    } else {
+                      handleUpdatedStateForPid(
+                        pid,
+                        newState.copy(waitingForReply = Map.empty, waitingForWrite = Vector.empty))
+                    }
+                  } else {
+                    handleUpdatedStateForPid(pid, newState.copy(waitingForReply = remainingWaiting))
+                  }
                 case _ =>
                   context.log.debugN(
                     "Got write rejection for event with no waiting request, ignoring (pid [{}], seq nr [{}], tx id [{}])",
@@ -622,7 +647,7 @@ private[pekko] object EventWriter {
                         "Writing event in progress for persistence id [{}], adding sequence nr [{}] to batch",
                         persistenceId,
                         sequenceNumber)
-                      state.copy(waitingForWrite = state.waitingForWrite :+ ((repr, replyTo)))
+                      state.copy(waitingForWrite = state.waitingForWrite :+ ((repr, replyTo, isSnapshotEvent)))
                     }
                   }
                 } else if (sequenceNumber < expectedSeqNr) {
@@ -685,7 +710,8 @@ private[pekko] object EventWriter {
                           persistenceId,
                           fillRepr.head.sequenceNr,
                           sequenceNumber)
-                      val newWaitingForWrite = fillRepr.map(_ -> ignoreRef) :+ (repr -> replyTo)
+                      val newWaitingForWrite = fillRepr.map(r => (r, ignoreRef, false)) :+
+                        ((repr, replyTo, isSnapshotEvent))
                       state.copy(waitingForWrite = state.waitingForWrite ++ newWaitingForWrite)
                     }
                   } else {
@@ -767,9 +793,39 @@ private[pekko] object EventWriter {
                     sortedSeqs.head,
                     sortedSeqs.last,
                     errorDesc)
-                  val newState =
-                    stateAfterReplies.copy(waitingForReply = Map.empty, writeErrorHandlingInProgress = false)
-                  handleUpdatedStateForPid(pid, newState)
+                  if (stateAfterReplies.waitingForWrite.nonEmpty &&
+                    (stateAfterReplies.fillSequenceNumberGaps || stateAfterReplies.waitingForWrite.exists(_._3))) {
+                    val queuedWrites = stateAfterReplies.waitingForWrite.filter {
+                      case (repr, _, _) => repr.payload != FilteredPayload
+                    }
+                    perPidWriteState = perPidWriteState.updated(
+                      pid,
+                      stateAfterReplies.copy(
+                        waitingForReply = Map.empty,
+                        waitingForWrite = Vector.empty,
+                        latestSeqNr = maxSeqNr,
+                        usedTimestamp = System.currentTimeMillis(),
+                        writeErrorHandlingInProgress = false))
+                    queuedWrites.foreach {
+                      case (repr, replyTo, isSnap) =>
+                        handleWrite(
+                          repr,
+                          replyTo,
+                          isSnap,
+                          stateAfterReplies.fillSequenceNumberGaps,
+                          calledAfterMaxSeqNr = true)
+                    }
+                    perPidWriteState.get(pid).foreach { stateAfterWrites =>
+                      if (stateAfterWrites.idle && !stateAfterWrites.seqNrlookupInProgress)
+                        handleUpdatedStateForPid(pid, stateAfterWrites)
+                    }
+                  } else {
+                    val newState = stateAfterReplies.copy(
+                      waitingForReply = Map.empty,
+                      latestSeqNr = maxSeqNr,
+                      writeErrorHandlingInProgress = false)
+                    handleUpdatedStateForPid(pid, newState)
+                  }
                 } else {
                   // ack all already written
                   val stateAfterWritten = alreadyInJournal
@@ -777,13 +833,18 @@ private[pekko] object EventWriter {
                       val newState = state.replyTo(seqNr, StatusReply.success(WriteAck(pid, seqNr)))
                       newState.copy(waitingForReply = newState.waitingForReply - seqNr)
                     }
-                    .copy(writeErrorHandlingInProgress = false)
+                    .copy(
+                      latestSeqNr = math.max(state.latestSeqNr, maxSeqNr),
+                      writeErrorHandlingInProgress = false)
                   if (needsWrite.isEmpty) {
                     handleUpdatedStateForPid(pid, stateAfterWritten)
                   } else {
-                    // retrigger write for those left if any, note that we do a
+                    // retrigger write for those left if any, sorted so HashMap iteration preserves sequenceNr order
                     val reprsToRewrite =
-                      stateAfterWritten.waitingForReply.values.map { case (repr, _) => repr }.toVector
+                      stateAfterWritten.waitingForReply.values
+                        .map { case (repr, _) => repr }
+                        .toVector
+                        .sortBy(_.sequenceNr)
                     if (context.log.isDebugEnabled())
                       context.log.debugN(
                         "Partial batch was duplicates, re-triggering write of persistence id [{}], sequence nr [{}-{}]",
@@ -851,12 +912,26 @@ private[pekko] object EventWriter {
                   errorDescInLog,
                   cause.getMessage)
               case Some(state) =>
-                // fail the writes waiting for a journal reply and those waiting for this lookup
+                // fail the writes waiting for a journal reply, queued batch writes, and those waiting for this lookup
+                val queuedWrites = state.waitingForWrite.filter { case (repr, _, _) => repr.payload != FilteredPayload }
                 val failedSeqNrs =
-                  (state.waitingForReply.keys ++ state.waitingForSeqNrLookup.map(_.repr.sequenceNr)).toVector.sorted
+                  (state.waitingForReply.keys ++
+                  queuedWrites.map(_._1.sequenceNr) ++
+                  state.waitingForSeqNrLookup.map(_.repr.sequenceNr)).toVector.sorted
                 val failure = StatusReply.error[WriteAck](journalWriteFailed(cause))
-                val stateAfterReplies =
+                val stateAfterReplyWaiters =
                   state.waitingForReply.keys.foldLeft(state)((state, seqNr) => state.replyTo(seqNr, failure))
+                val stateAfterReplies =
+                  queuedWrites.foldLeft(stateAfterReplyWaiters) {
+                    case (acc, (repr, replyTo, _)) =>
+                      replyTo ! failure
+                      acc.duplicateWaiters.get(repr.sequenceNr) match {
+                        case Some(duplicates) =>
+                          duplicates.foreach(_ ! failure)
+                          acc.copy(duplicateWaiters = acc.duplicateWaiters - repr.sequenceNr)
+                        case None => acc
+                      }
+                  }
                 state.waitingForSeqNrLookup.foreach(_.replyTo ! failure)
                 if (failedSeqNrs.nonEmpty)
                   context.log.warnN(
@@ -867,6 +942,7 @@ private[pekko] object EventWriter {
                     cause.getMessage)
                 val newState = stateAfterReplies.copy(
                   waitingForReply = Map.empty,
+                  waitingForWrite = Vector.empty,
                   waitingForSeqNrLookup = Vector.empty,
                   writeErrorHandlingInProgress = false)
                 handleUpdatedStateForPid(pid, newState)
