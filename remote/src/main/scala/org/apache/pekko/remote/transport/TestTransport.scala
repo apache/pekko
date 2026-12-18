@@ -14,6 +14,7 @@
 package org.apache.pekko.remote.transport
 
 import java.util.concurrent.{ ConcurrentHashMap, CopyOnWriteArrayList }
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
@@ -21,6 +22,7 @@ import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.actor._
+import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.remote.transport.AssociationHandle._
 import pekko.remote.transport.Transport._
@@ -77,14 +79,14 @@ class TestTransport(
             listener.notify(InboundAssociation(remoteHandle))
             val remoteHandlerFuture = remoteHandle.readHandlerPromise.future
 
-            // Registration of reader at local finishes the registration and enables communication
+            // Registration of reader at local finishes the registration and enables communication.
+            // Activate the handle pair and mark both handles writable before publishing in listenersTable
+            // so callers observing existsAssociation or getRemoteReadHandlerFor see bidirectional readiness.
             for {
               remoteListener <- remoteHandlerFuture
               localListener <- localHandle.readHandlerPromise.future
             } {
-              registry.registerListenerPair(localHandle.key, (localListener, remoteListener))
-              localHandle.writable = true
-              remoteHandle.writable = true
+              registry.activateHandlePair(localHandle, (localListener, remoteListener))
             }
 
             remoteHandlerFuture.map { _ =>
@@ -102,6 +104,7 @@ class TestTransport(
       remoteAddress: Address): (TestAssociationHandle, TestAssociationHandle) = {
     val localHandle = new TestAssociationHandle(localAddress, remoteAddress, this, inbound = false)
     val remoteHandle = new TestAssociationHandle(remoteAddress, localAddress, remoteTransport, inbound = true)
+    registry.trackHandlePair(localHandle, remoteHandle)
 
     (localHandle, remoteHandle)
   }
@@ -136,19 +139,19 @@ class TestTransport(
   override def shutdown(): Future[Boolean] = shutdownBehavior(())
 
   private def defaultWrite(params: (TestAssociationHandle, ByteString)): Future[Boolean] = {
-    registry.getRemoteReadHandlerFor(params._1) match {
+    registry.remoteReadHandlerForWrite(params._1) match {
       case Some(listener) =>
         listener.notify(InboundPayload(params._2))
         Future.successful(true)
+      case None if registry.isTrackedHandle(params._1) =>
+        Future.successful(false)
       case None =>
         Future.failed(new IllegalStateException("No association present"))
     }
   }
 
   private def defaultDisassociate(handle: TestAssociationHandle): Future[Unit] = {
-    registry.deregisterAssociation(handle.key).foreach {
-      registry.remoteListenerRelativeTo(handle, _).notify(Disassociated(AssociationHandle.Unknown))
-    }
+    registry.disassociateHandle(handle)
     Future.successful(())
   }
 
@@ -191,6 +194,21 @@ class TestTransport(
 object TestTransport {
 
   type Behavior[A, B] = (A) => Future[B]
+
+  /**
+   * INTERNAL API
+   */
+  @InternalApi
+  private[transport] final class PairBinding(
+      val registry: AssociationRegistry,
+      val generation: Long,
+      val localHandle: TestAssociationHandle,
+      val remoteHandle: TestAssociationHandle) {
+    val key: (Address, Address) = localHandle.key
+    @volatile var internalListeners: Option[(HandleEventListener, HandleEventListener)] = None
+    @volatile var publishedListeners: Option[(HandleEventListener, HandleEventListener)] = None
+    @volatile var disassociated: Boolean = false
+  }
 
   /**
    * Test utility to make behavior of functions that return some Future[B] controllable from tests. This tool is able
@@ -310,6 +328,17 @@ object TestTransport {
     private val activityLog = new CopyOnWriteArrayList[Activity]()
     private val transportTable = new ConcurrentHashMap[Address, (TestTransport, Future[AssociationEventListener])]()
     private val listenersTable = new ConcurrentHashMap[(Address, Address), (HandleEventListener, HandleEventListener)]()
+    private val activeBindings = new ConcurrentHashMap[(Address, Address), Vector[PairBinding]]()
+    private val generation = new AtomicLong(0L)
+    private val stateLock = new AnyRef
+
+    private def invalidateBinding(binding: PairBinding): Unit = {
+      binding.disassociated = true
+      binding.localHandle.writable = false
+      binding.remoteHandle.writable = false
+      binding.internalListeners = None
+      binding.publishedListeners = None
+    }
 
     /**
      * Returns the remote endpoint for a pair of endpoints relative to the owner of the supplied handle.
@@ -393,9 +422,11 @@ object TestTransport {
      *   The future containing the listeners that will be responsible for handling the events of the two endpoints of the
      *   association. Elements in the pair must be in the same order as the addresses in the key parameter.
      */
-    def registerListenerPair(key: (Address, Address), listeners: (HandleEventListener, HandleEventListener)): Unit = {
-      listenersTable.put(key, listeners)
-    }
+    def registerListenerPair(key: (Address, Address), listeners: (HandleEventListener, HandleEventListener)): Unit =
+      stateLock.synchronized {
+        listenersTable.put(key, listeners)
+        ()
+      }
 
     /**
      * Removes an association.
@@ -405,7 +436,9 @@ object TestTransport {
      *   The original entries.
      */
     def deregisterAssociation(key: (Address, Address)): Option[(HandleEventListener, HandleEventListener)] =
-      Option(listenersTable.remove(key))
+      stateLock.synchronized {
+        Option(listenersTable.remove(key))
+      }
 
     /**
      * Tests if an association was registered.
@@ -427,8 +460,142 @@ object TestTransport {
      * @return The option that contains the Future for the listener if exists.
      */
     def getRemoteReadHandlerFor(localHandle: TestAssociationHandle): Option[HandleEventListener] = {
-      Option(listenersTable.get(localHandle.key)).map { remoteListenerRelativeTo(localHandle, _) }
+      localHandle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          if (binding.generation == generation.get())
+            binding.publishedListeners.map(remoteListenerRelativeTo(localHandle, _))
+          else None
+        case _ =>
+          Option(listenersTable.get(localHandle.key)).map { remoteListenerRelativeTo(localHandle, _) }
+      }
     }
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[transport] def isTrackedHandle(handle: TestAssociationHandle): Boolean =
+      handle.pairBinding.exists(_.registry eq this)
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[transport] def trackHandlePair(
+        localHandle: TestAssociationHandle,
+        remoteHandle: TestAssociationHandle): Unit = {
+      val binding = new PairBinding(this, generation.get(), localHandle, remoteHandle)
+      localHandle.pairBinding = Some(binding)
+      remoteHandle.pairBinding = Some(binding)
+    }
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[transport] def activateHandlePair(
+        localHandle: TestAssociationHandle,
+        listeners: (HandleEventListener, HandleEventListener)): Unit = {
+      localHandle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          stateLock.synchronized {
+            if (binding.generation != generation.get()) {
+              invalidateBinding(binding)
+            } else if (!binding.disassociated && binding.internalListeners.isEmpty) {
+              // Publish in strict JMM happens-before order so lock-free readers observing
+              // `localHandle.writable`, `getRemoteReadHandlerFor`, or `existsAssociation`
+              // always see bidirectional readiness and registered handle listeners.
+              binding.internalListeners = Some(listeners)
+              binding.remoteHandle.writable = true
+              binding.localHandle.writable = true
+              binding.publishedListeners = Some(listeners)
+              val current = Option(activeBindings.get(binding.key)).getOrElse(Vector.empty)
+              val updated = if (current.exists(_ eq binding)) current else current :+ binding
+              activeBindings.put(binding.key, updated)
+              listenersTable.put(binding.key, listeners)
+            }
+          }
+        case _ =>
+          stateLock.synchronized {
+            localHandle.writable = true
+            listenersTable.put(localHandle.key, listeners)
+          }
+      }
+    }
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[transport] def remoteReadHandlerForWrite(
+        localHandle: TestAssociationHandle): Option[HandleEventListener] = {
+      localHandle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          if (binding.generation == generation.get())
+            binding.internalListeners.map(remoteListenerRelativeTo(localHandle, _))
+          else None
+        case _ =>
+          Option(listenersTable.get(localHandle.key)).map { remoteListenerRelativeTo(localHandle, _) }
+      }
+    }
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[transport] def disassociateHandle(handle: TestAssociationHandle): Unit = {
+      handle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          var listenersToNotify: Option[(HandleEventListener, HandleEventListener)] = None
+          stateLock.synchronized {
+            if (binding.generation != generation.get()) {
+              invalidateBinding(binding)
+            } else {
+              val current = Option(activeBindings.get(binding.key)).getOrElse(Vector.empty)
+              val remaining = current.filterNot(_ eq binding)
+              val previous = if (!binding.disassociated) binding.internalListeners else None
+              if (!binding.disassociated) {
+                invalidateBinding(binding)
+              }
+              if (remaining.isEmpty) activeBindings.remove(binding.key)
+              else activeBindings.put(binding.key, remaining)
+
+              previous.foreach { pair =>
+                remaining.lastOption match {
+                  case Some(active) =>
+                    active.publishedListeners.foreach { activePair =>
+                      listenersTable.replace(binding.key, pair, activePair)
+                    }
+                  case None =>
+                    listenersTable.remove(binding.key, pair)
+                }
+              }
+              listenersToNotify = previous
+            }
+          }
+          listenersToNotify.foreach { pair =>
+            remoteListenerRelativeTo(handle, pair).notify(Disassociated(AssociationHandle.Unknown))
+          }
+        case _ =>
+          deregisterAssociation(handle.key).foreach {
+            remoteListenerRelativeTo(handle, _).notify(Disassociated(AssociationHandle.Unknown))
+          }
+      }
+    }
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[pekko] def activeBindingCount: Int =
+      stateLock.synchronized {
+        var count = 0
+        val it = activeBindings.values().iterator()
+        while (it.hasNext) {
+          count += it.next().size
+        }
+        count
+      }
 
     /**
      * Returns the Transport bound to the given address.
@@ -442,11 +609,18 @@ object TestTransport {
     /**
      * Resets the state of the registry. ''Warning!'' This method is not atomic.
      */
-    def reset(): Unit = {
-      clearLog()
-      transportTable.clear()
-      listenersTable.clear()
-    }
+    def reset(): Unit =
+      stateLock.synchronized {
+        generation.incrementAndGet()
+        clearLog()
+        transportTable.clear()
+        val it = activeBindings.values().iterator()
+        while (it.hasNext) {
+          it.next().foreach(invalidateBinding)
+        }
+        activeBindings.clear()
+        listenersTable.clear()
+      }
   }
 
 }
@@ -479,6 +653,12 @@ final case class TestAssociationHandle(
     extends AssociationHandle {
 
   @volatile var writable = true
+
+  /**
+   * INTERNAL API
+   */
+  @InternalApi
+  @volatile private[transport] var pairBinding: Option[TestTransport.PairBinding] = None
 
   override val readHandlerPromise: Promise[HandleEventListener] = Promise()
 
