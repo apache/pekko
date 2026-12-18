@@ -162,6 +162,30 @@ class EndpointRegistrySpec extends PekkoSpec {
       reg.isQuarantined(address1, 42) should ===(true)
     }
 
+    "not evict a replacement endpoint when a late unregister or failure arrives for the previous endpoint" in {
+      val reg = new EndpointRegistry
+      val deadline = Deadline.now + 30.minutes
+
+      // Writable replacement before late Terminated/unregister of quarantined actorA
+      reg.registerWritableEndpoint(address1, Some(42), actorA)
+      reg.markAsQuarantined(address1, 42, deadline)
+      reg.registerWritableEndpoint(address1, Some(43), actorB)
+      reg.unregisterEndpoint(actorA)
+      reg.markAsFailed(actorA, deadline)
+      reg.writableEndpointWithPolicyFor(address1) should ===(Some(Pass(actorB, Some(43))))
+      reg.isWritable(actorA) should ===(false)
+      reg.isWritable(actorB) should ===(true)
+
+      // Read-only replacement before late Terminated/unregister of previous read-only actorA
+      reg.registerReadOnlyEndpoint(address2, actorA, 10)
+      reg.registerReadOnlyEndpoint(address2, actorB, 11)
+      reg.unregisterEndpoint(actorA)
+      reg.markAsFailed(actorA, deadline)
+      reg.readOnlyEndpointFor(address2) should ===(Some((actorB, 11)))
+      reg.isReadOnly(actorA) should ===(false)
+      reg.isReadOnly(actorB) should ===(true)
+    }
+
   }
 
 }

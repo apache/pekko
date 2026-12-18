@@ -421,6 +421,10 @@ private[remote] object EndpointManager {
     }
 
     def registerReadOnlyEndpoint(address: Address, endpoint: ActorRef, uid: Int): ActorRef = {
+      addressToReadonly.get(address).foreach {
+        case (existing, _) if existing != endpoint => readonlyToAddress -= existing
+        case _                                     =>
+      }
       addressToReadonly += address -> ((endpoint, uid))
       readonlyToAddress += endpoint -> address
       endpoint
@@ -430,13 +434,17 @@ private[remote] object EndpointManager {
       if (isWritable(endpoint)) {
         val address = writableToAddress(endpoint)
         addressToWritable.get(address) match {
-          case Some(policy) if policy.isTombstone => // There is already a tombstone directive, leave it there
-          case _                                  => addressToWritable -= address
+          case Some(Pass(`endpoint`, _)) => addressToWritable -= address
+          case _                         => // Leave tombstones or newer Pass endpoints intact
         }
         writableToAddress -= endpoint
         // leave the refuseUid
       } else if (isReadOnly(endpoint)) {
-        addressToReadonly -= readonlyToAddress(endpoint)
+        val address = readonlyToAddress(endpoint)
+        addressToReadonly.get(address) match {
+          case Some((`endpoint`, _)) => addressToReadonly -= address
+          case _                     => // Leave newer read-only endpoint intact
+        }
         readonlyToAddress -= endpoint
       }
 
@@ -478,17 +486,21 @@ private[remote] object EndpointManager {
       if (isWritable(endpoint)) {
         val address = writableToAddress(endpoint)
         addressToWritable.get(address) match {
-          case Some(Quarantined(_, _)) => // don't overwrite Quarantined with Gated
-          case Some(Pass(_, _))        =>
+          case Some(Quarantined(_, _))   => // don't overwrite Quarantined with Gated
+          case Some(Pass(`endpoint`, _)) =>
             addressToWritable += address -> Gated(timeOfRelease)
-            writableToAddress -= endpoint
-          case Some(Gated(_)) => // already gated
-          case None           =>
+          case Some(Pass(_, _)) => // already replaced by a newer writable endpoint, leave it intact
+          case Some(Gated(_))   => // already gated
+          case None             =>
             addressToWritable += address -> Gated(timeOfRelease)
-            writableToAddress -= endpoint
         }
+        writableToAddress -= endpoint
       } else if (isReadOnly(endpoint)) {
-        addressToReadonly -= readonlyToAddress(endpoint)
+        val address = readonlyToAddress(endpoint)
+        addressToReadonly.get(address) match {
+          case Some((`endpoint`, _)) => addressToReadonly -= address
+          case _                     =>
+        }
         readonlyToAddress -= endpoint
       }
 
@@ -582,6 +594,8 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
         settings.QuarantineDuration match {
           case d: FiniteDuration =>
             endpoints.markAsQuarantined(remoteAddress, uid, Deadline.now + d)
+            endpoints.unregisterEndpoint(sender())
+            stopQuarantinedInbound(remoteAddress, Some(uid))
             eventPublisher.notifyListeners(QuarantinedEvent(remoteAddress, uid.toLong))
           case null => // disabled
         }
@@ -731,52 +745,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
         case _ => // the current state is Gated, WasGated or Quarantined, and we don't know the UID, do nothing.
       }
 
-      // Stop inbound read-only associations and unregister immediately so concurrent inbound
-      // associations cannot take over a stopping quarantined read-only endpoint (#4494)
-      (endpoints.readOnlyEndpointFor(address), uidToQuarantineOption) match {
-        case (Some((endpoint, _)), None) =>
-          readOnlyReaderResumptions -= endpoint
-          readOnlyEndpointHandles -= endpoint
-          endpoints.unregisterEndpoint(endpoint)
-          context.stop(endpoint)
-        case (Some((endpoint, currentUid)), Some(quarantineUid)) if currentUid == quarantineUid =>
-          readOnlyReaderResumptions -= endpoint
-          readOnlyEndpointHandles -= endpoint
-          endpoints.unregisterEndpoint(endpoint)
-          context.stop(endpoint)
-        case _ => // nothing to stop
-      }
-
-      def matchesQuarantine(handle: PekkoProtocolHandle): Boolean = {
-        handle.remoteAddress == address &&
-        uidToQuarantineOption.forall(_ == handle.handshakeInfo.uid)
-      }
-
-      // Stop all matching pending read handoffs
-      pendingReadHandoffs = pendingReadHandoffs.filter {
-        case (pendingActor, pendingHandle) =>
-          val drop = matchesQuarantine(pendingHandle)
-          // Side-effecting here
-          if (drop) {
-            pendingHandle.disassociate(AssociationHandle.Quarantined, log)
-            readOnlyReaderResumptions -= pendingActor
-            readOnlyEndpointHandles -= pendingActor
-            endpoints.unregisterEndpoint(pendingActor)
-            context.stop(pendingActor)
-          }
-          !drop
-      }
-
-      // Stop all matching stashed connections
-      stashedInbound = stashedInbound.map {
-        case (writer, associations) =>
-          writer -> associations.filter { assoc =>
-            val handle = assoc.association.asInstanceOf[PekkoProtocolHandle]
-            val drop = matchesQuarantine(handle)
-            if (drop) handle.disassociate("the stashed inbound handle was quarantined", log)
-            !drop
-          }
-      }
+      stopQuarantinedInbound(address, uidToQuarantineOption)
 
     case s @ Send(_, _, recipientRef, _) =>
       val recipientAddress = recipientRef.path.address
@@ -826,14 +795,18 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
     case ReliableDeliverySupervisor.GotUid(uid, remoteAddress) =>
       val refuseUidOption = endpoints.refuseUid(remoteAddress)
       endpoints.writableEndpointWithPolicyFor(remoteAddress) match {
-        case Some(Pass(endpoint, _)) =>
+        case Some(Pass(endpoint, _)) if endpoint == sender() =>
           if (refuseUidOption.contains(uid)) {
             endpoints.markAsQuarantined(remoteAddress, uid, Deadline.now + settings.QuarantineDuration)
+            endpoints.unregisterEndpoint(endpoint)
+            stopQuarantinedInbound(remoteAddress, Some(uid))
             eventPublisher.notifyListeners(QuarantinedEvent(remoteAddress, uid.toLong))
             context.stop(endpoint)
           } else endpoints.registerWritableEndpointUid(remoteAddress, uid)
           handleStashedInbound(sender(), writerIsIdle = false)
-        case _ => // the GotUid might have lost the race with some failure
+        case _ =>
+          // GotUid lost the race with endpoint replacement or failure; still unstash any inbound waiting on sender()
+          handleStashedInbound(sender(), writerIsIdle = false)
       }
     case ReliableDeliverySupervisor.Idle =>
       handleStashedInbound(sender(), writerIsIdle = true)
@@ -870,6 +843,82 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
     case Terminated(_)                              => // why should we care now?
   }
 
+  private def stopQuarantinedInbound(address: Address, uidToQuarantineOption: Option[Int]): Unit = {
+    // Stop inbound read-only associations and unregister immediately so concurrent inbound
+    // associations cannot take over a stopping quarantined read-only endpoint (#4494)
+    (endpoints.readOnlyEndpointFor(address), uidToQuarantineOption) match {
+      case (Some((endpoint, _)), None) =>
+        readOnlyReaderResumptions -= endpoint
+        readOnlyEndpointHandles -= endpoint
+        endpoints.unregisterEndpoint(endpoint)
+        context.stop(endpoint)
+      case (Some((endpoint, currentUid)), Some(quarantineUid)) if currentUid == quarantineUid =>
+        readOnlyReaderResumptions -= endpoint
+        readOnlyEndpointHandles -= endpoint
+        endpoints.unregisterEndpoint(endpoint)
+        context.stop(endpoint)
+      case _ => // nothing to stop
+    }
+
+    def matchesQuarantine(handle: PekkoProtocolHandle): Boolean =
+      handle.remoteAddress == address &&
+      uidToQuarantineOption.forall(_ == handle.handshakeInfo.uid)
+
+    // Stop all matching pending read handoffs. Only send Disassociate(Quarantined) when the
+    // UID is known; unknown-UID quarantine gates the address rather than quarantining it (#4494).
+    pendingReadHandoffs = pendingReadHandoffs.filter {
+      case (pendingActor, pendingHandle) =>
+        val drop = matchesQuarantine(pendingHandle)
+        if (drop) {
+          if (uidToQuarantineOption.isDefined)
+            pendingHandle.disassociate(AssociationHandle.Quarantined, log)
+          else
+            pendingHandle.disassociate("the pending handle was gated due to quarantine with unknown UID", log)
+          readOnlyReaderResumptions -= pendingActor
+          readOnlyEndpointHandles -= pendingActor
+          endpoints.unregisterEndpoint(pendingActor)
+          context.stop(pendingActor)
+        }
+        !drop
+    }
+
+    // Stop all matching stashed connections
+    stashedInbound = stashedInbound.map {
+      case (writer, associations) =>
+        writer -> associations.filter { assoc =>
+          val handle = assoc.association.asInstanceOf[PekkoProtocolHandle]
+          val drop = matchesQuarantine(handle)
+          if (drop) handle.disassociate("the stashed inbound handle was quarantined", log)
+          !drop
+        }
+    }
+  }
+
+  // Records a superseded remote incarnation's UID in addressToRefuseUid so late or partitioned
+  // associations from that dead incarnation are rejected, without clobbering the current writable
+  // policy in addressToWritable or publishing QuarantinedEvent. Peer restart at the same host:port
+  // is a normal lifecycle transition (matching ReliableDeliverySupervisor.GotUid reset semantics);
+  // pending system messages for the old incarnation cannot be delivered and go to deadLetters in
+  // ReliableDeliverySupervisor.postStop.
+  private def fenceStaleUid(remoteAddress: Address, staleUid: Int): Unit =
+    endpoints.registerWritableEndpointRefuseUid(
+      remoteAddress,
+      staleUid,
+      Deadline.now + settings.QuarantineDuration)
+
+  private def stopAndFenceStaleWritableEndpoint(
+      remoteAddress: Address,
+      endpoint: ActorRef,
+      staleUid: Int): Unit = {
+    context.stop(endpoint)
+    endpoints.unregisterEndpoint(endpoint)
+    pendingReadHandoffs
+      .get(endpoint)
+      .foreach(_.disassociate("the existing writable association was replaced by a new incoming one", log))
+    pendingReadHandoffs -= endpoint
+    fenceStaleUid(remoteAddress, staleUid)
+  }
+
   private def acceptInboundWithoutReadOnly(
       ia: InboundAssociation,
       handle: PekkoProtocolHandle,
@@ -892,13 +941,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
           ep ! EndpointWriter.StopReading(ep, self)
           ep ! ReliableDeliverySupervisor.Ungate
         } else {
-          context.stop(ep)
-          endpoints.unregisterEndpoint(ep)
-          pendingReadHandoffs
-            .get(ep)
-            .foreach(_.disassociate("the existing writable association was replaced by a new incoming one", log))
-          pendingReadHandoffs -= ep
-          endpoints.markAsQuarantined(handle.remoteAddress, uid, Deadline.now + settings.QuarantineDuration)
+          stopAndFenceStaleWritableEndpoint(handle.remoteAddress, ep, uid)
           createAndRegisterEndpoint(handle)
         }
       case _ =>
@@ -925,17 +968,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
               case Some(Pass(ep, uidOpt)) if uidOpt.forall(_ == handle.handshakeInfo.uid) =>
                 ep ! ReliableDeliverySupervisor.Ungate
               case Some(Pass(ep, Some(staleUid))) =>
-                context.stop(ep)
-                endpoints.unregisterEndpoint(ep)
-                pendingReadHandoffs
-                  .get(ep)
-                  .foreach(
-                    _.disassociate("the existing writable association was replaced by a new incoming one", log))
-                pendingReadHandoffs -= ep
-                endpoints.registerWritableEndpointRefuseUid(
-                  handle.remoteAddress,
-                  staleUid,
-                  Deadline.now + settings.QuarantineDuration)
+                stopAndFenceStaleWritableEndpoint(handle.remoteAddress, ep, staleUid)
               case _ =>
             }
           case Some((endpoint, staleRoUid)) =>
@@ -947,18 +980,7 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
             readOnlyEndpointHandles -= endpoint
             endpoints.unregisterEndpoint(endpoint)
             context.stop(endpoint)
-            endpoints.writableEndpointWithPolicyFor(handle.remoteAddress) match {
-              case Some(Pass(_, _)) =>
-                endpoints.registerWritableEndpointRefuseUid(
-                  handle.remoteAddress,
-                  staleRoUid,
-                  Deadline.now + settings.QuarantineDuration)
-              case _ =>
-                endpoints.markAsQuarantined(
-                  handle.remoteAddress,
-                  staleRoUid,
-                  Deadline.now + settings.QuarantineDuration)
-            }
+            fenceStaleUid(handle.remoteAddress, staleRoUid)
             acceptInboundWithoutReadOnly(ia, handle, writerIsIdle)
           case None =>
             acceptInboundWithoutReadOnly(ia, handle, writerIsIdle)
@@ -1145,8 +1167,8 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
         withHandle.disassociate(AssociationHandle.Quarantined, log)
         context.stop(takingOverFrom)
       } else {
-        eventPublisher.notifyListeners(
-          AssociatedEvent(withHandle.localAddress, withHandle.remoteAddress, inbound = true))
+        // Do not publish AssociatedEvent here: takingOverFrom stays alive across an in-place same-UID
+        // TakeOver and does not publish a matching DisassociatedEvent until the endpoint actor stops.
         endpoints.registerReadOnlyEndpoint(withHandle.remoteAddress, takingOverFrom, withHandle.handshakeInfo.uid)
         if (!readOnlyReaderResumptions
             .get(takingOverFrom)

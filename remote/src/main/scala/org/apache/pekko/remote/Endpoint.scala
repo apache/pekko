@@ -457,8 +457,7 @@ private[remote] class ReliableDeliverySupervisor(
       }
     case EndpointWriter.StopReading(w, replyTo) =>
       replyTo ! EndpointWriter.StoppedReading(w)
-      if (sender() != replyTo)
-        sender() ! EndpointWriter.StoppedReading(w)
+      sender() ! EndpointWriter.StoppedReading(w)
     case Reconnect =>
       prepareForReconnect()
       if (writerTerminated) self ! Ungate
@@ -714,8 +713,6 @@ private[remote] class EndpointWriter(
 
   var reader: Option[ActorRef] = None
   var handle: Option[PekkoProtocolHandle] = handleOrActive
-  private var pendingTakeOver: Option[(PekkoProtocolHandle, ActorRef)] = None
-  private var flushRequestedInHandoff: Boolean = false
   val readerId = Iterator.from(0)
 
   def newAckDeadline: Deadline = Deadline.now + settings.SysMsgAckTimeout
@@ -800,40 +797,11 @@ private[remote] class EndpointWriter(
     case _                                                                  => buffer.offer(msg)
   }
 
-  private def hasBufferedReadControl: Boolean = {
-    val it = buffer.iterator()
-    var found = false
-    while (it.hasNext && !found) {
-      it.next() match {
-        case _: StopReading | ResumeReading => found = true
-        case _                              =>
-      }
-    }
-    found
-  }
-
-  private def forwardOrBufferStopReading(stop: StopReading): Unit =
-    reader match {
-      case Some(r) if !hasBufferedReadControl =>
-        r.tell(stop, stop.replyTo)
-      case _ =>
-        // initializing, or behind a previously buffered read-control command
-        enqueueInBuffer(stop)
-    }
-
-  private def forwardOrBufferResumeReading(): Unit =
-    reader match {
-      case Some(r) if !hasBufferedReadControl =>
-        r ! ResumeReading
-      case _ =>
-        enqueueInBuffer(ResumeReading)
-    }
-
   val buffering: Receive = {
     case s: Send       => enqueueInBuffer(s)
     case BackoffTimer  => sendBufferedMessages()
     case ResumeReading =>
-      forwardOrBufferResumeReading()
+      reader.foreach(_ ! ResumeReading)
     case FlushAndStop =>
       // Flushing is postponed after the pending writes
       buffer.offer(FlushAndStop)
@@ -1065,53 +1033,12 @@ private[remote] class EndpointWriter(
     }
 
   def handoff: Receive = {
-    case Terminated(r) if r == reader.orNull =>
-      reader = None
-      pendingTakeOver match {
-        case Some((nextHandle, replyTo)) =>
-          pendingTakeOver = None
-          handle = Some(nextHandle)
-          reader = startReadEndpoint(nextHandle)
-          replyTo ! TookOver(self, nextHandle)
-          if (flushRequestedInHandoff) {
-            flushRequestedInHandoff = false
-            if (buffer.isEmpty && prioBuffer.isEmpty)
-              flushAndStop()
-            else {
-              buffer.offer(FlushAndStop)
-              context.become(buffering)
-              sendBufferedMessages()
-            }
-          } else {
-            becomeWritingOrSendBufferedMessages()
-          }
-        case None =>
-          flushAndStop()
-      }
+    case Terminated(_) =>
+      reader = startReadEndpoint(handle.get)
+      becomeWritingOrSendBufferedMessages()
 
     case s: Send =>
       enqueueInBuffer(s)
-
-    case s: StopReading =>
-      enqueueInBuffer(s)
-
-    case ResumeReading =>
-      enqueueInBuffer(ResumeReading)
-
-    case FlushAndStop =>
-      if (buffer.isEmpty && prioBuffer.isEmpty) {
-        pendingTakeOver.foreach(_._1.disassociate(AssociationHandle.Shutdown, log))
-        pendingTakeOver = None
-        flushAndStop()
-      } else {
-        flushRequestedInHandoff = true
-        context.system.scheduler.scheduleOnce(settings.FlushWait, self, FlushAndStopTimeout)
-      }
-
-    case FlushAndStopTimeout =>
-      pendingTakeOver.foreach(_._1.disassociate(AssociationHandle.Shutdown, log))
-      pendingTakeOver = None
-      flushAndStop()
 
     case OutboundAck(_) =>
     // Ignore outgoing acks during take over, since we might have
@@ -1123,18 +1050,21 @@ private[remote] class EndpointWriter(
   override def unhandled(message: Any): Unit = message match {
     case Terminated(r) if r == reader.orNull =>
       publishAndThrow(new EndpointDisassociatedException("Disassociated"), Logging.DebugLevel)
-    case s: StopReading =>
-      forwardOrBufferStopReading(s)
-    case ResumeReading =>
-      forwardOrBufferResumeReading()
-    case TakeOver(newHandle, replyTo) =>
-      // Shutdown old reader and defer TookOver until oldReader terminates (#4494)
-      handle.foreach { _.disassociate("the association was replaced by a new one", log) }
-      pendingTakeOver.foreach {
-        case (prevHandle, _) => prevHandle.disassociate("the association was replaced by a new one", log)
+    case s @ StopReading(_, replyTo) =>
+      reader match {
+        case Some(r) =>
+          r.tell(s, replyTo)
+        case None =>
+          // initializing, buffer and take care of it later when buffer is sent
+          enqueueInBuffer(s)
       }
-      handle = None
-      pendingTakeOver = Some((newHandle, replyTo))
+    case ResumeReading =>
+      reader.foreach(_ ! ResumeReading)
+    case TakeOver(newHandle, replyTo) =>
+      // Shutdown old reader
+      handle.foreach { _.disassociate("the association was replaced by a new one", log) }
+      handle = Some(newHandle)
+      replyTo ! TookOver(self, newHandle)
       context.become(handoff)
     case FlushAndStop =>
       stopReason = AssociationHandle.Shutdown
