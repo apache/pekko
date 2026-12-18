@@ -13,6 +13,8 @@
 
 package org.apache.pekko.persistence.typed.state.scaladsl
 
+import java.util.Objects
+
 import org.apache.pekko
 import pekko.annotation.ApiMayChange
 
@@ -41,7 +43,9 @@ object ChangeEventHandler {
   def apply[Command, State, ChangeEvent](
       updateHandler: (State, State, Command) => ChangeEvent,
       deleteHandler: (State, Command) => ChangeEvent): ChangeEventHandler[Command, State, ChangeEvent] =
-    new ChangeEventHandler(updateHandler, deleteHandler)
+    new ChangeEventHandler(
+      Objects.requireNonNull(updateHandler, "updateHandler must not be null"),
+      Objects.requireNonNull(deleteHandler, "deleteHandler must not be null"))
 }
 
 /**

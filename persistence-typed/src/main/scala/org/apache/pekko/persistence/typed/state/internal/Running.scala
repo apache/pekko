@@ -15,6 +15,7 @@ package org.apache.pekko.persistence.typed.state.internal
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.actor.UnhandledMessage
@@ -202,43 +203,57 @@ private[pekko] object Running {
         newState: S,
         cmd: Any,
         sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
+      val previousRevision = _currentRevision
       _currentRevision = state.revision + 1
 
-      val stateAfterApply = state.applyState(setup, newState)
-      val stateToPersist = adaptState(newState)
+      try {
+        val stateAfterApply = state.applyState(setup, newState)
+        val stateToPersist = adaptState(newState)
 
-      val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
-        case None          => OptionVal.None
-        case Some(handler) =>
-          OptionVal.Some(
-            java.util.Objects.requireNonNull(
-              handler.updateHandler(state.state, stateAfterApply.state, cmd),
-              "ChangeEventHandler.updateHandler must not return null"))
+        val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
+          case None          => OptionVal.None
+          case Some(handler) =>
+            OptionVal.Some(
+              java.util.Objects.requireNonNull(
+                handler.updateHandler(state.state, stateAfterApply.state, cmd),
+                "ChangeEventHandler.updateHandler must not return null"))
+        }
+
+        val newState2 =
+          internalUpsert(setup.context, cmd, stateAfterApply, stateToPersist, changeEvent)
+
+        (persistingState(newState2, state, sideEffects), false)
+      } catch {
+        case NonFatal(ex) =>
+          _currentRevision = previousRevision
+          throw ex
       }
-
-      val newState2 =
-        internalUpsert(setup.context, cmd, stateAfterApply, stateToPersist, changeEvent)
-
-      (persistingState(newState2, state, sideEffects), false)
     }
 
     private def handleDelete(
         cmd: Any,
         sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
+      val previousRevision = _currentRevision
       _currentRevision = state.revision + 1
 
-      val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
-        case None          => OptionVal.None
-        case Some(handler) =>
-          OptionVal.Some(
-            java.util.Objects.requireNonNull(
-              handler.deleteHandler(state.state, cmd),
-              "ChangeEventHandler.deleteHandler must not return null"))
+      try {
+        val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
+          case None          => OptionVal.None
+          case Some(handler) =>
+            OptionVal.Some(
+              java.util.Objects.requireNonNull(
+                handler.deleteHandler(state.state, cmd),
+                "ChangeEventHandler.deleteHandler must not return null"))
+        }
+
+        val nextState = internalDelete(setup.context, cmd, state, changeEvent)
+
+        (persistingState(nextState, state, sideEffects), false)
+      } catch {
+        case NonFatal(ex) =>
+          _currentRevision = previousRevision
+          throw ex
       }
-
-      val nextState = internalDelete(setup.context, cmd, state, changeEvent)
-
-      (persistingState(nextState, state, sideEffects), false)
     }
 
     @tailrec def applyEffects(
