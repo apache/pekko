@@ -17,6 +17,9 @@ This restriction means that in the event of network partitions, and for a short 
 
 Replicated Event Sourcing enables running multiple replicas of each entity. 
 There is automatic replication of every event persisted to all replicas.
+A replica also accepts events that originated at another replica but were received via a third replica.
+For example, an event written at replica A and replicated to replica B can reach replica C by C reading B's events,
+which helps when A and C can't reach each other directly.
 
 For instance, a replica can be run per:
 

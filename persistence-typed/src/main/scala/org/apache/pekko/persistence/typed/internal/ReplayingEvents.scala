@@ -181,9 +181,9 @@ private[pekko] final class ReplayingEvents[C, E, S](
                     version = meta.version,
                     seenSeqNrPerReplica = state.seenSeqNrPerReplica + (meta.originReplica -> meta.originSequenceNr))
                   replication.clearContext()
-                case Some((_, _, replication)) =>
+                case Some((meta, _, replication)) =>
                   replication.clearContext()
-                  state = state.copy(state = newState, eventSeenInInterval = true)
+                  state = state.copy(state = newState, eventSeenInInterval = true, version = meta.version)
                 case _ =>
                   state = state.copy(state = newState, eventSeenInInterval = true)
               }
@@ -317,7 +317,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
           receivedPoisonPill = state.receivedPoisonPill,
           state.version,
           seenPerReplica = state.seenSeqNrPerReplica,
-          replicationControl = Map.empty)
+          replicationControl = Map.empty,
+          journalSeqNrPerReplica = state.seenSeqNrPerReplica)
         val running = new Running(setup.setMdcPhase(PersistenceMdc.RunningCmds))
         val initialRunningState = setup.replication match {
           case Some(replication)
