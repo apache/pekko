@@ -248,6 +248,70 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       answerProbe.expectNoMessage(100.millis)
     }
 
+    "drop a newer same-question request when a late answer arrived first, and ignore extra drops after dispatch" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val question = Question("pekko.io", RecordType.A, RecordClass.IN)
+      val firstRequest = TcpRequest(1, Message(42, MessageFlags(), questions = Seq(question)))
+      val secondRequest = TcpRequest(2, Message(42, MessageFlags(), questions = Seq(question)))
+      val thirdRequest = TcpRequest(3, Message(42, MessageFlags(), questions = Seq(question)))
+      val fourthRequest = TcpRequest(4, Message(42, MessageFlags(), questions = Seq(question)))
+      val responseBytes = Message(42, MessageFlags(answer = true), questions = Seq(question)).write()
+      val framedResponse = encodeLength(responseBytes.length) ++ responseBytes
+      val expectedAnswer = TcpDnsAnswer(42, Nil, Nil, List(question))
+
+      client ! firstRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val registered = tcpExtensionProbe.lastSender
+      expectMsgType[Tcp.Write]
+
+      // Race order: late answer reaches TcpDnsClient after firstRequest is dropped, before secondRequest arrives.
+      client ! DropTcpRequest(firstRequest)
+      registered ! Tcp.Received(framedResponse)
+      answerProbe.expectMsg(expectedAnswer)
+
+      client ! secondRequest
+      expectMsgType[Tcp.Write]
+      // DnsClient completes secondRequest with the late answer and sends DropTcpRequest(secondRequest).
+      client ! DropTcpRequest(secondRequest)
+
+      registered ! PeerClosed
+      answerProbe.expectNoMessage(100.millis)
+
+      // Normal order: thirdRequest is already pending when a matching answer with echoed questions arrives,
+      // so dispatchResponses removes it without waiting for DropTcpRequest.
+      client ! thirdRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val secondConnection = tcpExtensionProbe.lastSender
+      expectMsgType[Tcp.Write]
+
+      secondConnection ! Tcp.Received(framedResponse)
+      answerProbe.expectMsg(expectedAnswer)
+
+      secondConnection ! PeerClosed
+      answerProbe.expectNoMessage(100.millis)
+
+      // Extra DropTcpRequest(thirdRequest) from DnsClient.answerInflightRequest is a no-op
+      // and must not drop fourthRequest.
+      client ! fourthRequest
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      tcpExtensionProbe.lastSender ! Connected(dnsServerAddress, localAddress)
+      expectMsgType[Register]
+      val thirdConnection = tcpExtensionProbe.lastSender
+      expectMsgType[Tcp.Write]
+
+      client ! DropTcpRequest(thirdRequest)
+      thirdConnection ! PeerClosed
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe fourthRequest
+      answerProbe.expectNoMessage(100.millis)
+    }
+
     "not report a request whose lookup has ended when the server closes the connection" in {
       val tcpExtensionProbe = TestProbe()
       val answerProbe = TestProbe()

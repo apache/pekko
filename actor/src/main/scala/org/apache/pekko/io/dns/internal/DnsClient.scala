@@ -15,7 +15,7 @@ package org.apache.pekko.io.dns.internal
 
 import java.net.{ InetAddress, InetSocketAddress }
 
-import scala.annotation.{ nowarn, tailrec }
+import scala.annotation.nowarn
 import scala.collection.{ immutable => im }
 import scala.concurrent.duration._
 import scala.util.Try
@@ -63,29 +63,56 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       questions: im.Seq[Question] = Nil)
       extends DnsAnswer
 
+  // Some DNS servers omit the question section (QDCOUNT = 0) in truncated or error replies.
   private[internal] def isFallbackQuestion(actual: Seq[Question], expected: Seq[Question]): Boolean =
     actual.isEmpty || isSameQuestionIgnoringAsciiCase(actual, expected)
 
-  private def isSameQuestionIgnoringAsciiCase(actual: Seq[Question], expected: Seq[Question]): Boolean = {
-    // RFC 4343, section 3: DNS labels compare ASCII letters without regard to case.
-    def foldAscii(question: Question): Question =
-      question.copy(name = question.name.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c))
+  private def isSameQuestionIgnoringAsciiCase(actual: Question, expected: Seq[Question]): Boolean =
+    expected.lengthCompare(1) == 0 && isSameSingleQuestionIgnoringAsciiCase(actual, expected.head)
 
-    isSameQuestion(actual.map(foldAscii), expected.map(foldAscii))
-  }
-
-  private def isSameQuestion(q1s: Seq[Question], q2s: Seq[Question]): Boolean = {
-    @tailrec
-    def impl(q1s: List[Question], q2s: List[Question]): Boolean = {
-      (q1s, q2s) match {
-        case (Nil, Nil)           => true
-        case (h1 :: t1, h2 :: t2) => h1.isSame(h2) && impl(t1, t2)
-        case _                    => false
-      }
+  private def isSameQuestionIgnoringAsciiCase(actual: Seq[Question], expected: Seq[Question]): Boolean =
+    if (actual.lengthCompare(1) == 0 && expected.lengthCompare(1) == 0) {
+      isSameSingleQuestionIgnoringAsciiCase(actual.head, expected.head)
+    } else {
+      actual.size == expected.size &&
+      actual.map(canonicalQuestionKey).toList.sorted == expected.map(canonicalQuestionKey).toList.sorted
     }
 
-    impl(q1s.sortBy(_.name).toList, q2s.sortBy(_.name).toList)
+  private def isSameSingleQuestionIgnoringAsciiCase(q1: Question, q2: Question): Boolean =
+    q1.qType == q2.qType && q1.qClass == q2.qClass && isSameDomainNameIgnoringAsciiCase(q1.name, q2.name)
+
+  // RFC 4343, section 3: DNS labels compare ASCII letters without regard to case.
+  // Query names may include an optional trailing '.' that DomainName.parse does not emit for wire names.
+  private def isSameDomainNameIgnoringAsciiCase(name1: String, name2: String): Boolean = {
+    val len1 = normalizedDomainNameLength(name1)
+    val len2 = normalizedDomainNameLength(name2)
+    len1 == len2 && {
+      var i = 0
+      while (i < len1 && toAsciiLower(name1.charAt(i)) == toAsciiLower(name2.charAt(i))) {
+        i += 1
+      }
+      i == len1
+    }
   }
+
+  private def canonicalQuestionKey(q: Question): (String, Short, String, Short, String) = {
+    val len = normalizedDomainNameLength(q.name)
+    val sb = new java.lang.StringBuilder(len)
+    var i = 0
+    while (i < len) {
+      sb.append(toAsciiLower(q.name.charAt(i)))
+      i += 1
+    }
+    (sb.toString, q.qType.code, q.qType.name, q.qClass.code, q.qClass.name)
+  }
+
+  private def normalizedDomainNameLength(name: String): Int = {
+    val len = name.length
+    if (len > 1 && name.charAt(len - 1) == '.' && name.charAt(len - 2) != '.') len - 1 else len
+  }
+
+  private def toAsciiLower(c: Char): Char =
+    if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c
 
   final case class DuplicateId(id: Short) extends NoSerializationVerificationNeeded
 
@@ -167,14 +194,17 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
   def ready(socket: ActorRef): Receive = {
     case DropRequest(msg) =>
       inflightRequests.get(msg.id) match {
-        case Some(request) if isSameQuestionIgnoringAsciiCase(Seq(question(msg)), request.message.questions) =>
-          log.debug("Dropping request [{}]", msg.id)
-          removeInflightRequest(msg.id, request)
-          sender() ! Dropped(msg.id)
         case Some(request) =>
-          log.warning("Cannot drop inflight DNS request the question [{}] does not match [{}]",
-            question(msg),
-            request.message.questions.mkString(","))
+          val q = question(msg)
+          if (isSameQuestionIgnoringAsciiCase(q, request.message.questions)) {
+            log.debug("Dropping request [{}]", msg.id)
+            removeInflightRequest(msg.id, request)
+            sender() ! Dropped(msg.id)
+          } else {
+            log.warning("Cannot drop inflight DNS request the question [{}] does not match [{}]",
+              q,
+              request.message.questions.mkString(","))
+          }
         case None =>
           sender() ! Dropped(msg.id)
       }
@@ -283,11 +313,12 @@ import pekko.pattern.{ BackoffOpts, BackoffSupervisor }
       inflightRequests.get(answer.id) match {
         case Some(request)
             if request.tcpRequest.isDefined &&
-            (answer.questions.isEmpty ||
-            isSameQuestionIgnoringAsciiCase(answer.questions, request.message.questions)) =>
-          // TcpDnsClient has already removed this request from its pending map before sending the answer.
-          inflightRequests -= answer.id
-          request.replyTo ! answer
+            isFallbackQuestion(answer.questions, request.message.questions) =>
+          // Intentionally does not compare `attempt`: unlike a failure, a late TCP answer from an earlier
+          // lookup that asked the same question is still a valid answer. Completing via `answerInflightRequest`
+          // still sends `DropTcpRequest` in case that late answer reached `TcpDnsClient` before the newer
+          // `TcpRequest` did; when already removed by `dispatchResponses`, `dropPending` ignores it.
+          answerInflightRequest(request, answer)
         case Some(request) if request.tcpRequest.isDefined =>
           log.warning(
             "Unexpected TCP DNS response id {} question [{}] does not match question asked [{}]",

@@ -46,6 +46,11 @@ class DnsClientQuestionMatchingSpec extends AnyWordSpec with Matchers {
   "The DNS fallback question comparison" should {
     val expected = Question("pekko.io", RecordType.A, RecordClass.IN)
 
+    "accept an empty question section from servers that omit it in truncated or error replies" in {
+      DnsClient.isFallbackQuestion(im.Seq.empty, im.Seq(expected)) shouldBe true
+      DnsClient.isFallbackQuestion(im.Seq(expected), im.Seq.empty) shouldBe false
+    }
+
     "match the same name with different ASCII case and a trailing dot" in {
       val actual = expected.copy(name = "PeKkO.iO.")
       DnsClient.isFallbackQuestion(im.Seq(actual), im.Seq(expected)) shouldBe true
@@ -56,10 +61,32 @@ class DnsClientQuestionMatchingSpec extends AnyWordSpec with Matchers {
       DnsClient.isFallbackQuestion(im.Seq(expected.copy(qClass = RecordClass.CH)), im.Seq(expected)) shouldBe false
     }
 
-    "not change label boundaries or fold letters outside ASCII" in {
+    "not change label boundaries, root/double-dot endings, or fold letters outside ASCII" in {
       DnsClient.isFallbackQuestion(im.Seq(expected.copy(name = "pe.kko.io")), im.Seq(expected)) shouldBe false
+      DnsClient.isFallbackQuestion(im.Seq(expected.copy(name = ".")), im.Seq(expected.copy(name = ""))) shouldBe false
+      DnsClient.isFallbackQuestion(
+        im.Seq(expected.copy(name = "pekko.io..")),
+        im.Seq(expected.copy(name = "pekko.io."))) shouldBe false
       val accented = expected.copy(name = "pékko.io")
       DnsClient.isFallbackQuestion(im.Seq(accented.copy(name = "pÉkko.io")), im.Seq(accented)) shouldBe false
+    }
+
+    "match multi-question lists regardless of trailing dots, ASCII case, or record type ordering" in {
+      val wireNames = im.Seq(
+        Question("PEKKO.IO.", RecordType.A, RecordClass.IN),
+        Question("pekko.io-sub.", RecordType.A, RecordClass.IN))
+      val queryNames = im.Seq(
+        Question("pekko.io-sub", RecordType.A, RecordClass.IN),
+        Question("pekko.io", RecordType.A, RecordClass.IN))
+      DnsClient.isFallbackQuestion(wireNames, queryNames) shouldBe true
+
+      val wireTypes = im.Seq(
+        Question("PEKKO.IO.", RecordType.AAAA, RecordClass.IN),
+        Question("pekko.io.", RecordType.A, RecordClass.IN))
+      val queryTypes = im.Seq(
+        Question("pekko.io", RecordType.A, RecordClass.IN),
+        Question("pekko.io", RecordType.AAAA, RecordClass.IN))
+      DnsClient.isFallbackQuestion(wireTypes, queryTypes) shouldBe true
     }
   }
 }
@@ -640,6 +667,48 @@ class DnsClientSpec extends PekkoSpec with ImplicitSender {
         im.Seq(Question("PeKkO.iO", RecordType.A, RecordClass.IN)))
       tcpClientProbe.send(client, matchingTcpAnswer)
       senderProbe.expectMsg(matchingTcpAnswer)
+    }
+
+    "complete a re-issued same-question TCP lookup with a late TCP answer and drop the newer request" in {
+      val udpExtensionProbe = TestProbe()
+      val tcpClientProbe = TestProbe()
+
+      val client = system.actorOf(Props(new DnsClient(dnsServerAddress) {
+        override val udp = udpExtensionProbe.ref
+        override def createTcpClient() = tcpClientProbe.ref
+      }))
+      val truncatedResponse = Udp.Received(
+        Message(exampleRequest.id, MessageFlags(truncated = true), questions = im.Seq(exampleQuestion)).write(),
+        dnsServerAddress)
+
+      client ! exampleRequest
+      udpExtensionProbe.expectMsgType[Udp.Bind]
+      udpExtensionProbe.lastSender ! Udp.Bound(InetSocketAddress.createUnresolved("localhost", 41325))
+      expectMsgType[Udp.Send]
+
+      client ! truncatedResponse
+      val firstAttempt = tcpClientProbe.expectMsgType[TcpRequest]
+
+      // First lookup times out and is dropped while its TCP answer is already in flight.
+      client ! DropRequest(exampleRequest)
+      expectMsg(Dropped(exampleRequest.id))
+      tcpClientProbe.expectMsg(DropTcpRequest(firstAttempt))
+
+      // A later lookup reuses the same id for the same question and also falls back to TCP.
+      client ! exampleRequest
+      expectMsgType[Udp.Send]
+      client ! truncatedResponse
+      val secondAttempt = tcpClientProbe.expectMsgType[TcpRequest]
+      secondAttempt.attempt should not be firstAttempt.attempt
+
+      // If the late TCP answer reached `TcpDnsClient` before `secondAttempt` did, completing the
+      // newer lookup must still send `DropTcpRequest(secondAttempt)` so it is not left pending.
+      tcpClientProbe.send(client, exampleTcpResponse)
+      expectMsg(exampleTcpResponse)
+      tcpClientProbe.expectMsg(DropTcpRequest(secondAttempt))
+
+      tcpClientProbe.reply(TcpRequestFailed(secondAttempt, new RuntimeException("late close")))
+      expectNoMessage(100.millis)
     }
 
     "discard an unsolicited TCP answer for a lookup that has not fallen back to TCP" in {
