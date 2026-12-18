@@ -18,6 +18,7 @@ import java.util.concurrent.ThreadLocalRandom
 
 import scala.annotation.nowarn
 import scala.collection.immutable
+import scala.concurrent.Await
 import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.Random
@@ -30,6 +31,7 @@ import pekko.stream.stage._
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
+import pekko.testkit.TestDuration
 import pekko.util.ByteString
 import pekko.util.ByteStringBuilder
 
@@ -170,6 +172,101 @@ class FramingSpec extends StreamSpec {
         .grouped(1000)
         .runWith(Sink.head)
         .futureValue should ===(List("I have no end"))
+    }
+
+    "efficiently advance past a false delimiter start in large frames" in {
+      val frameSize = 256 * 1024
+      val bytes = Array.fill(frameSize)('a'.toByte)
+      bytes(250 * 1024) = '\r'.toByte
+      bytes(250 * 1024 + 1) = 'x'.toByte
+      val longFrame = ByteString.fromArrayUnsafe(bytes)
+      val secondFrame = ByteString("second")
+      val singlePair = longFrame ++ ByteString("\r\n") ++ secondFrame ++ ByteString("\r\n")
+      val repetitions = 4
+
+      val result = Source
+        .repeat(singlePair)
+        .take(repetitions)
+        .via(Framing.delimiter(ByteString("\r\n"), maximumFrameLength = frameSize + 1024))
+        .runWith(Sink.seq)
+
+      val expected = Seq.fill(repetitions)(Seq(longFrame, secondFrame)).flatten
+      Await.result(result, 3.seconds.dilated) should ===(expected)
+    }
+
+    "handle self-overlapping delimiters, false starts, and maximumFrameLength across every chunk split" in {
+      val cases = Seq(
+        ByteString("\r\n") -> Seq("a\rb", "\r", "foo\r\r", "", "end").map(ByteString(_)),
+        ByteString("abc") -> Seq("xab", "a", "ab", "abxab", "end").map(ByteString(_)),
+        ByteString("aab") -> Seq("a", "aa", "xaay", "aaa", "end").map(ByteString(_)),
+        ByteString("abac") -> Seq("ab", "aba", "xabay", "abab", "end").map(ByteString(_)))
+
+      cases.foreach {
+        case (delimiter, expected) =>
+          val fullInput = expected.foldLeft(ByteString.empty)((acc, frame) => acc ++ frame ++ delimiter)
+
+          // Exhaustive 2-chunk splits at every byte offset
+          for (split <- 0 to fullInput.length) {
+            val chunks = Seq(fullInput.take(split), fullInput.drop(split))
+            val res = Source(chunks).via(Framing.delimiter(delimiter, 256)).runWith(Sink.seq).futureValue
+            withClue(s"delimiter=${delimiter.utf8String}, 2-chunk split=$split") {
+              res should ===(expected)
+            }
+          }
+
+          // Exhaustive 3-chunk splits cutting across every delimiter / false-start boundary
+          for {
+            i <- 0 to fullInput.length
+            j <- (i + 1) to math.min(fullInput.length, i + delimiter.length)
+          } {
+            val chunks = Seq(fullInput.take(i), fullInput.slice(i, j), fullInput.drop(j))
+            val res = Source(chunks).via(Framing.delimiter(delimiter, 256)).runWith(Sink.seq).futureValue
+            withClue(s"delimiter=${delimiter.utf8String}, 3-chunk split=($i, $j)") {
+              res should ===(expected)
+            }
+          }
+
+          // Single-byte chunks
+          val singleBytes = fullInput.map(b => ByteString(b))
+          val singleByteRes = Source(singleBytes).via(Framing.delimiter(delimiter, 256)).runWith(Sink.seq).futureValue
+          withClue(s"delimiter=${delimiter.utf8String}, 1-byte chunks") {
+            singleByteRes should ===(expected)
+          }
+      }
+
+      // Exact maximumFrameLength boundary with false starts (single chunk and byte-by-byte)
+      val exactMaxInput = ByteString("12\r45\r\n1234\r\r\n")
+      val exactExpected = Seq("12\r45", "1234\r")
+      Source
+        .single(exactMaxInput)
+        .via(simpleLines("\r\n", 5, allowTruncation = false))
+        .runWith(Sink.seq)
+        .futureValue should ===(exactExpected)
+      Source(exactMaxInput.map(b => ByteString(b)))
+        .via(simpleLines("\r\n", 5, allowTruncation = false))
+        .runWith(Sink.seq)
+        .futureValue should ===(exactExpected)
+
+      // Exceeding maximumFrameLength with false starts must still fail identically
+      val oversizedInputs = Seq(ByteString("12\r456\r\n"), ByteString("1234\rX"), ByteString("12345\rX"))
+      oversizedInputs.foreach { oversized =>
+        val singleEx = Source
+          .single(oversized)
+          .via(simpleLines("\r\n", 5, allowTruncation = true))
+          .runWith(Sink.seq)
+          .failed
+          .futureValue
+        singleEx shouldBe a[FramingException]
+        singleEx.getMessage should include("more than 5")
+
+        val byteByByteEx = Source(oversized.map(b => ByteString(b)))
+          .via(simpleLines("\r\n", 5, allowTruncation = true))
+          .runWith(Sink.seq)
+          .failed
+          .futureValue
+        byteByByteEx shouldBe a[FramingException]
+        byteByByteEx.getMessage should include("more than 5")
+      }
     }
 
   }
