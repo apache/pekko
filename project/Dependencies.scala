@@ -203,8 +203,8 @@ object Dependencies {
     }
 
     object Provided {
-      // TODO remove from "test" config
-      val sigarLoader = "io.kamon" % "sigar-loader" % "1.6.6" % "optional;provided;test"
+      // multi-jvm: that classpath extends test, which doesn't include provided
+      val sigarLoader = "io.kamon" % "sigar-loader" % "1.6.6" % "optional;provided;multi-jvm"
 
       val activation = "com.sun.activation" % "javax.activation" % "1.2.0" % "provided;test"
 
