@@ -156,7 +156,7 @@ class TestTransportSpec extends PekkoSpec with DefaultTimeout with ImplicitSende
       } should ===(true)
     }
 
-    "isolate overlapping associations between the same address pair during disassociation" in {
+    "isolate overlapping associations and prune disassociated bindings" in {
       val registry = new AssociationRegistry
       val transportA = new TestTransport(addressA, registry)
       val transportB = new TestTransport(addressB, registry)
@@ -178,11 +178,10 @@ class TestTransportSpec extends PekkoSpec with DefaultTimeout with ImplicitSende
       val handleA1 = Await.result(assoc1Future, timeout.duration)
       handleA1.readHandlerPromise.success(ActorHandleEventListener(probeA1.ref))
 
-      awaitCond(
-        registry
-          .getRemoteReadHandlerFor(handleA1.asInstanceOf[pekko.remote.transport.TestAssociationHandle])
-          .isDefined)
+      val rawHandleA1 = handleA1.asInstanceOf[pekko.remote.transport.TestAssociationHandle]
+      awaitCond(registry.getRemoteReadHandlerFor(rawHandleA1).isDefined)
       // Publication order guarantee: once getRemoteReadHandlerFor is defined, both directions are writable.
+      registry.existsAssociation(addressA, addressB) should ===(true)
       handleA1.write(ByteString("a1")) should ===(true)
       handleB1.write(ByteString("b1")) should ===(true)
       probeB1.expectMsg(InboundPayload(ByteString("a1")))
@@ -197,18 +196,19 @@ class TestTransportSpec extends PekkoSpec with DefaultTimeout with ImplicitSende
       val handleA2 = Await.result(assoc2Future, timeout.duration)
       handleA2.readHandlerPromise.success(ActorHandleEventListener(probeA2.ref))
 
-      awaitCond(
-        registry
-          .getRemoteReadHandlerFor(handleA2.asInstanceOf[pekko.remote.transport.TestAssociationHandle])
-          .isDefined)
+      val rawHandleA2 = handleA2.asInstanceOf[pekko.remote.transport.TestAssociationHandle]
+      awaitCond(registry.getRemoteReadHandlerFor(rawHandleA2).isDefined)
+      registry.activeBindingCount should ===(2)
 
-      // Disassociating the first association must only notify peer 1 and must preserve association 2.
+      // Disassociating the first association must only notify peer 1, prune binding 1, and preserve association 2.
       handleA1.disassociate("first association closed", log)
       probeB1.expectMsgType[Disassociated]
       probeB2.expectNoMessage(100.millis)
       probeA2.expectNoMessage(100.millis)
+      registry.getRemoteReadHandlerFor(rawHandleA1) should ===(None)
+      registry.activeBindingCount should ===(1)
 
-      // Repeat disassociation on peer 1 must be an idempotent no-op.
+      // Repeat disassociation on peer 1 must be an idempotent no-op and must not evict association 2.
       handleB1.disassociate("first peer cleanup", log)
       registry.existsAssociation(addressA, addressB) should ===(true)
 
@@ -216,6 +216,47 @@ class TestTransportSpec extends PekkoSpec with DefaultTimeout with ImplicitSende
       handleB2.write(ByteString("b2")) should ===(true)
       probeB2.expectMsg(InboundPayload(ByteString("a2")))
       probeA2.expectMsg(InboundPayload(ByteString("b2")))
+
+      // Establish a third association sharing the same ActorHandleEventListener value as association 2,
+      // then close the newer association first to verify listenersTable restoration and final pruning.
+      val assoc3Future = transportA.associate(addressB)
+      val handleB3 = inboundProbeB.expectMsgPF(timeout.duration) {
+        case InboundAssociation(handle) if handle.remoteAddress == addressA => handle
+      }
+      handleB3.readHandlerPromise.success(ActorHandleEventListener(probeB2.ref))
+      val handleA3 = Await.result(assoc3Future, timeout.duration)
+      handleA3.readHandlerPromise.success(ActorHandleEventListener(probeA2.ref))
+
+      val rawHandleA3 = handleA3.asInstanceOf[pekko.remote.transport.TestAssociationHandle]
+      awaitCond(registry.getRemoteReadHandlerFor(rawHandleA3).isDefined)
+      registry.activeBindingCount should ===(2)
+
+      handleA3.disassociate("third association closed while second stays active", log)
+      probeB2.expectMsgType[Disassociated]
+      registry.existsAssociation(addressA, addressB) should ===(true)
+      registry.activeBindingCount should ===(1)
+      handleA2.write(ByteString("a2-still-alive")) should ===(true)
+      probeB2.expectMsg(InboundPayload(ByteString("a2-still-alive")))
+
+      handleA2.disassociate("second association closed", log)
+      probeB2.expectMsgType[Disassociated]
+      registry.existsAssociation(addressA, addressB) should ===(false)
+      registry.activeBindingCount should ===(0)
+
+      // Disassociating before local readHandlerPromise completes must prevent delayed activation.
+      val assoc4Future = transportA.associate(addressB)
+      val handleB4 = inboundProbeB.expectMsgPF(timeout.duration) {
+        case InboundAssociation(handle) if handle.remoteAddress == addressA => handle
+      }
+      val probeA4 = TestProbe()
+      val probeB4 = TestProbe()
+      handleB4.readHandlerPromise.success(ActorHandleEventListener(probeB4.ref))
+      val handleA4 = Await.result(assoc4Future, timeout.duration)
+      handleA4.disassociate("aborted before local reader registered", log)
+      handleA4.readHandlerPromise.success(ActorHandleEventListener(probeA4.ref))
+      probeB4.expectNoMessage(100.millis)
+      registry.existsAssociation(addressA, addressB) should ===(false)
+      registry.activeBindingCount should ===(0)
     }
 
   }

@@ -680,7 +680,9 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
         inboundHandleProbe.expectNoMessage(1.second)
 
         // Finish the handshake for the outbound connection. This will unstash the inbound pending connection.
-        remoteHandle.association.write(handshakePacket)
+        awaitAssert {
+          remoteHandle.association.write(handshakePacket) should ===(true)
+        }
 
         inboundHandleProbe.expectMsgType[AssociationHandle.Disassociated]
       } finally shutdown(thisSystem)

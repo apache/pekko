@@ -14,7 +14,8 @@
 package org.apache.pekko.remote.transport
 
 import java.util.concurrent.{ ConcurrentHashMap, CopyOnWriteArrayList }
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.function.BiFunction
 
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
@@ -193,23 +194,19 @@ object TestTransport {
 
   type Behavior[A, B] = (A) => Future[B]
 
-  private final class HandleRef(val handle: TestAssociationHandle) {
-    override def hashCode(): Int = System.identityHashCode(handle)
-    override def equals(other: Any): Boolean = other match {
-      case that: HandleRef => this.handle eq that.handle
-      case _               => false
-    }
-  }
-
-  private final class PairBinding(
+  /**
+   * INTERNAL API
+   */
+  @InternalApi
+  private[transport] final class PairBinding(
+      val registry: AssociationRegistry,
+      val generation: Long,
       val localHandle: TestAssociationHandle,
       val remoteHandle: TestAssociationHandle) {
     val key: (Address, Address) = localHandle.key
-    val localRef: HandleRef = new HandleRef(localHandle)
-    val remoteRef: HandleRef = new HandleRef(remoteHandle)
     @volatile var internalListeners: Option[(HandleEventListener, HandleEventListener)] = None
     @volatile var publishedListeners: Option[(HandleEventListener, HandleEventListener)] = None
-    val disassociated: AtomicBoolean = new AtomicBoolean(false)
+    var disassociated: Boolean = false
   }
 
   /**
@@ -330,7 +327,21 @@ object TestTransport {
     private val activityLog = new CopyOnWriteArrayList[Activity]()
     private val transportTable = new ConcurrentHashMap[Address, (TestTransport, Future[AssociationEventListener])]()
     private val listenersTable = new ConcurrentHashMap[(Address, Address), (HandleEventListener, HandleEventListener)]()
-    private val handleBindings = new ConcurrentHashMap[HandleRef, PairBinding]()
+    private val activeBindings = new ConcurrentHashMap[(Address, Address), Vector[PairBinding]]()
+    private val generation = new AtomicLong(0L)
+
+    private def updateActiveBindings(
+        key: (Address, Address))(f: Vector[PairBinding] => Vector[PairBinding]): Unit = {
+      activeBindings.compute(
+        key,
+        new BiFunction[(Address, Address), Vector[PairBinding], Vector[PairBinding]] {
+          override def apply(k: (Address, Address), current: Vector[PairBinding]): Vector[PairBinding] = {
+            val updated = f(if (current eq null) Vector.empty else current)
+            if (updated.isEmpty) null else updated
+          }
+        })
+      ()
+    }
 
     /**
      * Returns the remote endpoint for a pair of endpoints relative to the owner of the supplied handle.
@@ -448,10 +459,12 @@ object TestTransport {
      * @return The option that contains the Future for the listener if exists.
      */
     def getRemoteReadHandlerFor(localHandle: TestAssociationHandle): Option[HandleEventListener] = {
-      Option(handleBindings.get(new HandleRef(localHandle))) match {
-        case Some(binding) =>
-          binding.publishedListeners.map(remoteListenerRelativeTo(localHandle, _))
-        case None =>
+      localHandle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          if (binding.generation == generation.get())
+            binding.publishedListeners.map(remoteListenerRelativeTo(localHandle, _))
+          else None
+        case _ =>
           Option(listenersTable.get(localHandle.key)).map { remoteListenerRelativeTo(localHandle, _) }
       }
     }
@@ -463,9 +476,9 @@ object TestTransport {
     private[transport] def trackHandlePair(
         localHandle: TestAssociationHandle,
         remoteHandle: TestAssociationHandle): Unit = {
-      val binding = new PairBinding(localHandle, remoteHandle)
-      handleBindings.put(binding.localRef, binding)
-      handleBindings.put(binding.remoteRef, binding)
+      val binding = new PairBinding(this, generation.get(), localHandle, remoteHandle)
+      localHandle.pairBinding = Some(binding)
+      remoteHandle.pairBinding = Some(binding)
     }
 
     /**
@@ -475,18 +488,23 @@ object TestTransport {
     private[transport] def activateHandlePair(
         localHandle: TestAssociationHandle,
         listeners: (HandleEventListener, HandleEventListener)): Unit = {
-      Option(handleBindings.get(new HandleRef(localHandle))) match {
-        case Some(binding) =>
-          binding.synchronized {
-            if (!binding.disassociated.get()) {
-              binding.internalListeners = Some(listeners)
-              binding.remoteHandle.writable = true
-              binding.localHandle.writable = true
-              binding.publishedListeners = Some(listeners)
-              registerListenerPair(binding.key, listeners)
-            }
+      localHandle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          updateActiveBindings(binding.key) { current =>
+            if (binding.generation == generation.get()) {
+              binding.synchronized {
+                if (!binding.disassociated) {
+                  binding.internalListeners = Some(listeners)
+                  binding.remoteHandle.writable = true
+                  binding.localHandle.writable = true
+                  registerListenerPair(binding.key, listeners)
+                  binding.publishedListeners = Some(listeners)
+                  if (current.exists(_ eq binding)) current else current :+ binding
+                } else current
+              }
+            } else current
           }
-        case None =>
+        case _ =>
           localHandle.writable = true
           registerListenerPair(localHandle.key, listeners)
       }
@@ -498,10 +516,12 @@ object TestTransport {
     @InternalApi
     private[transport] def remoteReadHandlerForWrite(
         localHandle: TestAssociationHandle): Option[HandleEventListener] = {
-      Option(handleBindings.get(new HandleRef(localHandle))) match {
-        case Some(binding) =>
-          binding.internalListeners.map(remoteListenerRelativeTo(localHandle, _))
-        case None =>
+      localHandle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          if (binding.generation == generation.get())
+            binding.internalListeners.map(remoteListenerRelativeTo(localHandle, _))
+          else None
+        case _ =>
           Option(listenersTable.get(localHandle.key)).map { remoteListenerRelativeTo(localHandle, _) }
       }
     }
@@ -511,41 +531,69 @@ object TestTransport {
      */
     @InternalApi
     private[transport] def disassociateHandle(handle: TestAssociationHandle): Unit = {
-      Option(handleBindings.get(new HandleRef(handle))) match {
-        case Some(binding) =>
-          val listenersToNotify = binding.synchronized {
-            if (binding.disassociated.compareAndSet(false, true)) {
+      handle.pairBinding match {
+        case Some(binding) if binding.registry eq this =>
+          if (binding.generation != generation.get()) {
+            binding.synchronized {
+              binding.disassociated = true
               binding.localHandle.writable = false
               binding.remoteHandle.writable = false
-              val previous = binding.internalListeners
               binding.internalListeners = None
               binding.publishedListeners = None
-              previous.foreach { pair =>
-                if (listenersTable.remove(binding.key, pair)) {
-                  val it = handleBindings.values().iterator()
-                  var restored = false
-                  while (it.hasNext && !restored) {
-                    val candidate = it.next()
-                    if ((candidate ne binding) && candidate.key == binding.key && !candidate.disassociated.get()) {
-                      candidate.publishedListeners.foreach { activePair =>
-                        listenersTable.putIfAbsent(binding.key, activePair)
-                        restored = true
+            }
+          } else {
+            var listenersToNotify: Option[(HandleEventListener, HandleEventListener)] = None
+            updateActiveBindings(binding.key) { current =>
+              val remaining = current.filterNot(_ eq binding)
+              binding.synchronized {
+                if (!binding.disassociated) {
+                  binding.disassociated = true
+                  binding.localHandle.writable = false
+                  binding.remoteHandle.writable = false
+                  val previous = binding.internalListeners
+                  binding.internalListeners = None
+                  binding.publishedListeners = None
+                  if (binding.generation == generation.get()) {
+                    previous.foreach { pair =>
+                      remaining.lastOption match {
+                        case Some(active) =>
+                          // Safe without an extra lock: every entry in `activeBindings` for `binding.key`
+                          // is mutated exclusively inside `updateActiveBindings(binding.key)`.
+                          active.publishedListeners.foreach { activePair =>
+                            listenersTable.put(binding.key, activePair)
+                          }
+                        case None =>
+                          listenersTable.remove(binding.key, pair)
                       }
                     }
+                    listenersToNotify = previous
                   }
                 }
               }
-              previous
-            } else None
+              remaining
+            }
+            listenersToNotify.foreach { pair =>
+              remoteListenerRelativeTo(handle, pair).notify(Disassociated(AssociationHandle.Unknown))
+            }
           }
-          listenersToNotify.foreach { pair =>
-            remoteListenerRelativeTo(handle, pair).notify(Disassociated(AssociationHandle.Unknown))
-          }
-        case None =>
+        case _ =>
           deregisterAssociation(handle.key).foreach {
             remoteListenerRelativeTo(handle, _).notify(Disassociated(AssociationHandle.Unknown))
           }
       }
+    }
+
+    /**
+     * INTERNAL API
+     */
+    @InternalApi
+    private[pekko] def activeBindingCount: Int = {
+      var count = 0
+      val it = activeBindings.values().iterator()
+      while (it.hasNext) {
+        count += it.next().size
+      }
+      count
     }
 
     /**
@@ -561,10 +609,15 @@ object TestTransport {
      * Resets the state of the registry. ''Warning!'' This method is not atomic.
      */
     def reset(): Unit = {
+      generation.incrementAndGet()
       clearLog()
       transportTable.clear()
+      val keys = activeBindings.keySet().iterator()
+      while (keys.hasNext) {
+        updateActiveBindings(keys.next())(_ => Vector.empty)
+      }
+      activeBindings.clear()
       listenersTable.clear()
-      handleBindings.clear()
     }
   }
 
@@ -598,6 +651,12 @@ final case class TestAssociationHandle(
     extends AssociationHandle {
 
   @volatile var writable = true
+
+  /**
+   * INTERNAL API
+   */
+  @InternalApi
+  @volatile private[transport] var pairBinding: Option[TestTransport.PairBinding] = None
 
   override val readHandlerPromise: Promise[HandleEventListener] = Promise()
 
