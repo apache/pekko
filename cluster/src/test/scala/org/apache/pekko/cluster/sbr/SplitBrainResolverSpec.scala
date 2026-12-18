@@ -2818,6 +2818,438 @@ class SplitBrainResolverSpec
       stop()
     }
 
+    "down indirectly connected + crashed node without DownAll when seenBy is partial" in {
+      // Review scenario: KeepMajority with A..E, A <-> B indirectly connected, C crashed, self = D.
+      // Records: A -> B, B -> A, and A/B/D/E -> C.
+      val allFive = List(memberA, memberB, memberC, memberD, memberE)
+      val edges = List(
+        memberA -> memberB,
+        memberB -> memberA,
+        memberA -> memberC,
+        memberB -> memberC,
+        memberD -> memberC,
+        memberE -> memberC)
+
+      def runWithSeenBy(seen: Set[Member]): (DowningStrategy.Decision, Set[UniqueAddress]) = {
+        val km = new KeepMajority(selfDc, role = None, selfUniqueAddress = memberD.uniqueAddress)
+        allFive.foreach(km.add)
+        val r = createReachability(edges)
+        km.setReachability(r)
+        List(memberA, memberB, memberC).foreach(km.addUnreachable)
+        km.setSeenBy(seen.map(_.address))
+        val d = km.decide()
+        (d, km.nodesToDown(d))
+      }
+
+      val expectedDown = Set(memberA, memberB, memberC).map(_.uniqueAddress)
+
+      // Variant 1: seenBy = {A, D, E} (B has not seen latest gossip)
+      val (dec1, downed1) = runWithSeenBy(Set(memberA, memberD, memberE))
+      dec1 should ===(DownIndirectlyConnected)
+      downed1 should ===(expectedDown)
+
+      // Variant 2: seenBy = {D, E} (neither A nor B has seen latest gossip)
+      val (dec2, downed2) = runWithSeenBy(Set(memberD, memberE))
+      dec2 should ===(DownIndirectlyConnected)
+      downed2 should ===(expectedDown)
+
+      // Variant 3: 4-node cluster where lowest-address A crashed, B <-> C indirectly connected, seenBy = {C, D}
+      val km4 = new KeepMajority(selfDc, role = None, selfUniqueAddress = memberD.uniqueAddress)
+      List(memberA, memberB, memberC, memberD).foreach(km4.add)
+      km4.setReachability(
+        createReachability(
+          List(memberB -> memberC, memberC -> memberB, memberB -> memberA, memberC -> memberA, memberD -> memberA)))
+      List(memberA, memberB, memberC).foreach(km4.addUnreachable)
+      km4.setSeenBy(Set(memberC.address, memberD.address))
+      km4.decide() should ===(DownIndirectlyConnected)
+      km4.nodesToDown() should ===(Set(memberA, memberB, memberC).map(_.uniqueAddress))
+
+      // Variant 4: Minority S1 = {A, B} | Majority S2 = {(C, D, E)} where all unreachable S2 members lie in a
+      // pre-partition remote cycle (so unreachable.diff(indirectlyConnected) is empty): minority S1 must down itself.
+      val kmRemoteCycle = new KeepMajority(selfDc, role = None, selfUniqueAddress = memberA.uniqueAddress)
+      allFive.foreach(kmRemoteCycle.add)
+      val remoteCycleEdges = List(
+        memberA -> memberC,
+        memberA -> memberD,
+        memberA -> memberE,
+        memberB -> memberC,
+        memberB -> memberD,
+        memberB -> memberE,
+        memberC -> memberD,
+        memberD -> memberE,
+        memberE -> memberC)
+      kmRemoteCycle.setReachability(createReachability(remoteCycleEdges))
+      List(memberC, memberD, memberE).foreach(kmRemoteCycle.addUnreachable)
+      kmRemoteCycle.setSeenBy(Set(memberA.address, memberB.address))
+      Set(memberA.uniqueAddress, memberB.uniqueAddress).subsetOf(kmRemoteCycle.nodesToDown()) should ===(true)
+    }
+
+    "accept late successful lease release after local safety timeout and stop retrying when a retry returns false" in {
+      val shortTimeoutSettings = new LeaseSettings(
+        "pekko-sbr",
+        "test",
+        new TimeoutSettings(1.second, 2.minutes, 50.millis),
+        ConfigFactory.empty)
+
+      // Case 1: Timed-out pending release does not trigger overlapping concurrent release(), and when the pending
+      // release completes late with true (even if a subsequent release() would return false), SBR transitions to NoLease.
+      val lease1 = new TestLease(shortTimeoutSettings, extSystem)
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        lease1,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB, memberC)
+        leader(memberA)
+        unreachable(memberB)
+        lease1.setNextAcquireResult(Future.successful(true))
+        tick()
+        lease1.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberB)
+
+        lease1.setNextCheckLeaseResult(true)
+        remove(memberB)
+
+        val slowReleasePromise = scala.concurrent.Promise[Boolean]()
+        lease1.setNextReleaseResult(slowReleasePromise.future)
+        tick()
+        lease1.probe.expectMsgType[TestLease.ReleaseReq]
+
+        // Wait past local safety timeout (2 * 50ms = 100ms); idle ticks must NOT issue a concurrent release()
+        // while slowReleasePromise is still pending.
+        val timeoutDeadline = Deadline.now + 140.millis
+        awaitAssert(timeoutDeadline.isOverdue() should ===(true), max = 2.seconds)
+        tick()
+        lease1.probe.expectNoMessage(120.millis)
+
+        // Arm false for any future release() call, then complete the timed-out release with true
+        lease1.setNextCheckLeaseResult(false)
+        lease1.setNextReleaseResult(Future.successful(false))
+        slowReleasePromise.success(true)
+
+        // Late true is accepted -> releaseLeaseCondition reaches NoLease and subsequent ticks do not call release()
+        tick()
+        tick()
+        lease1.probe.expectNoMessage(150.millis)
+        stop()
+      }
+
+      // Case 2: First release fails (e.g. client timeout after backend released the lease) and retry returns false
+      // with checkLease() == false -> SBR stops retrying instead of calling release() on every tick forever.
+      val lease2 = new TestLease(shortTimeoutSettings, extSystem)
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        lease2,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB, memberC)
+        leader(memberA)
+        unreachable(memberB)
+        lease2.setNextAcquireResult(Future.successful(true))
+        tick()
+        lease2.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberB)
+
+        lease2.setNextCheckLeaseResult(true)
+        remove(memberB)
+
+        // Attempt 1 fails with an exception while backend actually dropped lease ownership (checkLease -> false)
+        lease2.setNextReleaseResult(Future.failed(new RuntimeException("client timeout after backend release")))
+        tick()
+        lease2.probe.expectMsgType[TestLease.ReleaseReq]
+
+        // Allow failure message to be processed, then retry returns false with checkLease() == false
+        lease2.setNextCheckLeaseResult(false)
+        lease2.setNextReleaseResult(Future.successful(false))
+        awaitAssert(
+          {
+            tick()
+            lease2.probe.expectMsgType[TestLease.ReleaseReq](150.millis)
+          },
+          max = 2.seconds)
+
+        // Condition must now be NoLease (with uncertain lease state), so further ticks do NOT retry release() forever
+        lease2.setNextReleaseResult(Future.successful(false))
+        tick()
+        tick()
+        lease2.probe.expectNoMessage(150.millis)
+        stop()
+      }
+
+      // Case 3: Stale successful release arriving before a retry that returns false leaves condition at NoLease
+      // and never loops, and a late release completing after re-acquire marks lease state uncertain again.
+      val lease3 = new TestLease(shortTimeoutSettings, extSystem)
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        lease3,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB, memberC, memberD)
+        leader(memberA)
+        unreachable(memberB)
+        lease3.setNextAcquireResult(Future.successful(true))
+        tick()
+        lease3.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberB)
+
+        lease3.setNextCheckLeaseResult(true)
+        remove(memberB)
+
+        val hungRelease = scala.concurrent.Promise[Boolean]()
+        lease3.setNextReleaseResult(hungRelease.future)
+        tick()
+        lease3.probe.expectMsgType[TestLease.ReleaseReq]
+
+        // Incident 2 occurs after release safety timeout and re-acquires the lease
+        unreachable(memberC)
+        lease3.setNextAcquireResult(Future.successful(true))
+        awaitAssert(
+          {
+            tick()
+            lease3.probe.expectMsgType[TestLease.AcquireReq](150.millis)
+          },
+          max = 3.seconds)
+        expectDownCalled(memberC)
+        a ! MemberDowned(downed(memberC))
+
+        // Timed-out release from before the re-acquire now completes with true in the backend!
+        // Ensure the piped late release completion is processed first; even though checkLease() still reports true
+        // locally, the subsequent incident (memberD) MUST skip the fast path and re-acquire explicitly.
+        EventFilter
+          .warning(start = "SBR received late successful completion for timed-out lease release", occurrences = 1)
+          .intercept {
+            hungRelease.success(true)
+          }
+        unreachable(memberD)
+        lease3.setNextAcquireResult(Future.successful(true))
+        tick()
+        lease3.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberD)
+        stop()
+      }
+
+      // Case 4: A stale successful release result arriving from the same acquire epoch followed by a retry
+      // result that returns false reaches NoLease and never loops.
+      val lease4 = new TestLease(shortTimeoutSettings, extSystem)
+      new SetupLeaseMajority(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        role = None,
+        lease4,
+        tickInterval = 100.seconds,
+        releaseAfter = Duration.Zero) {
+        memberUp(memberA, memberB, memberC)
+        leader(memberA)
+        unreachable(memberB)
+        lease4.setNextAcquireResult(Future.successful(true))
+        tick()
+        lease4.probe.expectMsgType[TestLease.AcquireReq]
+        expectDownCalled(memberB)
+
+        lease4.setNextCheckLeaseResult(true)
+        remove(memberB)
+
+        val retryPromise = scala.concurrent.Promise[Boolean]()
+        lease4.setNextReleaseResult(retryPromise.future)
+        tick()
+        lease4.probe.expectMsgType[TestLease.ReleaseReq]
+
+        // Earlier timed-out attempt from the same acquire epoch (epoch = 1) succeeds first, followed by retry returning false
+        a ! SplitBrainResolver.ReleaseLeaseAttemptResult(id = -1L, epoch = 1L, released = true, failed = false)
+        lease4.setNextCheckLeaseResult(false)
+        retryPromise.success(false)
+
+        // Lease condition must remain NoLease with zero subsequent release() retries
+        lease4.setNextReleaseResult(Future.successful(false))
+        tick()
+        tick()
+        lease4.probe.expectNoMessage(150.millis)
+        stop()
+      }
+    }
+
+    "not leak the lease when an acquire() is still pending across an SBR actor restart" in {
+      case object SimulateCrash
+      val supervisorProps = (createStrategy: () => DowningStrategy, probeRef: ActorRef) =>
+        Props(new pekko.actor.Actor {
+          override val supervisorStrategy: pekko.actor.SupervisorStrategy =
+            pekko.actor.OneForOneStrategy() {
+              case _: RuntimeException => pekko.actor.SupervisorStrategy.Restart
+            }
+          val child: ActorRef = context.actorOf(
+            Props(new DowningTestActor(
+              stableAfter = Duration.Zero,
+              createStrategy(),
+              probeRef,
+              memberA.uniqueAddress,
+              selfDc,
+              downAllWhenUnstable = Duration.Zero,
+              tick = 100.seconds) {
+              override def waitingForLease(decision: AcquireLeaseDecision): Receive =
+                ({
+                  case SimulateCrash => throw new RuntimeException("simulated SBR failure while acquire is pending")
+                }: Receive).orElse(super.waitingForLease(decision))
+            }))
+          override def receive: Receive = {
+            case msg => child.forward(msg)
+          }
+        })
+
+      // Case 1: Restart while acquire() is in flight, cluster is healthy after restart -> late AcquireLeaseCompleted(true)
+      // schedules release and releases the lease on tick.
+      val sharedLease1 = new TestLease(testLeaseSettings, extSystem)
+      val pendingAcquire1 = scala.concurrent.Promise[Boolean]()
+      sharedLease1.setNextAcquireResult(pendingAcquire1.future)
+      val sup1 = system.actorOf(
+        supervisorProps(
+          () =>
+            new LeaseMajority(
+              selfDc,
+              role = None,
+              sharedLease1,
+              acquireLeaseDelayForMinority = 20.millis,
+              releaseAfter = Duration.Zero,
+              selfUniqueAddress = memberA.uniqueAddress),
+          testActor))
+      try {
+        List(memberA, memberB, memberC).foreach(m => sup1 ! MemberUp(m))
+        sup1 ! LeaderChanged(Some(memberA.address))
+        sup1 ! UnreachableMember(memberB)
+        sup1 ! SplitBrainResolver.Tick
+        sharedLease1.probe.expectMsgType[TestLease.AcquireReq]
+
+        // Actor crashes and restarts while acquire() is still pending (checkLease() is still false during preStart!)
+        EventFilter[RuntimeException](message = "simulated SBR failure while acquire is pending", occurrences = 1)
+          .intercept {
+            sup1 ! SimulateCrash
+          }
+
+        // Replay healthy post-restart cluster state
+        List(memberA, memberB, memberC).foreach(m => sup1 ! MemberUp(m))
+        sup1 ! LeaderChanged(Some(memberA.address))
+
+        // Now the pre-restart acquire() completes with true!
+        sharedLease1.setNextCheckLeaseResult(true)
+        sharedLease1.setNextReleaseResult(Future.successful(true))
+        pendingAcquire1.success(true)
+
+        // Next tick must release the lease instead of leaking it with NoLease
+        awaitAssert(
+          {
+            sup1 ! SplitBrainResolver.Tick
+            sharedLease1.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+          },
+          max = 3.seconds)
+      } finally {
+        system.stop(sup1)
+      }
+
+      // Case 2: Late pre-restart acquire() completes BEFORE post-restart initial state finishes replaying,
+      // and a Down member C still exists -> must retain lease until C is removed, then release.
+      val sharedLease2 = new TestLease(testLeaseSettings, extSystem)
+      val pendingAcquire2 = scala.concurrent.Promise[Boolean]()
+      sharedLease2.setNextAcquireResult(pendingAcquire2.future)
+      val sup2 = system.actorOf(
+        supervisorProps(
+          () =>
+            new LeaseMajority(
+              selfDc,
+              role = None,
+              sharedLease2,
+              acquireLeaseDelayForMinority = 20.millis,
+              releaseAfter = Duration.Zero,
+              selfUniqueAddress = memberA.uniqueAddress),
+          testActor))
+      try {
+        List(memberA, memberB, memberC).foreach(m => sup2 ! MemberUp(m))
+        sup2 ! LeaderChanged(Some(memberA.address))
+        sup2 ! UnreachableMember(memberC)
+        sup2 ! SplitBrainResolver.Tick
+        sharedLease2.probe.expectMsgType[TestLease.AcquireReq]
+
+        EventFilter[RuntimeException](message = "simulated SBR failure while acquire is pending", occurrences = 1)
+          .intercept {
+            sup2 ! SimulateCrash
+          }
+
+        // Pre-restart acquire completes with true BEFORE MemberUp(self) / MemberDowned(C) arrive!
+        sharedLease2.setNextCheckLeaseResult(true)
+        sharedLease2.setNextReleaseResult(Future.successful(true))
+        pendingAcquire2.success(true)
+
+        // Deliver post-restart cluster state with memberC Down
+        sup2 ! MemberDowned(downed(memberC))
+        sup2 ! MemberUp(memberA)
+        sup2 ! MemberUp(memberB)
+        sup2 ! LeaderChanged(Some(memberA.address))
+
+        // Must NOT release lease while memberC is still Down
+        sup2 ! SplitBrainResolver.Tick
+        sharedLease2.probe.expectNoMessage(200.millis)
+
+        // Once memberC is removed, lease is released
+        sup2 ! MemberRemoved(downed(memberC).copy(status = MemberStatus.Removed), MemberStatus.Down)
+        awaitAssert(
+          {
+            sup2 ! SplitBrainResolver.Tick
+            sharedLease2.probe.expectMsgType[TestLease.ReleaseReq](200.millis)
+          },
+          max = 3.seconds)
+      } finally {
+        system.stop(sup2)
+      }
+    }
+
+    "handle StaticQuorum surge-2 vs one-at-a-time rolling upgrades and KeepOldest/KeepMajority unreachable Joining nodes without unnecessary DownAll" in {
+      // 1. StaticQuorum (5 Up nodes, quorum-size = 3):
+      // One-at-a-time upgrade (A Leaving, B/C/D Up reachable; E crashed, F Joining unreachable) -> DownUnreachable
+      val sqOneAtATime = new StaticQuorum(selfDc, quorumSize = 3, role = None, memberB.uniqueAddress)
+      val fJoining = joining(memberF)
+      val gJoining = joining(memberG)
+      List(leaving(memberA), memberB, memberC, memberD, memberE, fJoining).foreach(sqOneAtATime.add)
+      List(memberE, fJoining).foreach(sqOneAtATime.addUnreachable)
+      sqOneAtATime.decide() should ===(DownUnreachable)
+      sqOneAtATime.nodesToDown() should ===(Set(memberE.uniqueAddress, fJoining.uniqueAddress))
+
+      // Surge-2 upgrade (A, B Leaving, C, D Up reachable; E Up + F, G Joining unreachable) -> DownAll for safety
+      val sqSurge2 = new StaticQuorum(selfDc, quorumSize = 3, role = None, memberC.uniqueAddress)
+      List(leaving(memberA), leaving(memberB), memberC, memberD, memberE, fJoining, gJoining).foreach(sqSurge2.add)
+      List(memberE, fJoining, gJoining).foreach(sqSurge2.addUnreachable)
+      sqSurge2.decide() should ===(DownAll)
+
+      // 2. KeepOldest (down-if-alone = on) and KeepMajority with 1 Up node + 2 unreachable Joining nodes:
+      // Because no Up/Leaving member is unreachable in selfDc, the unreachable Joining nodes cannot be promoted to Up
+      // on the other side; SBR downs only the unreachable Joining nodes and keeps the single Up node running.
+      new SetupKeepOldest(
+        stableAfter = Duration.Zero,
+        memberA.uniqueAddress,
+        downIfAlone = true,
+        role = None) {
+        val bJoining = joining(memberB)
+        val cJoining = joining(memberC)
+        memberUp(memberA)
+        a ! MemberJoined(bJoining)
+        a ! MemberJoined(cJoining)
+        leader(memberA)
+        unreachable(bJoining, cJoining)
+        tick()
+        expectDownCalled(bJoining, cJoining)
+        stop()
+      }
+
+      val kmSingleUp = new KeepMajority(selfDc, role = None, memberA.uniqueAddress)
+      List(memberA, joining(memberB), joining(memberC)).foreach(kmSingleUp.add)
+      List(joining(memberB), joining(memberC)).foreach(kmSingleUp.addUnreachable)
+      kmSingleUp.decide() should ===(DownUnreachable)
+      kmSingleUp.nodesToDown() should ===(Set(memberB.uniqueAddress, memberC.uniqueAddress))
+    }
+
   }
 
   "Split Brain Resolver downing provider" must {
