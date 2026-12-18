@@ -209,7 +209,11 @@ private[pekko] object Running {
 
       val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
         case None          => OptionVal.None
-        case Some(handler) => OptionVal.Some(handler.updateHandler(state.state, stateAfterApply.state, cmd))
+        case Some(handler) =>
+          OptionVal.Some(
+            java.util.Objects.requireNonNull(
+              handler.updateHandler(state.state, stateAfterApply.state, cmd),
+              "ChangeEventHandler.updateHandler must not return null"))
       }
 
       val newState2 =
@@ -225,7 +229,11 @@ private[pekko] object Running {
 
       val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
         case None          => OptionVal.None
-        case Some(handler) => OptionVal.Some(handler.deleteHandler(state.state, cmd))
+        case Some(handler) =>
+          OptionVal.Some(
+            java.util.Objects.requireNonNull(
+              handler.deleteHandler(state.state, cmd),
+              "ChangeEventHandler.deleteHandler must not return null"))
       }
 
       val nextState = internalDelete(setup.context, cmd, state, changeEvent)

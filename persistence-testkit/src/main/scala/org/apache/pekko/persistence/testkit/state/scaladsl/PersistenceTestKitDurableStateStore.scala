@@ -66,14 +66,20 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
   private val persistence = Persistence(system)
   private var store = Map.empty[String, Record[A]]
 
+  @volatile private var clearedGlobalOffset: Long = 0L
+  @volatile private var clearedOffsetByPid: Map[String, Long] = Map.empty
+
   private[pekko] def clearAll(): Unit = this.synchronized {
     store = Map.empty
     changeEvents = Vector.empty
+    clearedGlobalOffset = lastGlobalOffset.get()
+    clearedOffsetByPid = Map.empty
   }
 
   private[pekko] def clearByPersistenceId(persistenceId: String): Unit = this.synchronized {
     store = store - persistenceId
     changeEvents = changeEvents.filterNot(_.persistenceId == persistenceId)
+    clearedOffsetByPid = clearedOffsetByPid.updated(persistenceId, lastGlobalOffset.get())
   }
 
   private val (publisher, changesSource) =
@@ -163,6 +169,12 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
           val updatedRecord = Record[A](globalOffset, persistenceId, revision, None, record.tag)
           store = store + (persistenceId -> updatedRecord)
           publisher ! updatedRecord
+          storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
+        case None if changeEvent.isDefined =>
+          val globalOffset = lastGlobalOffset.incrementAndGet()
+          val deletedRecord = Record[A](globalOffset, persistenceId, revision, None, "")
+          store = store + (persistenceId -> deletedRecord)
+          publisher ! deletedRecord
           storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
         case None => // ignore
       }
@@ -299,9 +311,13 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       case offset               =>
         throw new UnsupportedOperationException(s"$offset not supported in PersistenceTestKitDurableStateStore.")
     }
-    env =>
+    env => {
+      val envOffset = changeEventOffset(env)
       env.entityType == entityType && env.slice >= minSlice && env.slice <= maxSlice &&
-      changeEventOffset(env) > fromOffset
+      envOffset > fromOffset &&
+      envOffset > clearedGlobalOffset &&
+      envOffset > clearedOffsetByPid.getOrElse(env.persistenceId, EarliestOffset)
+    }
   }
 
   /**
