@@ -15,13 +15,17 @@ package org.apache.pekko.cluster.sbr
 
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.concurrent.ExecutionContext
+import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.actor.Actor
 import pekko.actor.Address
+import pekko.actor.DeadLetterSuppression
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.Props
 import pekko.actor.Stash
@@ -38,6 +42,7 @@ import pekko.cluster.MemberStatus
 import pekko.cluster.Reachability
 import pekko.cluster.UniqueAddress
 import pekko.cluster.sbr.DowningStrategy.Decision
+import pekko.coordination.lease.scaladsl.Lease
 import pekko.event.DiagnosticMarkerBusLoggingAdapter
 import pekko.event.Logging
 import pekko.pattern.pipe
@@ -66,7 +71,17 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
    */
   final case class ReleaseLeaseResult(released: Boolean)
 
-  private[sbr] final case class ReleaseLeaseAttemptResult(id: Long, released: Boolean)
+  // Unique across actor restarts within the JVM because a restarted actor shares the same ActorRef and mailbox.
+  private val leaseAttemptCounter = new AtomicLong(0L)
+  private[sbr] def nextLeaseAttemptId(): Long = leaseAttemptCounter.incrementAndGet()
+
+  private[sbr] final case class AcquireLeaseCompleted(id: Long, holdingLease: Boolean) extends DeadLetterSuppression
+  private[sbr] final case class ReleaseLeaseAttemptResult(
+      id: Long,
+      epoch: Long,
+      released: Boolean,
+      failed: Boolean)
+      extends DeadLetterSuppression
   private[sbr] final case class ReleaseLeaseTimeout(id: Long)
   private[sbr] case object ReleaseLeaseTimeoutKey
 
@@ -138,6 +153,14 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       cluster.sendCurrentClusterState(self)
     }
   }
+
+  override protected[sbr] def onLateAcquiredLeaseBeforeSelfReady(): Unit = {
+    if (!hasWaitingForInitialStateForInheritedLease) {
+      requestInitialClusterStateForInheritedLease()
+      cluster.sendCurrentClusterState(self)
+    }
+  }
+
   override def postStop(): Unit = {
     cluster.unsubscribe(self)
     context.system.eventStream.unsubscribe(self, classOf[ThisActorSystemQuarantinedEvent])
@@ -190,6 +213,16 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       throw new IllegalStateException(s"Unexpected use of releaseLeaseAfter for strategy [${other.getClass.getName}]")
   }
 
+  // Local safety timeout strictly longer than operationTimeout so the lease implementation's own operation
+  // timeout normally resolves first, while still unblocking SBR if a broken lease future hangs indefinitely.
+  private def releaseLeaseSafetyTimeout(l: Lease): FiniteDuration = {
+    val opTimeout = l.settings.timeoutSettings.operationTimeout
+    if (opTimeout > Duration.Zero) opTimeout * 2
+    else if (l.settings.timeoutSettings.heartbeatTimeout > Duration.Zero)
+      l.settings.timeoutSettings.heartbeatTimeout
+    else releaseLeaseAfter.max(1.second)
+  }
+
   def tickInterval: FiniteDuration = 1.second
 
   timers.startTimerWithFixedDelay(Tick, Tick, tickInterval)
@@ -233,19 +266,27 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   }
 
   private var releaseLeaseCondition: ReleaseLeaseCondition = NoLease
-  private var nextReleaseLeaseId: Long = 0L
+  private var leaseAcquireEpoch: Long = 0L
+  private var activeAcquireAttemptId: Option[Long] = None
   private var inFlightReleaseLeaseId: Option[Long] = None
+  private var pendingReleaseEpochs: Map[Long, Long] = Map.empty
+  private var failedReleaseCountInEpoch: Int = 0
   private var releaseLeaseUncertain: Boolean = false
   private var inheritedLeasePending: Boolean = false
   private var waitingForInitialStateForInheritedLease: Boolean = false
+  private var restarting: Boolean = false
 
   private def isReleasingLease: Boolean = inFlightReleaseLeaseId.isDefined
+  private def hasPendingReleaseFuture: Boolean = pendingReleaseEpochs.nonEmpty
 
   protected[sbr] def hasInheritedLeasePending: Boolean = inheritedLeasePending
+  protected[sbr] def hasWaitingForInitialStateForInheritedLease: Boolean = waitingForInitialStateForInheritedLease
 
   protected[sbr] def requestInitialClusterStateForInheritedLease(): Unit = {
     waitingForInitialStateForInheritedLease = true
   }
+
+  protected[sbr] def onLateAcquiredLeaseBeforeSelfReady(): Unit = ()
 
   private def selfReadyForInheritedLease: Boolean =
     selfMemberAdded || strategy.allMembersInDC.exists(m =>
@@ -263,14 +304,14 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
         val downedMembers = downedOtherMembersInDc
         if (downedMembers.nonEmpty) {
           log.info(
-            "SBR started while lease is already held and [{}] member(s) are Down; " +
+            "SBR holds an inherited lease while [{}] member(s) are Down; " +
             "waiting for downed members [{}] to be removed before releasing lease",
             downedMembers.size,
             downedMembers.mkString(", "))
           releaseLeaseCondition = ReleaseLeaseCondition.WhenMembersRemoved(downedMembers)
         } else {
           log.info(
-            "SBR started while lease is already held; scheduling lease release after [{} ms]",
+            "SBR holds an inherited lease; scheduling lease release after [{} ms]",
             releaseLeaseAfter.toMillis)
           releaseLeaseCondition = ReleaseLeaseCondition.WhenTimeElapsed(Deadline.now + releaseLeaseAfter)
         }
@@ -354,14 +395,27 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   override def preStart(): Unit = {
     super.preStart()
     if (releaseLeaseCondition == NoLease && strategy.lease.exists(_.checkLease())) {
+      leaseAcquireEpoch += 1L
+      failedReleaseCountInEpoch = 0
       inheritedLeasePending = true
       log.info(
         "SBR started while lease is already held; waiting for initial cluster state before scheduling lease release")
     }
   }
 
+  override def preRestart(reason: Throwable, message: Option[Any]): Unit = {
+    restarting = true
+    // InitialStateAsEvents on restart re-delivers current cluster state into a fresh DowningStrategy;
+    // drop stashed pre-restart ClusterDomainEvents so stale unreachability/member events cannot pollute it.
+    unstashAll {
+      case _: ClusterDomainEvent => false
+      case _                     => true
+    }
+    super.preRestart(reason, message)
+  }
+
   override def postStop(): Unit = {
-    if (releaseLeaseCondition != NoLease || inheritedLeasePending) {
+    if (!restarting && (releaseLeaseCondition != NoLease || inheritedLeasePending)) {
       log.info(
         "SBR is stopped and owns the lease. The lease will not be released until after the " +
         "lease heartbeat-timeout.")
@@ -370,23 +424,26 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   }
 
   def receive: Receive = {
-    case _: CurrentClusterState                     => currentClusterStateReceived()
-    case SeenChanged(_, seenBy)                     => seenChanged(seenBy)
-    case MemberJoined(m)                            => addJoining(m)
-    case MemberWeaklyUp(m)                          => addWeaklyUp(m)
-    case MemberUp(m)                                => addUp(m)
-    case MemberLeft(m)                              => leaving(m)
-    case MemberExited(m)                            => exited(m)
-    case UnreachableMember(m)                       => unreachableMember(m)
-    case MemberDowned(m)                            => downed(m)
-    case ReachableMember(m)                         => reachableMember(m)
-    case ReachabilityChanged(r)                     => reachabilityChanged(r)
-    case MemberRemoved(m, _)                        => remove(m)
-    case UnreachableDataCenter(dc)                  => unreachableDataCenter(dc)
-    case ReachableDataCenter(dc)                    => reachableDataCenter(dc)
-    case LeaderChanged(leaderOption)                => leaderChanged(leaderOption)
-    case ReleaseLeaseResult(released)               => releaseLeaseResult(released)
-    case ReleaseLeaseAttemptResult(id, released)    => releaseLeaseAttemptResult(id, released)
+    case _: CurrentClusterState                                 => currentClusterStateReceived()
+    case SeenChanged(_, seenBy)                                 => seenChanged(seenBy)
+    case MemberJoined(m)                                        => addJoining(m)
+    case MemberWeaklyUp(m)                                      => addWeaklyUp(m)
+    case MemberUp(m)                                            => addUp(m)
+    case MemberLeft(m)                                          => leaving(m)
+    case MemberExited(m)                                        => exited(m)
+    case UnreachableMember(m)                                   => unreachableMember(m)
+    case MemberDowned(m)                                        => downed(m)
+    case ReachableMember(m)                                     => reachableMember(m)
+    case ReachabilityChanged(r)                                 => reachabilityChanged(r)
+    case MemberRemoved(m, _)                                    => remove(m)
+    case UnreachableDataCenter(dc)                              => unreachableDataCenter(dc)
+    case ReachableDataCenter(dc)                                => reachableDataCenter(dc)
+    case LeaderChanged(leaderOption)                            => leaderChanged(leaderOption)
+    case AcquireLeaseCompleted(_, holdingLease)                 => lateAcquireLeaseResult(holdingLease)
+    case AcquireLeaseResult(holdingLease)                       => lateAcquireLeaseResult(holdingLease)
+    case ReleaseLeaseResult(released)                           => releaseLeaseResult(released)
+    case ReleaseLeaseAttemptResult(id, epoch, released, failed) =>
+      releaseLeaseAttemptResult(id, epoch, released, failed)
     case ReleaseLeaseTimeout(id)                    => releaseLeaseTimeout(id)
     case Tick                                       => tick()
     case ThisActorSystemQuarantinedEvent(_, remote) => thisActorSystemWasQuarantined(remote)
@@ -396,6 +453,27 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private def currentClusterStateReceived(): Unit = {
     waitingForInitialStateForInheritedLease = false
     resolveInheritedLeaseIfNeeded()
+  }
+
+  private def lateAcquireLeaseResult(holdingLease: Boolean): Unit = {
+    if (holdingLease) {
+      leaseAcquireEpoch += 1L
+      failedReleaseCountInEpoch = 0
+      releaseLeaseUncertain = false
+      if (releaseLeaseCondition == NoLease && !inheritedLeasePending) {
+        inheritedLeasePending = true
+        if (!selfReadyForInheritedLease) {
+          log.info(
+            "SBR received late lease acquire completion before initial cluster state; " +
+            "deferring lease release scheduling until initial cluster state arrives")
+          onLateAcquiredLeaseBeforeSelfReady()
+        } else {
+          resolveInheritedLeaseIfNeeded()
+        }
+      }
+    } else {
+      log.debug("Ignoring late AcquireLeaseResult(false) in default receive state")
+    }
   }
 
   private def leaderChanged(leaderOption: Option[Address]): Unit = {
@@ -444,11 +522,14 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
                   ClusterLogMarker.sbrLeaseAcquired(decision),
                   "SBR has acquired lease for decision [{}]",
                   decision)
+                leaseAcquireEpoch += 1L
+                failedReleaseCountInEpoch = 0
                 val downedNodes = actOnDecision(decision)
                 updateReleaseLeaseCondition(downedNodes)
               } else {
+                activeAcquireAttemptId = None
                 if (decision.acquireDelay == Duration.Zero)
-                  acquireLease() // reply message is AcquireLeaseResult
+                  acquireLease() // reply message is AcquireLeaseCompleted
                 else {
                   log.debug("SBR delayed attempt to acquire lease for [{} ms]", decision.acquireDelay.toMillis)
                   timers.startSingleTimer(AcquireLease, AcquireLease, decision.acquireDelay)
@@ -469,7 +550,7 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       releaseLeaseCondition match {
         case ReleaseLeaseCondition.WhenTimeElapsed(deadline) =>
           if (deadline.isOverdue())
-            releaseLease() // reply message is ReleaseLeaseResult, which will update the releaseLeaseCondition
+            releaseLease() // reply message is ReleaseLeaseAttemptResult, which will update the releaseLeaseCondition
         case _ =>
         // no lease or first waiting for downed nodes to be removed
       }
@@ -488,50 +569,83 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private def acquireLease(): Unit = {
     log.debug("SBR trying to acquire lease")
     implicit val ec: ExecutionContext = internalDispatcher
-    strategy.lease.foreach(
-      _.acquire()
+    strategy.lease.foreach { l =>
+      val id = nextLeaseAttemptId()
+      activeAcquireAttemptId = Some(id)
+      Future
+        .fromTry(Try(l.acquire()))
+        .flatten
         .recover {
           case t =>
             log.error(t, "SBR acquire of lease failed")
             false
         }
-        .map(AcquireLeaseResult.apply)
-        .pipeTo(self))
+        .map(AcquireLeaseCompleted(id, _))
+        .pipeTo(self)
+    }
+  }
+
+  private def completeAcquireForDecision(decision: AcquireLeaseDecision, holdingLease: Boolean): Unit = {
+    activeAcquireAttemptId = None
+    releaseLeaseUncertain = false
+    failedReleaseCountInEpoch = 0
+    if (holdingLease) {
+      leaseAcquireEpoch += 1L
+      log.info(ClusterLogMarker.sbrLeaseAcquired(decision), "SBR acquired lease for decision [{}]", decision)
+      val downedNodes = actOnDecision(decision)
+      updateReleaseLeaseCondition(downedNodes)
+    } else {
+      val reverseDecision = strategy.reverseDecision(decision)
+      log.info(
+        ClusterLogMarker.sbrLeaseDenied(reverseDecision),
+        "SBR couldn't acquire lease, reverse decision [{}] to [{}]",
+        decision,
+        reverseDecision)
+      actOnDecision(reverseDecision)
+      inheritedLeasePending = false
+      waitingForInitialStateForInheritedLease = false
+      releaseLeaseCondition = NoLease
+    }
+
+    unstashAll()
+    context.become(receive)
   }
 
   def waitingForLease(decision: AcquireLeaseDecision): Receive = {
     case AcquireLease =>
-      acquireLease() // reply message is LeaseResult
+      if (activeAcquireAttemptId.isEmpty)
+        acquireLease() // reply message is AcquireLeaseCompleted
 
-    case AcquireLeaseResult(holdingLease) =>
-      releaseLeaseUncertain = false
-      if (holdingLease) {
-        log.info(ClusterLogMarker.sbrLeaseAcquired(decision), "SBR acquired lease for decision [{}]", decision)
-        val downedNodes = actOnDecision(decision)
-        updateReleaseLeaseCondition(downedNodes)
-      } else {
-        val reverseDecision = strategy.reverseDecision(decision)
+    case AcquireLeaseCompleted(id, holdingLease) =>
+      if (activeAcquireAttemptId.contains(id)) {
+        completeAcquireForDecision(decision, holdingLease)
+      } else if (holdingLease) {
         log.info(
-          ClusterLogMarker.sbrLeaseDenied(reverseDecision),
-          "SBR couldn't acquire lease, reverse decision [{}] to [{}]",
-          decision,
-          reverseDecision)
-        actOnDecision(reverseDecision)
-        inheritedLeasePending = false
-        waitingForInitialStateForInheritedLease = false
-        releaseLeaseCondition = NoLease
+          "SBR received lease acquired completion from earlier attempt [{}] while waiting for lease; " +
+          "recording inherited lease ownership",
+          id)
+        leaseAcquireEpoch += 1L
+        failedReleaseCountInEpoch = 0
+        releaseLeaseUncertain = false
+        inheritedLeasePending = true
+      } else {
+        log.debug("Ignoring stale failed acquire lease result for earlier attempt [{}]", id)
       }
 
-      unstashAll()
-      context.become(receive)
+    case AcquireLeaseResult(holdingLease) =>
+      completeAcquireForDecision(decision, holdingLease)
 
     case ReleaseLeaseResult(_) =>
       inFlightReleaseLeaseId = None
       timers.cancel(ReleaseLeaseTimeoutKey)
-    case ReleaseLeaseAttemptResult(id, _) =>
+    case ReleaseLeaseAttemptResult(id, epoch, released, _) =>
+      pendingReleaseEpochs -= id
       if (inFlightReleaseLeaseId.contains(id)) {
         inFlightReleaseLeaseId = None
         timers.cancel(ReleaseLeaseTimeoutKey)
+      }
+      if (released && epoch < leaseAcquireEpoch) {
+        releaseLeaseUncertain = true
       }
     case ReleaseLeaseTimeout(id) =>
       if (inFlightReleaseLeaseId.contains(id)) {
@@ -543,25 +657,50 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
       stash()
   }
 
-  private def releaseLeaseAttemptResult(id: Long, released: Boolean): Unit = {
+  private def releaseLeaseAttemptResult(id: Long, epoch: Long, released: Boolean, failed: Boolean): Unit = {
+    pendingReleaseEpochs -= id
     if (inFlightReleaseLeaseId.contains(id)) {
       inFlightReleaseLeaseId = None
       timers.cancel(ReleaseLeaseTimeoutKey)
-      releaseLeaseResult(released)
+    }
+    if (epoch < leaseAcquireEpoch) {
+      if (released) {
+        log.warning(
+          "SBR received late successful completion for timed-out lease release attempt [{}] after a newer lease " +
+          "acquisition; marking cached lease state uncertain so subsequent decisions re-acquire explicitly",
+          id)
+        releaseLeaseUncertain = true
+      } else {
+        log.debug("Ignoring stale release lease result [{}] for attempt [{}] from earlier epoch", released, id)
+      }
+    } else if (released) {
+      failedReleaseCountInEpoch = 0
+      releaseLeaseResult(true)
     } else {
-      log.debug("Ignoring stale release lease result [{}] for attempt [{}]", released, id)
+      failedReleaseCountInEpoch += 1
+      releaseLeaseUncertain = true
+      if (releaseLeaseCondition != NoLease) {
+        val stillDefinitelyHeld = strategy.lease.exists(_.checkLease())
+        if (!stillDefinitelyHeld && (!failed || failedReleaseCountInEpoch >= 2)) {
+          log.warning(
+            "SBR lease release attempt [{}] did not release the lease and checkLease() is false; " +
+            "stopping release retries while keeping lease state uncertain",
+            id)
+          releaseLeaseCondition = NoLease
+        }
+      }
     }
   }
 
   private def releaseLeaseTimeout(id: Long): Unit = {
     if (inFlightReleaseLeaseId.contains(id)) {
+      val timeoutMs = strategy.lease.map(releaseLeaseSafetyTimeout(_).toMillis).getOrElse(0L)
       log.warning(
-        "SBR lease release attempt [{}] timed out after [{} ms]",
+        "SBR lease release attempt [{}] timed out after [{} ms]; unblocking subsequent lease decisions",
         id,
-        strategy.lease.map(_.settings.timeoutSettings.operationTimeout.toMillis).getOrElse(0L))
+        timeoutMs)
       inFlightReleaseLeaseId = None
       releaseLeaseUncertain = true
-      releaseLeaseResult(false)
     }
   }
 
@@ -824,21 +963,23 @@ import pekko.remote.artery.ThisActorSystemQuarantinedEvent
   private def releaseLease(): Unit = {
     implicit val ec: ExecutionContext = internalDispatcher
     strategy.lease.foreach { l =>
-      if (!isReleasingLease && releaseLeaseCondition != NoLease) {
-        nextReleaseLeaseId += 1L
-        val id = nextReleaseLeaseId
+      if (!isReleasingLease && !hasPendingReleaseFuture && releaseLeaseCondition != NoLease) {
+        val id = nextLeaseAttemptId()
+        val epoch = leaseAcquireEpoch
         inFlightReleaseLeaseId = Some(id)
-        val opTimeout = l.settings.timeoutSettings.operationTimeout
-        val timeout =
-          if (opTimeout > Duration.Zero) opTimeout
-          else if (l.settings.timeoutSettings.heartbeatTimeout > Duration.Zero)
-            l.settings.timeoutSettings.heartbeatTimeout
-          else releaseLeaseAfter.max(1.second)
+        pendingReleaseEpochs = pendingReleaseEpochs.updated(id, epoch)
+        val timeout = releaseLeaseSafetyTimeout(l)
         timers.startSingleTimer(ReleaseLeaseTimeoutKey, ReleaseLeaseTimeout(id), timeout)
-        log.debug("SBR releasing lease")
-        l.release()
-          .recover { case _ => false }
-          .map(ReleaseLeaseAttemptResult(id, _))
+        log.debug("SBR releasing lease (attempt [{}])", id)
+        Future
+          .fromTry(Try(l.release()))
+          .flatten
+          .map(released => ReleaseLeaseAttemptResult(id, epoch, released, failed = false))
+          .recover {
+            case t =>
+              log.warning("SBR release of lease attempt [{}] failed: {}", id, t.getMessage)
+              ReleaseLeaseAttemptResult(id, epoch, released = false, failed = true)
+          }
           .pipeTo(self)
       }
     }

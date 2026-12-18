@@ -80,6 +80,10 @@ import pekko.coordination.lease.scaladsl.Lease
 
   private var _reachability: Reachability = Reachability.empty
 
+  // Negative (Unreachable / Terminated) observations recorded by observers in selfDc that are now Down,
+  // retained until positive ReachableMember(subject) or MemberRemoved(observer | subject) arrives.
+  private var _downObserverRecords: Set[(UniqueAddress, UniqueAddress)] = Set.empty
+
   private var _seenBy: Set[Address] = Set.empty
 
   protected def ordering: Ordering[Member] = Member.ordering
@@ -174,6 +178,14 @@ import pekko.coordination.lease.scaladsl.Lease
       case Some(r) => unreachableMembers(includingPossiblyUp, excludingPossiblyExiting).filter(_.hasRole(r))
     }
 
+  /**
+   * Unreachable `Joining` or `WeaklyUp` members can only have transitioned to `Up` on the other side of a
+   * partition if at least one `Up` or `Leaving` member in the data center is unreachable from this side
+   * (otherwise the unreachable side cannot achieve convergence or elect an `Up`/`Leaving` leader to promote them).
+   */
+  protected def hasUnreachableUpOrLeavingMembers: Boolean =
+    unreachableMembers.nonEmpty
+
   def addUnreachable(m: Member): Unit = {
     require(m.dataCenter == selfDc)
 
@@ -186,6 +198,7 @@ import pekko.coordination.lease.scaladsl.Lease
 
     add(m)
     _unreachable = _unreachable - m.uniqueAddress
+    _downObserverRecords = _downObserverRecords.filterNot(_._2 == m.uniqueAddress)
   }
 
   def add(m: Member): Unit = {
@@ -194,8 +207,14 @@ import pekko.coordination.lease.scaladsl.Lease
     removeFromAllMembers(m)
     _allMembers += m
     if (m.status == MemberStatus.Down) {
-      // Strip Down observer from _reachability while keeping subjects in _unreachable
+      // Strip Down observer from _reachability while remembering subjects it observed as unreachable
       // until positive ReachableMember evidence or MemberRemoved arrives.
+      _reachability.records.foreach { r =>
+        if (r.observer == m.uniqueAddress &&
+          (r.status == Reachability.Unreachable || r.status == Reachability.Terminated)) {
+          _downObserverRecords += (r.observer -> r.subject)
+        }
+      }
       _reachability = _reachability.removeObservers(Set(m.uniqueAddress))
     }
   }
@@ -206,6 +225,8 @@ import pekko.coordination.lease.scaladsl.Lease
     removeFromAllMembers(m)
     _unreachable -= m.uniqueAddress
     _reachability = _reachability.remove(Set(m.uniqueAddress))
+    _downObserverRecords =
+      _downObserverRecords.filterNot(pair => pair._1 == m.uniqueAddress || pair._2 == m.uniqueAddress)
   }
 
   private def removeFromAllMembers(m: Member): Unit = {
@@ -227,6 +248,17 @@ import pekko.coordination.lease.scaladsl.Lease
   }
 
   private[sbr] def setReachability(r: Reachability): Unit = {
+    r.records.foreach { record =>
+      if (isInSelfDc(record.subject) &&
+        _allMembers.exists(m =>
+          m.uniqueAddress == record.observer && m.dataCenter == selfDc && m.status == MemberStatus.Down)) {
+        val isNegative = record.status == Reachability.Unreachable || record.status == Reachability.Terminated
+        if (isNegative)
+          _downObserverRecords += (record.observer -> record.subject)
+        else
+          _downObserverRecords -= (record.observer -> record.subject)
+      }
+    }
     // skip records with Reachability.Reachable, skip records from Downed observers, and skip records related to other DC
     _reachability = r.filterRecords { record =>
       val isNegative = record.status == Reachability.Unreachable || record.status == Reachability.Terminated
@@ -313,7 +345,7 @@ import pekko.coordination.lease.scaladsl.Lease
   }
 
   private def additionalNodesToDownWhenIndirectlyConnected(downable: Set[UniqueAddress]): Set[UniqueAddress] = {
-    if (unreachableButNotIndirectlyConnected.isEmpty)
+    if (_unreachable.isEmpty)
       Set.empty
     else {
       val originalUnreachable = _unreachable
@@ -323,45 +355,69 @@ import pekko.coordination.lease.scaladsl.Lease
         val downableRecords =
           reachability.records.filter(r => downable.contains(r.observer) && downable.contains(r.subject))
         val sccIds = stronglyConnectedComponentIds(downableRecords)
-        val sccSizes = sccIds.valuesIterator.foldLeft(Map.empty[Int, Int]) { (acc, id) =>
-          acc.updated(id, acc.getOrElse(id, 0) + 1)
+        val sccMembers = sccIds.foldLeft(Map.empty[Int, Set[UniqueAddress]]) {
+          case (acc, (node, id)) =>
+            acc.updated(id, acc.getOrElse(id, Set.empty) + node)
+        }
+        val sccHasExternalObserver = sccMembers.map {
+          case (id, mset) =>
+            val hasActiveOrExitingExternal =
+              originalReachability.records.exists(r => mset.contains(r.subject) && !mset.contains(r.observer))
+            val hasDownExternal =
+              _downObserverRecords.exists(pair => mset.contains(pair._2) && !mset.contains(pair._1))
+            id -> (hasActiveOrExitingExternal || hasDownExternal)
+        }
+        val sccStraddlesSeenBy = sccMembers.map {
+          case (id, mset) =>
+            id -> (mset.exists(u => seenBy(u.address)) && mset.exists(u => !seenBy(u.address)))
         }
         val intersectionOfObserversAndSubjects = indirectlyConnectedFromIntersectionOfObserversAndSubjects
-        val removedIndirectSubjects = scala.collection.mutable.Set.empty[UniqueAddress]
+        val removedSeenSubjects = scala.collection.mutable.Set.empty[UniqueAddress]
+        val removedSameSccSubjects = scala.collection.mutable.Set.empty[UniqueAddress]
         // remove records between the indirectly connected:
-        // 1) within a strongly connected component (cycle) on the same side of the seenBy boundary,
+        // 1) within a strongly connected component (cycle), even when seenBy lags on some cycle members,
         // 2) whose subject has seen current gossip (proving the subject is on the local gossip side), or
-        // 3) within a sparse acyclic indirect chain whose endpoints share the same seenBy status and are
-        //    not part of a cycle (preserving cross-partition edges across seenBy or distinct SCC cycles).
-        // Never remove a cross-seenBy edge to an unseen subject, and never drop an unseen subject from
-        // _unreachable — otherwise an unreachable remote partition member could be reclassified as reachable.
+        // 3) interior edges between observer+subject vertices that do not belong to any multi-node cycle
+        //    (resolving sparse acyclic indirect chains while preserving distinct cross-partition SCC edges).
         _reachability = reachability.filterRecords { r =>
           val bothDownable = downable.contains(r.observer) && downable.contains(r.subject)
           if (!bothDownable) false
           else {
-            val sameSideSeenBy = seenBy(r.observer.address) == seenBy(r.subject.address)
-            val sameScc = sameSideSeenBy && sccIds.contains(r.observer) &&
-              sccIds.get(r.observer) == sccIds.get(r.subject)
+            val sameScc = sccIds.contains(r.observer) && sccIds.get(r.observer) == sccIds.get(r.subject)
             val subjectHasSeen = seenBy(r.subject.address)
-            val acyclicSameSeen =
-              sameSideSeenBy &&
+            val acyclicIndirect =
               intersectionOfObserversAndSubjects(r.observer) &&
               intersectionOfObserversAndSubjects(r.subject) &&
-              sccIds.get(r.observer).forall(id => sccSizes.getOrElse(id, 0) <= 1) &&
-              sccIds.get(r.subject).forall(id => sccSizes.getOrElse(id, 0) <= 1)
-            if (sameScc || subjectHasSeen || acyclicSameSeen) {
-              // Never reclassify an unseen originally-unreachable node as reachable when seenBy information
-              // is available; only subjects that have actually seen current gossip can be cleared from _unreachable.
-              // When no SeenChanged has been received yet (seenBy.isEmpty), fall back to clearing same-SCC subjects.
-              if (subjectHasSeen || (seenBy.isEmpty && sameScc))
-                removedIndirectSubjects += r.subject
+              sccIds.get(r.observer).forall(id => sccMembers.get(id).forall(_.size <= 1)) &&
+              sccIds.get(r.subject).forall(id => sccMembers.get(id).forall(_.size <= 1))
+            if (sameScc || subjectHasSeen || acyclicIndirect) {
+              if (subjectHasSeen)
+                removedSeenSubjects += r.subject
+              if (sameScc)
+                removedSameSccSubjects += r.subject
               false
             } else true
           }
         }
         val remainingUnreachable = reachability.allUnreachableOrTerminated
-        // Preserve any originally unreachable subject not provably on the local seenBy side
-        // (including subjects observed only by Down/Exiting observers or remote partition members).
+        val removedIndirectSubjects = scala.collection.mutable.Set.empty[UniqueAddress]
+        removedIndirectSubjects ++= removedSeenSubjects
+        // Clear same-SCC subjects from _unreachable only when their SCC is not observed as unreachable from
+        // outside the SCC (by active, Exiting, or Down observers), and—if the SCC straddles seenBy—its unseen
+        // members observe remainingUnreachable (proving they are local rather than a remote cross-partition peer).
+        removedSameSccSubjects.foreach { subject =>
+          val id = sccIds(subject)
+          if (!sccHasExternalObserver.getOrElse(id, false)) {
+            val straddles = sccStraddlesSeenBy.getOrElse(id, false)
+            val unseenObservesRemaining = !straddles || sccMembers.get(id).exists { mset =>
+              mset.exists(u =>
+                !seenBy(u.address) &&
+                downableRecords.exists(r => r.observer == u && remainingUnreachable.contains(r.subject)))
+            }
+            if (unseenObservesRemaining)
+              removedIndirectSubjects += subject
+          }
+        }
         val preservedFromNonIndirect = originalUnreachable.diff(removedIndirectSubjects.toSet)
         _unreachable = remainingUnreachable.union(preservedFromNonIndirect)
 
@@ -516,7 +572,9 @@ import pekko.coordination.lease.scaladsl.Lease
       // transitioned to Up on the other side, both sides could believe they hold a valid quorum
       // without exceeding quorumSize * 2 - 1 active members.
       if (reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true).size < quorumSize &&
-        unreachableMembersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false).size >= quorumSize)
+        unreachableMembersWithRole(
+          includingPossiblyUp = hasUnreachableUpOrLeavingMembers,
+          excludingPossiblyExiting = false).size >= quorumSize)
         DownAll
       else
         DownUnreachable
@@ -588,7 +646,7 @@ import pekko.coordination.lease.scaladsl.Lease
 
   /**
    * Check for edge case when membership change happens at the same time as partition.
-   * Count Joining and WeaklyUp on other side since those might be Up on other side.
+   * Count Joining and WeaklyUp on other side when an unreachable Up/Leaving member could have promoted them.
    * Don't count Leaving on this side since those might be Exiting on other side.
    * Note that the membership changes we are looking for will only be done when all
    * members have seen previous state, i.e. when a member is moved to Up everybody
@@ -597,8 +655,10 @@ import pekko.coordination.lease.scaladsl.Lease
   private def majorityDecisionWhenIncludingMembershipChangesEdgeCase(): Decision = {
     // for this side we count as few as could be possible (excluding joining, excluding leaving)
     val thisSide = reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true)
-    // for other side we count as many as could be possible (including joining, including leaving)
-    val otherSide = unreachableMembersWithRole(includingPossiblyUp = true, excludingPossiblyExiting = false)
+    // for other side we count as many as could be possible (including joining when promotable, including leaving)
+    val otherSide =
+      unreachableMembersWithRole(includingPossiblyUp = hasUnreachableUpOrLeavingMembers,
+        excludingPossiblyExiting = false)
     val ms = thisSide.union(otherSide)
     if (ms.isEmpty) {
       DownAll
@@ -685,14 +745,17 @@ import pekko.coordination.lease.scaladsl.Lease
    * Check for edge case when membership change happens at the same time as partition.
    * Exclude Leaving on this side because those could be Exiting on other side.
    *
-   * When `downIfAlone` also consider Joining and WeaklyUp since those might be Up on other side,
-   * and thereby flip the alone test.
+   * When `downIfAlone` also consider Joining and WeaklyUp if an unreachable Up/Leaving member
+   * exists in the data center that could have promoted them to Up on the other side, and thereby
+   * flip the alone test.
    */
   private def oldestDecisionWhenIncludingMembershipChangesEdgeCase(): Decision = {
     // for this side we count as few as could be possible (excluding joining, excluding leaving)
     val thisSide = reachableMembersWithRole(includingPossiblyUp = false, excludingPossiblyExiting = true)
-    // for other side we count as many as could be possible (including leaving, and joining/weaklyUp when downIfAlone)
-    val otherSide = unreachableMembersWithRole(includingPossiblyUp = downIfAlone, excludingPossiblyExiting = false)
+    // for other side we count as many as could be possible (including leaving, and joining/weaklyUp when downIfAlone and promotable)
+    val otherSide = unreachableMembersWithRole(
+      includingPossiblyUp = downIfAlone && hasUnreachableUpOrLeavingMembers,
+      excludingPossiblyExiting = false)
     val ms = thisSide.union(otherSide)
     if (ms.isEmpty) {
       DownAll
