@@ -206,14 +206,16 @@ private[cluster] object InternalClusterAction {
   sealed trait PublishMessage
   final case class PublishChanges(state: MembershipState) extends PublishMessage
 
-  // Replaces PublishChanges for the first local Exiting snapshot. The publisher completes
+  // Replaces PublishChanges for the first local Exiting or Down snapshot. The publisher completes
   // the wait-exiting task after applying the snapshot and publishing its events.
   final case class PublishChangesAndCompleteExiting(state: MembershipState, selfExiting: Promise[Done])
       extends PublishMessage
       with NoSerializationVerificationNeeded
   final case class PublishEvent(event: ClusterDomainEvent) extends PublishMessage
 
-  case object WaitForExiting extends DeadLetterSuppression with NoSerializationVerificationNeeded
+  final case class WaitForExiting(replyTo: Promise[Done])
+      extends DeadLetterSuppression
+      with NoSerializationVerificationNeeded
   case object ExitingCompleted
 
 }
@@ -417,17 +419,19 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       if (Cluster(sys).isTerminated || selfExiting.isCompleted)
         Future.successful(Done)
       else {
-        implicit val timeout = Timeout(coordShutdown.timeout(CoordinatedShutdown.PhaseClusterExiting))
-        import sys.dispatcher
         // Serialize membership check on ClusterCoreDaemon's actor thread so wait-exiting never
-        // races with non-volatile membershipState or in-flight Welcome/Leave/Down messages (#4492).
-        Future.firstCompletedOf(Seq(selfExiting.future, self.ask(WaitForExiting).mapTo[Done]))
+        // races with non-volatile membershipState or in-flight Welcome/Leave/Down messages (#4492),
+        // while keeping phase timeout ownership in CoordinatedShutdown without spawning an ask actor.
+        val p = Promise[Done]()
+        p.completeWith(selfExiting.future)
+        self ! WaitForExiting(p)
+        p.future
       }
   }
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "exiting-completed") {
     val sys = context.system
     () =>
-      if (Cluster(sys).isTerminated || Cluster(sys).selfMember.status == Down)
+      if (Cluster(sys).isTerminated)
         Future.successful(Done)
       else {
         implicit val timeout = Timeout(coordShutdown.timeout(CoordinatedShutdown.PhaseClusterExitingDone))
@@ -662,37 +666,43 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         publisher.forward(msg)
       case InitJoin(_) =>
         sender() ! InitJoinNack(selfAddress)
-      case Welcome(from, _) =>
+      case Welcome(from, gossip) =>
         logInfo("Ignoring welcome from [{}] because CoordinatedShutdown already passed cluster-exiting", from.address)
+        if (from != selfUniqueAddress && gossip.hasMember(selfUniqueAddress)) {
+          // Best-effort leave notification so the peer can transition this node to Leaving/Exiting instead of stranding Joining/Up
+          clusterCore(from.address) ! ClusterUserAction.Leave(selfAddress)
+        }
       case ClusterUserAction.JoinTo(address) =>
         logInfo("Ignoring join [{}] because CoordinatedShutdown already passed cluster-exiting", address)
       case JoinSeedNodes(nodes) =>
         logInfo(
           "Ignoring join seed nodes [{}] because CoordinatedShutdown already passed cluster-exiting",
           nodes.mkString(", "))
-      case _: ClusterUserAction.Leave => // already shutting down unjoined
-      case _: Tick                    =>
+      case _: Join                                          =>
+      case ClusterUserAction.SetAppVersionLater             =>
+      case _: ClusterUserAction.SetAppVersion               =>
+      case _: ClusterUserAction.Leave                       => // already shutting down unjoined
+      case _: ClusterUserAction.Down                        =>
+      case ClusterUserAction.PrepareForShutdown             =>
+      case _: QuarantinedEvent | _: ClassicQuarantinedEvent =>
+      case _: Tick                                          =>
     }: Actor.Receive).orElse(receiveExitingCompleted)
 
   def receiveExitingCompleted: Actor.Receive = {
-    case WaitForExiting =>
+    case WaitForExiting(replyTo) =>
       if (latestGossip.members.isEmpty) {
         stopSeedNodeProcess()
+        joinSeedNodesDeadline = None
         context.become(shuttingDownBeforeJoin)
-        sender() ! Done
+        replyTo.trySuccess(Done)
+      } else if (!latestGossip.hasMember(selfUniqueAddress)) {
+        selfExiting.trySuccess(Done)
+        replyTo.trySuccess(Done)
       } else {
-        val selfStatus =
-          if (latestGossip.hasMember(selfUniqueAddress)) latestGossip.member(selfUniqueAddress).status
-          else MemberStatus.Removed
-        if (selfStatus == Down || selfStatus == MemberStatus.Removed) {
-          selfExiting.trySuccess(Done)
-          sender() ! Done
-        } else {
-          if (selfStatus != Leaving && selfStatus != Exiting)
-            leaving(selfAddress)
-          import pekko.pattern.pipe
-          selfExiting.future.pipeTo(sender())
-        }
+        val selfStatus = latestGossip.member(selfUniqueAddress).status
+        if (selfStatus != Down && selfStatus != Leaving && selfStatus != Exiting)
+          leaving(selfAddress)
+        replyTo.completeWith(selfExiting.future)
       }
     case ExitingCompleted =>
       exitingCompleted()
@@ -1062,13 +1072,30 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     if (joinWith != from.address)
       logInfo("Ignoring welcome from [{}] when trying to join with [{}]", from.address, joinWith)
     else {
-      membershipState = membershipState.copy(latestGossip = gossip).seen()
+      val selfStatus =
+        if (gossip.hasMember(selfUniqueAddress)) gossip.member(selfUniqueAddress).status
+        else MemberStatus.Removed
+      val selfDowned = selfStatus == Down
+      val startingExiting = selfStatus == Exiting && canStartExiting
+      membershipState =
+        if (selfDowned || startingExiting || exitingTasksInProgress)
+          membershipState.copy(latestGossip = gossip)
+        else
+          membershipState.copy(latestGossip = gossip).seen()
       logInfo("Welcome from [{}]", from.address)
       assertLatestGossip()
-      publishMembershipState()
-      if (from != selfUniqueAddress)
+      publishMembershipState(completeSelfExiting = startingExiting || selfDowned)
+      if (startingExiting) {
+        exitingTasksInProgress = true
+        if (coordShutdown.shutdownReason().isEmpty)
+          logInfo("Exiting, starting coordinated shutdown")
+        coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
+      }
+      if (from != selfUniqueAddress && !selfDowned && !exitingTasksInProgress)
         gossipTo(from, sender())
       becomeInitialized()
+      if (selfDowned)
+        shutdownSelfWhenDown()
     }
   }
 
@@ -1127,8 +1154,12 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     // ExitingCompleted sent via CoordinatedShutdown to continue the leaving process.
     exitingTasksInProgress = false
     exitingTasksCompleted = true
-    // status Removed also before joining
-    if (membershipState.selfMember.status != MemberStatus.Removed) {
+    val selfStatus = membershipState.selfMember.status
+    if (selfStatus == Down) {
+      // Do not re-add a Down member to seen or send ExitingConfirmed; spread final Down gossip and shut down.
+      gossipRandomN(MaxGossipsBeforeShuttingDownMyself)
+    } else if (selfStatus != MemberStatus.Removed) {
+      // status Removed also before joining
       // mark as seen
       membershipState = membershipState.seen()
       assertLatestGossip()
@@ -1206,12 +1237,10 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
             m.address,
             Down)
 
+        val selfDowned = m.uniqueAddress == selfUniqueAddress
         val newGossip = localGossip.markAsDown(m)
         updateLatestGossip(newGossip)
-        publishMembershipState()
-        if (m.uniqueAddress == selfUniqueAddress) {
-          selfExiting.trySuccess(Done)
-        }
+        publishMembershipState(completeSelfExiting = selfDowned)
         if (address == cluster.selfAddress) {
           // spread the word quickly, without waiting for next gossip tick
           gossipRandomN(MaxGossipsBeforeShuttingDownMyself)
@@ -1389,8 +1418,9 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       }
 
       val selfStatus = latestGossip.member(selfUniqueAddress).status
+      val selfDowned = selfStatus == Down && localGossip.member(selfUniqueAddress).status != Down
       val startingExiting = selfStatus == Exiting && canStartExiting
-      publishMembershipState(completeSelfExiting = startingExiting)
+      publishMembershipState(completeSelfExiting = startingExiting || selfDowned)
 
       if (startingExiting) {
         // This gossip has already been installed. Don't mark subsequent gossip as seen
@@ -1401,9 +1431,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
       }
 
-      if (selfStatus == Down && localGossip.member(selfUniqueAddress).status != Down) {
+      if (selfDowned) {
         logWarning("Received gossip where this member has been downed, from [{}]", from.address)
-        selfExiting.trySuccess(Done)
         shutdownSelfWhenDown()
       }
 
@@ -1514,7 +1543,10 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   }
 
   def shutdownSelfWhenDown(): Unit = {
-    if (latestGossip.member(selfUniqueAddress).status == Down) {
+    // When CoordinatedShutdown is already running, defer final stop to PhaseClusterExitingDone so
+    // SystemMessage Stop cannot overtake the publisher's queued MemberDowned snapshot.
+    if ((coordShutdown.shutdownReason().isEmpty || exitingTasksCompleted) &&
+      latestGossip.member(selfUniqueAddress).status == Down) {
       // When all reachable have seen the state this member will shutdown itself when it has
       // status Down. The down commands should spread before we shutdown.
       val unreachable = membershipState.dcReachability.allUnreachableOrTerminated
@@ -1843,7 +1875,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
     if (completeSelfExiting) {
       // A system stop can overtake queued snapshots. Gate normal shutdown on the first local
-      // Exiting update so the publisher's postStop doesn't report MemberRemoved(Leaving).
+      // Exiting or Down update so the publisher's postStop doesn't report a stale status.
       publisher ! PublishChangesAndCompleteExiting(membershipState, selfExiting)
     } else {
       publisher ! PublishChanges(membershipState)
