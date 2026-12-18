@@ -46,7 +46,7 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
     case LeaveReq =>
       // MemberRemoved is needed in case it was downed instead
       cluster.leave(cluster.selfAddress)
-      cluster.subscribe(self, classOf[MemberLeft], classOf[MemberRemoved])
+      cluster.subscribe(self, classOf[MemberLeft], classOf[MemberDowned], classOf[MemberRemoved])
       context.become(waitingLeaveCompleted(sender()))
   }
 

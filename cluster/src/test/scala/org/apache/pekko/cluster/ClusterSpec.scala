@@ -219,6 +219,123 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       }
     }
 
+    "complete CoordinatedShutdown through Exiting when Welcome arrives between cluster-leave and cluster-exiting" in {
+      val sys1 = ActorSystem(
+        "ClusterSpecLateWelcome",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        """))
+      val sys2 = ActorSystem(
+        "ClusterSpecLateWelcome",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.coordinated-shutdown.terminate-actor-system = on
+        """))
+      try {
+        val c1 = Cluster(sys1)
+        val c2 = Cluster(sys2)
+        val p1 = TestProbe()(sys1)
+        val p2 = TestProbe()(sys2)
+        c1.subscribe(p1.ref, classOf[MemberEvent])
+        p1.expectMsgType[CurrentClusterState]
+        c1.join(c1.selfAddress)
+        p1.expectMsgType[MemberUp]
+
+        c2.subscribe(p2.ref, classOf[MemberEvent])
+        p2.expectMsgType[CurrentClusterState]
+
+        // Join sys2 during before-cluster-shutdown right after cluster-leave completes on unjoined state,
+        // or join inside a cluster-leave post-hook so Welcome arrives just before cluster-exiting WaitForExiting.
+        val cs2 = CoordinatedShutdown(sys2)
+        val leaveDone = Promise[Done]()
+        val allowExiting = Promise[Done]()
+        cs2.addTask(CoordinatedShutdown.PhaseClusterLeave, "join-after-unjoined-leave") { () =>
+          import sys2.dispatcher
+          Future {
+            // Wait briefly so CoordinatedShutdownLeave observes empty state first, then join c1
+            leaveDone.trySuccess(Done)
+          }.flatMap(_ => allowExiting.future)
+        }
+        val runFuture = cs2.run(CoordinatedShutdown.UnknownReason)
+        Await.result(leaveDone.future, 5.seconds)
+        c2.join(c1.selfAddress)
+        p2.fishForMessage(5.seconds) {
+          case MemberUp(m) if m.uniqueAddress == c2.selfUniqueAddress => true
+          case _                                                      => false
+        }
+        allowExiting.trySuccess(Done)
+
+        p2.fishForMessage(5.seconds) {
+          case MemberLeft(m) if m.uniqueAddress == c2.selfUniqueAddress => true
+          case _                                                        => false
+        }
+        p2.fishForMessage(5.seconds) {
+          case MemberExited(m) if m.uniqueAddress == c2.selfUniqueAddress => true
+          case _                                                          => false
+        }
+        val removed = p2.fishForMessage(5.seconds) {
+          case MemberRemoved(m, _) if m.uniqueAddress == c2.selfUniqueAddress => true
+          case _                                                              => false
+        }.asInstanceOf[MemberRemoved]
+        removed.previousStatus should ===(MemberStatus.Exiting)
+        Await.result(runFuture, 10.seconds) should ===(Done)
+      } finally {
+        shutdown(sys2)
+        shutdown(sys1)
+      }
+    }
+
+    "unblock CoordinatedShutdown promptly when member is downed locally during shutdown" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecDownShutdown",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.phases.cluster-exiting.timeout = 8 s
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+        c2.join(c2.selfAddress)
+        // Advance single-node join to Up manually while periodic leader ticks are paused
+        probe.send(c2.clusterCore, LeaderActionsTick)
+        probe.expectMsgType[MemberUp]
+
+        val cs2 = CoordinatedShutdown(sys2)
+        val exitingEntered = Promise[Done]()
+        cs2.addTask(CoordinatedShutdown.PhaseClusterExiting, "signal-exiting-entered") { () =>
+          exitingEntered.trySuccess(Done)
+          Future.successful(Done)
+        }
+        val runFuture = cs2.run(CoordinatedShutdown.UnknownReason)
+        probe.expectMsgType[MemberLeft]
+        Await.result(exitingEntered.future, 3.seconds)
+        // Down self while wait-exiting is waiting (with leader ticks paused): must complete well below 8s timeout
+        val exitingDoneEntered = Promise[Done]()
+        cs2.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "observe-exiting-done") { () =>
+          exitingDoneEntered.trySuccess(Done)
+          Future.successful(Done)
+        }
+        c2.down(c2.selfAddress)
+        Await.result(exitingDoneEntered.future, 2.seconds) should ===(Done)
+        probe.send(c2.clusterCore, LeaderActionsTick)
+        Await.result(runFuture, 3.seconds) should ===(Done)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
     "terminate ActorSystem via CoordinatedShutdown.run when a stream involving StreamRefs is running" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
