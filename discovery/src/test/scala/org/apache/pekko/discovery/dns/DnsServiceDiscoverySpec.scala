@@ -109,6 +109,37 @@ class DnsServiceDiscoverySpec extends PekkoSpec with AnyWordSpecLike with Matche
       im.Seq(ResolvedTarget("kittens.com", Some(8080), Some(InetAddress.getByName("127.0.0.2"))))
     }
 
+    "discard cache even before GetCache reply has been observed" in {
+      val cache = new SimpleDnsCache
+      cache.put(("cats.com", Ip()), ipResolved, CachePolicy.Forever)
+      val dnsProbe = TestProbe()
+      val underTest = new DnsServiceDiscovery(system.asInstanceOf[ExtendedActorSystem]) {
+        override def initializeDns(): ActorRef = dnsProbe.ref
+      }
+
+      val result = underTest.lookup(discovery.Lookup("cats.com").withDiscardCache, 1.second)
+      dnsProbe.expectMsg(GetCache)
+      dnsProbe.reply(cache)
+      dnsProbe.expectMsg(DnsProtocol.Resolve("cats.com", Ip()))
+      cache.cached(DnsProtocol.Resolve("cats.com", Ip())) shouldBe None
+      dnsProbe.reply(ipResolved)
+      result.futureValue.addresses.map(_.host) shouldEqual im.Seq("127.0.0.1")
+    }
+
+    "not discard permanent localhost entry from cache" in {
+      val localhostResolved = DnsProtocol.Resolved(
+        "localhost",
+        im.Seq(new ARecord("localhost", Ttl.effectivelyForever, InetAddress.getByName("127.0.0.1"))))
+      val cache = new SimpleDnsCache
+      cache.put(("localhost", Ip()), localhostResolved, CachePolicy.Forever)
+      val (dnsProbe, underTest) = discoveryWithCache(cache, discovery.Lookup("localhost"))
+
+      val result = underTest.lookup(discovery.Lookup("localhost").withDiscardCache, 1.second)
+      result.futureValue.addresses.map(_.host) shouldEqual im.Seq("127.0.0.1")
+      cache.cached(DnsProtocol.Resolve("localhost", Ip())) shouldBe Some(localhostResolved)
+      dnsProbe.expectNoMessage(100.millis)
+    }
+
     "fail future with DiscoveryTimeoutException if IP dns resolve does not respond" in {
       val dnsProbe = TestProbe()
       val underTest = new DnsServiceDiscovery(system.asInstanceOf[ExtendedActorSystem]) {

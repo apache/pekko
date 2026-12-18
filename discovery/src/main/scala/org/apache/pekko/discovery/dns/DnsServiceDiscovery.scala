@@ -95,29 +95,22 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     }
   }
 
-  // updated from ask AsyncDnsManager.GetCache, but doesn't have to volatile since will still work when unset
-  // (eventually visible)
   @volatile private var asyncDnsCache: OptionVal[SimpleDnsCache] = OptionVal.None
-  private val asyncDnsCacheFuture: Future[OptionVal[SimpleDnsCache]] = {
-    val f = private implicit val ec: MessageDispatcher = system.dispatchers.internalDispatcher
 
-  dns.ask(AsyncDnsManager.GetCache)(Timeout(30.seconds))
-    f.onComplete {
-    case Success(cache: SimpleDnsCache) =>
-      asyncDnsCache = OptionVal.Some(cache)
-    case Success(other) =>
-      log.error("Expected AsyncDnsCache but got [{}]", other.getClass.getName)
-    case Failure(e) =>
-      log.error(e, "Couldn't retrieve DNS cache")
-  }
-    f.map {
-      case cache: SimpleDnsCache =>
-        val opt = OptionVal.Some(cache)
-        asyncDnsCache = opt
-        opt
-      case _ => OptionVal.None
-    }.recover { case _ => OptionVal.None }
-  }
+  private implicit val ec: MessageDispatcher = system.dispatchers.internalDispatcher
+
+  private val asyncDnsCacheFuture: Future[Option[SimpleDnsCache]] =
+    dns.ask(AsyncDnsManager.GetCache)(Timeout(30.seconds)).transform {
+      case Success(cache: SimpleDnsCache) =>
+        asyncDnsCache = OptionVal.Some(cache)
+        Success(Some(cache))
+      case Success(other) =>
+        log.error("Expected AsyncDnsCache but got [{}]", other.getClass.getName)
+        Success(None)
+      case Failure(e) =>
+        log.error(e, "Couldn't retrieve DNS cache")
+        Success(None)
+    }
 
   private def shouldDiscardCache(lookup: Lookup): Boolean =
     lookup.discardCache &&
@@ -153,9 +146,9 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
         .recoverWith(convertToTimeout(resolveTimeout))
     }
 
+    val requestAndMode = (srvRequest, mode)
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        val requestAndMode = (srvRequest, mode)
         if (shouldDiscardCache(lookup)) {
           log.debug("Dropping cache for {} ({})", srvRequest, mode)
           cache.drop(requestAndMode)
@@ -168,17 +161,13 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
             askResolve()
         }
       case OptionVal.None if shouldDiscardCache(lookup) =>
-        def resolveUncached() = {
-        askResolve()
-      case unexpected => throw new RuntimeException(s"Unexpected: $unexpected") // OptionVal exhaustiveness problem
-        }
         asyncDnsCacheFuture.flatMap {
-          case OptionVal.Some(cache) =>
+          case Some(cache) =>
             log.debug("Dropping cache for {} ({})", srvRequest, mode)
-            cache.drop((srvRequest, mode))
-            resolveUncached()
-          case _ =>
-            resolveUncached()
+            cache.drop(requestAndMode)
+            askResolve()
+          case None =>
+            askResolve()
         }
       case OptionVal.None =>
         askResolve()
@@ -218,9 +207,9 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
         .recoverWith(convertToTimeout(resolveTimeout))
     }
 
+    val requestAndMode = (lookup.serviceName, mode)
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        val requestAndMode = (lookup.serviceName, mode)
         if (shouldDiscardCache(lookup)) {
           log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
           cache.drop(requestAndMode)
@@ -233,17 +222,13 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
             askResolve()
         }
       case OptionVal.None if shouldDiscardCache(lookup) =>
-        def resolveUncached() = {
-        askResolve()
-      case unexpected => throw new RuntimeException(s"Unexpected: $unexpected") // OptionVal exhaustiveness problem
-        }
         asyncDnsCacheFuture.flatMap {
-          case OptionVal.Some(cache) =>
+          case Some(cache) =>
             log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
-            cache.drop((lookup.serviceName, mode))
-            resolveUncached()
-          case _ =>
-            resolveUncached()
+            cache.drop(requestAndMode)
+            askResolve()
+          case None =>
+            askResolve()
         }
       case OptionVal.None =>
         askResolve()
