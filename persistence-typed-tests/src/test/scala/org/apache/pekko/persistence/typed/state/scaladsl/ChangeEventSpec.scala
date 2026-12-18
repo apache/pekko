@@ -22,6 +22,8 @@ import pekko.actor.ActorInitializationException
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.testkit.typed.scaladsl._
 import pekko.actor.typed.ActorRef
+import pekko.actor.typed.SupervisorStrategy
+import pekko.actor.typed.scaladsl.Behaviors
 import pekko.persistence.query.Offset
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.query.typed.scaladsl.CurrentEventsBySliceQuery
@@ -34,6 +36,7 @@ import pekko.persistence.state.scaladsl.DurableStateUpdateStore
 import pekko.persistence.state.scaladsl.GetObjectResult
 import pekko.persistence.testkit.PersistenceTestKitDurableStateStorePlugin
 import pekko.persistence.typed.PersistenceId
+import pekko.persistence.typed.state.javadsl
 import pekko.stream.scaladsl.Sink
 import pekko.stream.testkit.scaladsl.TestSink
 
@@ -73,6 +76,7 @@ object ChangeEventSpec {
   sealed trait Command
   final case class Update(value: String, replyTo: ActorRef[Done]) extends Command
   final case class Delete(replyTo: ActorRef[Done]) extends Command
+  final case class GetLastSeqNr(replyTo: ActorRef[Long]) extends Command
 
   def behaviorWithChangeEvent(persistenceId: PersistenceId, probe: ActorRef[String]): DurableStateBehavior[Command,
     String] = {
@@ -97,7 +101,8 @@ object ChangeEventSpec {
             Effect.persist(state + value).thenReply(replyTo)(_ => Done)
           case Delete(replyTo) =>
             Effect.delete[String]().thenReply(replyTo)(_ => Done)
-
+          case GetLastSeqNr(replyTo) =>
+            Effect.reply(replyTo)(0L)
         }
       }).withChangeEventHandler(changeEventHandler)
   }
@@ -254,6 +259,7 @@ class ChangeEventSpec extends ScalaTestWithActorTestKit(ChangeEventSpec.conf) wi
           command match {
             case Update(value, replyTo) => Effect.persist(state + value).thenReply(replyTo)(_ => Done)
             case Delete(replyTo)        => Effect.delete[String]().thenReply(replyTo)(_ => Done)
+            case GetLastSeqNr(replyTo)  => Effect.reply(replyTo)(0L)
           }).withChangeEventHandler(nullHandler)
 
       val ref = spawn(behavior)
@@ -264,6 +270,142 @@ class ChangeEventSpec extends ScalaTestWithActorTestKit(ChangeEventSpec.conf) wi
           ref ! Update("a", replyProbe.ref)
         }
       replyProbe.expectTerminated(ref)
+    }
+
+    "preserve monotonic sequenceNr after deleting from initial emptyState and restarting" in {
+      val replyProbe = TestProbe[Done]()
+      val probe = TestProbe[String]()
+      val pid = PersistenceId("Test", "p8")
+
+      val ref1 = spawn(behaviorWithChangeEvent(pid, probe.ref))
+      ref1 ! Delete(replyProbe.ref)
+      probe.expectMessage("delete:  => DEL")
+      replyProbe.expectMessage(Done)
+      testKit.stop(ref1)
+
+      val ref2 = spawn(behaviorWithChangeEvent(pid, probe.ref))
+      ref2 ! Update("a", replyProbe.ref)
+      probe.expectMessage("update: , a => a")
+      replyProbe.expectMessage(Done)
+
+      val query = DurableStateStoreRegistry(system)
+        .durableStateStoreFor[DurableStateStore[Any]](PersistenceTestKitDurableStateStorePlugin.PluginId)
+        .asInstanceOf[CurrentEventsBySliceQuery]
+      val sliceRange = query.sliceRanges(1).head
+      val envelopes = query
+        .currentEventsBySlices[String](pid.entityTypeHint, sliceRange.min, sliceRange.max, Offset.noOffset)
+        .filter(_.persistenceId == pid.id)
+        .runWith(Sink.seq)
+        .futureValue
+
+      envelopes.map(_.event) shouldBe Vector("DEL", "a")
+      envelopes.map(_.sequenceNr) shouldBe Vector(1L, 2L)
+    }
+
+    "not drop change events in eventsBySlices under backpressure bursts larger than 512" in {
+      val replyProbe = TestProbe[Done]()
+      val pid = PersistenceId("Test", "p9")
+      val burstSize = 600
+
+      val query = DurableStateStoreRegistry(system)
+        .durableStateStoreFor[DurableStateStore[Any]](PersistenceTestKitDurableStateStorePlugin.PluginId)
+        .asInstanceOf[EventsBySliceQuery]
+      val sliceRange = query.sliceRanges(1).head
+      val liveSink = query
+        .eventsBySlices[String](pid.entityTypeHint, sliceRange.min, sliceRange.max, Offset.noOffset)
+        .filter(_.persistenceId == pid.id)
+        .runWith(TestSink[EventEnvelope[String]]())
+
+      val ref = spawn(behaviorWithChangeEvent(pid, system.ignoreRef))
+      for (i <- 1 to burstSize) {
+        ref ! Update("x", if (i == burstSize) replyProbe.ref else system.ignoreRef)
+      }
+      replyProbe.expectMessage(Done)
+
+      liveSink.request(burstSize.toLong)
+      val received = (1 to burstSize).map(_ => liveSink.expectNext())
+      received.map(_.sequenceNr) shouldBe (1L to burstSize.toLong)
+      liveSink.cancel()
+    }
+
+    "restore lastSequenceNumber when changeEventHandler throws under outer resume supervision" in {
+      val replyProbe = TestProbe[Done]()
+      val seqProbe = TestProbe[Long]()
+      val pid = PersistenceId("Test", "p10")
+
+      val handler = ChangeEventHandler[Command, String, String](
+        updateHandler = (_, newState, _) =>
+          if (newState.endsWith("!")) throw new IllegalStateException("boom-update")
+          else newState,
+        deleteHandler = (_, _) => throw new IllegalStateException("boom-delete"))
+
+      val supervised = Behaviors
+        .supervise(
+          Behaviors.setup[Command] { ctx =>
+            DurableStateBehavior[Command, String](
+              pid,
+              emptyState = "",
+              commandHandler = (state, command) =>
+                command match {
+                  case Update(value, replyTo) =>
+                    Effect.persist(state + value).thenReply(replyTo)(_ => Done)
+                  case Delete(replyTo) =>
+                    Effect.delete[String]().thenReply(replyTo)(_ => Done)
+                  case GetLastSeqNr(replyTo) =>
+                    Effect.reply(replyTo)(DurableStateBehavior.lastSequenceNumber(ctx))
+                }).withChangeEventHandler(handler)
+          })
+        .onFailure[IllegalStateException](SupervisorStrategy.resume)
+
+      val ref = spawn(supervised)
+      ref ! GetLastSeqNr(seqProbe.ref)
+      seqProbe.expectMessage(0L)
+
+      LoggingTestKit.error[IllegalStateException].withMessageContains("boom-update").expect {
+        ref ! Update("!", system.ignoreRef)
+      }
+      ref ! GetLastSeqNr(seqProbe.ref)
+      seqProbe.expectMessage(0L)
+
+      ref ! Update("ok", replyProbe.ref)
+      replyProbe.expectMessage(Done)
+      ref ! GetLastSeqNr(seqProbe.ref)
+      seqProbe.expectMessage(1L)
+
+      LoggingTestKit.error[IllegalStateException].withMessageContains("boom-delete").expect {
+        ref ! Delete(system.ignoreRef)
+      }
+      ref ! GetLastSeqNr(seqProbe.ref)
+      seqProbe.expectMessage(1L)
+    }
+
+    "treat null from javadsl changeEventHandler() as undefined and reject null function handlers" in {
+      intercept[NullPointerException] {
+        ChangeEventHandler[Command, String, String](null, (_, _) => "DEL")
+      }
+      intercept[NullPointerException] {
+        ChangeEventHandler[Command, String, String]((_, _, _) => "UPD", null)
+      }
+
+      class JavaNullHandlerBehavior
+          extends javadsl.DurableStateBehavior[Command, String](PersistenceId("Test", "p11")) {
+        override def durableStateStorePluginId: String = NoChangeEventStorePluginId
+        override protected def emptyState: String = ""
+        override protected def commandHandler(): javadsl.CommandHandler[Command, String] =
+          newCommandHandlerBuilder()
+            .forAnyState()
+            .onAnyCommand((state, cmd) =>
+              cmd match {
+                case Update(value, replyTo) => Effect.persist(state + value).thenReply(replyTo, (_: String) => Done)
+                case _                      => Effect.none()
+              })
+        override protected def changeEventHandler(): javadsl.ChangeEventHandler[? >: Command, ? >: String, ?] = null
+      }
+
+      val replyProbe = TestProbe[Done]()
+      val ref = spawn(new JavaNullHandlerBehavior())
+      ref ! Update("ok", replyProbe.ref)
+      replyProbe.expectMessage(Done)
     }
   }
 }

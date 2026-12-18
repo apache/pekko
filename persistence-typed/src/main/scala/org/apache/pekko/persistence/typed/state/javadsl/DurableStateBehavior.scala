@@ -178,8 +178,8 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
       else behavior.receiveSignal(handler.handler)
 
     val behaviorWithChangeEventHandler = changeEventHandler() match {
-      case h if h eq ChangeEventHandler.Undefined => behaviorWithSignalHandler
-      case h                                      =>
+      case h if (h eq null) || (h eq ChangeEventHandler.Undefined) => behaviorWithSignalHandler
+      case h                                                       =>
         val changeHandler = h.asInstanceOf[ChangeEventHandler[Command, State, Any]]
         behaviorWithSignalHandler.withChangeEventHandler(
           scaladsl.ChangeEventHandler[Command, State, Any](

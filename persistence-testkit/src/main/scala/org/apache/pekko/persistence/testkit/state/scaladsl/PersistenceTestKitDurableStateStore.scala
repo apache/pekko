@@ -35,11 +35,12 @@ import pekko.persistence.query.{
 }
 import pekko.persistence.state.scaladsl.{ DurableStateUpdateWithChangeEventStore, GetObjectResult }
 import pekko.persistence.typed.PersistenceId
-import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl.BroadcastHub
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Source
+import pekko.stream.stage.{ AsyncCallback, GraphStage, GraphStageLogic, OutHandler }
 import pekko.stream.typed.scaladsl.ActorSource
+import pekko.stream.{ Attributes, Outlet, OverflowStrategy, SourceShape }
 import pekko.{ Done, NotUsed }
 
 object PersistenceTestKitDurableStateStore {
@@ -65,12 +66,14 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
   private implicit val sys: ExtendedActorSystem = system
   private val persistence = Persistence(system)
   private var store = Map.empty[String, Record[A]]
+  private var deletedRevisionByPid = Map.empty[String, Long]
 
   @volatile private var clearedGlobalOffset: Long = 0L
   @volatile private var clearedOffsetByPid: Map[String, Long] = Map.empty
 
   private[pekko] def clearAll(): Unit = this.synchronized {
     store = Map.empty
+    deletedRevisionByPid = Map.empty
     changeEvents = Vector.empty
     clearedGlobalOffset = lastGlobalOffset.get()
     clearedOffsetByPid = Map.empty
@@ -78,6 +81,7 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
 
   private[pekko] def clearByPersistenceId(persistenceId: String): Unit = this.synchronized {
     store = store - persistenceId
+    deletedRevisionByPid = deletedRevisionByPid - persistenceId
     changeEvents = changeEvents.filterNot(_.persistenceId == persistenceId)
     clearedOffsetByPid = clearedOffsetByPid.updated(persistenceId, lastGlobalOffset.get())
   }
@@ -89,11 +93,7 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       .run()
 
   private var changeEvents = Vector.empty[EventEnvelope[Any]]
-  private val (changeEventPublisher, changeEventSource) =
-    ActorSource
-      .actorRef[EventEnvelope[Any]](PartialFunction.empty, PartialFunction.empty, 256, OverflowStrategy.dropHead)
-      .toMat(BroadcastHub.sink)(Keep.both)
-      .run()
+  private var changeEventListeners = Set.empty[AsyncCallback[Unit]]
 
   private val EarliestOffset = 0L
   private val lastGlobalOffset = new AtomicLong(EarliestOffset)
@@ -102,7 +102,8 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
     Future.successful(store.get(persistenceId) match {
       case Some(Record(_, _, revision, Some(value), _, _)) => GetObjectResult(Some(value), revision)
       case Some(Record(_, _, revision, None, _, _))        => GetObjectResult(None, revision)
-      case None                                            => GetObjectResult(None, 0)
+      case None                                            =>
+        GetObjectResult(None, deletedRevisionByPid.getOrElse(persistenceId, 0L))
     })
   }
 
@@ -127,6 +128,7 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       val globalOffset = lastGlobalOffset.incrementAndGet()
       val record = Record(globalOffset, persistenceId, revision, Some(value), tag)
       store = store + (persistenceId -> record)
+      deletedRevisionByPid = deletedRevisionByPid - persistenceId
       publisher ! record
 
       storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
@@ -149,7 +151,7 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
         entityType = PersistenceId.extractEntityType(persistenceId),
         persistence.sliceForPersistenceId(persistenceId))
       changeEvents = changeEvents :+ env
-      changeEventPublisher ! env
+      changeEventListeners.foreach(_.invoke(()))
     }
   }
 
@@ -168,12 +170,20 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
           val globalOffset = lastGlobalOffset.incrementAndGet()
           val updatedRecord = Record[A](globalOffset, persistenceId, revision, None, record.tag)
           store = store + (persistenceId -> updatedRecord)
+          deletedRevisionByPid = deletedRevisionByPid - persistenceId
           publisher ! updatedRecord
           storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
-        case None if changeEvent.isDefined =>
-          val globalOffset = lastGlobalOffset.incrementAndGet()
-          storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
-        case None => // ignore
+        case None =>
+          if (revision > 0L) {
+            val previousRevision = deletedRevisionByPid.getOrElse(persistenceId, 0L)
+            if (revision > previousRevision) {
+              deletedRevisionByPid = deletedRevisionByPid.updated(persistenceId, revision)
+            }
+          }
+          if (changeEvent.isDefined) {
+            val globalOffset = lastGlobalOffset.incrementAndGet()
+            storeChangeEvent(persistenceId, revision, changeEvent, globalOffset)
+          }
       }
 
       Future.successful(Done)
@@ -297,24 +307,39 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
   private def changeEventOffset(env: EventEnvelope[?]): Long =
     env.offset.asInstanceOf[Sequence].value
 
+  private def extractFromOffset(offset: Offset): Long = offset match {
+    case NoOffset             => EarliestOffset
+    case Sequence(fromOffset) => fromOffset
+    case other                =>
+      throw new UnsupportedOperationException(s"$other not supported in PersistenceTestKitDurableStateStore.")
+  }
+
   private def changeEventFilter(
       entityType: String,
       minSlice: Int,
       maxSlice: Int,
-      offset: Offset): EventEnvelope[?] => Boolean = {
-    val fromOffset = offset match {
-      case NoOffset             => EarliestOffset
-      case Sequence(fromOffset) => fromOffset
-      case offset               =>
-        throw new UnsupportedOperationException(s"$offset not supported in PersistenceTestKitDurableStateStore.")
-    }
-    env => {
-      val envOffset = changeEventOffset(env)
-      env.entityType == entityType && env.slice >= minSlice && env.slice <= maxSlice &&
-      envOffset > fromOffset &&
-      envOffset > clearedGlobalOffset &&
-      envOffset > clearedOffsetByPid.getOrElse(env.persistenceId, EarliestOffset)
-    }
+      fromOffset: Long): EventEnvelope[?] => Boolean = { env =>
+    val envOffset = changeEventOffset(env)
+    env.entityType == entityType && env.slice >= minSlice && env.slice <= maxSlice &&
+    envOffset > fromOffset &&
+    envOffset > clearedGlobalOffset &&
+    envOffset > clearedOffsetByPid.getOrElse(env.persistenceId, EarliestOffset)
+  }
+
+  private def registerChangeEventListener(callback: AsyncCallback[Unit]): Unit = this.synchronized {
+    changeEventListeners = changeEventListeners + callback
+  }
+
+  private def unregisterChangeEventListener(callback: AsyncCallback[Unit]): Unit = this.synchronized {
+    changeEventListeners = changeEventListeners - callback
+  }
+
+  private def nextChangeEvent[Event](
+      afterOffset: Long,
+      matches: EventEnvelope[?] => Boolean): Option[(Long, EventEnvelope[Event])] = this.synchronized {
+    changeEvents
+      .find(env => changeEventOffset(env) > afterOffset && matches(env))
+      .map(env => (changeEventOffset(env), env.asInstanceOf[EventEnvelope[Event]]))
   }
 
   /**
@@ -326,7 +351,8 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       minSlice: Int,
       maxSlice: Int,
       offset: Offset): Source[EventEnvelope[Event], NotUsed] = {
-    val matches = changeEventFilter(entityType, minSlice, maxSlice, offset)
+    val fromOffset = extractFromOffset(offset)
+    val matches = changeEventFilter(entityType, minSlice, maxSlice, fromOffset)
     Source.single(()).statefulMapConcat { () =>
       val snapshot = this.synchronized(changeEvents)
       _ => snapshot.iterator.filter(matches).map(_.asInstanceOf[EventEnvelope[Event]])
@@ -341,25 +367,60 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       minSlice: Int,
       maxSlice: Int,
       offset: Offset): Source[EventEnvelope[Event], NotUsed] = {
-    val matches = changeEventFilter(entityType, minSlice, maxSlice, offset)
-    Source
-      .fromMaterializer { (_, _) =>
-        val current = this.synchronized(changeEvents.filter(matches))
-        Source(current)
-          .concat(changeEventSource.filter(matches))
-          .statefulMap(() => EarliestOffset)((globalOffsetSeen, env) => {
-              val envOffset = changeEventOffset(env)
-              if (envOffset > globalOffsetSeen) {
-                (envOffset, Some(env.asInstanceOf[EventEnvelope[Event]]))
-              } else {
-                (globalOffsetSeen, None)
-              }
-            }, _ => None)
-          .collect { case Some(env) => env }
-      }
-      .mapMaterializedValue(_ => NotUsed)
+    val fromOffset = extractFromOffset(offset)
+    val matches = changeEventFilter(entityType, minSlice, maxSlice, fromOffset)
+    Source.fromGraph(
+      new ChangeEventsBySliceStage[Event](
+        fromOffset,
+        registerChangeEventListener,
+        unregisterChangeEventListener,
+        afterOffset => nextChangeEvent[Event](afterOffset, matches)))
   }
 
+}
+
+private final class ChangeEventsBySliceStage[Event](
+    fromOffset: Long,
+    registerListener: AsyncCallback[Unit] => Unit,
+    unregisterListener: AsyncCallback[Unit] => Unit,
+    readNext: Long => Option[(Long, EventEnvelope[Event])])
+    extends GraphStage[SourceShape[EventEnvelope[Event]]] {
+
+  val out: Outlet[EventEnvelope[Event]] = Outlet("ChangeEventsBySliceSource")
+  override val shape: SourceShape[EventEnvelope[Event]] = SourceShape(out)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with OutHandler {
+      private var lastOffsetSeen: Long = fromOffset
+      private var listener: AsyncCallback[Unit] = _
+
+      override def preStart(): Unit = {
+        listener = getAsyncCallback[Unit](_ => tryPush())
+        registerListener(listener)
+        tryPush()
+      }
+
+      override def postStop(): Unit = {
+        if (listener ne null) {
+          unregisterListener(listener)
+        }
+      }
+
+      override def onPull(): Unit =
+        tryPush()
+
+      private def tryPush(): Unit = {
+        if (isAvailable(out)) {
+          readNext(lastOffsetSeen).foreach {
+            case (envOffset, env) =>
+              lastOffsetSeen = envOffset
+              push(out, env)
+          }
+        }
+      }
+
+      setHandler(out, this)
+    }
 }
 
 private final case class Record[A](
