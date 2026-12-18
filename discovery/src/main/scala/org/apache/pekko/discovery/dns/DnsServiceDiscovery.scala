@@ -97,11 +97,12 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
 
   // updated from ask AsyncDnsManager.GetCache, but doesn't have to volatile since will still work when unset
   // (eventually visible)
-  private var asyncDnsCache: OptionVal[SimpleDnsCache] = OptionVal.None
+  @volatile private var asyncDnsCache: OptionVal[SimpleDnsCache] = OptionVal.None
+  private val asyncDnsCacheFuture: Future[OptionVal[SimpleDnsCache]] = {
+    val f = private implicit val ec: MessageDispatcher = system.dispatchers.internalDispatcher
 
-  private implicit val ec: MessageDispatcher = system.dispatchers.internalDispatcher
-
-  dns.ask(AsyncDnsManager.GetCache)(Timeout(30.seconds)).onComplete {
+  dns.ask(AsyncDnsManager.GetCache)(Timeout(30.seconds))
+    f.onComplete {
     case Success(cache: SimpleDnsCache) =>
       asyncDnsCache = OptionVal.Some(cache)
     case Success(other) =>
@@ -109,6 +110,19 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     case Failure(e) =>
       log.error(e, "Couldn't retrieve DNS cache")
   }
+    f.map {
+      case cache: SimpleDnsCache =>
+        val opt = OptionVal.Some(cache)
+        asyncDnsCache = opt
+        opt
+      case _ => OptionVal.None
+    }.recover { case _ => OptionVal.None }
+  }
+
+  private def shouldDiscardCache(lookup: Lookup): Boolean =
+    lookup.discardCache &&
+    !lookup.serviceName.equalsIgnoreCase("localhost") &&
+    !lookup.serviceName.equalsIgnoreCase("localhost.")
 
   private def cleanIpString(ipString: String): String =
     if (ipString.startsWith("/")) ipString.tail else ipString
@@ -142,7 +156,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
         val requestAndMode = (srvRequest, mode)
-        if (lookup.discardCache) {
+        if (shouldDiscardCache(lookup)) {
           log.debug("Dropping cache for {} ({})", srvRequest, mode)
           cache.drop(requestAndMode)
         }
@@ -152,6 +166,19 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
             Future.successful(srvRecordsToResolved(srvRequest, resolved))
           case None =>
             askResolve()
+        }
+      case OptionVal.None if shouldDiscardCache(lookup) =>
+        def resolveUncached() = {
+        askResolve()
+      case unexpected => throw new RuntimeException(s"Unexpected: $unexpected") // OptionVal exhaustiveness problem
+        }
+        asyncDnsCacheFuture.flatMap {
+          case OptionVal.Some(cache) =>
+            log.debug("Dropping cache for {} ({})", srvRequest, mode)
+            cache.drop((srvRequest, mode))
+            resolveUncached()
+          case _ =>
+            resolveUncached()
         }
       case OptionVal.None =>
         askResolve()
@@ -194,7 +221,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
         val requestAndMode = (lookup.serviceName, mode)
-        if (lookup.discardCache) {
+        if (shouldDiscardCache(lookup)) {
           log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
           cache.drop(requestAndMode)
         }
@@ -204,6 +231,19 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
             Future.successful(ipRecordsToResolved(resolved))
           case None =>
             askResolve()
+        }
+      case OptionVal.None if shouldDiscardCache(lookup) =>
+        def resolveUncached() = {
+        askResolve()
+      case unexpected => throw new RuntimeException(s"Unexpected: $unexpected") // OptionVal exhaustiveness problem
+        }
+        asyncDnsCacheFuture.flatMap {
+          case OptionVal.Some(cache) =>
+            log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
+            cache.drop((lookup.serviceName, mode))
+            resolveUncached()
+          case _ =>
+            resolveUncached()
         }
       case OptionVal.None =>
         askResolve()
