@@ -17,12 +17,14 @@ This restriction means that in the event of network partitions, and for a short 
 
 Replicated Event Sourcing enables running multiple replicas of each entity. 
 There is automatic replication of every event persisted to all replicas.
+This makes it possible to implement patterns such as active-active and @ref[hot standby](#hot-standby).
 A replica also accepts events that originated at another replica but were received via a third replica.
 For example, an event written at replica A and replicated to replica B can reach replica C by C reading B's events,
 which helps when A and C can't reach each other directly.
 
 For instance, a replica can be run per:
 
+* Cloud provider region
 * Data Center 
 * Availability zone or rack
 
@@ -30,6 +32,7 @@ The motivations are:
 
 * Redundancy to tolerate failures in one location and still be operational
 * Serve requests from a location near the user to provide better responsiveness
+* Allow updates to an entity from several locations
 * Balance the load over many servers
 
 However, the event handler must be able to **handle concurrent events** as when replication is enabled
@@ -392,6 +395,15 @@ Java
 
 In this sample we are using a shared journal, and single tag but only tagging local events to it and therefore ending up
 with a single stream of tagged events from all replicas without duplicates. 
+
+When running a Projection in each replica, for example with the events by slices queries, you should be aware that it
+will receive all events, from all replicas. Since the events can arrive in different order, they can also come in
+different order per replica.
+
+Another approach is to only process events from the local replica. Then you would need to filter events in
+the Projection. The origin replica id is available in the @apidoc[ReplicationContext] and you could add this
+information to the event itself or include it as a tag. The Projection handler can then use this to decide how
+to process the event.
 
 ## Direct Replication of Events
 

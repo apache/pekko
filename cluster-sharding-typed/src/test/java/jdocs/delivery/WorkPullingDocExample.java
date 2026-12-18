@@ -123,6 +123,7 @@ interface WorkPullingDocExample {
     // #ask
     // #producer
 
+    // #ask
     private final ActorContext<Command> context;
     private final StashBuffer<Command> stashBuffer;
 
@@ -130,6 +131,8 @@ interface WorkPullingDocExample {
       this.context = context;
       this.stashBuffer = stashBuffer;
     }
+
+    // #ask
 
     public static Behavior<Command> create() {
       return Behaviors.setup(
