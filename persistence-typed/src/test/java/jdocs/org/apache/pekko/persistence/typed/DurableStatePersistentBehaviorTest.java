@@ -444,7 +444,6 @@ public class DurableStatePersistentBehaviorTest {
           }
         };
       }
-      // #changeHandler
     }
     // #changeHandler
   }
