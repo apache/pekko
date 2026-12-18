@@ -88,7 +88,9 @@ interface WorkPullingDocExample {
   // #consumer
 
   // #producer
+  // #ask
   public class ImageWorkManager {
+    // #ask
 
     interface Command {}
 
@@ -123,6 +125,7 @@ interface WorkPullingDocExample {
     // #ask
     // #producer
 
+    // #ask
     private final ActorContext<Command> context;
     private final StashBuffer<Command> stashBuffer;
 
@@ -130,6 +133,8 @@ interface WorkPullingDocExample {
       this.context = context;
       this.stashBuffer = stashBuffer;
     }
+
+    // #ask
 
     public static Behavior<Command> create() {
       return Behaviors.setup(
@@ -299,7 +304,9 @@ interface WorkPullingDocExample {
           // #ask
         };
     // #producer
+    // #ask
   }
+  // #ask
   // #producer
 
 }
