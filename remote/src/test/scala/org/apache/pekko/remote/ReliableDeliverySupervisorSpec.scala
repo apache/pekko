@@ -414,6 +414,31 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         system.eventStream.unsubscribe(deadLetterProbe.ref)
       }
     }
+
+    "recreate the writer after Terminated when ResumeReading arrived while gated before writer termination" in {
+      val parentProbe = TestProbe()
+      val supervisor = newSupervisor(initialUid = oldUid, parentProbe.ref)
+      val underlying = supervisor.underlyingActor
+      val oldWriter = underlying.writer
+      val writerProbe = TestProbe()
+
+      writerProbe.watch(oldWriter)
+      supervisor.unwatch(oldWriter)
+      system.stop(oldWriter)
+      writerProbe.expectTerminated(oldWriter)
+
+      underlying.currentHandle = Some(newProtocolHandle(oldUid))
+      underlying.context.become(underlying.gated(writerTerminated = false, earlyUngateRequested = false))
+
+      // ResumeReading arrives before Terminated(oldWriter) with an empty resendBuffer
+      supervisor.receive(EndpointWriter.ResumeReading)
+      supervisor.receive(Terminated(oldWriter)(existenceConfirmed = true, addressTerminated = false))
+
+      awaitAssert({
+          underlying.writer should not be oldWriter
+          expectActive(supervisor)
+        }, 3.seconds)
+    }
   }
 
   private def newSupervisor(initialUid: Int, parent: ActorRef): TestActorRef[ReliableDeliverySupervisor] = {

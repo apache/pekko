@@ -415,18 +415,21 @@ private[remote] class ReliableDeliverySupervisor(
     case Ungate => // ok, not gated
   }
 
-  def gated(writerTerminated: Boolean, earlyUngateRequested: Boolean): Receive = {
+  def gated(
+      writerTerminated: Boolean,
+      earlyUngateRequested: Boolean,
+      resumeReadingRequested: Boolean = false): Receive = {
     case Terminated(_) if !writerTerminated =>
       if (earlyUngateRequested)
         self ! Ungate
       else
         context.system.scheduler.scheduleOnce(settings.RetryGateClosedFor, self, Ungate)
-      context.become(gated(writerTerminated = true, earlyUngateRequested))
+      context.become(gated(writerTerminated = true, earlyUngateRequested, resumeReadingRequested))
     case IsIdle => sender() ! Idle
     case Ungate =>
       if (!writerTerminated) {
         // Ungate was sent from EndpointManager, but we must wait for Terminated first.
-        context.become(gated(writerTerminated = false, earlyUngateRequested = true))
+        context.become(gated(writerTerminated = false, earlyUngateRequested = true, resumeReadingRequested))
       } else if (resendBuffer.nonAcked.nonEmpty || resendBuffer.nacked.nonEmpty) {
         // If we talk to a system we have not talked to before (or has given up talking to in the past) stop
         // system delivery attempts after the specified time. This act will drop the pending system messages and gate the
@@ -442,6 +445,9 @@ private[remote] class ReliableDeliverySupervisor(
         writer = createWriter()
         // Resending will be triggered by the incoming GotUid message after the connection finished
         goToActive()
+      } else if (resumeReadingRequested) {
+        writer = createWriter()
+        goToActive()
       } else goToIdle()
     case AttemptSysMsgRedelivery             => // Ignore
     case s @ Send(_: SystemMessage, _, _, _) => tryBuffer(s.copy(seqOpt = Some(nextSeq())))
@@ -450,19 +456,23 @@ private[remote] class ReliableDeliverySupervisor(
     case EndpointWriter.ResumeReading        =>
       if (!writerTerminated) {
         writer ! EndpointWriter.ResumeReading
-        context.become(gated(writerTerminated = false, earlyUngateRequested = true))
+        context.become(
+          gated(writerTerminated = false, earlyUngateRequested = true, resumeReadingRequested = true))
       } else {
         writer = createWriter()
         goToActive()
       }
     case EndpointWriter.StopReading(w, replyTo) =>
+      if (resumeReadingRequested)
+        context.become(gated(writerTerminated, earlyUngateRequested, resumeReadingRequested = false))
       replyTo ! EndpointWriter.StoppedReading(w)
     case Reconnect =>
       prepareForReconnect()
       if (writerTerminated) self ! Ungate
       else {
         context.stop(writer)
-        context.become(gated(writerTerminated = false, earlyUngateRequested = true))
+        context.become(
+          gated(writerTerminated = false, earlyUngateRequested = true, resumeReadingRequested = false))
       }
   }
 
