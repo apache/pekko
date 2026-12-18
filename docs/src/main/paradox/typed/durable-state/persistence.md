@@ -422,6 +422,34 @@ Scala
 Java
 :  @@snip [DurableStatePersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #tagging }
 
+## Change events
+
+@@@ warning
+
+This API is marked as @ref:[may change](../../common/may-change.md).
+
+@@@
+
+A `DurableStateBehavior` stores only the latest state. To also store an event describing each change, define
+a `ChangeEventHandler`. Its `updateHandler` is given the previous state, the new state and the command, and its
+`deleteHandler` is given the previous state and the command. Each returns the change event that is stored together
+with the update or delete of the state. The change events can then be consumed with the events by slice queries,
+for example in Projections.
+
+Scala
+:  @@snip [DurableStatePersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorCompileOnly.scala) { #changeHandler }
+
+Java
+:  @@snip [DurableStatePersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #changeHandler }
+
+The handlers are invoked after the command handler. If the state is mutable and modified by the command handler,
+the previous state passed to the `updateHandler` also includes the modification, since it is the same instance.
+Use immutable state if you need to compare the previous and new state.
+
+The durable state store plugin must support change events by implementing `DurableStateUpdateWithChangeEventStore`,
+see @ref:[Persistence Plugins](../../durable-state/state-store-plugin.md). The actor fails to start if a
+`ChangeEventHandler` is defined and the plugin doesn't support it.
+
 ## Wrapping DurableStateBehavior
 
 When creating a `DurableStateBehavior`, it is possible to wrap `DurableStateBehavior` in

@@ -21,6 +21,7 @@ import pekko.actor.ExtendedActorSystem
 import pekko.persistence.state.{ DurableStateStoreProvider, DurableStateStoreRegistry }
 import pekko.persistence.state.javadsl.{ DurableStateStore => JDurableStateStore }
 import pekko.persistence.state.scaladsl.{ DurableStateStore, DurableStateUpdateStore, GetObjectResult }
+import pekko.persistence.state.scaladsl.DurableStateUpdateWithChangeEventStore
 
 import scala.concurrent.Future
 
@@ -69,3 +70,48 @@ class MyStateStore[A](system: ExtendedActorSystem, config: Config, cfgPath: Stri
   override def getObject(persistenceId: String): Future[GetObjectResult[A]] = ???
 }
 //#plugin-api
+
+//#plugin-api-change-event
+class MyChangeEventStateStore[A](system: ExtendedActorSystem, config: Config, cfgPath: String)
+    extends DurableStateUpdateWithChangeEventStore[A] {
+
+  /**
+   * The `changeEvent` is written to the event journal.
+   * Same `persistenceId` is used in the journal and the `revision` is used as `sequenceNr`.
+   *
+   * @param revision sequence number for optimistic locking. starts at 1.
+   */
+  override def upsertObject(
+      persistenceId: String,
+      revision: Long,
+      value: A,
+      tag: String,
+      changeEvent: Any): Future[Done] = ???
+
+  override def deleteObject(persistenceId: String, revision: Long, changeEvent: Any): Future[Done] = ???
+
+  /**
+   * Will persist the latest state. If it’s a new persistence id, the record will be inserted.
+   *
+   * In case of an existing persistence id, the record will be updated only if the revision
+   * number of the incoming record is 1 more than the already existing record. Otherwise persist will fail.
+   */
+  override def upsertObject(persistenceId: String, revision: Long, value: A, tag: String): Future[Done] = ???
+
+  /**
+   * Deprecated. Use the deleteObject overload with revision instead.
+   */
+  override def deleteObject(persistenceId: String): Future[Done] = deleteObject(persistenceId, 0)
+
+  /**
+   * Will delete the state by setting it to the empty state and the revision number will be incremented by 1.
+   */
+  override def deleteObject(persistenceId: String, revision: Long): Future[Done] = ???
+
+  /**
+   * Returns the current state for the given persistence id.
+   */
+  override def getObject(persistenceId: String): Future[GetObjectResult[A]] = ???
+
+}
+//#plugin-api-change-event

@@ -361,6 +361,7 @@ lazy val persistenceTypedTests = pekkoModule("persistence-typed-tests")
     persistenceTyped,
     persistenceTestkit % Test,
     actorTestkitTyped % Test,
+    streamTestkit % Test,
     persistence % "test->test", // for SteppingInMemJournal
     jackson % "test->test")
   .settings(PekkoBuild.mayChangeSettings)

@@ -34,6 +34,7 @@ import pekko.persistence.typed.state.internal.DurableStateBehaviorImpl.{
   GetStateWithReply
 }
 import pekko.persistence.typed.state.scaladsl.Effect
+import pekko.util.OptionVal
 
 /**
  * INTERNAL API
@@ -206,8 +207,13 @@ private[pekko] object Running {
       val stateAfterApply = state.applyState(setup, newState)
       val stateToPersist = adaptState(newState)
 
+      val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
+        case None          => OptionVal.None
+        case Some(handler) => OptionVal.Some(handler.updateHandler(state.state, stateAfterApply.state, cmd))
+      }
+
       val newState2 =
-        internalUpsert(setup.context, cmd, stateAfterApply, stateToPersist)
+        internalUpsert(setup.context, cmd, stateAfterApply, stateToPersist, changeEvent)
 
       (persistingState(newState2, state, sideEffects), false)
     }
@@ -217,7 +223,12 @@ private[pekko] object Running {
         sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
       _currentRevision = state.revision + 1
 
-      val nextState = internalDelete(setup.context, cmd, state)
+      val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
+        case None          => OptionVal.None
+        case Some(handler) => OptionVal.Some(handler.deleteHandler(state.state, cmd))
+      }
+
+      val nextState = internalDelete(setup.context, cmd, state, changeEvent)
 
       (persistingState(nextState, state, sideEffects), false)
     }

@@ -1,0 +1,220 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2023 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package org.apache.pekko.persistence.typed.state.scaladsl
+
+import scala.annotation.nowarn
+import scala.concurrent.Future
+
+import org.apache.pekko
+import pekko.Done
+import pekko.actor.ActorInitializationException
+import pekko.actor.ExtendedActorSystem
+import pekko.actor.testkit.typed.scaladsl._
+import pekko.actor.typed.ActorRef
+import pekko.persistence.query.Offset
+import pekko.persistence.query.typed.EventEnvelope
+import pekko.persistence.query.typed.scaladsl.CurrentEventsBySliceQuery
+import pekko.persistence.query.typed.scaladsl.EventsBySliceQuery
+import pekko.persistence.state.DurableStateStoreProvider
+import pekko.persistence.state.DurableStateStoreRegistry
+import pekko.persistence.state.javadsl.{ DurableStateStore => JDurableStateStore }
+import pekko.persistence.state.scaladsl.DurableStateStore
+import pekko.persistence.state.scaladsl.DurableStateUpdateStore
+import pekko.persistence.state.scaladsl.GetObjectResult
+import pekko.persistence.testkit.PersistenceTestKitDurableStateStorePlugin
+import pekko.persistence.typed.PersistenceId
+import pekko.stream.scaladsl.Sink
+import pekko.stream.testkit.scaladsl.TestSink
+
+import org.scalatest.wordspec.AnyWordSpecLike
+
+import com.typesafe.config.Config
+import com.typesafe.config.ConfigFactory
+
+object ChangeEventSpec {
+
+  val NoChangeEventStorePluginId = "no-change-event-store"
+
+  def conf: Config =
+    PersistenceTestKitDurableStateStorePlugin.config.withFallback(ConfigFactory.parseString(s"""
+    pekko.loglevel = INFO
+    $NoChangeEventStorePluginId.class = "${classOf[NoChangeEventStoreProvider].getName}"
+    """))
+
+  /**
+   * A store that only implements `DurableStateUpdateStore`, without change event support.
+   */
+  class NoChangeEventStore extends DurableStateUpdateStore[Any] {
+    override def getObject(persistenceId: String): Future[GetObjectResult[Any]] =
+      Future.successful(GetObjectResult(None, 0L))
+    override def upsertObject(persistenceId: String, revision: Long, value: Any, tag: String): Future[Done] =
+      Future.successful(Done)
+    override def deleteObject(persistenceId: String): Future[Done] = Future.successful(Done)
+    override def deleteObject(persistenceId: String, revision: Long): Future[Done] = Future.successful(Done)
+  }
+
+  class NoChangeEventStoreProvider(
+      @nowarn("msg=never used") system: ExtendedActorSystem) extends DurableStateStoreProvider {
+    override def scaladslDurableStateStore(): DurableStateStore[Any] = new NoChangeEventStore
+    override def javadslDurableStateStore(): JDurableStateStore[AnyRef] = null
+  }
+
+  sealed trait Command
+  final case class Update(value: String, replyTo: ActorRef[Done]) extends Command
+  final case class Delete(replyTo: ActorRef[Done]) extends Command
+
+  def behaviorWithChangeEvent(persistenceId: PersistenceId, probe: ActorRef[String]): DurableStateBehavior[Command,
+    String] = {
+    val changeEventHandler = ChangeEventHandler[Command, String, String](
+      updateHandler = { (previousState, newState, _) =>
+        val chgEvent = newState.replace(previousState, "")
+        probe ! s"update: $previousState, $newState => $chgEvent"
+        chgEvent
+      },
+      deleteHandler = { (previousState, _) =>
+        val chgEvent = "DEL"
+        probe ! s"delete: $previousState => $chgEvent"
+        chgEvent
+      })
+
+    DurableStateBehavior[Command, String](
+      persistenceId,
+      emptyState = "",
+      commandHandler = (state, command) => {
+        command match {
+          case Update(value, replyTo) =>
+            Effect.persist(state + value).thenReply(replyTo)(_ => Done)
+          case Delete(replyTo) =>
+            Effect.delete[String]().thenReply(replyTo)(_ => Done)
+
+        }
+      }).withChangeEventHandler(changeEventHandler)
+  }
+}
+
+class ChangeEventSpec extends ScalaTestWithActorTestKit(ChangeEventSpec.conf) with AnyWordSpecLike with LogCapturing {
+  import ChangeEventSpec._
+
+  "DurableStateBehavior with change event" must {
+    "call the change event handler" in {
+      val changeHandlerProbe = TestProbe[String]()
+      val b = behaviorWithChangeEvent(PersistenceId("Test", "p1"), changeHandlerProbe.ref)
+      val ref = spawn(b)
+      ref ! Update("a", system.ignoreRef)
+      changeHandlerProbe.expectMessage("update: , a => a")
+      ref ! Update("b", system.ignoreRef)
+      changeHandlerProbe.expectMessage("update: a, ab => b")
+      ref ! Update("c", system.ignoreRef)
+      changeHandlerProbe.expectMessage("update: ab, abc => c")
+    }
+
+    "call the delete change event handler" in {
+      val probe = TestProbe[String]()
+      val b = behaviorWithChangeEvent(PersistenceId("Test", "p2"), probe.ref)
+      val ref = spawn(b)
+      ref ! Update("a", system.ignoreRef)
+      probe.expectMessage("update: , a => a")
+      ref ! Update("b", system.ignoreRef)
+      probe.expectMessage("update: a, ab => b")
+      ref ! Delete(system.ignoreRef)
+      probe.expectMessage("delete: ab => DEL")
+    }
+
+    "persist change event and retrieve with currentEventsBySlices" in {
+      val replyProbe = TestProbe[Done]()
+      val probe = TestProbe[String]()
+      val pid = PersistenceId("Test", "p3")
+
+      val b = behaviorWithChangeEvent(pid, probe.ref)
+      val ref = spawn(b)
+      ref ! Update("a", system.ignoreRef)
+      ref ! Update("b", system.ignoreRef)
+      ref ! Update("c", system.ignoreRef)
+      ref ! Delete(replyProbe.ref)
+      replyProbe.expectMessage(Done)
+
+      val query = DurableStateStoreRegistry(system)
+        .durableStateStoreFor[DurableStateStore[Any]](PersistenceTestKitDurableStateStorePlugin.PluginId)
+        .asInstanceOf[CurrentEventsBySliceQuery]
+      val sliceRange = query.sliceRanges(1).head
+      val currentEventsBySlices =
+        query
+          .currentEventsBySlices[String](pid.entityTypeHint, sliceRange.min, sliceRange.max, Offset.noOffset)
+          .filter(_.persistenceId == pid.id)
+          .runWith(Sink.seq)
+          .futureValue
+
+      currentEventsBySlices.map(_.event) shouldBe Vector("a", "b", "c", "DEL")
+      currentEventsBySlices.map(_.sequenceNr) shouldBe Vector(1L, 2L, 3L, 4L)
+    }
+
+    "complete currentEventsBySlices when there are no matching change events" in {
+      val query = DurableStateStoreRegistry(system)
+        .durableStateStoreFor[DurableStateStore[Any]](PersistenceTestKitDurableStateStorePlugin.PluginId)
+        .asInstanceOf[CurrentEventsBySliceQuery]
+      val sliceRange = query.sliceRanges(1).head
+      query
+        .currentEventsBySlices[String]("NoSuchEntityType", sliceRange.min, sliceRange.max, Offset.noOffset)
+        .runWith(Sink.seq)
+        .futureValue shouldBe empty
+    }
+
+    "persist change event and retrieve with eventsBySlices" in {
+      val replyProbe = TestProbe[Done]()
+      val probe = TestProbe[String]()
+      val pid = PersistenceId("Test", "p4")
+
+      val query = DurableStateStoreRegistry(system)
+        .durableStateStoreFor[DurableStateStore[Any]](PersistenceTestKitDurableStateStorePlugin.PluginId)
+        .asInstanceOf[EventsBySliceQuery]
+      val sliceRange = query.sliceRanges(1).head
+      val eventsBySlices =
+        query
+          .eventsBySlices[String](pid.entityTypeHint, sliceRange.min, sliceRange.max, Offset.noOffset)
+          .filter(_.persistenceId == pid.id)
+          .runWith(TestSink[EventEnvelope[String]]())
+      eventsBySlices.request(100)
+
+      val b = behaviorWithChangeEvent(pid, probe.ref)
+      val ref = spawn(b)
+      ref ! Update("a", system.ignoreRef)
+      ref ! Update("b", system.ignoreRef)
+      ref ! Update("c", replyProbe.ref)
+      replyProbe.expectMessage(Done)
+
+      eventsBySlices.expectNext().event shouldBe "a"
+      eventsBySlices.expectNext().event shouldBe "b"
+      eventsBySlices.expectNext().event shouldBe "c"
+
+      ref ! Update("d", system.ignoreRef)
+      ref ! Delete(replyProbe.ref)
+      eventsBySlices.expectNext().event shouldBe "d"
+      eventsBySlices.expectNext().event shouldBe "DEL"
+      eventsBySlices.cancel()
+    }
+
+    "fail early when the store doesn't support change events" in {
+      val probe = TestProbe[String]()
+      val b = behaviorWithChangeEvent(PersistenceId("Test", "p5"), probe.ref)
+        .withDurableStateStorePluginId(NoChangeEventStorePluginId)
+      val ref = LoggingTestKit
+        .error[ActorInitializationException]
+        .withMessageContains("doesn't implement [DurableStateUpdateWithChangeEventStore]")
+        .expect {
+          spawn(b)
+        }
+      probe.expectTerminated(ref)
+    }
+  }
+}
