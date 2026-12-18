@@ -95,6 +95,16 @@ object ReplicatedEventSourcingSpec {
       AllReplicas,
       PersistenceTestKitReadJournal.Identifier)(replicationContext => eventSourcedBehavior(replicationContext, probe))
 
+  def testBehaviorWithReplicas(
+      entityId: String,
+      replicaId: String,
+      replicas: Set[ReplicaId],
+      probe: Option[ActorRef[EventAndContext]] = None): Behavior[Command] =
+    ReplicatedEventSourcing.commonJournalConfig(
+      ReplicationId("ReplicatedEventSourcingSpec", entityId, ReplicaId(replicaId)),
+      replicas,
+      PersistenceTestKitReadJournal.Identifier)(replicationContext => eventSourcedBehavior(replicationContext, probe))
+
 }
 
 case class EventAndContext(event: Any, origin: ReplicaId, recoveryRunning: Boolean, concurrent: Boolean)
@@ -447,6 +457,31 @@ class ReplicatedEventSourcingSpec
         }
       }
 
+    }
+
+    "replicate events indirectly via another replica" in {
+      // R1 and R3 don't know about each other, so events between them only flow via R2
+      val entityId = nextEntityId
+      val probe = createTestProbe[Done]()
+      val eventProbeR3 = createTestProbe[EventAndContext]()
+      val r1 = spawn(testBehaviorWithReplicas(entityId, "R1", Set(ReplicaId("R1"), ReplicaId("R2"))))
+      spawn(testBehaviorWithReplicas(entityId, "R2", AllReplicas))
+      val r3 = spawn(
+        testBehaviorWithReplicas(entityId, "R3", Set(ReplicaId("R2"), ReplicaId("R3")), Some(eventProbeR3.ref)))
+
+      r1 ! StoreMe("from r1", probe.ref)
+      probe.expectMessage(Done)
+      eventProbeR3.expectMessageType[EventAndContext] shouldEqual
+      EventAndContext("from r1", ReplicaId("R1"), recoveryRunning = false, concurrent = false)
+
+      r3 ! StoreMe("from r3", probe.ref)
+      probe.expectMessage(Done)
+      eventProbeR3.expectMessageType[EventAndContext].event shouldEqual "from r3"
+      eventually {
+        val stateProbe = createTestProbe[State]()
+        r1 ! GetState(stateProbe.ref)
+        stateProbe.expectMessageType[State].all.toSet shouldEqual Set("from r1", "from r3")
+      }
     }
 
     "restart replication stream" in {
