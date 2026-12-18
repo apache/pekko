@@ -26,6 +26,9 @@ release. Changes that only affect tests, documentation or the build are not list
 
 ### Behavior Changes
 
+* Classic TestKit now checks duplicate counts in `expectMsgAllOf` and `expectMsgAllClassOf`.
+  Tests that previously passed with too few occurrences of one value or class and too many of another now fail.
+  ([#4403](https://github.com/apache/pekko/issues/4403))
 * Stream TestKit: In 2.0.0, the `java.time.Duration` overload of `expectNextWithTimeoutPF` passed the `OnNext`
   event to the matcher. It now passes the element. To keep matching `OnNext`, use `expectEventWithTimeoutPF`.
   For that event matcher, use `TestSubscriber.SubscriberEvent` instead of `Object` as the Java `PFBuilder` input type.
