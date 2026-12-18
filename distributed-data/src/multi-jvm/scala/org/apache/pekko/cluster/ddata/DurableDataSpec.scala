@@ -319,7 +319,7 @@ abstract class DurableDataSpec(multiNodeConfig: DurableDataSpecConfig)
           expectMsgType[GetSuccess[GCounter]].dataValue.value.toInt should be(2)
         }
       } finally {
-        Await.ready(sys1.terminate(), 10.seconds)
+        Await.ready(sys2.terminate(), 10.seconds)
       }
 
     }
