@@ -38,7 +38,7 @@ import pekko.util.OptionVal
  */
 @InternalApi
 private[pekko] object FlattenConcat {
-  // Only check inlets: probing an iterator could run user code, and a pending future may still be publishing its result.
+  // Marker for substreams materialized through a SubSinkInlet (as opposed to value-presented InflightSource wrappers).
   private sealed trait MaterializedSource[T] extends InflightSource[T]
 }
 
@@ -64,6 +64,9 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
 
       override def preStart(): Unit = queue = BufferImpl(parallelism, enclosingAttributes)
 
+      override def postStop(): Unit =
+        if (queue ne null) cancelInflightSources(SubscriptionWithCancelException.StageWasCompleted)
+
       private def futureSourceCompleted(futureSource: InflightSource[T]): Unit = {
         if (queue.peek() eq futureSource) {
           if (isAvailable(out) && futureSource.hasNext) {
@@ -82,7 +85,7 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
       override def onPush(): Unit = {
         addSource(grab(in))
         // must try pull after addSource to avoid queue overflow
-        if (!queue.isFull) { // try to keep the maximum parallelism
+        if (!isClosed(out) && !queue.isFull) { // try to keep the maximum parallelism
           tryPull(in)
         }
       }
@@ -217,7 +220,7 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
             queue.enqueue(new InflightCompletedFutureSource(elem))
           }
         case scala.util.Failure(ex) =>
-          if (isAvailable(out) && queue.isEmpty) {
+          if (queue.isEmpty) {
             onUpstreamFailure(ex)
           } else {
             queue.enqueue(new InflightCompletedFutureSource(elem))
@@ -230,12 +233,25 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
         queue.enqueue(inflightSource)
       }
 
+      // Only check materialized inlets and settled futures; probing an iterator could run user code,
+      // and other value-presented wrappers (range/repeat/JavaStream) are never enqueued empty.
+      private def isDrainedSource(src: AnyRef): Boolean = src match {
+        case s: FlattenConcat.MaterializedSource[?] => s.isClosed && !s.hasNext
+        case s: InflightCompletedFutureSource[?]    => !s.hasNext
+        case s: InflightPendingFutureSource[?]      => s.isClosed && !s.hasNext
+        case _                                      => false
+      }
+
       @tailrec
-      private def discardDrainedInlets(): Unit = queue.peek() match {
-        case src: FlattenConcat.MaterializedSource[?] if src.isClosed && !src.hasNext && !src.hasFailed =>
-          queue.dropHead()
-          if (queue.nonEmpty) discardDrainedInlets()
-          else if (isClosed(in)) completeStage()
+      private def discardDrainedSources(): Unit = queue.peek() match {
+        case src: InflightSource[?] if isDrainedSource(src) =>
+          src.failure match {
+            case Some(cause) => onUpstreamFailure(cause)
+            case None        =>
+              queue.dropHead()
+              if (queue.nonEmpty) discardDrainedSources()
+              else if (isClosed(in)) completeStage()
+          }
         case _ =>
       }
 
@@ -252,7 +268,9 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
             override def onUpstreamFinish(): Unit = if (!sinkIn.isAvailable) removeSource(self)
             override def onUpstreamFailure(ex: Throwable): Unit = {
               upstreamFailure = Some(ex)
-              // Only fail in order. The outer handler also closes prefetched Java streams,
+              // Only fail in order. An active head intentionally fails fast (even if a prefetched
+              // element is buffered without downstream demand, matching standard Reactive Streams
+              // error semantics), and the outer handler also closes prefetched Java streams,
               // which have no SubSinkInlet for failStage to cancel.
               if (queue.peek() eq self) FlattenConcatLogic.this.onUpstreamFailure(ex)
             }
@@ -268,17 +286,19 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
           final override def failure: Option[Throwable] = upstreamFailure
           final override def next(): T = sinkIn.grab()
           final override def tryPull(): Unit = {
-            // An empty inlet may have finished behind the old head. Its completion is
-            // not sent again, even if the old head consumed the last downstream demand.
-            if (sinkIn.isClosed) discardDrainedInlets()
-            else if (!sinkIn.hasBeenPulled) sinkIn.pull()
+            // An empty or failed inlet may have finished behind the old head. Its completion or
+            // failure is not sent again, even if the old head consumed the last downstream demand.
+            if (!sinkIn.isAvailable) {
+              if (sinkIn.isClosed) discardDrainedSources()
+              else if (!sinkIn.hasBeenPulled) sinkIn.pull()
+            }
           }
         }
-        if (isAvailable(out) && queue.isEmpty) {
-          // this is the first one, pull
+        val shouldPrefetch = (isAvailable(out) && queue.isEmpty) || parallelism > 1
+        queue.enqueue(inflightSource)
+        if (shouldPrefetch) {
           inflightSource.tryPull()
         }
-        queue.enqueue(inflightSource)
         inflightSource.materialize()
       }
 
@@ -331,31 +351,37 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
           if (queue.nonEmpty) {
             tryPullNextSourceInQueue()
           }
-          if (!hasBeenPulled(in)) {
+          if (!isClosed(out) && !hasBeenPulled(in)) {
             tryPull(in)
           }
         }
       }
 
-      private def tryPullNextSourceInQueue(): Unit = queue.peek() match {
-        // DO NOT CHANGE
-        // WHY: The previous head source may complete without emitting (e.g. a pending
-        // future resolving to Success(null), which we treat as completion-without-
-        // element to mirror GraphStages.FutureSource). When that happens with demand
-        // still pending and `in` already closed, no further onPull will fire — the
-        // stage would stall on whatever sits next in the queue. Drive the new head
-        // directly: push SingleSource, or pushOut for InflightSource (which also
-        // surfaces a queued InflightCompletedFutureSource failure, otherwise the
-        // failure would never propagate).
-        case src: SingleSource[T] @unchecked =>
-          if (isAvailable(out)) {
-            push(out, src.elem)
-            removeSource()
-          }
-        case src: InflightSource[T] @unchecked =>
-          if (isAvailable(out)) pushOut(src)
-          else src.tryPull()
-        case _ => // queue empty or unexpected: nothing to pull
+      private def tryPullNextSourceInQueue(): Unit = {
+        // Drain any already-completed/empty or failed sources (materialized inlets, completed
+        // futures, or settled pending futures) that became head after the previous head finished,
+        // even when downstream has no outstanding demand (`!isAvailable(out)`).
+        discardDrainedSources()
+        queue.peek() match {
+          // DO NOT CHANGE
+          // WHY: The previous head source may complete without emitting (e.g. a pending
+          // future resolving to Success(null), which we treat as completion-without-
+          // element to mirror GraphStages.FutureSource). When that happens with demand
+          // still pending and `in` already closed, no further onPull will fire — the
+          // stage would stall on whatever sits next in the queue. Drive the new head
+          // directly: push SingleSource, or pushOut for InflightSource (which also
+          // surfaces a queued InflightCompletedFutureSource failure, otherwise the
+          // failure would never propagate).
+          case src: SingleSource[T] @unchecked =>
+            if (isAvailable(out)) {
+              push(out, src.elem)
+              removeSource()
+            }
+          case src: InflightSource[T] @unchecked =>
+            if (isAvailable(out)) pushOut(src)
+            else src.tryPull()
+          case _ => // queue empty or unexpected: nothing to pull
+        }
       }
 
       setHandlers(in, out, this)

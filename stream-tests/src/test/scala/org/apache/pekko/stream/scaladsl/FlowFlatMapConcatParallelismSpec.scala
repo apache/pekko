@@ -381,5 +381,241 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
       materializationCounter.get() shouldBe 0
       prob.expectComplete()
     }
+
+    "prefetch fused materialized sources without an explicit buffer while preserving order" in {
+      val firstGate = Promise[Int]()
+      val secondStarted = Promise[pekko.Done]()
+
+      val probe = Source(
+        List(
+          Source.future(firstGate.future).map(_ + 0),
+          Source.lazySingle { () =>
+            secondStarted.trySuccess(pekko.Done)
+            20
+          }.map(_ + 1),
+          Source(List(30, 31)).map(_ + 0)))
+        .flatMapConcat(3, identity)
+        .runWith(TestSink[Int]())
+
+      probe.request(1)
+      Await.result(secondStarted.future, remainingOrDefault) shouldBe pekko.Done
+      probe.expectNoMessage(100.millis)
+
+      firstGate.success(10)
+      probe.expectNext(10)
+      probe.request(3)
+      probe.expectNext(21, 30, 31)
+      probe.expectComplete()
+    }
+
+    "surface a queued materialized source failure in FIFO order after head and empty inlets drain" in {
+      val firstGate = Promise[Int]()
+      val emptyDone = Promise[pekko.Done]()
+      val failedDone = Promise[pekko.Done]()
+      val ex = new BoomException
+
+      val probe = Source(
+        List(
+          Source.future(firstGate.future).map(_ + 0),
+          Source.empty[Int].watchTermination { (_, done) =>
+            emptyDone.completeWith(done)
+            NotUsed
+          },
+          Source.failed[Int](ex).map(_ + 0).watchTermination { (_, done) =>
+            failedDone.completeWith(done)
+            NotUsed
+          }))
+        .flatMapConcat(3, identity)
+        .runWith(TestSink[Int]())
+
+      probe.request(1)
+      Await.result(emptyDone.future, remainingOrDefault) shouldBe pekko.Done
+      Await.result(failedDone.future.failed, remainingOrDefault) shouldBe ex
+      probe.expectNoMessage(100.millis)
+
+      firstGate.success(10)
+      probe.expectNext(10)
+      (probe.expectError() should be).theSameInstanceAs(ex)
+    }
+
+    "surface unmaterialized Source.failed and settled Source.future behind a drained materialized inlet" in {
+      val firstGate = Promise[Int]()
+      val emptyDone = Promise[pekko.Done]()
+      val nullFuture = Promise[java.lang.Integer]()
+      val failedFuture = Promise[java.lang.Integer]()
+      val ex1 = new BoomException
+      val ex2 = new BoomException
+
+      val (outerDone1, probe1) = Source(
+        List(
+          Source.future(firstGate.future).map(_ + 0),
+          Source.empty[Int].watchTermination { (_, done) =>
+            emptyDone.completeWith(done)
+            NotUsed
+          },
+          Source.failed[Int](ex1)))
+        .watchTermination(Keep.right)
+        .flatMapConcat(4, identity)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      probe1.request(1)
+      Await.result(outerDone1, remainingOrDefault) shouldBe pekko.Done
+      Await.result(emptyDone.future, remainingOrDefault) shouldBe pekko.Done
+      firstGate.success(10)
+      probe1.expectNext(10)
+      (probe1.expectError() should be).theSameInstanceAs(ex1)
+
+      val secondGate = Promise[java.lang.Integer]()
+      val emptyDone2 = Promise[pekko.Done]()
+      val (outerDone2, probe2) = Source(
+        List(
+          Source.future(secondGate.future).map(identity),
+          Source.empty[java.lang.Integer].watchTermination { (_, done) =>
+            emptyDone2.completeWith(done)
+            NotUsed
+          },
+          Source.future(nullFuture.future),
+          Source.future(failedFuture.future)))
+        .watchTermination(Keep.right)
+        .flatMapConcat(5, identity)
+        .toMat(TestSink[java.lang.Integer]())(Keep.both)
+        .run()
+
+      probe2.request(1)
+      Await.result(outerDone2, remainingOrDefault) shouldBe pekko.Done
+      Await.result(emptyDone2.future, remainingOrDefault) shouldBe pekko.Done
+      nullFuture.success(null)
+      failedFuture.failure(ex2)
+      secondGate.success(Integer.valueOf(20))
+      probe2.expectNext(Integer.valueOf(20))
+      (probe2.expectError() should be).theSameInstanceAs(ex2)
+    }
+
+    "surface queued Source.failed and settled Source.future directly behind head without an intermediate empty inlet" in {
+      val ex1 = new BoomException
+      val gate1 = Promise[Int]()
+      val (outerDone1, probe1) = Source(List(Source.future(gate1.future).map(_ + 0), Source.failed[Int](ex1)))
+        .watchTermination(Keep.right)
+        .flatMapConcat(3, identity)
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()
+
+      probe1.request(1)
+      Await.result(outerDone1, remainingOrDefault) shouldBe pekko.Done
+      gate1.success(10)
+      probe1.expectNext(10)
+      (probe1.expectError() should be).theSameInstanceAs(ex1)
+
+      val gate2 = Promise[java.lang.Integer]()
+      val nullFuture = Promise[java.lang.Integer]()
+      val (outerDone2, probe2) = Source(
+        List(Source.future(gate2.future).map(identity), Source.future(nullFuture.future)))
+        .watchTermination(Keep.right)
+        .flatMapConcat(3, identity)
+        .toMat(TestSink[java.lang.Integer]())(Keep.both)
+        .run()
+
+      probe2.request(1)
+      Await.result(outerDone2, remainingOrDefault) shouldBe pekko.Done
+      nullFuture.success(null)
+      gate2.success(Integer.valueOf(20))
+      probe2.expectNext(Integer.valueOf(20))
+      probe2.expectComplete()
+
+      val ex3 = new BoomException
+      val gate3 = Promise[java.lang.Integer]()
+      val failedFuture = Promise[java.lang.Integer]()
+      val (outerDone3, probe3) = Source(
+        List(Source.future(gate3.future).map(identity), Source.future(failedFuture.future)))
+        .watchTermination(Keep.right)
+        .flatMapConcat(3, identity)
+        .toMat(TestSink[java.lang.Integer]())(Keep.both)
+        .run()
+
+      probe3.request(1)
+      Await.result(outerDone3, remainingOrDefault) shouldBe pekko.Done
+      failedFuture.failure(ex3)
+      gate3.success(Integer.valueOf(30))
+      probe3.expectNext(Integer.valueOf(30))
+      (probe3.expectError() should be).theSameInstanceAs(ex3)
+
+      val ex4 = new BoomException
+      val probe4 = Source(List(Source.single(40), Source.failed[Int](ex4)))
+        .flatMapConcat(2, identity)
+        .runWith(TestSink[Int]())
+
+      probe4.request(1)
+      probe4.expectNext(40)
+      (probe4.expectError() should be).theSameInstanceAs(ex4)
+    }
+
+    "not pull additional upstream sources after failing under delayed cancellation strategy" in {
+      val delayedCancel = Attributes(
+        Attributes.CancellationStrategy(
+          Attributes.CancellationStrategy.AfterDelay(500.millis, Attributes.CancellationStrategy.PropagateFailure)))
+
+      val ex1 = new BoomException
+      val pulled1 = new AtomicInteger(0)
+      val probe1 = Source(List(Source.single(1), Source.failed[Int](ex1), Source.single(3)))
+        .map { src =>
+          pulled1.incrementAndGet()
+          src
+        }
+        .flatMapConcat(2, identity)
+        .withAttributes(delayedCancel)
+        .runWith(TestSink[Int]())
+
+      probe1.request(1)
+      probe1.expectNext(1)
+      (probe1.expectError() should be).theSameInstanceAs(ex1)
+      pulled1.get() shouldBe 2
+
+      val ex2 = new BoomException
+      val gate = Promise[Int]()
+      val pulled2 = new AtomicInteger(0)
+      val secondEnqueued = Promise[pekko.Done]()
+      val probe2 = Source(List(Source.future(gate.future).map(_ + 0), Source.failed[Int](ex2), Source.single(3)))
+        .map { src =>
+          if (pulled2.incrementAndGet() == 2) secondEnqueued.trySuccess(pekko.Done)
+          src
+        }
+        .flatMapConcat(2, identity)
+        .withAttributes(delayedCancel)
+        .runWith(TestSink[Int]())
+
+      probe2.request(1)
+      Await.result(secondEnqueued.future, remainingOrDefault) shouldBe pekko.Done
+      gate.success(10)
+      probe2.expectNext(10)
+      (probe2.expectError() should be).theSameInstanceAs(ex2)
+      pulled2.get() shouldBe 2
+    }
+
+    "close prefetched Java streams on abrupt materializer shutdown via postStop" in {
+      val dedicatedMat = Materializer(system)
+      try {
+        val headGate = Promise[Int]()
+        val opened = Promise[pekko.Done]()
+        val closed = Promise[pekko.Done]()
+
+        val tail = Source.fromJavaStream(() => {
+          val stream = Collections.singleton(2).stream().onClose(() => { closed.trySuccess(pekko.Done); () })
+          opened.trySuccess(pekko.Done)
+          stream
+        })
+
+        val probe = Source(List(Source.future(headGate.future).map(_ + 0), tail))
+          .flatMapConcat(2, identity)
+          .runWith(TestSink[Int]())(dedicatedMat)
+
+        probe.request(1)
+        Await.result(opened.future, remainingOrDefault) shouldBe pekko.Done
+        closed.isCompleted shouldBe false
+
+        dedicatedMat.shutdown()
+        Await.result(closed.future, remainingOrDefault) shouldBe pekko.Done
+      } finally dedicatedMat.shutdown()
+    }
   }
 }
