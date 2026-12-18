@@ -24,9 +24,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
+import org.apache.pekko.japi.function.Creator;
 import org.apache.pekko.japi.pf.PFBuilder;
 import org.apache.pekko.stream.ClosedShape;
+import org.apache.pekko.stream.RestartSettings;
 import org.apache.pekko.stream.StreamTestJupiter;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
 import org.apache.pekko.testkit.PekkoSpec;
@@ -184,5 +188,51 @@ public class SourceWithContextTest extends StreamTestJupiter {
     assertEquals(
         List.of(new Pair<>(30, "request-3"), new Pair<>(50, "request-5")),
         materialized.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptConcreteSourceCreatorsInRestartSourceWithContext() throws Exception {
+    // a creator typed with a concrete materialized value must be accepted as is
+    final Creator<SourceWithContext<String, Integer, NotUsed>> sourceFactory =
+        () -> SourceWithContext.fromPairs(Source.single(Pair.create("a", 1)));
+    final RestartSettings settings =
+        RestartSettings.create(Duration.ofMillis(10), Duration.ofMillis(100), 0.2);
+
+    // the wrapped source is restarted when it completes
+    assertEquals(
+        List.of(Pair.create("a", 1), Pair.create("a", 1)),
+        RestartSourceWithContext.withBackoff(settings, sourceFactory)
+            .asSource()
+            .take(2)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustRestartSourceWithContextOnFailuresOnly() throws Exception {
+    final AtomicInteger attempts = new AtomicInteger();
+    final Creator<SourceWithContext<String, Integer, NotUsed>> sourceFactory =
+        () -> {
+          final int attempt = attempts.incrementAndGet();
+          return SourceWithContext.fromPairs(
+                  Source.from(List.of(Pair.create("a", 1), Pair.create("b", 2))))
+              .map(
+                  elem -> {
+                    if (attempt == 1 && elem.equals("b")) throw new RuntimeException("failed");
+                    return elem;
+                  });
+        };
+    final RestartSettings settings =
+        RestartSettings.create(Duration.ofMillis(10), Duration.ofMillis(100), 0.2);
+
+    // the first attempt fails at "b" and is restarted, the second attempt completes the stream
+    assertEquals(
+        List.of(Pair.create("a", 1), Pair.create("a", 1), Pair.create("b", 2)),
+        RestartSourceWithContext.onFailuresWithBackoff(settings, sourceFactory)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(2, attempts.get());
   }
 }

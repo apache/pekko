@@ -379,11 +379,13 @@ For more background see the @ref[Error Handling in Streams](../stream-error.md) 
 |Source/Flow|<a name="onerrorcontinue"></a>@ref[onErrorContinue](Source-or-Flow/onErrorContinue.md)|Continues the stream when an upstream error occurs.|
 |Source/Flow|<a name="onerrorresume"></a>@ref[onErrorResume](Source-or-Flow/onErrorResume.md)|Allows transforming a failure signal into a stream of elements provided by a factory function.|
 |RestartSource|<a name="onfailureswithbackoff"></a>@ref[onFailuresWithBackoff](RestartSource/onFailuresWithBackoff.md)|Wrap the given @apidoc[Source] with a @apidoc[Source] that will restart it when it fails using an exponential backoff. Notice that this @apidoc[Source] will not restart on completion of the wrapped flow.|
+|RestartSourceWithContext|<a name="onfailureswithbackoff"></a>@ref[onFailuresWithBackoff](RestartSourceWithContext/onFailuresWithBackoff.md)|Wrap the given @apidoc[SourceWithContext] with a @apidoc[SourceWithContext] that will restart it when it fails using an exponential backoff. Notice that this @apidoc[SourceWithContext] will not restart on completion of the wrapped source.|
 |RestartFlow|<a name="onfailureswithbackoff"></a>@ref[onFailuresWithBackoff](RestartFlow/onFailuresWithBackoff.md)|Wrap the given @apidoc[Flow] with a @apidoc[Flow] that will restart it when it fails using an exponential backoff. Notice that this @apidoc[Flow] will not restart on completion of the wrapped flow.|
 |Source/Flow|<a name="recover"></a>@ref[recover](Source-or-Flow/recover.md)|Allow sending of one last element downstream when a failure has happened upstream.|
 |Source/Flow|<a name="recoverwith"></a>@ref[recoverWith](Source-or-Flow/recoverWith.md)|Allow switching to alternative Source when a failure has happened upstream.|
 |Source/Flow|<a name="recoverwithretries"></a>@ref[recoverWithRetries](Source-or-Flow/recoverWithRetries.md)|RecoverWithRetries allows to switch to alternative Source on flow failure.|
 |RestartSource|<a name="withbackoff"></a>@ref[withBackoff](RestartSource/withBackoff.md)|Wrap the given @apidoc[Source] with a @apidoc[Source] that will restart it when it fails or completes using an exponential backoff.|
+|RestartSourceWithContext|<a name="withbackoff"></a>@ref[withBackoff](RestartSourceWithContext/withBackoff.md)|Wrap the given @apidoc[SourceWithContext] with a @apidoc[SourceWithContext] that will restart it when it fails or completes using an exponential backoff.|
 |RestartFlow|<a name="withbackoff"></a>@ref[withBackoff](RestartFlow/withBackoff.md)|Wrap the given @apidoc[Flow] with a @apidoc[Flow] that will restart it when it fails or complete using an exponential backoff.|
 |RestartSink|<a name="withbackoff"></a>@ref[withBackoff](RestartSink/withBackoff.md)|Wrap a @apidoc[Sink] so that it can restart after it cancels its input, using exponential backoff.|
 |RetryFlow|<a name="withbackoff"></a>@ref[withBackoff](RetryFlow/withBackoff.md)|Wrap the given @apidoc[Flow] and retry individual elements in that stream with an exponential backoff. While retries remain, a decider can use each result to request another attempt.|
@@ -565,6 +567,7 @@ For more background see the @ref[Error Handling in Streams](../stream-error.md) 
 * [onErrorContinue](Source-or-Flow/onErrorContinue.md)
 * [onErrorResume](Source-or-Flow/onErrorResume.md)
 * [onFailuresWithBackoff](RestartSource/onFailuresWithBackoff.md)
+* [onFailuresWithBackoff](RestartSourceWithContext/onFailuresWithBackoff.md)
 * [onFailuresWithBackoff](RestartFlow/onFailuresWithBackoff.md)
 * [optionalVia](Source-or-Flow/optionalVia.md)
 * [orElse](Source-or-Flow/orElse.md)
@@ -614,6 +617,7 @@ For more background see the @ref[Error Handling in Streams](../stream-error.md) 
 * [watchTermination](Source-or-Flow/watchTermination.md)
 * [wireTap](Source-or-Flow/wireTap.md)
 * [withBackoff](RestartSource/withBackoff.md)
+* [withBackoff](RestartSourceWithContext/withBackoff.md)
 * [withBackoff](RestartFlow/withBackoff.md)
 * [withBackoff](RestartSink/withBackoff.md)
 * [withBackoff](RetryFlow/withBackoff.md)
