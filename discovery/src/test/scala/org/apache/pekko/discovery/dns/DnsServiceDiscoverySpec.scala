@@ -140,6 +140,25 @@ class DnsServiceDiscoverySpec extends PekkoSpec with AnyWordSpecLike with Matche
       dnsProbe.expectNoMessage(100.millis)
     }
 
+    "discard cache for localhost SRV lookup when requested" in {
+      val localhostSrvReq = "_http._tcp.localhost"
+      val localhostSrvLookup = discovery.Lookup("localhost").withPortName("http").withProtocol("tcp")
+      val localhostSrvResolved = DnsProtocol.Resolved(
+        localhostSrvReq,
+        im.Seq(new SRVRecord(localhostSrvReq, Ttl.effectivelyForever, 1, 1, 8080, "localhost")),
+        im.Seq(new ARecord("localhost", Ttl.effectivelyForever, InetAddress.getByName("127.0.0.1"))))
+      val cache = new SimpleDnsCache
+      cache.put((localhostSrvReq, Srv), localhostSrvResolved, CachePolicy.Forever)
+      val (dnsProbe, underTest) = discoveryWithCache(cache, localhostSrvLookup)
+
+      val result = underTest.lookup(localhostSrvLookup.withDiscardCache, 1.second)
+      cache.cached(DnsProtocol.Resolve(localhostSrvReq, Srv)) shouldBe None
+      dnsProbe.expectMsg(DnsProtocol.Resolve(localhostSrvReq, Srv))
+      dnsProbe.reply(localhostSrvResolved)
+      result.futureValue.addresses shouldEqual
+      im.Seq(ResolvedTarget("localhost", Some(8080), Some(InetAddress.getByName("127.0.0.1"))))
+    }
+
     "fail future with DiscoveryTimeoutException if IP dns resolve does not respond" in {
       val dnsProbe = TestProbe()
       val underTest = new DnsServiceDiscovery(system.asInstanceOf[ExtendedActorSystem]) {

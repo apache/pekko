@@ -112,7 +112,9 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
         Success(None)
     }
 
-  private def shouldDiscardCache(lookup: Lookup): Boolean =
+  // AsyncDnsResolver pre-populates "localhost" IP records once in its constructor (Ttl.effectivelyForever),
+  // whereas SRV records are never pre-populated and must still honor withDiscardCache.
+  private def shouldDiscardIpCache(lookup: Lookup): Boolean =
     lookup.discardCache &&
     !lookup.serviceName.equalsIgnoreCase("localhost") &&
     !lookup.serviceName.equalsIgnoreCase("localhost.")
@@ -149,7 +151,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     val requestAndMode = (srvRequest, mode)
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        if (shouldDiscardCache(lookup)) {
+        if (lookup.discardCache) {
           log.debug("Dropping cache for {} ({})", srvRequest, mode)
           cache.drop(requestAndMode)
         }
@@ -160,7 +162,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
           case None =>
             askResolve()
         }
-      case OptionVal.None if shouldDiscardCache(lookup) =>
+      case OptionVal.None if lookup.discardCache =>
         asyncDnsCacheFuture.flatMap {
           case Some(cache) =>
             log.debug("Dropping cache for {} ({})", srvRequest, mode)
@@ -210,7 +212,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     val requestAndMode = (lookup.serviceName, mode)
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        if (shouldDiscardCache(lookup)) {
+        if (shouldDiscardIpCache(lookup)) {
           log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
           cache.drop(requestAndMode)
         }
@@ -221,7 +223,7 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
           case None =>
             askResolve()
         }
-      case OptionVal.None if shouldDiscardCache(lookup) =>
+      case OptionVal.None if shouldDiscardIpCache(lookup) =>
         asyncDnsCacheFuture.flatMap {
           case Some(cache) =>
             log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
