@@ -633,8 +633,10 @@ trait TestKitBase {
   /**
    * Receive a number of messages from the test actor matching the given
    * number of objects and assert that for each given object one is received
-   * which equals it and vice versa. This construct is useful when the order in
-   * which the objects are received is not fixed. Wait time is bounded by the
+   * which equals it and vice versa. Duplicates are counted: each object must be
+   * received exactly as many times as it is given. This construct is useful
+   * when the order in which the objects are received is not fixed. The received
+   * messages are returned in the order received. Wait time is bounded by the
    * given duration, with an AssertionFailure being thrown in case of timeout.
    *
    * <pre>
@@ -685,8 +687,10 @@ trait TestKitBase {
   /**
    * Receive a number of messages from the test actor matching the given
    * number of classes and assert that for each given class one is received
-   * which is of that class (equality, not conformance). This construct is
-   * useful when the order in which the objects are received is not fixed.
+   * which is of that class (equality, not conformance). Duplicates are counted:
+   * each class must be received exactly as many times as it is given. This
+   * construct is useful when the order in which the objects are received is
+   * not fixed. The received messages are returned in the order received.
    * Wait time is bounded by the given duration, with an AssertionFailure
    * being thrown in case of timeout.
    */
