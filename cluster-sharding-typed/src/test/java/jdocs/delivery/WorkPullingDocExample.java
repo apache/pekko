@@ -88,7 +88,9 @@ interface WorkPullingDocExample {
   // #consumer
 
   // #producer
+  // #ask
   public class ImageWorkManager {
+    // #ask
 
     interface Command {}
 
@@ -302,7 +304,9 @@ interface WorkPullingDocExample {
           // #ask
         };
     // #producer
+    // #ask
   }
+  // #ask
   // #producer
 
 }
