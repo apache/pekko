@@ -22,7 +22,7 @@ import pekko.PekkoException
 import pekko.actor.{ Actor, ActorLogging, ActorRef, Terminated }
 import pekko.annotation.InternalApi
 import pekko.io.Tcp
-import pekko.io.dns.internal.DnsClient.{ Answer, DropTcpRequest, TcpRequest, TcpRequestFailed }
+import pekko.io.dns.internal.DnsClient.{ DropTcpRequest, TcpDnsAnswer, TcpRequest, TcpRequestFailed }
 import pekko.util.ByteString
 
 /**
@@ -112,7 +112,8 @@ import pekko.util.ByteString
       if (data.length < responseEnd) data
       else {
         val answer = parseResponse(data.slice(prefixSize, responseEnd))
-        pending -= answer.id
+        if (pending.get(answer.id).exists(req => DnsClient.isFallbackQuestion(answer.questions, req.message.questions)))
+          pending -= answer.id
         answerRecipient ! answer
         dispatchResponses(data.drop(responseEnd))
       }
@@ -140,7 +141,7 @@ import pekko.util.ByteString
     }
     val (recs, additionalRecs) =
       if (msg.flags.responseCode == ResponseCode.SUCCESS) (msg.answerRecs, msg.additionalRecs) else (Nil, Nil)
-    Answer(msg.id, recs, additionalRecs)
+    TcpDnsAnswer(msg.id, recs, additionalRecs, msg.questions)
   }
 }
 private[internal] object TcpDnsClient {
