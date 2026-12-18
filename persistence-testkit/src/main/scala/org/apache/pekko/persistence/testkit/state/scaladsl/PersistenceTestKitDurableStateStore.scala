@@ -343,7 +343,7 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
       offset: Offset): Source[EventEnvelope[Event], NotUsed] = {
     val matches = changeEventFilter(entityType, minSlice, maxSlice, offset)
     Source
-      .lazily { () =>
+      .fromMaterializer { (_, _) =>
         val current = this.synchronized(changeEvents.filter(matches))
         Source(current)
           .concat(changeEventSource.filter(matches))
