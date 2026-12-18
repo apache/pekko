@@ -381,5 +381,50 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
       materializationCounter.get() shouldBe 0
       prob.expectComplete()
     }
+
+    "honor supervision strategy on inner IteratorSource and IterableSource" in {
+      def flakyOnceIterator(value: Int): Iterator[Int] = new Iterator[Int] {
+        private var thrown = false
+        private var emitted = false
+        override def hasNext: Boolean = {
+          if (!thrown) {
+            thrown = true
+            throw new BoomException
+          }
+          !emitted
+        }
+        override def next(): Int = {
+          emitted = true
+          value
+        }
+      }
+
+      val innerIterator = Source
+        .fromIterator(() => flakyOnceIterator(42))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source.single(innerIterator).flatMapConcat(2, identity).runWith(Sink.seq).futureValue should ===(Seq(42))
+
+      val innerIterable = Source(new scala.collection.immutable.Iterable[Int] {
+        override def iterator: Iterator[Int] = flakyOnceIterator(99)
+      }).withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source.single(innerIterable).flatMapConcat(2, identity).runWith(Sink.seq).futureValue should ===(Seq(99))
+
+      val attempts = new AtomicInteger(0)
+      val restartingIterator = Source
+        .fromIterator(() =>
+          if (attempts.incrementAndGet() == 1) Iterator(1, 2).map(v => if (v == 2) throw new BoomException else v)
+          else Iterator(3, 4))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
+      Source.single(restartingIterator).flatMapConcat(2, identity).runWith(Sink.seq).futureValue should ===(
+        Seq(1, 3, 4))
+
+      // Outer enclosing supervision strategy must also apply to inner iterator sources
+      Source
+        .single(Source.fromIterator(() => flakyOnceIterator(7)))
+        .flatMapConcat(2, identity)
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(7))
+    }
   }
 }

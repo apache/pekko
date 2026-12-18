@@ -794,5 +794,59 @@ class FlowRecoverWithSpec
         .expectComplete()
       counter.get() shouldBe 3
     }
+
+    "honor supervision strategy on recovery IteratorSource and IterableSource" in {
+      def flakyOnceIterator(value: Int): Iterator[Int] = new Iterator[Int] {
+        private var thrown = false
+        private var emitted = false
+        override def hasNext: Boolean = {
+          if (!thrown) {
+            thrown = true
+            throw ex
+          }
+          !emitted
+        }
+        override def next(): Int = {
+          emitted = true
+          value
+        }
+      }
+
+      val recoveryIterator = Source
+        .fromIterator(() => flakyOnceIterator(42))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => recoveryIterator }
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(42))
+
+      val attempts = new AtomicInteger(0)
+      val recoveryIterable = Source(new scala.collection.immutable.Iterable[Int] {
+        override def iterator: Iterator[Int] =
+          if (attempts.incrementAndGet() == 1) Iterator(1, 2).map(v => if (v == 2) throw ex else v)
+          else Iterator(3, 4)
+      }).withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => recoveryIterable }
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(1, 3, 4))
+
+      // Outer enclosing supervision strategy on recoverWith / recoverWithRetries must propagate to recovery sources
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => Source.fromIterator(() => flakyOnceIterator(7)) }
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(7))
+
+      Source
+        .failed[Int](ex)
+        .recoverWithRetries(1, { case _: Throwable => Source.fromIterator(() => flakyOnceIterator(8)) })
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(8))
+    }
   }
 }

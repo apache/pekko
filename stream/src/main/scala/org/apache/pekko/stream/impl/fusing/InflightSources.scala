@@ -19,12 +19,16 @@ package org.apache.pekko.stream.impl.fusing
 
 import java.util.{ Spliterator, Spliterators }
 
+import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.util.control.NonFatal
 import scala.util.{ Success, Try }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.stream.{ ActorAttributes, Attributes, Graph, SourceShape, Supervision }
+import pekko.stream.impl.{ AtomicTraversalBuilder, LinearTraversalBuilder, TraversalBuilder }
+import pekko.util.OptionVal
 
 /**
  * INTERNAL API
@@ -35,6 +39,34 @@ import pekko.annotation.InternalApi
  */
 @InternalApi
 private[fusing] object InflightSources {
+
+  @tailrec
+  private def hasCustomSupervision(attrs: List[Attributes.Attribute]): Boolean =
+    attrs match {
+      case (strategy: ActorAttributes.SupervisionStrategy) :: _ =>
+        strategy.decider ne Supervision.stoppingDecider
+      case _ :: tail => hasCustomSupervision(tail)
+      case Nil       => false
+    }
+
+  private[fusing] def hasCustomSupervision(attrs: Attributes): Boolean =
+    hasCustomSupervision(attrs.attributeList)
+
+  private[fusing] def usesCustomSupervision(
+      source: Graph[SourceShape[?], ?],
+      enclosingHasCustomSupervision: Boolean): Boolean =
+    enclosingHasCustomSupervision || hasCustomSupervisionInBuilder(source.traversalBuilder)
+
+  private def hasCustomSupervisionInBuilder(tb: TraversalBuilder): Boolean =
+    hasCustomSupervision(tb.attributes) ||
+    (tb match {
+      case l: LinearTraversalBuilder =>
+        l.pendingBuilder match {
+          case OptionVal.Some(a: AtomicTraversalBuilder) => hasCustomSupervision(a.attributes)
+          case _                                         => false
+        }
+      case _ => false
+    })
 
   /**
    * Common base. The optimized value-presented variants below have no

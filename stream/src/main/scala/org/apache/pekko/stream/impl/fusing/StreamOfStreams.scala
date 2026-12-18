@@ -57,6 +57,7 @@ import pekko.util.OptionVal
 
   override def createLogic(enclosingAttributes: Attributes) =
     new GraphStageLogic(shape) with OutHandler with InHandler {
+      private val hasCustomEnclosingSupervision = InflightSources.hasCustomSupervision(enclosingAttributes)
       var sources = Set.empty[SubSinkInlet[T]]
       var pendingSingleSources = 0
       var pendingInflightSources = 0
@@ -136,8 +137,12 @@ import pekko.util.OptionVal
                   case Some(elem) => addCompletedFutureElem(elem)
                   case None       => addPendingFutureElem(future)
                 }
-              case iterable: IterableSource[T] @unchecked                   => addInflightIteratorSource(iterable.elements.iterator)
-              case iterator: IteratorSource[T] @unchecked                   => addInflightIteratorSource(iterator.createIterator())
+              case iterable: IterableSource[T] @unchecked
+                  if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
+                addInflightIteratorSource(iterable.elements.iterator)
+              case iterator: IteratorSource[T] @unchecked
+                  if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
+                addInflightIteratorSource(iterator.createIterator())
               case range: RangeSource[T] @unchecked                         => addInflightRangeSource(range.range)
               case repeat: RepeatSource[T] @unchecked                       => addInflightRepeatSource(repeat.elem)
               case javaStream: JavaStreamSource[T, ?] @unchecked            => addInflightJavaStreamSource(javaStream)
