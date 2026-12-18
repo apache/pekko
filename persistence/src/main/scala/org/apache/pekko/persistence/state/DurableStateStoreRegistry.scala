@@ -111,7 +111,7 @@ class DurableStateStoreRegistry(system: ExtendedActorSystem)
    * configuration entry.
    */
   final def getDurableStateStoreFor[T <: javadsl.DurableStateStore[?]](
-      @nowarn("msg=never used") clazz: Class[T], // FIXME generic Class could be problematic in Java
+      @nowarn("msg=never used") clazz: Class[T],
       pluginId: String): T = {
     pluginFor(pluginIdOrDefault(pluginId), pluginConfig(pluginId)).javadslPlugin.asInstanceOf[T]
   }
@@ -124,7 +124,7 @@ class DurableStateStoreRegistry(system: ExtendedActorSystem)
    * @since 2.0.0
    */
   final def getDurableStateStoreFor[T <: javadsl.DurableStateStore[?]](
-      @nowarn("msg=never used") clazz: Class[T], // FIXME generic Class could be problematic in Java
+      @nowarn("msg=never used") clazz: Class[T],
       pluginId: String,
       runtimeConfig: Config): T = {
     pluginFor(pluginIdOrDefault(pluginId, runtimeConfig), runtimeConfig).javadslPlugin.asInstanceOf[T]
