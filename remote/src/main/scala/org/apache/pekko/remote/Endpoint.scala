@@ -714,6 +714,8 @@ private[remote] class EndpointWriter(
 
   var reader: Option[ActorRef] = None
   var handle: Option[PekkoProtocolHandle] = handleOrActive
+  private var pendingTakeOver: Option[(PekkoProtocolHandle, ActorRef)] = None
+  private var flushRequestedInHandoff: Boolean = false
   val readerId = Iterator.from(0)
 
   def newAckDeadline: Deadline = Deadline.now + settings.SysMsgAckTimeout
@@ -1063,9 +1065,29 @@ private[remote] class EndpointWriter(
     }
 
   def handoff: Receive = {
-    case Terminated(_) =>
-      reader = startReadEndpoint(handle.get)
-      becomeWritingOrSendBufferedMessages()
+    case Terminated(r) if r == reader.orNull =>
+      reader = None
+      pendingTakeOver match {
+        case Some((nextHandle, replyTo)) =>
+          pendingTakeOver = None
+          handle = Some(nextHandle)
+          reader = startReadEndpoint(nextHandle)
+          replyTo ! TookOver(self, nextHandle)
+          if (flushRequestedInHandoff) {
+            flushRequestedInHandoff = false
+            if (buffer.isEmpty && prioBuffer.isEmpty)
+              flushAndStop()
+            else {
+              buffer.offer(FlushAndStop)
+              context.become(buffering)
+              sendBufferedMessages()
+            }
+          } else {
+            becomeWritingOrSendBufferedMessages()
+          }
+        case None =>
+          flushAndStop()
+      }
 
     case s: Send =>
       enqueueInBuffer(s)
@@ -1075,6 +1097,21 @@ private[remote] class EndpointWriter(
 
     case ResumeReading =>
       enqueueInBuffer(ResumeReading)
+
+    case FlushAndStop =>
+      if (buffer.isEmpty && prioBuffer.isEmpty) {
+        pendingTakeOver.foreach(_._1.disassociate(AssociationHandle.Shutdown, log))
+        pendingTakeOver = None
+        flushAndStop()
+      } else {
+        flushRequestedInHandoff = true
+        context.system.scheduler.scheduleOnce(settings.FlushWait, self, FlushAndStopTimeout)
+      }
+
+    case FlushAndStopTimeout =>
+      pendingTakeOver.foreach(_._1.disassociate(AssociationHandle.Shutdown, log))
+      pendingTakeOver = None
+      flushAndStop()
 
     case OutboundAck(_) =>
     // Ignore outgoing acks during take over, since we might have
@@ -1091,10 +1128,13 @@ private[remote] class EndpointWriter(
     case ResumeReading =>
       forwardOrBufferResumeReading()
     case TakeOver(newHandle, replyTo) =>
-      // Shutdown old reader
+      // Shutdown old reader and defer TookOver until oldReader terminates (#4494)
       handle.foreach { _.disassociate("the association was replaced by a new one", log) }
-      handle = Some(newHandle)
-      replyTo ! TookOver(self, newHandle)
+      pendingTakeOver.foreach {
+        case (prevHandle, _) => prevHandle.disassociate("the association was replaced by a new one", log)
+      }
+      handle = None
+      pendingTakeOver = Some((newHandle, replyTo))
       context.become(handoff)
     case FlushAndStop =>
       stopReason = AssociationHandle.Shutdown

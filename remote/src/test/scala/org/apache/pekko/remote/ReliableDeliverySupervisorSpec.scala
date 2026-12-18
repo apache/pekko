@@ -325,6 +325,147 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
       replyProbe.expectMsg(EndpointWriter.StoppedReading(supervisor))
       replyProbe.expectNoMessage(100.millis)
     }
+
+    "defer TookOver until old EndpointReader stops and preserve replacement handle if old reader fails" in {
+      val registry = new TestTransport.AssociationRegistry
+      val underlyingTransport =
+        new TestTransport(localAddress.copy(protocol = "test"), registry, schemeIdentifier = "test")
+      underlyingTransport.writeBehavior.pushConstant(true)
+      val protocolTransport = new PekkoProtocolTransport(
+        underlyingTransport,
+        system,
+        new PekkoProtocolSettings(system.settings.config),
+        PekkoPduProtobufCodec)
+
+      // Part A: normal TakeOver emits TookOver only after oldReader terminates
+      val parentProbe = TestProbe()
+      val replyProbe = TestProbe()
+      val initialHandle = newProtocolHandle(oldUid, underlyingTransport)
+      val replacementHandle = newProtocolHandle(oldUid, underlyingTransport)
+      val writer = system.actorOf(
+        EndpointWriter.props(
+          handleOrActive = Some(initialHandle),
+          localAddress = localAddress,
+          remoteAddress = remoteAddress,
+          refuseUid = None,
+          transport = protocolTransport,
+          settings = RARP(system).provider.remoteSettings,
+          codec = PekkoPduProtobufCodec,
+          receiveBuffers = new ConcurrentHashMap[Link, ResendState],
+          reliableDeliverySupervisor = Some(parentProbe.ref)))
+      try {
+        val oldListener = Await.result(initialHandle.readHandlerPromise.future, 3.seconds)
+        writer ! EndpointWriter.TakeOver(replacementHandle, replyProbe.ref)
+        // Old reader has not received Disassociated yet, so TookOver must not be sent prematurely
+        replyProbe.expectNoMessage(100.millis)
+        replacementHandle.readHandlerPromise.isCompleted should ===(false)
+
+        oldListener.notify(AssociationHandle.Disassociated(AssociationHandle.Unknown))
+        replyProbe.expectMsg(EndpointWriter.TookOver(writer, replacementHandle))
+        Await.result(replacementHandle.readHandlerPromise.future, 3.seconds)
+      } finally {
+        system.stop(writer)
+      }
+
+      // Part B: if oldReader fails with ShutDownAssociation during handoff, postStop must not disassociate newHandle
+      val registry2 = new TestTransport.AssociationRegistry
+      val underlyingTransport2 =
+        new TestTransport(localAddress.copy(protocol = "test"), registry2, schemeIdentifier = "test")
+      underlyingTransport2.writeBehavior.pushConstant(true)
+      val protocolTransport2 = new PekkoProtocolTransport(
+        underlyingTransport2,
+        system,
+        new PekkoProtocolSettings(system.settings.config),
+        PekkoPduProtobufCodec)
+      val initialHandle2 = newProtocolHandle(oldUid, underlyingTransport2)
+      val replacementUnderlying2 = TestAssociationHandle(
+        localAddress.copy(protocol = "test"),
+        remoteAddress.copy(protocol = "test"),
+        underlyingTransport2,
+        inbound = true)
+      val replacementDisassociated = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val replacementHandle2 = new PekkoProtocolHandle(
+        localAddress,
+        remoteAddress,
+        Promise[AssociationHandle.HandleEventListener](),
+        replacementUnderlying2,
+        HandshakeInfo(remoteAddress, oldUid),
+        TestProbe().ref,
+        PekkoPduProtobufCodec,
+        RARP(system).provider.remoteSettings.ProtocolName) {
+        override def disassociate(reason: String, log: pekko.event.LoggingAdapter): Unit = {
+          replacementDisassociated.set(true)
+          super.disassociate(reason, log)
+        }
+      }
+      val replyProbe2 = TestProbe()
+      val watchProbe2 = TestProbe()
+      val writer2 = system.actorOf(
+        EndpointWriter.props(
+          handleOrActive = Some(initialHandle2),
+          localAddress = localAddress,
+          remoteAddress = remoteAddress,
+          refuseUid = None,
+          transport = protocolTransport2,
+          settings = RARP(system).provider.remoteSettings,
+          codec = PekkoPduProtobufCodec,
+          receiveBuffers = new ConcurrentHashMap[Link, ResendState],
+          reliableDeliverySupervisor = None))
+      watchProbe2.watch(writer2)
+      val oldListener2 = Await.result(initialHandle2.readHandlerPromise.future, 3.seconds)
+      writer2 ! EndpointWriter.TakeOver(replacementHandle2, replyProbe2.ref)
+      replyProbe2.expectNoMessage(100.millis)
+      // Simulate queued Disassociated(Shutdown) throwing ShutDownAssociation in oldReader
+      oldListener2.notify(AssociationHandle.Disassociated(AssociationHandle.Shutdown))
+      watchProbe2.expectTerminated(writer2, 3.seconds)
+      replyProbe2.expectNoMessage(100.millis)
+      replacementDisassociated.get() should ===(false)
+    }
+
+    "flush buffered messages before stopping when FlushAndStop arrives during EndpointWriter handoff" in {
+      val registry = new TestTransport.AssociationRegistry
+      val underlyingTransport =
+        new TestTransport(localAddress.copy(protocol = "test"), registry, schemeIdentifier = "test")
+      underlyingTransport.writeBehavior.pushConstant(true)
+      val protocolTransport = new PekkoProtocolTransport(
+        underlyingTransport,
+        system,
+        new PekkoProtocolSettings(system.settings.config),
+        PekkoPduProtobufCodec)
+
+      val initialHandle = newProtocolHandle(oldUid, underlyingTransport)
+      val replacementHandle = newProtocolHandle(oldUid, underlyingTransport)
+      val replyProbe = TestProbe()
+      val watchProbe = TestProbe()
+      val writer = system.actorOf(
+        EndpointWriter.props(
+          handleOrActive = Some(initialHandle),
+          localAddress = localAddress,
+          remoteAddress = remoteAddress,
+          refuseUid = None,
+          transport = protocolTransport,
+          settings = RARP(system).provider.remoteSettings,
+          codec = PekkoPduProtobufCodec,
+          receiveBuffers = new ConcurrentHashMap[Link, ResendState],
+          reliableDeliverySupervisor = None))
+      watchProbe.watch(writer)
+      val oldListener = Await.result(initialHandle.readHandlerPromise.future, 3.seconds)
+      registry.clearLog()
+
+      writer ! EndpointWriter.TakeOver(replacementHandle, replyProbe.ref)
+      writer ! send(10L)
+      writer ! EndpointWriter.FlushAndStop
+      // Still waiting for oldReader to stop before flushing buffered message and stopping
+      watchProbe.expectNoMessage(100.millis)
+
+      oldListener.notify(AssociationHandle.Disassociated(AssociationHandle.Unknown))
+      replyProbe.expectMsg(EndpointWriter.TookOver(writer, replacementHandle))
+      watchProbe.expectTerminated(writer, 3.seconds)
+      registry.logSnapshot.exists {
+        case TestTransport.WriteAttempt(_, _, _) => true
+        case _                                   => false
+      } should ===(true)
+    }
   }
 
   private def newSupervisor(initialUid: Int, parent: ActorRef): TestActorRef[ReliableDeliverySupervisor] = {

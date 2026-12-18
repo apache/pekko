@@ -964,6 +964,151 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
 
     }
 
+    "should reject quarantined inbound TakeOver and fence stale outbound UID on cross-UID TakeOver" in {
+      val localAddress = Address("pekko.test", "takeover-system1", "localhost", 111)
+      val rawLocalAddress = localAddress.copy(protocol = "test")
+      val remoteAddress = Address("pekko.test", "takeover-system2", "localhost", 112)
+      val rawRemoteAddress = remoteAddress.copy(protocol = "test")
+      val uid1 = 21
+      val uid2 = 22
+      val receiverName = "takeover-receiver"
+
+      val config = ConfigFactory.parseString(s"""
+        pekko.remote.classic.enabled-transports = ["pekko.remote.classic.test"]
+        pekko.remote.classic.retry-gate-closed-for = 5s
+        pekko.remote.classic.log-remote-lifecycle-events = on
+
+        pekko.remote.classic.test {
+          registry-key = TakeOver4494Reg
+          local-address = "test://${localAddress.system}@${localAddress.host.get}:${localAddress.port.get}"
+        }
+        """).withFallback(remoteSystem.settings.config)
+      val thisSystem = ActorSystem("this-system", config)
+      muteSystem(thisSystem)
+
+      try {
+        val receiverProbe = TestProbe()(thisSystem)
+        thisSystem.actorOf(Props(new Actor {
+            def receive = {
+              case message => receiverProbe.ref ! message
+            }
+          }).withDeploy(Deploy.local), receiverName)
+        val associationEventProbe = TestProbe()(thisSystem)
+        thisSystem.eventStream.subscribe(associationEventProbe.ref, classOf[AssociatedEvent])
+
+        val registry = AssociationRegistry.get("TakeOver4494Reg")
+        val remoteTransport = new TestTransport(rawRemoteAddress, registry)
+        val remoteTransportProbe = TestProbe()
+
+        registry.registerTransport(
+          remoteTransport,
+          associationEventListenerFuture = Future.successful(new Transport.AssociationEventListener {
+            override def notify(ev: Transport.AssociationEvent): Unit =
+              remoteTransportProbe.ref ! ev
+          }))
+        awaitCond(registry.transportsReady(rawLocalAddress, rawRemoteAddress))
+
+        def handshakePacket(uid: Int): ByteString =
+          PekkoPduProtobufCodec.constructAssociate(HandshakeInfo(rawRemoteAddress, uid))
+
+        def payload(message: String): ByteString = {
+          val serializedMessage =
+            MessageSerializer.serialize(thisSystem.asInstanceOf[ExtendedActorSystem], message)
+          val recipient = new EmptyLocalActorRef(
+            thisSystem.asInstanceOf[ExtendedActorSystem].provider,
+            RootActorPath(localAddress) / "user" / receiverName,
+            thisSystem.eventStream)
+          PekkoPduProtobufCodec.constructPayload(
+            PekkoPduProtobufCodec.constructMessage(
+              localAddress,
+              recipient,
+              serializedMessage,
+              OptionVal.None,
+              seqOption = None))
+        }
+
+        // 1. Establish outbound association + passive read-only association for uid1
+        val dummySelection =
+          thisSystem.actorSelection(ActorPath.fromString(remoteAddress.toString + "/user/noonethere"))
+        dummySelection.tell("ping", system.deadLetters)
+        val outboundHandle1 = remoteTransportProbe.expectMsgType[Transport.InboundAssociation]
+        val outboundProbe1 = TestProbe()
+        outboundHandle1.association.readHandlerPromise.success(new HandleEventListener {
+          override def notify(ev: HandleEvent): Unit = outboundProbe1.ref ! ev
+        })
+        outboundProbe1.fishForMessage(3.seconds.dilated, "outbound handshake uid1") {
+          case AssociationHandle.InboundPayload(_) => true
+          case _                                   => false
+        }
+        outboundHandle1.association.write(handshakePacket(uid1))
+        associationEventProbe.fishForMessage(3.seconds.dilated, "outbound associated uid1") {
+          case AssociatedEvent(`localAddress`, `remoteAddress`, false) => true
+          case _                                                       => false
+        }
+
+        val passiveProbe1 = TestProbe()
+        val passiveHandle1 =
+          Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
+            .asInstanceOf[TestAssociationHandle]
+        passiveHandle1.readHandlerPromise.success(new HandleEventListener {
+          override def notify(ev: HandleEvent): Unit = passiveProbe1.ref ! ev
+        })
+        awaitAssert {
+          passiveHandle1.write(handshakePacket(uid1)) should ===(true)
+        }
+        associationEventProbe.fishForMessage(3.seconds.dilated, "passive associated uid1") {
+          case AssociatedEvent(`localAddress`, `remoteAddress`, true) => true
+          case _                                                      => false
+        }
+        passiveHandle1.write(payload("from-uid1"))
+        receiverProbe.expectMsg("from-uid1")
+
+        // 2. Restarted incarnation uid2 connects inbound while uid1's read-only & writable endpoints are active:
+        //    must fence stale uid1 (disassociating both uid1 handles and refusing future uid1 inbound connections)
+        //    and accept uid2 cleanly.
+        val passiveProbe2 = TestProbe()
+        val passiveHandle2 =
+          Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
+            .asInstanceOf[TestAssociationHandle]
+        passiveHandle2.readHandlerPromise.success(new HandleEventListener {
+          override def notify(ev: HandleEvent): Unit = passiveProbe2.ref ! ev
+        })
+        awaitAssert {
+          passiveHandle2.write(handshakePacket(uid2)) should ===(true)
+        }
+        associationEventProbe.fishForMessage(3.seconds.dilated, "restarted inbound associated uid2") {
+          case AssociatedEvent(`localAddress`, `remoteAddress`, true) => true
+          case _                                                      => false
+        }
+        outboundProbe1.fishForMessage(3.seconds.dilated, "stale outbound uid1 fenced") {
+          case _: AssociationHandle.Disassociated => true
+          case _                                  => false
+        }
+        passiveHandle2.write(payload("from-uid2"))
+        receiverProbe.expectMsg("from-uid2")
+
+        // 3. Quarantine uid2, then immediately attempt an inbound TakeOver with quarantined uid2:
+        //    must be rejected and disassociated rather than reviving uid2.
+        RARP(thisSystem).provider.quarantine(remoteAddress, Some(uid2.toLong), "test-quarantine-4494")
+        val quarantinedReplayProbe = TestProbe()
+        val quarantinedReplayHandle =
+          Await.result(remoteTransport.associate(rawLocalAddress), 3.seconds.dilated)
+            .asInstanceOf[TestAssociationHandle]
+        quarantinedReplayHandle.readHandlerPromise.success(new HandleEventListener {
+          override def notify(ev: HandleEvent): Unit = quarantinedReplayProbe.ref ! ev
+        })
+        awaitAssert {
+          quarantinedReplayHandle.write(handshakePacket(uid2)) should ===(true)
+        }
+        quarantinedReplayProbe.fishForMessage(3.seconds.dilated, "quarantined replay disassociated") {
+          case _: AssociationHandle.Disassociated => true
+          case _                                  => false
+        }
+        awaitCond(!registry.existsAssociation(rawRemoteAddress, rawLocalAddress), 3.seconds.dilated)
+        receiverProbe.expectNoMessage(200.millis)
+      } finally shutdown(thisSystem)
+    }
+
     // classic Netty rethrows the raw java.net.BindException from ActorSystem startup, so look for it in
     // the cause chain rather than relying on the message text
     @tailrec
