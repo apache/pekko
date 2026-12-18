@@ -135,8 +135,10 @@ All strategies are inactive until the cluster membership and the information abo
 have been stable for a certain time period. Continuously adding more nodes while there is a network
 partition does not influence this timeout, since the status of those nodes will not be changed to Up
 while there are unreachable nodes. Joining and WeaklyUp nodes are not counted toward a quorum or majority,
-although strategies still account for unreachable Joining/WeaklyUp members in membership-change edge-case
-safety checks.
+but unreachable Joining and WeaklyUp nodes are still downed after `stable-after` so they do not remain in
+cluster membership indefinitely. Strategies also account for unreachable Joining and WeaklyUp members in
+membership-change edge-case safety checks whenever an unreachable `Up` or `Leaving` member in the data
+center could have promoted them to `Up` on the other side of a partition.
 
 @@snip [reference.conf](/cluster/src/main/resources/reference.conf) { #split-brain-resolver }
 
@@ -250,10 +252,13 @@ You should not add more members to the cluster than **quorum-size * 2 - 1**. A w
 if this recommendation is violated. If the exceeded cluster size remains when an SBR decision is
 needed it will down all nodes because otherwise there is a risk that both sides may down each
 other and thereby form two separate clusters. Likewise, if a network partition occurs during a
-rolling replacement where reachable `Leaving` members could have moved to `Exiting` on the other
-side while unreachable `Joining`/`WeaklyUp` members moved to `Up` (leaving fewer than `quorum-size`
-strictly `Up` reachable members while the unreachable side could reach `quorum-size`), `static-quorum`
-conservatively downs all nodes to prevent split-brain.
+multi-node rolling replacement where reachable `Leaving` members could have moved to `Exiting` on the other
+side while an unreachable `Up` or `Leaving` member promoted unreachable `Joining`/`WeaklyUp` members to `Up`
+(leaving fewer than `quorum-size` strictly `Up` reachable members while the unreachable side could reach
+`quorum-size`, such as a surge-2 upgrade in a 5-node cluster with `quorum-size = 3`), `static-quorum`
+conservatively downs all nodes to prevent split-brain. One-at-a-time rolling upgrades—leaving and fully
+removing one node before adding a replacement—are unaffected, and a reachable `Joining`/`WeaklyUp`
+replacement for a crashed node does not trip the `quorum-size * 2 - 1` limit.
 
 For rolling updates, it's best to leave the cluster gracefully via
 @ref:[Coordinated Shutdown](coordinated-shutdown.md) (SIGTERM).
@@ -319,7 +324,11 @@ time as the network partition occurs. For example, the status of the oldest memb
 on one side but that information is not disseminated to the other side before the connection is broken.
 It will detect this situation and make the safe decision to down all nodes on the side that sees the oldest as
 `Leaving`. Note that this has the drawback that if the oldest was `Leaving` and not changed to `Exiting` then
-each part will shut down itself, terminating the whole cluster.
+each part will shut down itself, terminating the whole cluster. Similarly, when `down-if-alone` is `on` and
+at least one `Up` or `Leaving` member is unreachable alongside unreachable `Joining` or `WeaklyUp` members
+that could have become `Up` on the other side and flipped the alone check, `keep-oldest` conservatively downs
+all nodes; if no `Up` or `Leaving` member is unreachable in the data center, unreachable `Joining` or
+`WeaklyUp` members cannot become `Up` and are downed directly while keeping the `Up` member(s) running.
 
 The decision can be based on nodes with a configured `role` instead of all nodes in the cluster,
 i.e. using the oldest member (singleton) within the nodes with that role.
@@ -372,6 +381,17 @@ acquire the lease must decide to down themselves, see @ref[Down all when unstabl
 
 In some cases the lease will be unavailable when needed for a decision from all SBR instances, e.g. because it is
 on another side of a network partition, and then all nodes will be downed.
+
+Once acquired, the lease is held until all downed members in the data center have been removed from cluster
+membership and the configured `release-after` duration has elapsed (including when subsequent downing decisions
+reuse an already-held lease via `checkLease()`). While a lease release is in progress, SBR waits up to a local
+safety timeout (twice the lease `operation-timeout`, falling back to `heartbeat-timeout` or `release-after`) before
+acting on a new decision and avoids issuing overlapping `release()` requests. If a lease release times out or fails,
+SBR marks the cached lease state uncertain and explicitly calls `acquire()` before acting on the next decision,
+stopping release retries once a late release completes or `checkLease()` reports that the lease is no longer held.
+If the SBR actor restarts while holding a lease or while an `acquire()` call is still in flight, the restarted
+instance creates a fresh strategy, waits for initial cluster state and removal of any `Down` members in the data
+center, and then releases the lease after `release-after`.
 
 Configuration:
 
