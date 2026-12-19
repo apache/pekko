@@ -231,6 +231,10 @@ private class RestartSupervisor[T, Thr <: Throwable](
   private var gotScheduledRestart = true
   private var deadline: OptionVal[Deadline] = OptionVal.None
   private var receivedPoisonPill = false
+  // Single-shot flag set only when returning a terminal StoppedBehavior from restartCompleted
+  // or after PreRestart in prepareRestart, so ComposedStoppingBehavior does not forward PostStop
+  // to the stale previous target (Behaviors.empty or an already PreRestart-ed generation).
+  private var suppressTargetPostStop = false
 
   private def deadlineHasTimeLeft: Boolean = deadline match {
     case OptionVal.Some(d) => d.hasTimeLeft()
@@ -248,12 +252,15 @@ private class RestartSupervisor[T, Thr <: Throwable](
 
   private def stopOnPoisonPill(
       ctx: TypedActorContext[Any],
-      activeToStop: OptionVal[Behavior[Any]] = OptionVal.None): Behavior[T] = {
+      activeToStop: OptionVal[Behavior[Any]] = OptionVal.None,
+      suppressTargetOnStop: Boolean = false): Behavior[T] = {
     restartingInProgress match {
       case OptionVal.Some((stashBuffer, _)) => stashBuffer.clear()
       case _                                =>
     }
     restartingInProgress = OptionVal.None
+    if (suppressTargetOnStop)
+      suppressTargetPostStop = true
     activeToStop match {
       case OptionVal.Some(active) if Behavior.isAlive(active) =>
         BehaviorImpl.stopped[T] { () =>
@@ -276,7 +283,7 @@ private class RestartSupervisor[T, Thr <: Throwable](
                 gotScheduledRestart = true
                 Behaviors.same
               } else
-                restartCompleted(ctx, fromEmptyBehavior = true)
+                restartCompleted(ctx)
 
             case _ =>
               throw new IllegalStateException("Unexpected ScheduledRestart when restart not in progress")
@@ -294,6 +301,20 @@ private class RestartSupervisor[T, Thr <: Throwable](
           BehaviorImpl.same
         } else {
           // ResetRestartCount from nested Backoff strategy
+          super.aroundSignal(ctx, signal, target)
+        }
+
+      case PostStop =>
+        restartingInProgress match {
+          case OptionVal.Some((stashBuffer, _)) =>
+            stashBuffer.clear()
+            restartingInProgress = OptionVal.None
+          case _ =>
+        }
+        if (suppressTargetPostStop) {
+          suppressTargetPostStop = false
+          Behaviors.stopped
+        } else {
           super.aroundSignal(ctx, signal, target)
         }
 
@@ -328,16 +349,11 @@ private class RestartSupervisor[T, Thr <: Throwable](
               case Terminated(ref) if strategy.stopChildren && children(ref) =>
                 val remainingChildren = children - ref
                 if (remainingChildren.isEmpty && gotScheduledRestart) {
-                  restartCompleted(ctx, fromEmptyBehavior = true)
+                  restartCompleted(ctx)
                 } else {
                   restartingInProgress = OptionVal.Some((stashBuffer, remainingChildren))
                   Behaviors.same
                 }
-
-              case PostStop =>
-                stashBuffer.clear()
-                restartingInProgress = OptionVal.None
-                super.aroundSignal(ctx, signal, target)
 
               case _ =>
                 if (receivedPoisonPill) {
@@ -419,7 +435,8 @@ private class RestartSupervisor[T, Thr <: Throwable](
   private def handleException(
       ctx: TypedActorContext[Any],
       signalRestart: Throwable => Unit,
-      activeBehaviorOnStop: Throwable => OptionVal[Behavior[Any]] = _ => OptionVal.None): Catcher[Behavior[T]] = {
+      activeBehaviorOnStop: Throwable => OptionVal[Behavior[Any]] = _ => OptionVal.None,
+      suppressTargetOnStop: Boolean = false): Catcher[Behavior[T]] = {
     case NonFatal(t) if isInstanceOfTheThrowableClass(t) =>
       ctx.asScala.cancelAllTimers()
       val limited = strategy match {
@@ -439,7 +456,7 @@ private class RestartSupervisor[T, Thr <: Throwable](
           case _: Backoff => log(ctx, t, restartCount + 1)
           case _: Restart => log(ctx, t)
         }
-        stopOnPoisonPill(ctx, activeBehaviorOnStop(t))
+        stopOnPoisonPill(ctx, activeBehaviorOnStop(t), suppressTargetOnStop)
       } else {
         try signalRestart(t)
         catch {
@@ -457,7 +474,9 @@ private class RestartSupervisor[T, Thr <: Throwable](
     }
 
     if (shouldStopOnPoisonPill) {
-      stopOnPoisonPill(ctx)
+      // PreRestart has already been delivered to the previous generation in handleException
+      // (handleExceptionOnStart runs before PoisonPill can arrive, so shouldStopOnPoisonPill is false there).
+      stopOnPoisonPill(ctx, suppressTargetOnStop = true)
     } else {
       val currentRestartCount = restartCount
       updateRestartCount()
@@ -486,14 +505,14 @@ private class RestartSupervisor[T, Thr <: Throwable](
           Behaviors.empty
         case _: Restart =>
           if (childrenToStop.isEmpty)
-            restartCompleted(ctx, fromEmptyBehavior = false)
+            restartCompleted(ctx)
           else
             Behaviors.empty // wait for termination of children
       }
     }
   }
 
-  private def restartCompleted(ctx: TypedActorContext[Any], fromEmptyBehavior: Boolean): Behavior[T] = {
+  private def restartCompleted(ctx: TypedActorContext[Any]): Behavior[T] = {
     // probably already done, but doesn't hurt to make sure they are canceled
     ctx.asScala.cancelAllTimers()
 
@@ -519,41 +538,58 @@ private class RestartSupervisor[T, Thr <: Throwable](
       }
       val nextBehavior: Behavior[Any] =
         if (receivedPoisonPill && Behavior.isAlive(unstashedBehavior)) {
+          activeBehavior = OptionVal.None
           val started = Behavior.start(unstashedBehavior, ctx)
           activeBehavior = OptionVal.Some(started)
           if (Behavior.isAlive(started)) {
-            val poisoned = Behavior.interpretSignal(started, ctx, PoisonPill)
-            if (Behavior.isUnhandled(poisoned))
-              if (fromEmptyBehavior)
-                BehaviorImpl.stopped[Any] { () =>
-                  Behavior.interpretSignal(started, ctx, PostStop)
-                  ()
-                }
-              else BehaviorImpl.stopped[Any]
-            else if (poisoned._tag == BehaviorTags.StoppedBehavior) {
-              if (fromEmptyBehavior) {
-                val stopped = poisoned.asInstanceOf[BehaviorImpl.StoppedBehavior[Any]]
-                BehaviorImpl.stopped[Any] { () =>
-                  Behavior.interpretSignal(started, ctx, PostStop)
-                  stopped.onPostStop(ctx)
-                }
-              } else poisoned
+            val poisoned =
+              try Behavior.interpretSignal(started, ctx, PoisonPill)
+              catch {
+                case e: UnstashException[?] => throw e
+                case NonFatal(e)            => throw UnstashException(e, started)
+              }
+            if (Behavior.isUnhandled(poisoned)) {
+              BehaviorImpl.stopped[Any] { () =>
+                Behavior.interpretSignal(started, ctx, PostStop)
+                ()
+              }
+            } else if (poisoned._tag == BehaviorTags.StoppedBehavior) {
+              val stopped = poisoned.asInstanceOf[BehaviorImpl.StoppedBehavior[Any]]
+              BehaviorImpl.stopped[Any] { () =>
+                Behavior.interpretSignal(started, ctx, PostStop)
+                stopped.onPostStop(ctx)
+              }
+            } else if (poisoned._tag == BehaviorTags.FailedBehavior) {
+              val failed = poisoned.asInstanceOf[BehaviorImpl.FailedBehavior]
+              failed.cause match {
+                case _: UnstashException[?] => poisoned
+                case cause                  => BehaviorImpl.failed(UnstashException(cause, started)).unsafeCast[Any]
+              }
             } else if (poisoned == BehaviorImpl.same) started
             else poisoned
           } else started
         } else unstashedBehavior
+      if (nextBehavior._tag == BehaviorTags.StoppedBehavior) {
+        suppressTargetPostStop = true
+      }
       nextBehavior.narrow
     } catch handleException(
         ctx,
         signalRestart = {
           case e: UnstashException[Any] @unchecked => Behavior.interpretSignal(e.behavior, ctx, PreRestart)
-          case _                                   => ()
+          case _                                   =>
+            activeBehavior match {
+              case OptionVal.Some(active) if Behavior.isAlive(active) =>
+                Behavior.interpretSignal(active, ctx, PreRestart)
+                ()
+              case _ => ()
+            }
         },
         activeBehaviorOnStop = {
-          case e: UnstashException[Any] @unchecked if fromEmptyBehavior => OptionVal.Some(e.behavior)
-          case _ if fromEmptyBehavior                                   => activeBehavior
-          case _                                                        => OptionVal.None
-        })
+          case e: UnstashException[Any] @unchecked => OptionVal.Some(e.behavior)
+          case _                                   => activeBehavior
+        },
+        suppressTargetOnStop = true)
   }
 
   private def stopChildren(ctx: TypedActorContext[?], children: Set[ActorRef[Nothing]]): Unit = {

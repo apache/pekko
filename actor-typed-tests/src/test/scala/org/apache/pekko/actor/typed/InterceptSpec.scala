@@ -13,6 +13,8 @@
 
 package org.apache.pekko.actor.typed
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.duration._
@@ -25,6 +27,7 @@ import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.testkit.typed.scaladsl.TestProbe
 import pekko.actor.typed.internal.PoisonPill
 import pekko.actor.typed.internal.PoisonPillInterceptor
+import pekko.actor.typed.internal.Supervisor
 import pekko.actor.typed.scaladsl.Behaviors
 
 import org.scalatest.wordspec.AnyWordSpecLike
@@ -816,6 +819,340 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
       probe.expectMessage("ok-2")
       probe.expectMessage("postStop-2")
       probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "deliver PostStop to newly started behavior after recursive Restart during unstash with PoisonPill" in {
+      val probe = createTestProbe[String]()
+      val childStopping = new CountDownLatch(1)
+      val allowChildStop = new CountDownLatch(1)
+      var gen = 0
+
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { ctx =>
+            gen += 1
+            val currentGen = gen
+            if (currentGen == 1) {
+              ctx.spawn(
+                Behaviors.receiveSignal[String] {
+                  case (_, PostStop) =>
+                    childStopping.countDown()
+                    allowChildStop.await(5, TimeUnit.SECONDS)
+                    Behaviors.same
+                },
+                "slow-child")
+            }
+            probe.ref ! s"started-$currentGen"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                case msg    =>
+                  probe.ref ! s"$msg-$currentGen"
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PreRestart) =>
+                  probe.ref ! s"preRestart-$currentGen"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! s"postStop-$currentGen"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](SupervisorStrategy.restart.withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started-1")
+
+      // Gen 1 fails and waits for slow-child to stop (ActorAdapter.behavior is now Behaviors.empty).
+      ref ! "fail"
+      probe.expectMessage("preRestart-1")
+      childStopping.await(5, TimeUnit.SECONDS) should ===(true)
+
+      // Stash "fail" (will fail gen 2 during unstashAll, leaving "ok" in stash -> recursive synchronous Restart)
+      // followed by "ok" and PoisonPill before releasing the child stop.
+      ref ! "fail"
+      ref ! "ok"
+      ref.unsafeUpcast[Any] ! PoisonPill
+      allowChildStop.countDown()
+
+      probe.expectMessage("started-2")
+      probe.expectMessage("preRestart-2")
+      probe.expectMessage("started-3")
+      probe.expectMessage("ok-3")
+      probe.expectMessage("postStop-3")
+      probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "deliver PostStop only to newly started behavior on synchronous Restart with external stash and PoisonPill" in {
+      val probe = createTestProbe[String]()
+      val hasExternalStash = new AtomicBoolean(true)
+      var gen = 0
+
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Supervisor.applyWithExternalStash[String, RuntimeException](
+          Behaviors.setup { _ =>
+            gen += 1
+            val currentGen = gen
+            probe.ref ! s"started-$currentGen"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                case msg    =>
+                  probe.ref ! s"$msg-$currentGen"
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PoisonPill) if currentGen == 1 =>
+                  probe.ref ! s"poison-$currentGen"
+                  Behaviors.same
+                case (_, PreRestart) =>
+                  probe.ref ! s"preRestart-$currentGen"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! s"postStop-$currentGen"
+                  Behaviors.same
+              }
+          },
+          SupervisorStrategy.restart.withLoggingEnabled(false),
+          () => hasExternalStash.get()))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started-1")
+
+      // Gen 1 accepts PoisonPill (simulating deferred stop while external stash is non-empty),
+      // then fails synchronously with no children -> synchronous Restart creates gen 2 which
+      // receives PoisonPill (unhandled) and stops immediately.
+      ref.unsafeUpcast[Any] ! PoisonPill
+      probe.expectMessage("poison-1")
+      ref ! "fail"
+
+      probe.expectMessage("preRestart-1")
+      probe.expectMessage("started-2")
+      probe.expectMessage("postStop-2")
+      probe.expectTerminated(ref, 3.seconds)
+      probe.expectNoMessage(100.millis)
+    }
+
+    "deliver PostStop to newly started behavior when deferred PoisonPill hits maxRestarts or unmatched failure" in {
+      // Case 1: Backoff strategy hits maxRestarts = 1 while handling deferred PoisonPill in restartCompleted
+      val backoffProbe = createTestProbe[String]()
+      var backoffGen = 0
+      val backoffRef = spawn(
+        Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+          Behaviors
+            .supervise[String](Behaviors.setup { _ =>
+              backoffGen += 1
+              val currentGen = backoffGen
+              backoffProbe.ref ! s"started-$currentGen"
+              Behaviors
+                .receiveMessage[String] {
+                  case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                  case msg    =>
+                    backoffProbe.ref ! s"$msg-$currentGen"
+                    Behaviors.same
+                }
+                .receiveSignal {
+                  case (_, PoisonPill) =>
+                    throw new RuntimeException(s"poison-boom-$currentGen")
+                  case (_, PreRestart) =>
+                    backoffProbe.ref ! s"preRestart-$currentGen"
+                    Behaviors.same
+                  case (_, PostStop) =>
+                    backoffProbe.ref ! s"postStop-$currentGen"
+                    Behaviors.same
+                }
+            })
+            .onFailure[RuntimeException](
+              SupervisorStrategy
+                .restartWithBackoff(150.millis, 150.millis, 0.0)
+                .withMaxRestarts(1)
+                .withLoggingEnabled(false))))
+
+      backoffProbe.expectMessage("started-1")
+      backoffRef ! "fail"
+      backoffProbe.expectMessage("preRestart-1")
+      backoffRef ! "ok"
+      backoffRef.unsafeUpcast[Any] ! PoisonPill
+
+      backoffProbe.expectMessage("started-2")
+      backoffProbe.expectMessage("ok-2")
+      backoffProbe.expectMessage("postStop-2")
+      backoffProbe.expectTerminated(backoffRef, 3.seconds)
+      backoffProbe.expectNoMessage(100.millis)
+
+      // Case 2: Unmatched exception type thrown while handling deferred PoisonPill on synchronous Restart
+      val unmatchedProbe = createTestProbe[String]()
+      val hasExternalStash = new AtomicBoolean(true)
+      var unmatchedGen = 0
+      val unmatchedRef = spawn(
+        Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+          Supervisor.applyWithExternalStash[String, IllegalArgumentException](
+            Behaviors.setup { _ =>
+              unmatchedGen += 1
+              val currentGen = unmatchedGen
+              unmatchedProbe.ref ! s"started-$currentGen"
+              Behaviors
+                .receiveMessage[String] {
+                  case "fail" => throw new IllegalArgumentException(s"boom-$currentGen")
+                  case _      => Behaviors.same
+                }
+                .receiveSignal {
+                  case (_, PoisonPill) if currentGen == 1 =>
+                    unmatchedProbe.ref ! "poison-1"
+                    Behaviors.same
+                  case (_, PoisonPill) =>
+                    throw new IllegalStateException(s"unmatched-poison-$currentGen")
+                  case (_, PreRestart) =>
+                    unmatchedProbe.ref ! s"preRestart-$currentGen"
+                    Behaviors.same
+                  case (_, PostStop) =>
+                    unmatchedProbe.ref ! s"postStop-$currentGen"
+                    Behaviors.same
+                }
+            },
+            SupervisorStrategy.restart.withLoggingEnabled(false),
+            () => hasExternalStash.get())))
+
+      unmatchedProbe.expectMessage("started-1")
+      unmatchedRef.unsafeUpcast[Any] ! PoisonPill
+      unmatchedProbe.expectMessage("poison-1")
+      LoggingTestKit.error[IllegalStateException].expect {
+        unmatchedRef ! "fail"
+        unmatchedProbe.expectMessage("preRestart-1")
+        unmatchedProbe.expectMessage("started-2")
+        unmatchedProbe.expectMessage("postStop-2")
+        unmatchedProbe.expectTerminated(unmatchedRef, 3.seconds)
+      }
+      unmatchedProbe.expectNoMessage(100.millis)
+
+      // Case 3: Inner SupervisorStrategy.stop returns FailedBehavior when handling deferred PoisonPill
+      val innerStopProbe = createTestProbe[String]()
+      var innerStopGen = 0
+      val innerStopRef = spawn(
+        Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+          Behaviors
+            .supervise[String](Behaviors.setup { _ =>
+              innerStopGen += 1
+              val currentGen = innerStopGen
+              innerStopProbe.ref ! s"started-$currentGen"
+              Behaviors
+                .supervise[String](
+                  Behaviors
+                    .receiveMessage[String] {
+                      case "fail" => throw new IllegalArgumentException(s"outer-boom-$currentGen")
+                      case msg    =>
+                        innerStopProbe.ref ! s"$msg-$currentGen"
+                        Behaviors.same
+                    }
+                    .receiveSignal {
+                      case (_, PoisonPill) =>
+                        throw new IllegalStateException(s"inner-stop-boom-$currentGen")
+                      case (_, PreRestart) =>
+                        innerStopProbe.ref ! s"preRestart-$currentGen"
+                        Behaviors.same
+                      case (_, PostStop) =>
+                        innerStopProbe.ref ! s"postStop-$currentGen"
+                        Behaviors.same
+                    })
+                .onFailure[IllegalStateException](SupervisorStrategy.stop.withLoggingEnabled(false))
+            })
+            .onFailure[IllegalArgumentException](
+              SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false))))
+
+      innerStopProbe.expectMessage("started-1")
+      innerStopRef ! "fail"
+      innerStopProbe.expectMessage("preRestart-1")
+      innerStopRef ! "ok"
+      innerStopRef.unsafeUpcast[Any] ! PoisonPill
+
+      innerStopProbe.expectMessage("started-2")
+      innerStopProbe.expectMessage("ok-2")
+      innerStopProbe.expectMessage("postStop-2")
+      innerStopProbe.expectTerminated(innerStopRef, 3.seconds)
+      innerStopProbe.expectNoMessage(100.millis)
+    }
+
+    "not deliver duplicate PostStop to previous generation when synchronous Restart returns Behaviors.stopped" in {
+      val probe = createTestProbe[String]()
+      var gen = 0
+      val ref = spawn(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            gen += 1
+            val currentGen = gen
+            probe.ref ! s"started-$currentGen"
+            if (currentGen == 2) {
+              Behaviors.stopped(() => probe.ref ! "stopped-callback-2")
+            } else {
+              Behaviors
+                .receiveMessage[String] {
+                  case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                  case _      => Behaviors.same
+                }
+                .receiveSignal {
+                  case (_, PreRestart) =>
+                    probe.ref ! s"preRestart-$currentGen"
+                    Behaviors.same
+                  case (_, PostStop) =>
+                    probe.ref ! s"postStop-$currentGen"
+                    Behaviors.same
+                }
+            }
+          })
+          .onFailure[RuntimeException](SupervisorStrategy.restart.withLoggingEnabled(false)))
+
+      probe.expectMessage("started-1")
+      ref ! "fail"
+
+      probe.expectMessage("preRestart-1")
+      probe.expectMessage("started-2")
+      probe.expectMessage("stopped-callback-2")
+      probe.expectTerminated(ref, 3.seconds)
+      probe.expectNoMessage(100.millis)
+    }
+
+    "not deliver duplicate PostStop when PreRestart clears external stash before prepareRestart" in {
+      val probe = createTestProbe[String]()
+      val hasExternalStash = new AtomicBoolean(true)
+      var gen = 0
+
+      val ref = spawn(
+        Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+          Supervisor.applyWithExternalStash[String, RuntimeException](
+            Behaviors.setup { _ =>
+              gen += 1
+              val currentGen = gen
+              probe.ref ! s"started-$currentGen"
+              Behaviors
+                .receiveMessage[String] {
+                  case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                  case _      => Behaviors.same
+                }
+                .receiveSignal {
+                  case (_, PoisonPill) =>
+                    probe.ref ! s"poison-$currentGen"
+                    Behaviors.same
+                  case (_, PreRestart) =>
+                    hasExternalStash.set(false)
+                    probe.ref ! s"preRestart-$currentGen"
+                    Behaviors.same
+                  case (_, PostStop) =>
+                    probe.ref ! s"postStop-$currentGen"
+                    Behaviors.same
+                }
+            },
+            SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false),
+            () => hasExternalStash.get())))
+
+      probe.expectMessage("started-1")
+      ref.unsafeUpcast[Any] ! PoisonPill
+      probe.expectMessage("poison-1")
+      ref ! "fail"
+
+      probe.expectMessage("preRestart-1")
+      probe.expectTerminated(ref, 3.seconds)
+      probe.expectNoMessage(100.millis)
     }
   }
 
