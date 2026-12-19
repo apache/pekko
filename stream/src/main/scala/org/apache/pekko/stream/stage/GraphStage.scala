@@ -792,6 +792,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
           // Only a successful registration takes ownership; leave the original handler in place on rejection.
           connection.inHandler = EagerTerminateInput
           connection.portState |= InCancelScheduled
+          if (connection.inOwner ne null) interpreter.recordStageCancellation(connection.inOwner, cause)
         }
       case _ =>
         doCancel(connection, cause)
@@ -971,6 +972,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * defined, completes or fails the outgoing ports.
    */
   private def internalCompleteStage(cancelCause: Throwable, optionalFailureCause: OptionVal[Throwable]): Unit = {
+    if (optionalFailureCause.isDefined) interpreter.recordStageFailure(this, optionalFailureCause.get)
     var i = 0
     while (i < portToConn.length) {
       if (i < inCount)
