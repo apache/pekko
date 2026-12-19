@@ -31,7 +31,7 @@ addSbtPlugin("com.github.pjfanning" % "sbt-pekko-build" % "0.6.0")
 addSbtPlugin("com.github.reibitto" % "sbt-welcome" % "0.6.0")
 addSbtPlugin("com.github.sbt" % "sbt-license-report" % "1.10.0")
 addSbtPlugin("io.github.roiocam" % "sbt-depend-walker" % "0.1.1")
-addSbtPlugin("com.github.sbt" % "sbt-sbom" % "0.7.0")
+addSbtPlugin("com.github.sbt" % "sbt-sbom" % "0.8.0")
 
 addSbtPlugin("org.apache.pekko" % "pekko-sbt-paradox" % "2.0.0")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox-theme" % "0.11.1")
