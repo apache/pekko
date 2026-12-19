@@ -63,6 +63,8 @@ import pekko.annotation.InternalApi
 @InternalApi
 private[pekko] object SWARUtil {
 
+  private val isNativeBigEndian: Boolean = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN
+
   private val (longBeArrayView, longBeArrayViewSupported) =
     try {
       (MethodHandles.byteArrayViewVarHandle(
@@ -80,6 +82,10 @@ private[pekko] object SWARUtil {
     } catch {
       case _: Throwable => (null, false)
     }
+
+  private val (longNativeArrayView, longNativeArrayViewSupported) =
+    if (isNativeBigEndian) (longBeArrayView, longBeArrayViewSupported)
+    else (longLeArrayView, longLeArrayViewSupported)
 
   private val (intBeArrayView, intBeArrayViewSupported) =
     try {
@@ -148,6 +154,28 @@ private[pekko] object SWARUtil {
     java.lang.Long.numberOfLeadingZeros(word) >>> 3
 
   /**
+   * Returns the index of the first occurrence of a byte specified in the pattern.
+   * If no pattern is found, returns 8.
+   *
+   * @param word        the return value of [[applyPattern]]
+   * @param isBigEndian true if the word was loaded in big-endian byte order, false for little-endian
+   * @return the index of the first occurrence of the specified pattern in the specified word, or 8 if none.
+   */
+  def getIndex(word: Long, isBigEndian: Boolean): Int = {
+    val zeros =
+      if (isBigEndian) java.lang.Long.numberOfLeadingZeros(word)
+      else java.lang.Long.numberOfTrailingZeros(word)
+    zeros >>> 3
+  }
+
+  /**
+   * Returns the index of the first occurrence of a byte specified in the pattern
+   * for a word loaded with [[getLongNative]]. Returns 8 if no pattern is found.
+   */
+  def getIndexNative(word: Long): Int =
+    getIndex(word, isNativeBigEndian)
+
+  /**
    * Returns the index of the last occurrence of a byte specified in the pattern within a word.
    * If no pattern is found, the result is -1. Currently only supports big endian.
    *
@@ -157,6 +185,45 @@ private[pekko] object SWARUtil {
   def getLastIndex(word: Long): Int =
     if (word == 0) -1
     else (java.lang.Long.SIZE - 1 - java.lang.Long.numberOfTrailingZeros(word)) >>> 3
+
+  /**
+   * Returns the index of the last occurrence of a byte specified in the pattern within a word.
+   * If no pattern is found, returns -1.
+   *
+   * @param word        the return value of [[applyPattern]]
+   * @param isBigEndian true if the word was loaded in big-endian byte order, false for little-endian
+   * @return the index of the last occurrence of the specified pattern in the specified word, or -1 if none.
+   */
+  def getLastIndex(word: Long, isBigEndian: Boolean): Int =
+    if (word == 0) -1
+    else {
+      val zeros =
+        if (isBigEndian) java.lang.Long.numberOfTrailingZeros(word)
+        else java.lang.Long.numberOfLeadingZeros(word)
+      (java.lang.Long.SIZE - 1 - zeros) >>> 3
+    }
+
+  /**
+   * Returns the index of the last occurrence of a byte specified in the pattern
+   * for a word loaded with [[getLongNative]]. Returns -1 if no pattern is found.
+   */
+  def getLastIndexNative(word: Long): Int =
+    getLastIndex(word, isNativeBigEndian)
+
+  /**
+   * Returns the long value at the specified index in the given byte array using the JVM's native byte order.
+   * Avoids byte-swapping on little-endian CPUs for byte-order-agnostic SWAR scans and equality comparisons.
+   * Does not range check - assumes caller has checked bounds.
+   */
+  def getLongNative(array: Array[Byte], index: Int): Long = {
+    if (longNativeArrayViewSupported) {
+      longNativeArrayView.get(array, index)
+    } else if (isNativeBigEndian) {
+      getLongBEWithoutMethodHandle(array, index)
+    } else {
+      getLongLEWithoutMethodHandle(array, index)
+    }
+  }
 
   /**
    * Returns the long value at the specified index in the given byte array.

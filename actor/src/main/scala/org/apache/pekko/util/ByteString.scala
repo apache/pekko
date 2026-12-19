@@ -274,9 +274,9 @@ object ByteString {
       val pattern = if (longCount > 0) SWARUtil.compilePattern(elem) else 0L
       var i = 0
       while (i < longCount) {
-        val word = SWARUtil.getLong(bytes, offset, ByteOrder.BIG_ENDIAN)
+        val word = SWARUtil.getLongNative(bytes, offset)
         val result = SWARUtil.applyPattern(word, pattern)
-        if (result != 0) return offset + SWARUtil.getIndex(result)
+        if (result != 0) return offset + SWARUtil.getIndexNative(result)
         offset += java.lang.Long.BYTES
         i += 1
       }
@@ -300,9 +300,9 @@ object ByteString {
       val pattern = if (longCount > 0) SWARUtil.compilePattern(elem) else 0L
       var i = 0
       while (i < longCount) {
-        val word = SWARUtil.getLong(bytes, offset, ByteOrder.BIG_ENDIAN)
+        val word = SWARUtil.getLongNative(bytes, offset)
         val result = SWARUtil.applyPattern(word, pattern)
-        if (result != 0) return offset + SWARUtil.getIndex(result)
+        if (result != 0) return offset + SWARUtil.getIndexNative(result)
         offset += java.lang.Long.BYTES
         i += 1
       }
@@ -343,9 +343,9 @@ object ByteString {
       if (chunkStart >= 0) {
         val pattern = SWARUtil.compilePattern(elem)
         while (chunkStart >= 0) {
-          val word = SWARUtil.getLong(bytes, chunkStart, ByteOrder.BIG_ENDIAN)
+          val word = SWARUtil.getLongNative(bytes, chunkStart)
           val result = SWARUtil.applyPattern(word, pattern)
-          if (result != 0) return chunkStart + SWARUtil.getLastIndex(result)
+          if (result != 0) return chunkStart + SWARUtil.getLastIndexNative(result)
           chunkStart -= 8
         }
       }
@@ -388,8 +388,8 @@ object ByteString {
       var hIdx = offset
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
-        if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(bytes, nIdx, ByteOrder.BIG_ENDIAN)) return false
+        if (SWARUtil.getLongNative(this.bytes, hIdx) !=
+            SWARUtil.getLongNative(bytes, nIdx)) return false
         hIdx += 8
         nIdx += 8
       }
@@ -402,8 +402,8 @@ object ByteString {
       var hIdx = length - needleLen
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
-        if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(bytes, nIdx, ByteOrder.BIG_ENDIAN)) return false
+        if (SWARUtil.getLongNative(this.bytes, hIdx) !=
+            SWARUtil.getLongNative(bytes, nIdx)) return false
         hIdx += 8
         nIdx += 8
       }
@@ -424,15 +424,15 @@ object ByteString {
         var nIdx = needleOffset
         var remaining = len
         while (remaining >= 8) {
-          if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-              SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
+          if (SWARUtil.getLongNative(bytes, hIdx) !=
+              SWARUtil.getLongNative(needle, nIdx)) return false
           hIdx += 8
           nIdx += 8
           remaining -= 8
         }
         remaining == 0 ||
-        SWARUtil.getLong(bytes, haystackOffset + len - 8, ByteOrder.BIG_ENDIAN) ==
-          SWARUtil.getLong(needle, needleOffset + len - 8, ByteOrder.BIG_ENDIAN)
+        SWARUtil.getLongNative(bytes, haystackOffset + len - 8) ==
+          SWARUtil.getLongNative(needle, needleOffset + len - 8)
       } else {
         var i = 0
         while (i < len) {
@@ -716,9 +716,9 @@ object ByteString {
       val pattern = if (longCount > 0) SWARUtil.compilePattern(elem) else 0L
       var i = 0
       while (i < longCount) {
-        val word = SWARUtil.getLong(bytes, startIndex + offset, ByteOrder.BIG_ENDIAN)
+        val word = SWARUtil.getLongNative(bytes, startIndex + offset)
         val result = SWARUtil.applyPattern(word, pattern)
-        if (result != 0) return offset + SWARUtil.getIndex(result)
+        if (result != 0) return offset + SWARUtil.getIndexNative(result)
         offset += java.lang.Long.BYTES
         i += 1
       }
@@ -742,9 +742,9 @@ object ByteString {
       val pattern = if (longCount > 0) SWARUtil.compilePattern(elem) else 0L
       var i = 0
       while (i < longCount) {
-        val word = SWARUtil.getLong(bytes, startIndex + offset, ByteOrder.BIG_ENDIAN)
+        val word = SWARUtil.getLongNative(bytes, startIndex + offset)
         val result = SWARUtil.applyPattern(word, pattern)
-        if (result != 0) return offset + SWARUtil.getIndex(result)
+        if (result != 0) return offset + SWARUtil.getIndexNative(result)
         offset += java.lang.Long.BYTES
         i += 1
       }
@@ -786,9 +786,9 @@ object ByteString {
       if (chunkStart >= 0) {
         val pattern = SWARUtil.compilePattern(elem)
         while (chunkStart >= 0) {
-          val word = SWARUtil.getLong(bytes, startIndex + chunkStart, ByteOrder.BIG_ENDIAN)
+          val word = SWARUtil.getLongNative(bytes, startIndex + chunkStart)
           val result = SWARUtil.applyPattern(word, pattern)
-          if (result != 0) return chunkStart + SWARUtil.getLastIndex(result)
+          if (result != 0) return chunkStart + SWARUtil.getLastIndexNative(result)
           chunkStart -= 8
         }
       }
@@ -833,8 +833,8 @@ object ByteString {
       var hIdx = startIndex + offset
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
-        if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(bytes, nIdx, ByteOrder.BIG_ENDIAN)) return false
+        if (SWARUtil.getLongNative(this.bytes, hIdx) !=
+            SWARUtil.getLongNative(bytes, nIdx)) return false
         hIdx += 8
         nIdx += 8
       }
@@ -847,8 +847,8 @@ object ByteString {
       var hIdx = startIndex + length - needleLen
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
-        if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(bytes, nIdx, ByteOrder.BIG_ENDIAN)) return false
+        if (SWARUtil.getLongNative(this.bytes, hIdx) !=
+            SWARUtil.getLongNative(bytes, nIdx)) return false
         hIdx += 8
         nIdx += 8
       }
@@ -879,15 +879,15 @@ object ByteString {
         var nIdx = needleOffset
         var remaining = len
         while (remaining >= 8) {
-          if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-              SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
+          if (SWARUtil.getLongNative(bytes, hIdx) !=
+              SWARUtil.getLongNative(needle, nIdx)) return false
           hIdx += 8
           nIdx += 8
           remaining -= 8
         }
         remaining == 0 ||
-        SWARUtil.getLong(bytes, base + len - 8, ByteOrder.BIG_ENDIAN) ==
-          SWARUtil.getLong(needle, needleOffset + len - 8, ByteOrder.BIG_ENDIAN)
+        SWARUtil.getLongNative(bytes, base + len - 8) ==
+          SWARUtil.getLongNative(needle, needleOffset + len - 8)
       } else {
         var i = 0
         while (i < len) {
