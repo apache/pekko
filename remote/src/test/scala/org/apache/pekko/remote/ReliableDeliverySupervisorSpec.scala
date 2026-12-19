@@ -290,12 +290,12 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
 
       try {
         // StopReading followed by ResumeReading while reader is still None (initializing)
-        writer.receive(EndpointWriter.StopReading(writer, replyProbe.ref))
-        writer.receive(EndpointWriter.ResumeReading)
+        writer ! EndpointWriter.StopReading(writer, replyProbe.ref)
+        writer ! EndpointWriter.ResumeReading
         writer.underlyingActor.buffer.size should ===(2)
 
         val handle = newProtocolHandle(oldUid, underlyingTransport)
-        writer.receive(EndpointWriter.Handle(handle))
+        writer ! EndpointWriter.Handle(handle)
         parentProbe.expectMsg(ReliableDeliverySupervisor.GotUid(oldUid, remoteAddress))
         replyProbe.expectMsg(EndpointWriter.StoppedReading(writer))
         writer.underlyingActor.buffer.isEmpty should ===(true)
@@ -310,7 +310,11 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         listener.notify(AssociationHandle.InboundPayload(pdu))
         echoProbe.expectMsg("resumed-ok")
       } finally {
+        val stopProbe = TestProbe()
+        stopProbe.watch(writer)
         system.stop(writer)
+        stopProbe.expectTerminated(writer)
+        system.stop(echoActor)
       }
     }
 
@@ -356,27 +360,29 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         parentProbe.ref)
 
       try {
-        writer.receive(send(0L))
-        writer.receive(EndpointWriter.StopReading(writer, replyProbe.ref))
+        writer ! send(0L)
+        writer ! EndpointWriter.StopReading(writer, replyProbe.ref)
         writer.underlyingActor.buffer.size should ===(2)
 
         val handle = newProtocolHandle(oldUid, underlyingTransport)
-        writer.receive(EndpointWriter.Handle(handle))
+        writer ! EndpointWriter.Handle(handle)
         parentProbe.expectMsg(ReliableDeliverySupervisor.GotUid(oldUid, remoteAddress))
         // reader is now defined, but send(0L) backpressured so StopReading is still queued in buffer
         writer.underlyingActor.reader.isDefined should ===(true)
         replyProbe.expectNoMessage(50.millis)
 
         // ResumeReading arriving in buffering must queue behind StopReading rather than overtaking it
-        writer.receive(EndpointWriter.ResumeReading)
+        writer ! EndpointWriter.ResumeReading
         writer.underlyingActor.buffer.size should ===(3)
 
-        // Release backpressure and drain buffer
-        underlyingTransport.writeBehavior.pop()
+        // Release backpressure without popping to defaultWrite and wait for the scheduled BackoffTimer to drain
         underlyingTransport.writeBehavior.pushConstant(true)
-        writer.receive(EndpointWriter.BackoffTimer)
         replyProbe.expectMsg(EndpointWriter.StoppedReading(writer))
-        writer.underlyingActor.buffer.isEmpty should ===(true)
+        awaitAssert({
+            // Sending through the mailbox synchronizes with the scheduled BackoffTimer draining buffer
+            writer ! EndpointWriter.BackoffTimer
+            writer.underlyingActor.buffer.isEmpty should ===(true)
+          }, 3.seconds)
 
         val listener = Await.result(handle.readHandlerPromise.future, 3.seconds)
         val serialized =
@@ -389,7 +395,11 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         listener.notify(AssociationHandle.InboundPayload(pdu))
         echoProbe.expectMsg("resumed-after-backoff")
       } finally {
+        val stopProbe = TestProbe()
+        stopProbe.watch(writer)
         system.stop(writer)
+        stopProbe.expectTerminated(writer)
+        system.stop(echoActor)
       }
     }
 
@@ -438,6 +448,36 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
           underlying.writer should not be oldWriter
           expectActive(supervisor)
         }, 3.seconds)
+    }
+
+    "not recreate the writer on Ungate when Reconnect cancels a pending ResumeReading while gated" in {
+      val parentProbe = TestProbe()
+      val supervisor = newSupervisor(initialUid = oldUid, parentProbe.ref)
+      try {
+        val underlying = supervisor.underlyingActor
+        val oldWriter = underlying.writer
+        val writerProbe = TestProbe()
+
+        writerProbe.watch(oldWriter)
+        supervisor.unwatch(oldWriter)
+        system.stop(oldWriter)
+        writerProbe.expectTerminated(oldWriter)
+
+        underlying.currentHandle = Some(newProtocolHandle(oldUid))
+        underlying.context.become(
+          underlying.gated(writerTerminated = true, earlyUngateRequested = true, resumeReadingRequested = true))
+
+        supervisor.receive(ReliableDeliverySupervisor.Reconnect)
+
+        val idleProbe = TestProbe()
+        supervisor.tell(ReliableDeliverySupervisor.IsIdle, idleProbe.ref)
+        idleProbe.expectMsg(ReliableDeliverySupervisor.Idle)
+        underlying.maxSilenceTimer.isDefined should ===(true)
+        underlying.currentHandle shouldBe None
+        underlying.writer should be(oldWriter)
+      } finally {
+        system.stop(supervisor)
+      }
     }
   }
 

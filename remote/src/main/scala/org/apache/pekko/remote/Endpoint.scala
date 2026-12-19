@@ -420,11 +420,11 @@ private[remote] class ReliableDeliverySupervisor(
       earlyUngateRequested: Boolean,
       resumeReadingRequested: Boolean = false): Receive = {
     case Terminated(_) if !writerTerminated =>
+      context.become(gated(writerTerminated = true, earlyUngateRequested, resumeReadingRequested))
       if (earlyUngateRequested)
         self ! Ungate
       else
         context.system.scheduler.scheduleOnce(settings.RetryGateClosedFor, self, Ungate)
-      context.become(gated(writerTerminated = true, earlyUngateRequested, resumeReadingRequested))
     case IsIdle => sender() ! Idle
     case Ungate =>
       if (!writerTerminated) {
@@ -468,11 +468,14 @@ private[remote] class ReliableDeliverySupervisor(
       replyTo ! EndpointWriter.StoppedReading(w)
     case Reconnect =>
       prepareForReconnect()
-      if (writerTerminated) self ! Ungate
-      else {
-        context.stop(writer)
+      if (writerTerminated) {
+        if (resumeReadingRequested)
+          context.become(gated(writerTerminated = true, earlyUngateRequested, resumeReadingRequested = false))
+        self ! Ungate
+      } else {
         context.become(
           gated(writerTerminated = false, earlyUngateRequested = true, resumeReadingRequested = false))
+        context.stop(writer)
       }
   }
 
