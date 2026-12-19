@@ -233,7 +233,7 @@ private[remote] class PekkoProtocolHandle(
     val readHandlerPromise: Promise[HandleEventListener],
     _wrappedHandle: AssociationHandle,
     val handshakeInfo: HandshakeInfo,
-    private val stateActor: ActorRef,
+    private[remote] val stateActor: ActorRef,
     private val codec: PekkoPduCodec,
     override val addedSchemeIdentifier: String)
     extends AbstractTransportAdapterHandle(_localAddress, _remoteAddress, _wrappedHandle, addedSchemeIdentifier) {
