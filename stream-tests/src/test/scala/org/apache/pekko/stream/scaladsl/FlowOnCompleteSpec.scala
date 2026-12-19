@@ -25,12 +25,13 @@ import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.{ AbruptStageTerminationException, Attributes, Materializer, Outlet, SourceShape }
+import pekko.NotUsed
 import pekko.stream.impl.PhasedFusingActorMaterializer
 import pekko.stream.impl.fusing.GraphInterpreter
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
+import pekko.stream.{ AbruptStageTerminationException, Attributes, Materializer, Outlet, SourceShape }
 import pekko.testkit.{ EventFilter, TestProbe }
 
 class FlowOnCompleteSpec extends StreamSpec("""
@@ -93,7 +94,7 @@ class FlowOnCompleteSpec extends StreamSpec("""
       onCompleteProbe.expectMsg(Success(Done))
     }
 
-    "release each discarded element before requesting the next one" in {
+    "materialize as a single sink stage and release each discarded element before requesting the next one" in {
       val slots = TestProbe()
       val completed = TestProbe()
       val input = Source.fromGraph(new GraphStage[SourceShape[Int]] {
@@ -103,6 +104,8 @@ class FlowOnCompleteSpec extends StreamSpec("""
         override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
           new GraphStageLogic(shape) with OutHandler {
             private var next = 1
+
+            override def preStart(): Unit = slots.ref ! interpreter.logics.length
 
             override def onPull(): Unit = {
               // The fused stage requested again, but no new element has overwritten the slot.
@@ -118,7 +121,8 @@ class FlowOnCompleteSpec extends StreamSpec("""
           }
       })
 
-      input.runWith(Sink.onComplete[Int](completed.ref ! _))
+      input.runWith(Sink.onComplete[Int](completed.ref ! _)) shouldBe NotUsed
+      slots.expectMsg(2) // the fused source and a single sink
       slots.expectMsg(GraphInterpreter.Empty) // initial demand
       slots.expectMsg(GraphInterpreter.Empty) // after the first element
       slots.expectMsg(GraphInterpreter.Empty) // after the second element, before upstream completion

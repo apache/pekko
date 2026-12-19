@@ -18,7 +18,7 @@ import scala.annotation.unchecked.uncheckedVariance
 import scala.collection.immutable
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
-import scala.util.{ Failure, Success, Try }
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.actor.ActorRef
@@ -559,50 +559,8 @@ object Sink {
    * completion, apply the provided function with [[scala.util.Success]]
    * or [[scala.util.Failure]].
    */
-  def onComplete[T](callback: Try[Done] => Unit): Sink[T, NotUsed] = {
-
-    def newOnCompleteStage(): GraphStage[FlowShape[T, NotUsed]] = {
-      new GraphStage[FlowShape[T, NotUsed]] {
-
-        val in = Inlet[T]("in")
-        val out = Outlet[NotUsed]("out")
-        override val shape = FlowShape.of(in, out)
-
-        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-          new GraphStageLogic(shape) with InHandler with OutHandler {
-
-            var completionSignalled = false
-
-            override def onPush(): Unit = {
-              val _ = grab(in)
-              pull(in)
-            }
-
-            override def onPull(): Unit = pull(in)
-
-            override def onUpstreamFailure(cause: Throwable): Unit = {
-              completionSignalled = true
-              callback(Failure(cause))
-              failStage(cause)
-            }
-
-            override def onUpstreamFinish(): Unit = {
-              completionSignalled = true
-              callback(Success(Done))
-              completeStage()
-            }
-
-            override def postStop(): Unit = {
-              if (!completionSignalled) callback(Failure(new AbruptStageTerminationException(this)))
-            }
-
-            setHandlers(in, out, this)
-
-          }
-      }
-    }
-    Flow[T].via(newOnCompleteStage()).to(Sink.ignore).named("onCompleteSink")
-  }
+  def onComplete[T](callback: Try[Done] => Unit): Sink[T, NotUsed] =
+    fromGraph(new GraphStages.OnCompleteSink[T](callback)).named("onCompleteSink")
 
   /**
    * INTERNAL API

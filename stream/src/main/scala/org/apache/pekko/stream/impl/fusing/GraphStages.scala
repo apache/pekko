@@ -19,7 +19,7 @@ import scala.annotation.unchecked.uncheckedVariance
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ Future, Promise }
-import scala.util.Try
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.Done
@@ -436,6 +436,45 @@ import pekko.stream.{ Shape, _ }
       }
 
     override def toString: String = "FutureSource"
+  }
+
+  /**
+   * INTERNAL API
+   */
+  @InternalApi private[pekko] final class OnCompleteSink[T](callback: Try[Done] => Unit)
+      extends GraphStage[SinkShape[T]] {
+    val in = Inlet[T]("OnComplete.in")
+    override val shape = SinkShape(in)
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new GraphStageLogic(shape) with InHandler {
+        private var completionSignalled = false
+
+        override def preStart(): Unit = pull(in)
+
+        override def onPush(): Unit = {
+          val _ = grab(in)
+          pull(in)
+        }
+
+        override def onUpstreamFailure(cause: Throwable): Unit = {
+          completionSignalled = true
+          callback(Failure(cause))
+          failStage(cause)
+        }
+
+        override def onUpstreamFinish(): Unit = {
+          completionSignalled = true
+          callback(Success(Done))
+          completeStage()
+        }
+
+        override def postStop(): Unit = {
+          if (!completionSignalled) callback(Failure(new AbruptStageTerminationException(this)))
+        }
+
+        setHandler(in, this)
+      }
   }
 
   /**
