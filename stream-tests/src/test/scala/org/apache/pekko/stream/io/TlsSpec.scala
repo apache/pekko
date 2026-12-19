@@ -687,7 +687,11 @@ abstract class AbstractTlsSpec(useLegacyActor: Boolean)
         Source
           .maybe[SslTlsOutbound]
           .via(rejectingClientTls.atop(transport).atop(serverTls(IgnoreBoth).reversed).join(serverApplication))
-          .runWith(Sink.ignore)
+          .to(Sink.ignore)
+          // The TLS stage fails its transport output before it cancels its transport input. Fuzzing mode can swap
+          // those two events, and then the server cancels the watched flow normally before the failure reaches it.
+          .addAttributes(ActorAttributes.fuzzingMode(false))
+          .run()
 
         val failure = intercept[SSLException](Await.result(clientToServerDone.future, 3.seconds.dilated))
         (failure should be).theSameInstanceAs(verificationFailure)
