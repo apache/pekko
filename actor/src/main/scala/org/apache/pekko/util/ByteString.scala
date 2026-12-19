@@ -2519,6 +2519,16 @@ object ByteString {
   def indexOfSlice(slice: Array[Byte]): Int = indexOfSlice(slice, 0)
 
   override def lastIndexOfSlice[B >: Byte](slice: scala.collection.Seq[B], end: Int): Int = {
+    slice match {
+      case byteString: ByteString =>
+        // check the length first so that an oversized fragmented slice is not copied for nothing
+        if (byteString.length > length) -1
+        else lastIndexOfSlice(byteString.toArrayUnsafe(), end)
+      case _ => lastIndexOfSliceGeneric(slice, end)
+    }
+  }
+
+  private def lastIndexOfSliceGeneric[B >: Byte](slice: scala.collection.Seq[B], end: Int): Int = {
     val sliceLength = slice.length
     if (sliceLength == 0) if (end < 0) -1 else math.min(end, length)
     else if (sliceLength > length) -1
@@ -2587,18 +2597,6 @@ object ByteString {
     else if (sliceLength > length) -1
     else {
       val tailByte = slice(sliceLength - 1)
-      // Check all bytes of the slice except the last one (which was matched by lastIndexOf)
-      def check(startPos: Int): Boolean = {
-        var i = startPos
-        var j = 0
-        while (j < sliceLength - 1) {
-          // let's trust the calling code has ensured that we have enough bytes in this ByteString
-          if (apply(i) != slice(j)) return false
-          i += 1
-          j += 1
-        }
-        true
-      }
       // Cap end to the max valid slice start position to avoid Int overflow when end is very large
       val effectiveEnd = math.min(end, length - sliceLength)
       val maxEndPos = effectiveEnd + sliceLength - 1
@@ -2607,7 +2605,8 @@ object ByteString {
         if (endPos < sliceLength - 1) -1
         else {
           val startPos = endPos - sliceLength + 1
-          if (check(startPos)) startPos
+          // the last byte of the slice was already matched by lastIndexOf
+          if (matchesAt(startPos, slice, 0, sliceLength - 1)) startPos
           else rec(endPos - 1)
         }
       }
@@ -2638,6 +2637,16 @@ object ByteString {
    * @since 2.0.0
    */
   def contains(elem: Byte): Boolean = indexOf(elem, 0) != -1
+
+  /**
+   * Tests whether this ByteString contains the given bytes as a contiguous slice.
+   * Similar to Seq's containsSlice function, but it avoids wrapping the array and boxing its bytes.
+   *
+   * @param   slice   the slice to search for.
+   * @return  true if this ByteString contains the given bytes, or if `slice` is empty
+   * @since 2.1.0
+   */
+  def containsSlice(slice: Array[Byte]): Boolean = indexOfSlice(slice, 0) != -1
 
   override def startsWith[B >: Byte](iterable: scala.collection.IterableOnce[B], offset: Int): Boolean = {
     var i = offset

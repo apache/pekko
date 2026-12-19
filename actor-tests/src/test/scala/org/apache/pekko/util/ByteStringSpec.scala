@@ -1249,6 +1249,18 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       byteStrings.containsSlice(slice1) should ===(true)
       byteStrings.containsSlice(notSlice) should ===(false)
     }
+    "containsSlice (specialized)" in {
+      val alphabet = ByteString1.fromString("abcdefghijklmnopqrstuvwxyz")
+      val byteStrings = ByteStrings(alphabet, alphabet)
+      val acrossFragments = "xyzabc".getBytes(StandardCharsets.UTF_8)
+      alphabet.containsSlice("xyz".getBytes(StandardCharsets.UTF_8)) should ===(true)
+      alphabet.containsSlice(acrossFragments) should ===(false)
+      byteStrings.containsSlice(acrossFragments) should ===(true)
+      byteStrings.containsSlice("12345".getBytes(StandardCharsets.UTF_8)) should ===(false)
+      byteStrings.containsSlice(Array.emptyByteArray) should ===(true)
+      ByteString.empty.containsSlice(Array.emptyByteArray) should ===(true)
+      ByteString.empty.containsSlice(Array[Byte]('a')) should ===(false)
+    }
     "indexOfSlice" in {
       val slice0 = ByteString1.fromString("xyz")
       val slice1 = ByteString1.fromString("xyzabc")
@@ -2898,6 +2910,39 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
         val bad = needle.clone()
         bad(len / 2) = (bad(len / 2) ^ 1).toByte
         bss.matchesAt(offset, bad, 0, len) should ===(false)
+      }
+    }
+
+    "lastIndexOfSlice matches the standard library across all ByteString layouts and slice types" in {
+      // repetitive content, so that there are many candidates that match on the last byte only
+      val raw = ("abababab\r\r\r\n" * 4 + "abababac" + "\n" * 12).getBytes(StandardCharsets.US_ASCII)
+      def layouts(bytes: Array[Byte]): Seq[ByteString] = {
+        val padded = ByteString.fromArrayUnsafe(Array[Byte]('P') ++ bytes ++ Array[Byte]('Q'))
+        val mid = bytes.length / 2
+        Seq(
+          ByteString.fromArrayUnsafe(bytes),
+          padded.slice(1, 1 + bytes.length),
+          ByteString.fromArrayUnsafe(bytes.take(mid)) ++ ByteString.fromArrayUnsafe(bytes.drop(mid)),
+          bytes.grouped(3).map(ByteString.fromArrayUnsafe(_)).foldLeft(ByteString.empty)(_ ++ _))
+      }
+      val rawVector = raw.toVector
+      val haystacks = layouts(raw)
+      for {
+        len <- Seq(0, 1, 2, 3, 8, 9, 10, 17, raw.length, raw.length + 1)
+        offset <- Seq(0, 5, 11, 30, raw.length - len)
+        if offset >= 0
+        present = raw.slice(offset, offset + len).padTo(len, 'z'.toByte)
+        // differs from a present slice in the first byte only, so the last byte still matches
+        slice <- if (len < 2) Seq(present) else Seq(present, present.updated(0, 'z'.toByte))
+        end <- Seq(Int.MinValue, -1, 0, 1, 20, raw.length - len, raw.length, Int.MaxValue)
+      } {
+        // the standard library does not document negative ends, the result there is always -1
+        val expected = if (end < 0) -1 else rawVector.lastIndexOfSlice(slice.toVector, end)
+        for (haystack <- haystacks) {
+          haystack.lastIndexOfSlice(slice, end) should ===(expected)
+          haystack.lastIndexOfSlice(slice.toVector, end) should ===(expected)
+          for (needle <- layouts(slice)) haystack.lastIndexOfSlice(needle, end) should ===(expected)
+        }
       }
     }
 
