@@ -18,6 +18,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.atomic.AtomicReference
+import java.util.regex.Pattern
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLSession
@@ -40,10 +41,11 @@ import pekko.remote.artery.ArteryMultiNodeSpec
 import pekko.remote.artery.tcp.SSLEngineProvider
 import pekko.remote.artery.tcp.SSLEngineProviderSetup
 import pekko.remote.artery.tcp.TlsTcpSpec
+import pekko.testkit.EventFilter
 import pekko.testkit.ImplicitSender
 import pekko.testkit.TestActors
+import pekko.testkit.TestDuration
 import pekko.testkit.TestProbe
-import pekko.util.JavaVersion
 
 import org.scalatest.Outcome
 
@@ -141,6 +143,10 @@ class RotatingProviderWithChangingKeysSpec
       if (!arteryTcpTlsEnabled())
         pending
 
+      // withFixture retries a failed attempt, which may have left another key set deployed.
+      // The systems below are new, so they read the key set without a cached SSLContext.
+      deployKeySet("ssl/artery-nodes/artery-node001.example.com")
+
       val (remoteSysA, _) = buildRemoteWithEchoActor("A-reread")
 
       // an initial connection between sysA and sysB
@@ -156,24 +162,24 @@ class RotatingProviderWithChangingKeysSpec
 
       deployKeySet("ssl/rsa-client.example.com")
       awaitCacheExpiration()
-      val (_, pathEchoC) = buildRemoteWithEchoActor("C-reread")
+      val (remoteSysC, pathEchoC) = buildRemoteWithEchoActor("C-reread")
 
-      if (JavaVersion.majorVersion >= 25) {
-        // JDK 25+ strictly validates X.509 Extended Key Usage (EKU) constraints
-        // during TLS handshake. The client-only certificate is rejected immediately
-        // for server authentication, so we verify via the actor identification protocol.
-        verifyTlsRejectedByEkuValidation(remoteSysB.actorSystem, pathEchoC)
-      } else {
-        // On older JDKs, the TLS handshake with invalid certificates fails mid-exchange,
-        // causing the identification to time out with no response.
-        verifyTlsFailsDuringHandshake(remoteSysB.actorSystem, pathEchoC)
-      }
+      verifyTlsHandshakeFails(remoteSysB.actorSystem, pathEchoC)
+      // sysB rebuilt its SSLContext from the invalid keys
+      val invalid = remoteSysB.sslContextRef.get()
+      invalid shouldNot be(before)
+
+      // Stop sysC so that sysB's retries can't complete a handshake with it in the background
+      // once the next key set is deployed.
+      shutdown(remoteSysC.actorSystem)
 
       // deploy a new key set
       deployKeySet("ssl/artery-nodes/artery-node003.example.com")
+      // the check above ends early, before sysB's cached SSLContext with the invalid keys expires
+      awaitCacheExpiration()
 
-      // Send message to system C from system B.
-      // Using invalid keys, this should fail
+      // Send message to system D from system B.
+      // Using the new valid keys, this should succeed
       val (remoteSysD, pathEchoD) = buildRemoteWithEchoActor("D-reread")
       contact(remoteSysB.actorSystem, pathEchoD)
       assertEnginesCreated(remoteSysB)
@@ -181,6 +187,7 @@ class RotatingProviderWithChangingKeysSpec
       // the SSLContext references on sysB should differ
       val after = remoteSysB.sslContextRef.get()
       before shouldNot be(after)
+      after shouldNot be(invalid)
     }
 
   }
@@ -310,28 +317,32 @@ abstract class RotatingKeysSSLEngineProviderSpec(extraConfig: String)
   }
 
   /**
-   * JDK 25+ verification: Strict X.509 Extended Key Usage (EKU) validation
-   * rejects the client-only certificate immediately during TLS handshake.
-   * The remote actor cannot be reached, so ActorIdentity returns with ref=None.
+   * Verifies that `toPath` can't be reached from `fromSystem` because the TLS handshake fails.
    *
-   * @see [[https://openjdk.org/jeps/512 JEP 512: Enforce Extended Key Usage in TLS Certificates]]
+   * Waits until the first handshake attempt of each of the three outbound streams (control,
+   * ordinary and large messages) has failed with an SSL exception. The key set is read when
+   * the streams start, so the caller can deploy another key set once this returns.
+   *
+   * The `Identify` stays queued while the outbound streams are restarted with a backoff, until
+   * the handshake times out and it is dropped, which a dead letter answers with an
+   * `ActorIdentity` without a ref. Either that or no reply is accepted.
+   * An `ActorIdentity` with a ref would mean that the handshake succeeded.
    */
-  protected def verifyTlsRejectedByEkuValidation(fromSystem: ActorSystem, toPath: ActorPath): Unit = {
+  protected def verifyTlsHandshakeFails(fromSystem: ActorSystem, toPath: ActorPath): Unit = {
     val probe = TestProbe()(fromSystem)
-    fromSystem.actorSelection(toPath).tell(Identify(toPath.name), probe.ref)
-    val identity = probe.expectMsgType[ActorIdentity]
-    identity.ref shouldBe None
-  }
-
-  /**
-   * Pre-JDK 25 verification: The TLS handshake with invalid certificates fails
-   * mid-exchange, causing the Identify message to be lost in transit. No ActorIdentity
-   * response arrives at all, which we verify by asserting no message is received.
-   */
-  protected def verifyTlsFailsDuringHandshake(fromSystem: ActorSystem, toPath: ActorPath): Unit = {
-    val probe = TestProbe()(fromSystem)
-    fromSystem.actorSelection(toPath).tell(Identify(toPath.name), probe.ref)
-    probe.expectNoMessage()
+    val addressPattern = Pattern.quote(toPath.address.toString)
+    EventFilter
+      .warning(
+        pattern = s"outbound connection to \\[$addressPattern\\].*Upstream failed, cause: SSL\\w*Exception: .*",
+        occurrences = 3)
+      .intercept {
+        fromSystem.actorSelection(toPath).tell(Identify(toPath.name), probe.ref)
+      }(fromSystem)
+    probe.receiveOne(testKitSettings.ExpectNoMessageDefaultTimeout.dilated) match {
+      case null                   => // no reply: the Identify is still waiting for a handshake
+      case ActorIdentity(_, None) => // the Identify was dropped
+      case other                  => fail(s"Expected the TLS handshake to fail, but received [$other]")
+    }
   }
 
   def buildRemoteWithEchoActor(id: String): (RemoteSystem, ActorPath) = {
