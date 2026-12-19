@@ -537,7 +537,10 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
 
         // A stale ShardInitialized from the old shard must NOT clear startingShards for the replacement;
         // if it did, the region would deliver the message directly to the awaitingLease shard (triggering stash).
-        EventFilter.debug(pattern = ".*while waiting for lease, stashing.*", occurrences = 0).intercept {
+        // Match EntityEnvelope specifically so an unrelated ShardsUpdated sent by ShardRegion upon starting the
+        // replacement shard (when passivation is enabled) does not race with this filter.
+        EventFilter.debug(pattern = ".*EntityEnvelope.*while waiting for lease, stashing.*",
+          occurrences = 0).intercept {
           region.tell(ShardInitialized("1"), oldShard)
           region.tell(EntityEnvelope("1", "second"), client.ref)
           client.expectNoMessage(200.millis)
