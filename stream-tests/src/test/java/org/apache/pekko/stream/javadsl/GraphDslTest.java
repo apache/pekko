@@ -251,6 +251,11 @@ public class GraphDslTest extends StreamTestJupiter {
     assertEquals(List.of(1, 3, 5, 7, 9), result);
   }
 
+  // Keep the lambda in Java so FlowWireTapSpec can verify its source location.
+  public static Flow<Integer, Integer, NotUsed> wireTapFlow() {
+    return Flow.<Integer>create().wireTap(n -> {});
+  }
+
   @Test
   public void wireTapProcedureShouldStopOnFailureAndForwardEveryElement() throws Exception {
     final List<Integer> seen = new ArrayList<>();

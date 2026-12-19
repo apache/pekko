@@ -23,36 +23,44 @@ import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future }
 
 import org.openjdk.jmh.annotations._
+import org.openjdk.jmh.infra.Blackhole
 
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.ActorSystem
+import pekko.remote.artery.BenchTestSource
 import pekko.stream.scaladsl._
+
+import com.typesafe.config.ConfigFactory
 
 @State(Scope.Thread)
 @OutputTimeUnit(TimeUnit.SECONDS)
 @BenchmarkMode(Array(Mode.Throughput))
 class WireTapBenchmark {
-  implicit val system: ActorSystem = ActorSystem("WireTapBenchmark")
+  private val config = ConfigFactory.parseString("""
+    pekko.actor {
+      default-dispatcher.throughput = 1024
+      default-mailbox.mailbox-type = "org.apache.pekko.dispatch.SingleConsumerOnlyUnboundedMailbox"
+    }
+  """)
+
+  implicit val system: ActorSystem = ActorSystem("WireTapBenchmark", config)
 
   @Param(Array("1", "100000"))
   var elements: Int = 0
 
   private var graph: RunnableGraph[Future[Done]] = _
-  private var sum = 0L
 
   @Setup
-  def setup(): Unit = {
+  def setup(blackhole: Blackhole): Unit = {
     SystemMaterializer(system).materializer
-    graph = Source(1 to elements).wireTap(n => sum += n).toMat(Sink.ignore)(Keep.right)
+    graph = Source.fromGraph(new BenchTestSource(elements))
+      .wireTap(n => blackhole.consume(n))
+      .toMat(Sink.ignore)(Keep.right)
   }
 
   @Benchmark
-  def wireTap(): Long = {
-    sum = 0L
-    Await.result(graph.run(), 5.seconds)
-    sum
-  }
+  def wireTap(): Done = Await.result(graph.run(), 5.seconds)
 
   @TearDown
   def shutdown(): Unit = {

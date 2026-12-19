@@ -1138,7 +1138,7 @@ trait FlowOps[+Out, +Mat] {
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: Out => Unit): Repr[Out] =
-    via(new WireTapFunction(f))
+    via(WireTapFunction(f))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is
