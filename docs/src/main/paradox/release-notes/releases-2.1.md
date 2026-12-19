@@ -103,6 +103,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Do not leave a logger running if it finishes starting after `stopDefaultLoggers` has run ([PR3778](https://github.com/apache/pekko/pull/3778))
 * TCP: honor `Close` while a `ConfirmedClose` is still draining pending writes ([PR3784](https://github.com/apache/pekko/pull/3784))
 * DNS: fail lookups right away when their TCP request can't be answered, instead of at the resolve timeout ([PR3841](https://github.com/apache/pekko/pull/3841))
+* DNS: when a truncated UDP response makes a lookup fall back to TCP, ignore a late UDP send failure, and TCP responses that are unsolicited or answer a different question ([PR3796](https://github.com/apache/pekko/pull/3796))
 * Cancel the timers of a classic actor when its `preStart` fails ([PR4330](https://github.com/apache/pekko/pull/4330))
 * Ask: report the temporary reply address as the recipient of a dead letter for a second reply that arrives before the ask actor has stopped ([PR4051](https://github.com/apache/pekko/pull/4051))
 * DNS: do not turn a root marker in the `search-domains` setting into a search suffix ([PR3816](https://github.com/apache/pekko/pull/3816))
@@ -167,6 +168,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Replicated Event Sourcing: start the version of a replica at 1 when it is first added to a version vector that has one other replica, such as on the first local addition to an `ORSet` ([#4391](https://github.com/apache/pekko/issues/4391), [PR4459](https://github.com/apache/pekko/pull/4459))
 * Persistence Query: the events by slice firehose no longer emits an event again when it was delivered by the catch-up query before the switch to both sources, or when it is the last event of the catch-up query and the firehose has already delivered it ([#4407](https://github.com/apache/pekko/issues/4407), [PR4466](https://github.com/apache/pekko/pull/4466))
 * Typed persistence: the startup error for retention criteria with delete events, and the warning when deleting events, now name `snapshot-is-optional=true`, the setting value that causes them. Before, they said `false` ([PR4484](https://github.com/apache/pekko/pull/4484))
+* Durable State: `lastSequenceNumber` no longer stays one too high when a snapshot adapter throws while the new state is being persisted and the actor is resumed ([PR4500](https://github.com/apache/pekko/pull/4500))
 
 #### Streams
 
@@ -267,10 +269,17 @@ release. Changes that only affect tests, documentation or the build are not list
 * Persistence: `EventWriter.Write` can ask for sequence number gaps to be filled for each write, so that one
   `EventWriter` can serve producers that expect gaps and producers that don't. The
   `pekko.persistence.typed.event-writer.fill-sequence-number-gaps` setting still enables it for all writes ([PR4477](https://github.com/apache/pekko/pull/4477))
+* Durable State: a `DurableStateBehavior` can store a @ref:[change event](../typed/durable-state/persistence.md#change-events)
+  with each update and delete, using a `ChangeEventHandler`. The change events can be read with the events by slice
+  queries. The durable state store plugin must implement `DurableStateUpdateWithChangeEventStore`. This API may change
+  ([PR4478](https://github.com/apache/pekko/pull/4478), [PR4500](https://github.com/apache/pekko/pull/4500))
 
 ### Performance
 
 * Avoid copying the chunks of chunked reliable delivery messages when serializing them ([PR3833](https://github.com/apache/pekko/pull/3833))
+* Streams: run `Sink.foreach` as a single stage, instead of a `map` followed by an ignoring sink ([PR4468](https://github.com/apache/pekko/pull/4468))
+* Streams: `Framing.delimiter` no longer searches the same bytes again after a partial match of the delimiter, and compares delimiters without allocating. This matters most for large frames that contain the first byte of a multi-byte delimiter ([PR4504](https://github.com/apache/pekko/pull/4504), [PR4506](https://github.com/apache/pekko/pull/4506))
+* `ByteString`: speed up `indexOf` with a start index on strings made of many fragments, and the comparison of short byte sequences ([PR4507](https://github.com/apache/pekko/pull/4507))
 
 ### Removed
 
