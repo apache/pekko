@@ -93,6 +93,7 @@ release. Changes that only affect tests, documentation or the build are not list
   `snapshot-after <= 0` will now fail fast at settings creation regardless of store mode.
   ([PR4458](https://github.com/apache/pekko/pull/4458))
 * Cluster Sharding: `pekko.cluster.sharding.buffer-size` must now be greater than `0`. Creating the classic or typed sharding settings with a value of zero or less fails with an `IllegalArgumentException`. Before, the value was accepted, but every message that needed buffering was dropped ([#4400](https://github.com/apache/pekko/issues/4400), [PR4419](https://github.com/apache/pekko/pull/4419))
+* Classic remoting: `QuarantinedEvent` is now published when a known-UID quarantine is processed even while the outbound writer is still probing (UID unknown) or associated with a different UID; previously it was delayed until `GotUid` or omitted. Repeated quarantines of the same already-quarantined UID no longer re-publish `QuarantinedEvent`. In addition, when a pending passive read handoff completes while no writable endpoint exists and `use-passive-connections = on`, it now creates a writable endpoint (still emitting `AssociatedEvent`) instead of a read-only one, and superseded remote incarnations after a peer restart are fenced quietly with `Disassociate(Unknown)` instead of `Disassociate(Quarantined)` ([#4494](https://github.com/apache/pekko/issues/4494), [PR4495](https://github.com/apache/pekko/pull/4495))
 
 ### Bug Fixes
 
@@ -126,6 +127,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Artery: send a handshake retry that was due during backpressure as soon as there is demand, and do not fail the completion of a handshake when an outbound stream is stopping at the same time ([PR4423](https://github.com/apache/pekko/pull/4423))
 * Classic remoting: do not leave priority messages, such as cluster heartbeats, stuck in the buffer after a handshake or handoff ([#4424](https://github.com/apache/pekko/issues/4424), [PR4425](https://github.com/apache/pekko/pull/4425))
 * Classic remoting: do not leak association handles when an outbound association is retried, times out or completes after its actor has stopped, and retry the `Associate` reply to an inbound association when the transport can't accept it yet ([#4424](https://github.com/apache/pekko/issues/4424), [PR4425](https://github.com/apache/pekko/pull/4425))
+* Classic remoting: prevent quarantined and superseded remote incarnations from reviving via read-only `TakeOver` or coexisting across read-only and writable endpoints, preserve `EndpointRegistry` bijections, and avoid wedging outbound readers across `GotUid` and read-only failure races ([#4494](https://github.com/apache/pekko/issues/4494), [PR4495](https://github.com/apache/pekko/pull/4495))
 
 #### Cluster
 
