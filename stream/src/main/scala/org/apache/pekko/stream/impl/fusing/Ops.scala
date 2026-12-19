@@ -58,6 +58,39 @@ import pekko.util.{ ConstantFun, OptionVal }
 /**
  * INTERNAL API
  */
+@InternalApi private[pekko] final class WireTapFunction[T](f: T => Unit) extends SimpleLinearGraphStage[T] {
+  override def initialAttributes: Attributes = DefaultAttributes.wireTap and SourceLocation.forLambda(f)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      override def onPull(): Unit = pull(in)
+
+      override def onPush(): Unit = {
+        val elem = grab(in)
+        try f(elem)
+        catch {
+          case NonFatal(ex) => supervise(ex)
+        }
+        push(out, elem)
+      }
+
+      private def supervise(ex: Throwable): Unit = {
+        val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+        val directive = try decider(ex)
+        catch {
+          case NonFatal(_) => Supervision.Stop
+        }
+        if (directive == Supervision.Stop)
+          setHandler(in, () => push(out, grab(in)))
+      }
+
+      setHandlers(in, out, this)
+    }
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi private[pekko] final case class Map[In, Out](f: In => Out) extends GraphStage[FlowShape[In, Out]] {
   val in = Inlet[In]("Map.in")
   val out = Outlet[Out]("Map.out")

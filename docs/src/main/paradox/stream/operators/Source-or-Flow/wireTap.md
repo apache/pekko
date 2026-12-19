@@ -9,7 +9,7 @@
 
 # wireTap
 
-Lets a side `Sink` observe elements without backpressuring the main stream.
+Observe elements with a function or a side `Sink` while forwarding them downstream.
 
 @ref[Fan-out operators](../index.md#fan-out-operators)
 
@@ -23,14 +23,16 @@ Lets a side `Sink` observe elements without backpressuring the main stream.
 
 ## Description
 
+With `wireTap(f)`, the stream calls `f` synchronously before forwarding each element. A slow function
+slows the stream. If `f` throws a non-fatal exception, the stream still forwards the element.
+The default supervision strategy (`Stop`) disables the tap for the rest of the stream.
+With `Resume` or `Restart`, the tap runs again on the next element.
+
 With the `Sink` overload, each element goes to the main output. If the tap outlet has demand, it also
 receives the element. Otherwise the junction keeps the latest element for the tap, replacing any previous
 pending element.
 
 ![wireTap marble diagram](../../../images/operators/wireTap.svg)
-
-The function overload `wireTap(f)` uses `Sink.foreach(f)` as the tap, so the same rule applies:
-`f` is not guaranteed to see every element.
 
 For example, suppose the main output receives `1`, `2` and `3` before the tap requests anything. The tap can
 then receive `3` without waiting for the main output to request `4`.
