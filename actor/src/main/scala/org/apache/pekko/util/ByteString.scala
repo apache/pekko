@@ -1424,6 +1424,9 @@ object ByteString {
       }
     }
 
+    private[pekko] override def compareBytesTo(that: ByteString, thatOffset: Int): Boolean =
+      first.compareBytesTo(that, thatOffset) && second.compareBytesTo(that, thatOffset + firstLength)
+
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
       if (len == 0) true
@@ -1696,7 +1699,7 @@ object ByteString {
           true
       }
 
-    /** Compares two equally-sized fragmented ByteStrings in a single pass over both. */
+    /** Compares `this` against a prefix of `that` (`this.length <= that.length`) in a single pass over both. */
     private def compareFragmented(that: ByteStrings): Boolean = {
       val mine = this.bytestrings
       val theirs = that.bytestrings
@@ -2428,45 +2431,68 @@ object ByteString {
    */
   def lastIndexOf(elem: Byte): Int = lastIndexOf(elem, length - 1)
 
-  override def indexOfSlice[B >: Byte](slice: scala.collection.Seq[B], from: Int): Int = {
-    // this is only called if the first byte matches, so we can skip that check
-    def check(startPos: Int): Boolean = {
-      var i = startPos + 1
-      var j = 1
-      // Bounds are guaranteed by the indexOf call limiting the search range, so startPos + slice.length <= length.
-      while (j < slice.length) {
-        if (apply(i) != slice(j)) return false
-        i += 1
-        j += 1
-      }
-      true
-    }
-    val sliceLength = slice.length
-    if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
-    else {
-      slice.head match {
-        case headByte: Byte =>
-          @tailrec def rec(from: Int): Int = {
-            val startPos = indexOf(headByte, from, length - sliceLength + 1)
-            if (startPos == -1) -1
-            else if (check(startPos)) startPos
-            else rec(startPos + 1)
-          }
+  override def indexOfSlice[B >: Byte](slice: scala.collection.Seq[B], from: Int): Int =
+    slice match {
+      case c: ByteString.ByteString1C => indexOfSlice(c.toArrayUnsafe(), from)
+      case bs: ByteString             =>
+        val sliceLength = bs.length
+        if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
+        else if (sliceLength > length) -1
+        else {
+          val headByte = bs.byteAtUnchecked(0)
           if (sliceLength == 1) indexOf(headByte, from)
-          else rec(math.max(0, from))
-        case headElem =>
-          // Non-Byte head: use generic indexOf which handles any B >: Byte via equality
-          @tailrec def rec(pos: Int): Int = {
-            val startPos = indexOf(headElem, pos)
-            if (startPos == -1 || startPos > length - sliceLength) -1
-            else if (check(startPos)) startPos
-            else rec(startPos + 1)
+          else {
+            val limit = length - sliceLength + 1
+            @tailrec def rec(pos: Int): Int = {
+              val startPos = indexOf(headByte, pos, limit)
+              if (startPos == -1) -1
+              else if (bs.compareBytesTo(this, startPos)) startPos
+              else rec(startPos + 1)
+            }
+            rec(math.max(0, from))
           }
-          if (sliceLength == 1) indexOf(headElem, math.max(0, from))
-          else rec(math.max(0, from))
-      }
+        }
+      case _ =>
+        val sliceLength = slice.length
+        if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
+        else if (sliceLength > length) -1
+        else {
+          // this is only called if the first byte matches, so we can skip that check
+          def check(startPos: Int): Boolean = {
+            var i = startPos + 1
+            var j = 1
+            // Bounds are guaranteed by the indexOf call limiting the search range, so startPos + sliceLength <= length.
+            while (j < sliceLength) {
+              if (byteAtUnchecked(i) != slice(j)) return false
+              i += 1
+              j += 1
+            }
+            true
+          }
+          slice.head match {
+            case headByte: Byte =>
+              val limit = length - sliceLength + 1
+              @tailrec def rec(pos: Int): Int = {
+                val startPos = indexOf(headByte, pos, limit)
+                if (startPos == -1) -1
+                else if (check(startPos)) startPos
+                else rec(startPos + 1)
+              }
+              if (sliceLength == 1) indexOf(headByte, from)
+              else rec(math.max(0, from))
+            case headElem =>
+              // Non-Byte head: use generic indexOf which handles any B >: Byte via equality
+              @tailrec def rec(pos: Int): Int = {
+                val startPos = indexOf(headElem, pos)
+                if (startPos == -1 || startPos > length - sliceLength) -1
+                else if (check(startPos)) startPos
+                else rec(startPos + 1)
+              }
+              if (sliceLength == 1) indexOf(headElem, math.max(0, from))
+              else rec(math.max(0, from))
+          }
+        }
     }
-  }
 
   /**
    * Finds index of first occurrence of some slice in this ByteString.
@@ -2479,31 +2505,22 @@ object ByteString {
    * @since 2.0.0
    */
   def indexOfSlice(slice: Array[Byte], from: Int): Int = {
-    // this is only called if the first byte matches, so we can skip that check
-    def check(startPos: Int): Boolean = {
-      var i = startPos + 1
-      var j = 1
-      // let's trust the calling code has ensured that we have enough bytes in this ByteString
-      while (j < slice.length) {
-        if (apply(i) != slice(j)) return false
-        i += 1
-        j += 1
-      }
-      true
-    }
     val sliceLength = slice.length
     if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
     else if (sliceLength > length) -1
     else {
-      val headByte = slice.head
-      @tailrec def rec(from: Int): Int = {
-        val startPos = indexOf(headByte, from, length - slice.length + 1)
-        if (startPos == -1) -1
-        else if (check(startPos)) startPos
-        else rec(startPos + 1)
-      }
+      val headByte = slice(0)
       if (sliceLength == 1) indexOf(headByte, from)
-      else rec(math.max(0, from))
+      else {
+        val limit = length - sliceLength + 1
+        @tailrec def rec(pos: Int): Int = {
+          val startPos = indexOf(headByte, pos, limit)
+          if (startPos == -1) -1
+          else if (matchesAt(startPos + 1, slice, 1, sliceLength - 1)) startPos
+          else rec(startPos + 1)
+        }
+        rec(math.max(0, from))
+      }
     }
   }
 
