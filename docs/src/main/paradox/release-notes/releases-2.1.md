@@ -238,6 +238,15 @@ release. Changes that only affect tests, documentation or the build are not list
 
 ### Additions
 
+* Named `CircuitBreaker` lookup (`CircuitBreaker.apply(id)` and `CircuitBreaker.lookup(id, system)`) now accepts any
+  `ClassicActorSystemProvider` (including classic and typed `ActorSystem` instances) instead of requiring
+  `ExtendedActorSystem`. Binary compatibility is preserved via deprecated `ExtendedActorSystem` overloads
+  (`lookup(String, ExtendedActorSystem)` and the uncurried bridge `apply(String, ExtendedActorSystem)`). Callers
+  passing a statically typed `ExtendedActorSystem` to `CircuitBreaker.lookup` will see a deprecation warning and can
+  drop the cast or pass `ActorSystem`/`ClassicActorSystemProvider`. Scala code that has both an implicit classic
+  `ActorSystem` (or `ExtendedActorSystem`) and an implicit typed `ActorSystem` in scope will now find
+  `CircuitBreaker(id)` ambiguous; pass the system explicitly with `CircuitBreaker(id)(system)`
+  ([PR4514](https://github.com/apache/pekko/pull/4514))
 * Add a `named-groups` setting to the TLS settings of Artery and classic remoting, to choose the named groups of the TLS key exchange. This makes it possible to prefer or require a hybrid ML-KEM key exchange such as `X25519MLKEM768`. See @ref:[Remote Security](../remote-security.md) ([PR3843](https://github.com/apache/pekko/pull/3843))
 * Add `ZstdDictionaryContentType` and `ZstdDictionary.withContentType`, to support dictionaries that must always be used as raw content ([PR3774](https://github.com/apache/pekko/pull/3774))
 * Streams: @ref:[`Sink.eagerFutureSink`](../stream/operators/Sink/eagerFutureSink.md) and
