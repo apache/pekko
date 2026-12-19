@@ -38,6 +38,10 @@ class DelimiterFramingBenchmark {
 
   private var falseStartLargeFrameGraph: RunnableGraph[Future[Int]] = _
   private var singleByteNewlineGraph: RunnableGraph[Future[Int]] = _
+  private var denseFalseStartsCompactGraph: RunnableGraph[Future[Int]] = _
+  private var denseFalseStartsChunkedGraph: RunnableGraph[Future[Int]] = _
+  private var longDelimiterCompactGraph: RunnableGraph[Future[Int]] = _
+  private var multiFrameResetTailGraph: RunnableGraph[Future[Int]] = _
 
   @Setup(Level.Trial)
   def setup(): Unit = {
@@ -65,6 +69,44 @@ class DelimiterFramingBenchmark {
       .take(16)
       .via(Framing.delimiter(ByteString("\n"), maximumFrameLength = 1024))
       .toMat(countSink)(Keep.right)
+
+    // Dense consecutive '\r' false starts: 8 x 64 KiB compact ByteString1C (512 KiB)
+    val denseLen = 64 * 1024
+    val denseCompactInput = (ByteString.fromArrayUnsafe(Array.fill(denseLen)('\r'.toByte)) ++ ByteString("\n")).compact
+    denseFalseStartsCompactGraph = Source
+      .repeat(denseCompactInput)
+      .take(8)
+      .via(Framing.delimiter(ByteString("\r\n"), maximumFrameLength = denseLen))
+      .toMat(countSink)(Keep.right)
+
+    // Dense consecutive '\r' false starts across 64 distinct 1 KiB chunks (ByteStrings), x4 (256 KiB)
+    val chunkSize = 1024
+    val oneChunkedFrame =
+      Vector.fill(denseLen / chunkSize)(ByteString.fromArrayUnsafe(Array.fill(chunkSize)('\r'.toByte))) :+
+      ByteString("\n")
+    val denseChunks = Vector.fill(4)(oneChunkedFrame).flatten
+    denseFalseStartsChunkedGraph = Source(denseChunks)
+      .via(Framing.delimiter(ByteString("\r\n"), maximumFrameLength = denseLen))
+      .toMat(countSink)(Keep.right)
+
+    // Long 32-byte delimiter with 8-byte & 16-byte partial false starts: 16 x ~64 KiB (1 MiB)
+    val longDelimiter = ByteString("--boundary-0123456789abcdef012\r\n")
+    val longFrameUnit =
+      ByteString("a" * 450 + "--boundaX" + "b" * 450 + "--boundary-01234X") ++ longDelimiter
+    val longDelimiterInput = Vector.fill(64)(longFrameUnit).reduce(_ ++ _).compact
+    longDelimiterCompactGraph = Source
+      .repeat(longDelimiterInput)
+      .take(16)
+      .via(Framing.delimiter(longDelimiter, maximumFrameLength = 4096))
+      .toMat(countSink)(Keep.right)
+
+    // reset() with 8 KiB already-scanned trailing partial frame per chunk pair (64 pairs)
+    val tailA = ByteString("ok\r\n" + ("a" * 4000) + "\rX" + ("a" * 4000) + "\r").compact
+    val tailB = ByteString("\n")
+    val resetTailChunks = Vector.fill(64)(Vector(tailA, tailB)).flatten
+    multiFrameResetTailGraph = Source(resetTailChunks)
+      .via(Framing.delimiter(ByteString("\r\n"), maximumFrameLength = 16384))
+      .toMat(countSink)(Keep.right)
   }
 
   @TearDown(Level.Trial)
@@ -79,4 +121,20 @@ class DelimiterFramingBenchmark {
   @Benchmark
   def singleByteNewline(): Int =
     Await.result(singleByteNewlineGraph.run(), 10.seconds)
+
+  @Benchmark
+  def denseFalseStartsCompact(): Int =
+    Await.result(denseFalseStartsCompactGraph.run(), 10.seconds)
+
+  @Benchmark
+  def denseFalseStartsChunked(): Int =
+    Await.result(denseFalseStartsChunkedGraph.run(), 10.seconds)
+
+  @Benchmark
+  def longDelimiterCompact(): Int =
+    Await.result(longDelimiterCompactGraph.run(), 10.seconds)
+
+  @Benchmark
+  def multiFrameResetTail(): Int =
+    Await.result(multiFrameResetTailGraph.run(), 10.seconds)
 }

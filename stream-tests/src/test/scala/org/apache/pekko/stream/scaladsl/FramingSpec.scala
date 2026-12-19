@@ -269,6 +269,184 @@ class FramingSpec extends StreamSpec {
       }
     }
 
+    "handle dense consecutive false delimiter starts across chunked ByteStrings" in {
+      val repeatedLength = 256 * 1024
+      val chunkSize = 4096
+      // Use distinct ByteString1C instances so ByteString1.++ does not coalesce slices of one backing array
+      val chunks =
+        Vector.fill(repeatedLength / chunkSize)(ByteString.fromArrayUnsafe(Array.fill(chunkSize)('\r'.toByte))) :+
+        ByteString("\n")
+      chunks.reduce(_ ++ _) shouldBe a[ByteString.ByteStrings]
+      val expectedFrame = ByteString.fromArrayUnsafe(Array.fill(repeatedLength - 1)('\r'.toByte))
+
+      val result = Source(chunks)
+        .via(Framing.delimiter(ByteString("\r\n"), maximumFrameLength = repeatedLength))
+        .runWith(Sink.seq)
+
+      Await.result(result, 3.seconds.dilated) should ===(Seq(expectedFrame))
+    }
+
+    "handle multi-byte delimiters via matchesAt across ByteString1C, ByteString1, ByteString2, and ByteStrings" in {
+      val longDelimiter = ByteString("--boundary-0123456789abcdef012\r\n")
+      val expectedFrames = Seq(
+        ByteString("head--boundaXmid--boundary-01234Xtail"),
+        ByteString("--boundary-0123456789abcdef012\rX"),
+        ByteString(""),
+        ByteString("end--boundary-0123456789abcdef012"))
+      val fullInput = expectedFrames.foldLeft(ByteString.empty)((acc, frame) => acc ++ frame ++ longDelimiter).compact
+
+      // 1. Compact ByteString1C
+      fullInput shouldBe a[ByteString.ByteString1C]
+      Source
+        .single(fullInput)
+        .via(Framing.delimiter(longDelimiter, 1024))
+        .runWith(Sink.seq)
+        .futureValue should ===(expectedFrames)
+
+      // 2. Sliced ByteString1 with non-zero startIndex
+      val padded = ByteString("PAD") ++ fullInput ++ ByteString("END")
+      val sliced = padded.compact.slice(3, 3 + fullInput.length)
+      sliced shouldBe a[ByteString.ByteString1]
+      Source
+        .single(sliced)
+        .via(Framing.delimiter(longDelimiter, 1024))
+        .runWith(Sink.seq)
+        .futureValue should ===(expectedFrames)
+
+      // 3. Two-fragment ByteString2 (distinct backing arrays)
+      val mid = fullInput.length / 2
+      val bs2 =
+        ByteString.fromArrayUnsafe(fullInput.take(mid).toArray) ++
+        ByteString.fromArrayUnsafe(fullInput.drop(mid).toArray)
+      bs2 shouldBe a[ByteString.ByteString2]
+      Source
+        .single(bs2)
+        .via(Framing.delimiter(longDelimiter, 1024))
+        .runWith(Sink.seq)
+        .futureValue should ===(expectedFrames)
+
+      // 4. Non-compact composite and sliced delimiters across ByteString1C, ByteString1, ByteString2, and ByteStrings
+      val compositeLongDelimiter =
+        ByteString("--boundary") ++ ByteString("-012345678") ++ ByteString("9abcdef012\r\n")
+      compositeLongDelimiter shouldBe a[ByteString.ByteStrings]
+      compositeLongDelimiter.isCompact should ===(false)
+      val slicedLongDelimiter = (ByteString("XX") ++ longDelimiter ++ ByteString("YY")).compact.slice(2,
+        2 + longDelimiter.length)
+      slicedLongDelimiter shouldBe a[ByteString.ByteString1]
+      slicedLongDelimiter.isCompact should ===(false)
+
+      val chunked = (0 until fullInput.length by 7)
+        .map(i => ByteString(fullInput.slice(i, math.min(i + 7, fullInput.length)).toArray))
+      chunked.reduce(_ ++ _) shouldBe a[ByteString.ByteStrings]
+
+      for (delim <- Seq(compositeLongDelimiter, slicedLongDelimiter)) {
+        // Exercises !separatorBytes.isCompact -> separatorBytes.compact.toArrayUnsafe() -> buffer.matchesAt
+        Source
+          .single(fullInput)
+          .via(Framing.delimiter(delim, 1024))
+          .runWith(Sink.seq)
+          .futureValue should ===(expectedFrames)
+
+        Source
+          .single(sliced)
+          .via(Framing.delimiter(delim, 1024))
+          .runWith(Sink.seq)
+          .futureValue should ===(expectedFrames)
+
+        Source
+          .single(bs2)
+          .via(Framing.delimiter(delim, 1024))
+          .runWith(Sink.seq)
+          .futureValue should ===(expectedFrames)
+
+        Source(chunked)
+          .via(Framing.delimiter(delim, 1024))
+          .runWith(Sink.seq)
+          .futureValue should ===(expectedFrames)
+      }
+
+      // 5. Exact matchesAt word-boundary lengths: 2 (len=1), 8 (len=7), 9 (1x 8-byte word, 0 tail), 17 (2x 8-byte words, 0 tail)
+      val boundaryDelimiters = Seq(
+        ByteString("\r\n"),
+        ByteString("12345678"),
+        ByteString("123456789"),
+        ByteString("123456789abcdef01"))
+      for (delim <- boundaryDelimiters) {
+        val falseTail = delim.dropRight(1) ++ ByteString("X")
+        val frames = Seq(ByteString("a") ++ falseTail ++ ByteString("b"), ByteString(""), ByteString("tail"))
+        val compactIn = frames.foldLeft(ByteString.empty)((acc, f) => acc ++ f ++ delim).compact
+        compactIn shouldBe a[ByteString.ByteString1C]
+        val slicedIn = (ByteString("ZZ") ++ compactIn ++ ByteString("WW")).compact.slice(2, 2 + compactIn.length)
+        slicedIn shouldBe a[ByteString.ByteString1]
+        val half = compactIn.length / 2
+        val bs2In =
+          ByteString.fromArrayUnsafe(compactIn.take(half).toArray) ++
+          ByteString.fromArrayUnsafe(compactIn.drop(half).toArray)
+        bs2In shouldBe a[ByteString.ByteString2]
+        val fragmentedIn = (0 until compactIn.length by 5)
+          .map(i => ByteString.fromArrayUnsafe(compactIn.slice(i, math.min(i + 5, compactIn.length)).toArray))
+        fragmentedIn.reduce(_ ++ _) shouldBe a[ByteString.ByteStrings]
+
+        Source.single(compactIn).via(Framing.delimiter(delim, 1024)).runWith(Sink.seq).futureValue should ===(frames)
+        Source.single(slicedIn).via(Framing.delimiter(delim, 1024)).runWith(Sink.seq).futureValue should ===(frames)
+        Source.single(bs2In).via(Framing.delimiter(delim, 1024)).runWith(Sink.seq).futureValue should ===(frames)
+        Source(fragmentedIn).via(Framing.delimiter(delim, 1024)).runWith(Sink.seq).futureValue should ===(frames)
+      }
+    }
+
+    "preserve reset cursor translation, composite delimiters, and backpressured emitMultiple completion" in {
+      // Multi-frame batching + reset() cursor shift with trailing false start and split delimiter
+      val trailingPayload = "x" * 100 + "\rX" + "y" * 100
+      val batchChunk1 = ByteString(s"f1\r\nf2\r\n$trailingPayload\r")
+      val batchChunk2 = ByteString("\nf3\r\n")
+      Source(Seq(batchChunk1, batchChunk2))
+        .via(simpleLines("\r\n", 512, allowTruncation = false))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq("f1", "f2", trailingPayload, "f3"))
+
+      // More than 256 frames (indices buffer capacity) in a single chunk plus trailing false start
+      val manyFrames = (1 to 300).map(i => s"line-$i\r$i")
+      val manyChunk1 = ByteString(manyFrames.mkString("", "\r\n", "\r\n") + "tail\rX\r")
+      val manyChunk2 = ByteString("\n")
+      Source(Seq(manyChunk1, manyChunk2))
+        .via(simpleLines("\r\n", 64, allowTruncation = false))
+        .runWith(Sink.seq)
+        .futureValue should ===(manyFrames :+ "tail\rX")
+
+      // Non-compact composite short delimiter (ByteStrings) with false starts
+      val compositeDelimiter = ByteString("a") ++ ByteString("a") ++ ByteString("b")
+      Source(Seq(ByteString("xaa"), ByteString("abya"), ByteString("aab")))
+        .via(Framing.delimiter(compositeDelimiter, 64))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(ByteString("xa"), ByteString("ya")))
+
+      // Backpressured emitMultiple with upstream completion arriving mid-batch and trailing false start
+      for (allowTruncation <- Seq(true, false)) {
+        val publisher = TestPublisher.probe[ByteString]()
+        val subscriber = TestSubscriber.manualProbe[ByteString]()
+        Source
+          .fromPublisher(publisher)
+          .via(Framing.delimiter(ByteString("\r\n"), 64, allowTruncation = allowTruncation))
+          .to(Sink.fromSubscriber(subscriber))
+          .run()
+
+        val subscription = subscriber.expectSubscription()
+        subscription.request(1)
+        publisher.sendNext(ByteString("f1\r\nf2\r\ntail\rX"))
+        subscriber.expectNext(ByteString("f1"))
+        publisher.sendComplete()
+        subscription.request(1)
+        subscriber.expectNext(ByteString("f2"))
+        subscription.request(1)
+        if (allowTruncation) {
+          subscriber.expectNext(ByteString("tail\rX"))
+          subscriber.expectComplete()
+        } else {
+          subscriber.expectError() shouldBe a[FramingException]
+        }
+      }
+    }
+
   }
 
   "Length field based framing" must {
