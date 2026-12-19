@@ -18,7 +18,14 @@ import scala.concurrent.{ Await, Future, Promise }
 import scala.util.Try
 
 import org.apache.pekko
-import pekko.actor.{ ActorRef, ActorSystem, Terminated }
+import pekko.actor.{
+  Actor,
+  ActorRef,
+  ActorSystem,
+  DeadLetterSuppression,
+  NoSerializationVerificationNeeded,
+  Terminated
+}
 import pekko.pattern.ask
 import pekko.persistence.journal.inmem.InmemJournal
 import pekko.persistence.{ AtomicWrite, PersistentRepr }
@@ -33,6 +40,9 @@ object SteppingInmemJournal {
   case object Token
   case object TokenConsumed
   private[persistence] final case class TerminationProcessed(journal: ActorRef, subject: ActorRef)
+  private final case class EnqueueOp(op: () => Future[Unit])
+      extends NoSerializationVerificationNeeded
+      with DeadLetterSuppression
 
   /**
    * Allow the journal to do one operation, will block until that completes
@@ -95,6 +105,7 @@ final class SteppingInmemJournal(config: Config) extends InmemJournal {
   }
 
   override def receivePluginInternal = super.receivePluginInternal.orElse {
+    case EnqueueOp(op)              => enqueueOrRun(op)
     case Token if queuedOps.isEmpty => queuedTokenRecipients = queuedTokenRecipients :+ sender()
     case Token                      =>
       val op = queuedOps.head
@@ -163,12 +174,18 @@ final class SteppingInmemJournal(config: Config) extends InmemJournal {
     future
   }
 
-  private def doOrEnqueue(op: () => Future[Unit]): Unit = {
+  // AsyncWriteJournal calls asyncReplayMessages from a Future.flatMap callback on context.dispatcher
+  // for unbatched replays. Routing all operations through the actor mailbox keeps queuedOps,
+  // queuedTokenRecipients, and InmemMessages confined to the journal actor thread.
+  private def doOrEnqueue(op: () => Future[Unit]): Unit =
+    self.tell(EnqueueOp(op), Actor.noSender)
+
+  private def enqueueOrRun(op: () => Future[Unit]): Unit = {
     if (queuedTokenRecipients.nonEmpty) {
-      val completed = op()
       val tokenRecipient = queuedTokenRecipients.head
       val rest = queuedTokenRecipients.tail
       queuedTokenRecipients = rest
+      val completed = op()
       completed.onComplete(_ => tokenRecipient ! TokenConsumed)
     } else {
       queuedOps = queuedOps :+ op
