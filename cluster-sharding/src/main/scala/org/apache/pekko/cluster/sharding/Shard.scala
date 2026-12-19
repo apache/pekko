@@ -20,6 +20,7 @@ import java.util
 import scala.annotation.nowarn
 import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.jdk.DurationConverters._
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -57,6 +58,8 @@ import pekko.util.Helpers.toRootLowerCase
 import pekko.util.MessageBufferMap
 import pekko.util.OptionVal
 import pekko.util.PrettyDuration._
+
+import com.typesafe.config.Config
 
 /**
  * INTERNAL API
@@ -133,6 +136,21 @@ private[pekko] object Shard {
   private final case class EntityTerminated(ref: ActorRef)
 
   private final case class PassivationStopTimeout(entityId: EntityId) extends NoSerializationVerificationNeeded
+
+  private[sharding] final case class PassivationStopTimeoutForEntity(entityId: EntityId, ref: ActorRef)
+      extends NoSerializationVerificationNeeded
+
+  private[sharding] def parsePassivationStopTimeout(config: Config, path: String): Option[FiniteDuration] = {
+    toRootLowerCase(config.getString(path)) match {
+      case "off" | "none" => None
+      case _              =>
+        val timeout = config.getDuration(path).toScala
+        require(
+          timeout > Duration.Zero,
+          s"'$path' must be greater than zero, or 'off'/'none' to disable (was [${timeout.pretty}])")
+        Some(timeout)
+    }
+  }
 
   @nowarn("msg=never used")
   private final case class RememberedEntityIds(ids: Set[EntityId])
@@ -477,14 +495,8 @@ private[pekko] class Shard(
     new Entities(log, settings.rememberEntities, verboseDebug, failOnInvalidStateTransition)
   }
 
-  private val passivationStopTimeout: Option[FiniteDuration] = {
-    val config = context.system.settings.config
-    val path = "pekko.cluster.sharding.passivation.stop-timeout"
-    toRootLowerCase(config.getString(path)) match {
-      case "off" | "none" => None
-      case _              => Some(config.getDuration(path, MILLISECONDS).millis)
-    }
-  }
+  private val passivationStopTimeout: Option[FiniteDuration] =
+    parsePassivationStopTimeout(context.system.settings.config, "pekko.cluster.sharding.passivation.stop-timeout")
 
   // Messages are buffered while an entity is passivating or waiting for a response
   // for that entity from the remember store
@@ -659,21 +671,22 @@ private[pekko] class Shard(
 
   // when not remembering entities, we stay in this state all the time
   def idle: Receive = {
-    case Terminated(ref)                         => receiveTerminated(ref)
-    case me: MemberEvent                         => receiveMemberEvent(me)
-    case EntityTerminated(ref)                   => entityTerminated(ref)
-    case msg: CoordinatorMessage                 => receiveCoordinatorMessage(msg)
-    case msg: RememberEntityCommand              => receiveRememberEntityCommand(msg)
-    case msg: ShardRegion.StartEntity            => startEntity(msg.entityId, Some(sender()))
-    case msg: ShardRegion.SetActiveEntityLimit   => activeEntityLimitUpdated(msg)
-    case msg: ShardRegion.ShardsUpdated          => shardsUpdated(msg)
-    case Passivate(stopMessage)                  => passivate(sender(), stopMessage)
-    case PassivateIntervalTick                   => passivateEntitiesAfterInterval()
-    case PassivationStopTimeout(entityId)        => passivationStopTimedOut(entityId)
-    case msg: ShardQuery                         => receiveShardQuery(msg)
-    case msg: LeaseLost                          => receiveLeaseLost(msg)
-    case msg: RememberEntityStoreCrashed         => rememberEntityStoreCrashed(msg)
-    case msg if extractEntityId.isDefinedAt(msg) => deliverMessage(msg, sender())
+    case Terminated(ref)                                      => receiveTerminated(ref)
+    case me: MemberEvent                                      => receiveMemberEvent(me)
+    case EntityTerminated(ref)                                => entityTerminated(ref)
+    case msg: CoordinatorMessage                              => receiveCoordinatorMessage(msg)
+    case msg: RememberEntityCommand                           => receiveRememberEntityCommand(msg)
+    case msg: ShardRegion.StartEntity                         => startEntity(msg.entityId, Some(sender()))
+    case msg: ShardRegion.SetActiveEntityLimit                => activeEntityLimitUpdated(msg)
+    case msg: ShardRegion.ShardsUpdated                       => shardsUpdated(msg)
+    case Passivate(stopMessage)                               => passivate(sender(), stopMessage)
+    case PassivateIntervalTick                                => passivateEntitiesAfterInterval()
+    case PassivationStopTimeoutForEntity(entityId, targetRef) => passivationStopTimedOut(entityId, targetRef)
+    case PassivationStopTimeout(entityId)                     => passivationStopTimedOut(entityId)
+    case msg: ShardQuery                                      => receiveShardQuery(msg)
+    case msg: LeaseLost                                       => receiveLeaseLost(msg)
+    case msg: RememberEntityStoreCrashed                      => rememberEntityStoreCrashed(msg)
+    case msg if extractEntityId.isDefinedAt(msg)              => deliverMessage(msg, sender())
   }
 
   def rememberUpdate(add: Set[EntityId] = Set.empty, remove: Set[EntityId] = Set.empty): Unit = {
@@ -747,12 +760,13 @@ private[pekko] class Shard(
           typeName,
           entities.entityId(sender()).getOrElse(s"Unknown actor ${sender()}"))
       passivate(sender(), stopMessage)
-    case PassivationStopTimeout(entityId)        => passivationStopTimedOut(entityId)
-    case msg: ShardQuery                         => receiveShardQuery(msg)
-    case PassivateIntervalTick                   => stash()
-    case msg: RememberEntityStoreCrashed         => rememberEntityStoreCrashed(msg)
-    case msg: ShardsUpdated                      => shardsUpdated(msg)
-    case msg if extractEntityId.isDefinedAt(msg) =>
+    case PassivationStopTimeoutForEntity(entityId, targetRef) => passivationStopTimedOut(entityId, targetRef)
+    case PassivationStopTimeout(entityId)                     => passivationStopTimedOut(entityId)
+    case msg: ShardQuery                                      => receiveShardQuery(msg)
+    case PassivateIntervalTick                                => stash()
+    case msg: RememberEntityStoreCrashed                      => rememberEntityStoreCrashed(msg)
+    case msg: ShardsUpdated                                   => shardsUpdated(msg)
+    case msg if extractEntityId.isDefinedAt(msg)              =>
       deliverMessage(msg, sender())
     case msg =>
       // shouldn't be any other message types, but just in case
@@ -771,9 +785,14 @@ private[pekko] class Shard(
     // to mark the completed ones as complete to get the set of pending ones
     starts.foreach { entityId =>
       val stateBeforeStart = entities.entityState(entityId)
+      val hadBufferedMessages = messageBuffers.getOrEmpty(entityId).nonEmpty
       // this will start the entity and transition the entity state in sessions to active
       getOrCreateEntity(entityId)
       sendMsgBuffer(entityId)
+      if (!rememberEntities && !hadBufferedMessages) {
+        val entitiesToPassivate = passivationStrategy.entityTouched(entityId)
+        passivateEntities(entitiesToPassivate)
+      }
       stateBeforeStart match {
         case RememberingStart(ackTo) => ackTo.foreach(_ ! ShardRegion.StartEntityAck(entityId, shardId))
         case _                       =>
@@ -865,6 +884,10 @@ private[pekko] class Shard(
       case Active(_) =>
         if (verboseDebug)
           log.debug("{}: Request to start entity [{}] (Already started)", typeName, entityId)
+        if (!rememberEntities) {
+          val entitiesToPassivate = passivationStrategy.entityTouched(entityId)
+          passivateEntities(entitiesToPassivate)
+        }
         ackTo.foreach(_ ! ShardRegion.StartEntityAck(entityId, shardId))
       case _: RememberingStart =>
         entities.rememberingStart(entityId, ackTo)
@@ -944,6 +967,9 @@ private[pekko] class Shard(
                 settings.tuningParameters.handOffTimeout),
               "HandOffStopper")))
 
+        // HandOffStopper now owns stopping all active/passivating entities within handOffTimeout.
+        timers.cancelAll()
+
         // During hand off we wait for the hand off stopper, while still tracking
         // retried HandOff requests, lease loss, and cluster shutdown events.
         context.become(awaitingHandOffStopper(replyTo, Set.empty))
@@ -982,6 +1008,8 @@ private[pekko] class Shard(
         replyShardStopped(primaryReplyTo, additionalReplyTo)
         context.stop(self)
       }
+    case _: PassivationStopTimeoutForEntity | _: PassivationStopTimeout | PassivateIntervalTick =>
+    // HandOffStopper is now responsible for stopping entities
   }
 
   private def handOffWhileInitializing(replyTo: ActorRef): Unit = {
@@ -1128,11 +1156,11 @@ private[pekko] class Shard(
           if (verboseDebug)
             log.debug("{}: Passivation started for [{}]", typeName, id)
           entities.entityPassivating(id)
+          passivationStrategy.entityTerminated(id)
           entity ! stopMessage
           flightRecorder.entityPassivate(id)
           passivationStopTimeout.foreach { timeout =>
-            val msg = PassivationStopTimeout(id)
-            timers.startSingleTimer(msg, msg, timeout)
+            timers.startSingleTimer(PassivationStopTimeout(id), PassivationStopTimeoutForEntity(id, entity), timeout)
           }
         }
       case _ =>
@@ -1142,7 +1170,14 @@ private[pekko] class Shard(
 
   private def passivationStopTimedOut(entityId: EntityId): Unit = {
     entities.entityState(entityId) match {
-      case Passivating(ref) =>
+      case Passivating(ref) => passivationStopTimedOut(entityId, ref)
+      case _                =>
+    }
+  }
+
+  private def passivationStopTimedOut(entityId: EntityId, targetRef: ActorRef): Unit = {
+    entities.entityState(entityId) match {
+      case Passivating(ref) if ref == targetRef =>
         log.warning(
           "{}: Entity [{}] did not stop within [{}] after being sent its stop message for passivation, stopping it",
           typeName,
@@ -1171,8 +1206,11 @@ private[pekko] class Shard(
 
   private def passivateEntities(entitiesToPassivate: EntityPassivationStrategy.PassivateEntities): Unit = {
     if (entitiesToPassivate.nonEmpty) {
-      val refsToPassivate = entitiesToPassivate.collect {
-        case entityId if entities.entity(entityId).isDefined => entities.entity(entityId).get
+      val refsToPassivate = entitiesToPassivate.flatMap { entityId =>
+        entities.entityState(entityId) match {
+          case Active(ref) => Some(ref)
+          case _           => None
+        }
       }
       if (refsToPassivate.nonEmpty) {
         log.debug("{}: Passivating [{}] entities", typeName, refsToPassivate.size)

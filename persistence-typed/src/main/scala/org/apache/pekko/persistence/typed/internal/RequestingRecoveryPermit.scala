@@ -57,6 +57,9 @@ private[pekko] class RequestingRecoveryPermit[C, E, S](override val setup: Behav
           case InternalProtocol.RecoveryPermitGranted =>
             becomeReplaying(receivedPoisonPill)
 
+          case _: InternalProtocol.RecoveryTickEvent =>
+            Behaviors.unhandled
+
           case other =>
             if (receivedPoisonPill) {
               if (setup.settings.logOnStashing)

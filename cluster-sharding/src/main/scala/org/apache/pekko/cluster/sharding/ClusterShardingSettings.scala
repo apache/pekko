@@ -102,6 +102,10 @@ object ClusterShardingSettings {
 
     val passivationStrategySettings = PassivationStrategySettings(config.getConfig("passivation"))
 
+    if (config.hasPath("passivation.stop-timeout")) {
+      Shard.parsePassivationStopTimeout(config, "passivation.stop-timeout")
+    }
+
     val lease = config.getString("use-lease") match {
       case s if s.isEmpty => None
       case other          => Some(new LeaseUsageSettings(other, config.getDuration("lease-retry-interval").toScala))

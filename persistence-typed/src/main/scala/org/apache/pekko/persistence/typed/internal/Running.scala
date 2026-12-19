@@ -25,7 +25,7 @@ import scala.annotation.tailrec
 import org.apache.pekko
 import pekko.actor.UnhandledMessage
 import pekko.actor.typed.eventstream.EventStream
-import pekko.actor.typed.internal.PoisonPill
+import pekko.actor.typed.internal.{ BehaviorImpl, PoisonPill }
 import pekko.actor.typed.scaladsl.{ AbstractBehavior, ActorContext, Behaviors, LoggerOps }
 import pekko.actor.typed.{ Behavior, Signal }
 import pekko.annotation.{ InternalApi, InternalStableApi }
@@ -307,6 +307,19 @@ private[pekko] object Running {
       }
     }
 
+    private def finishUnstashedOrContinue(
+        result: Behavior[InternalProtocol],
+        currentState: RunningState[S, C]): Behavior[InternalProtocol] = {
+      if (currentState.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else if (!isInternalStashEmpty || isUnstashAllInProgress) {
+        val next =
+          if (result == BehaviorImpl.same || Behavior.isUnhandled(result)) this
+          else result
+        tryUnstashOne(next)
+      } else result
+    }
+
     def onMessage(msg: InternalProtocol): Behavior[InternalProtocol] = msg match {
       case IncomingCommand(c: C @unchecked) if setup.settings.recurseWhenUnstashingReadOnlyCommands =>
         onCommand(state, c)
@@ -319,11 +332,13 @@ private[pekko] object Running {
         }
       case re: ReplicatedEventEnvelope[E @unchecked] => onReplicatedEvent(state, re, setup.replication.get)
       case pe: PublishedEventImpl                    => onPublishedEvent(state, pe)
-      case JournalResponse(r)                        => onDeleteEventsJournalResponse(r, state.state)
-      case SnapshotterResponse(r)                    => onDeleteSnapshotResponse(r, state.state)
-      case get: GetState[S @unchecked]               => onGetState(get)
-      case get: GetSeenSequenceNr                    => onGetSeenSequenceNr(get)
-      case _                                         => Behaviors.unhandled
+      case JournalResponse(r)                        =>
+        finishUnstashedOrContinue(onDeleteEventsJournalResponse(r, state.state), state)
+      case SnapshotterResponse(r) =>
+        finishUnstashedOrContinue(onDeleteSnapshotResponse(r, state.state), state)
+      case get: GetState[S @unchecked] => onGetState(get)
+      case get: GetSeenSequenceNr      => onGetSeenSequenceNr(get)
+      case _                           => finishUnstashedOrContinue(Behaviors.unhandled, state)
     }
 
     override def onSignal: PartialFunction[Signal, Behavior[InternalProtocol]] = {
@@ -414,7 +429,10 @@ private[pekko] object Running {
           envelope.event.originSequenceNr,
           envelope.event.originReplica)
         val nextBehavior = if (nextState eq state) this else new HandlingCommands(nextState)
-        tryUnstashOne(nextBehavior)
+        if (nextState.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+          Behaviors.stopped
+        else
+          tryUnstashOne(nextBehavior)
       }
     }
 
@@ -437,7 +455,10 @@ private[pekko] object Running {
               onPublishedEvent(state, replication, replicatedEventMetaData, event)
           }
       }
-      tryUnstashOne(newBehavior)
+      if ((newBehavior eq this) && state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(newBehavior)
     }
 
     private def onPublishedEvent(
@@ -541,12 +562,18 @@ private[pekko] object Running {
     // Used by EventSourcedBehaviorTestKit to retrieve the state.
     def onGetState(get: GetState[S]): Behavior[InternalProtocol] = {
       get.replyTo ! GetStateReply(state.state)
-      tryUnstashOne(this)
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     def onGetSeenSequenceNr(get: GetSeenSequenceNr): Behavior[InternalProtocol] = {
       get.replyTo ! state.journalSeqNr(get.replica)
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     private def handleExternalReplicatedEventPersist(
