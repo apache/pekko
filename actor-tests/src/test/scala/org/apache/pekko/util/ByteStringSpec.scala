@@ -2816,6 +2816,222 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       result should ===(0)
       bs.indexOfSlice(Seq[Int](99)) should ===(2) // 'c'=99
       bs.indexOfSlice(Seq[Int](100)) should ===(-1) // 'd'=100 not present
+      // Mixed Seq[Any] where head is Byte and tail or middle is Int must preserve Scala == semantics
+      bs.indexOfSlice(Seq[Any]('a'.toByte, 98)) should ===(0)
+      bs.indexOfSlice(Seq[Any]('a'.toByte, 98, 99)) should ===(0)
+      bs.indexOfSlice(Seq[Any]('a'.toByte, 98, 100)) should ===(-1)
+      ByteString("axcabc").indexOfSlice(Seq[Any]('a'.toByte, 98, 'c'.toByte)) should ===(3)
+      ByteString("axcabc").indexOfSlice(Seq[Any]('a'.toByte, 122, 'c'.toByte)) should ===(-1)
+    }
+
+    "indexOfFirstAndLast and indexOfSlice match reference across all ByteString layouts and lengths" in {
+      def refIndexOfFirstAndLast(
+          arr: Array[Byte], firstByte: Byte, lastByte: Byte, lastOffset: Int, from: Int, to: Int): Int = {
+        val start = math.max(from, 0)
+        val end = math.min(to, arr.length - lastOffset)
+        if (lastOffset <= 0 || start >= end) -1
+        else {
+          var i = start
+          while (i < end) {
+            if (arr(i) == firstByte && arr(i + lastOffset) == lastByte) return i
+            i += 1
+          }
+          -1
+        }
+      }
+
+      def makeLayouts(raw: Array[Byte]): Seq[ByteString] = {
+        val bs1c = ByteString.fromArrayUnsafe(raw.clone())
+        val padded = Array.fill[Byte](5)('P'.toByte) ++ raw ++ Array.fill[Byte](4)('Q'.toByte)
+        val bs1 = ByteString.fromArrayUnsafe(padded).slice(5, 5 + raw.length)
+        val layouts = scala.collection.mutable.ArrayBuffer[ByteString](bs1c, bs1)
+        if (raw.length >= 2) {
+          val mid = raw.length / 2
+          val bs2 =
+            ByteString.fromArrayUnsafe(raw.slice(0, mid)) ++ ByteString.fromArrayUnsafe(raw.slice(mid, raw.length))
+          bs2 shouldBe a[ByteString.ByteString2]
+          layouts += bs2
+        }
+        if (raw.length >= 3) {
+          val chunks = scala.collection.mutable.ArrayBuffer[ByteString]()
+          val sizes = Array(1, 1, 2, 7, 1, 9, 4)
+          var pos = 0
+          var sIdx = 0
+          while (pos < raw.length) {
+            val take = math.min(sizes(sIdx % sizes.length), raw.length - pos)
+            chunks += ByteString.fromArrayUnsafe(raw.slice(pos, pos + take))
+            pos += take
+            sIdx += 1
+          }
+          val bss = chunks.reduce(_ ++ _)
+          bss shouldBe a[ByteString.ByteStrings]
+          layouts += bss
+        }
+        layouts.toSeq
+      }
+
+      // Sweep haystack lengths 0..35 covering scalar (< 8), exact 8, overlapping tail (9..15), 16, and multi-word
+      val payload = "a\r\r\r\r\r\r\r\r\r\r\r\nxyzaabaaab\r\n0123456789abcdefghij\r\n".getBytes("US-ASCII")
+      for (len <- 0 to 35) {
+        val raw = payload.slice(0, len)
+        val layouts = makeLayouts(raw)
+        val pairs =
+          Seq(('\r'.toByte, '\n'.toByte), ('a'.toByte, 'b'.toByte), ('a'.toByte, 'a'.toByte), ('0'.toByte, '9'.toByte))
+        val offsets = Seq(-1, 0, 1, 2, 7, 8, 9, 15, 16, 20)
+        val froms = Seq(-2, 0, 1, 7, 8, 9, len - 1, len)
+        val tos = Seq(-1, 0, 5, 8, 15, len - 1, len, len + 5)
+
+        for {
+          bs <- layouts
+          (fb, lb) <- pairs
+          off <- offsets
+          from <- froms
+          to <- tos
+        } {
+          val expected = refIndexOfFirstAndLast(raw, fb, lb, off, from, to)
+          bs.indexOfFirstAndLast(fb, lb, off, from, to) should ===(expected)
+        }
+      }
+
+      // Verify indexOfSlice across Array[Byte], ByteString (compact, sliced, composite), and Vector[Byte],
+      // including prefix and endpoint-matching middle false starts that force escalation into indexOfSliceTwoByteSwar
+      val dense =
+        (("\r" * 40) + "\r\n" + "0x0123X5678901234567X9abcdef01" + "0123456789abcdef0123456789" + "xaaab" + "\r\n")
+          .getBytes("US-ASCII")
+      val denseLayouts = makeLayouts(dense)
+      val needles = Seq(
+        "",
+        "\n",
+        "\r\n",
+        "aab",
+        "01234567",
+        "012345678",
+        "0123456789",
+        "0123456789abcdef0",
+        "0123456789abcdef01",
+        "0123456789abcdef0123456789",
+        "not-present-needle-longer-than-16")
+      for {
+        bs <- denseLayouts
+        needleStr <- needles
+      } {
+        val arr = needleStr.getBytes("US-ASCII")
+        val bsCompact = ByteString.fromArrayUnsafe(arr.clone())
+        val bsSliced =
+          if (arr.isEmpty) ByteString.empty
+          else ByteString.fromArrayUnsafe(Array[Byte]('X') ++ arr ++ Array[Byte]('Y')).slice(1, 1 + arr.length)
+        val bsComposite =
+          if (arr.length >= 3)
+            ByteString.fromArrayUnsafe(arr.slice(0, 1)) ++
+            ByteString.fromArrayUnsafe(arr.slice(1, 2)) ++
+            ByteString.fromArrayUnsafe(arr.slice(2, arr.length))
+          else bsCompact
+        val vec = arr.toVector
+        for (from <- Seq(-3, 0, 1, 7, 8, 39, 40, 41, 42, dense.length - 1, dense.length, dense.length + 2)) {
+          val expected = dense.toVector.indexOfSlice(vec, from)
+          bs.indexOfSlice(arr, from) should ===(expected)
+          bs.indexOfSlice(bsCompact, from) should ===(expected)
+          bs.indexOfSlice(bsSliced, from) should ===(expected)
+          bs.indexOfSlice(bsComposite, from) should ===(expected)
+          bs.indexOfSlice(vec, from) should ===(expected)
+        }
+      }
+
+      // Exercise ByteStrings with non-zero startIndex fragments and large lastOffset spanning many fragments
+      val tinySlicedFrags = (0 until 80).map { i =>
+        val b: Byte = if (i == 79) 'Z'.toByte else 'A'.toByte
+        ByteString.fromArrayUnsafe(Array[Byte]('X'.toByte, b, 'Y'.toByte)).slice(1, 2)
+      }
+      val manyTiny = tinySlicedFrags.reduce(_ ++ _)
+      manyTiny shouldBe a[ByteString.ByteStrings]
+      manyTiny.indexOfFirstAndLast('A'.toByte, 'Z'.toByte, 40, 0, manyTiny.length) should ===(39)
+      manyTiny.indexOfFirstAndLast('A'.toByte, 'Z'.toByte, 40, 40, manyTiny.length) should ===(-1)
+      val crossNeedle = Array.fill[Byte](40)('A'.toByte) :+ 'Z'.toByte
+      manyTiny.indexOfSlice(crossNeedle, 0) should ===(39)
+      manyTiny.matchesAt(39, crossNeedle, 0, crossNeedle.length) should ===(true)
+    }
+
+    "matchesAt handles word boundaries and all ByteString layouts accurately" in {
+      val raw = "0123456789abcdefghijklmnopqrstuvwxyz".getBytes("US-ASCII")
+      val bs1c = ByteString.fromArrayUnsafe(raw.clone())
+      bs1c shouldBe a[ByteString.ByteString1C]
+      val padded = Array.fill[Byte](5)('P'.toByte) ++ raw ++ Array.fill[Byte](4)('Q'.toByte)
+      val bs1 = ByteString.fromArrayUnsafe(padded).slice(5, 5 + raw.length)
+      bs1 shouldBe a[ByteString.ByteString1]
+      val mid = raw.length / 2
+      val bs2 =
+        ByteString.fromArrayUnsafe(raw.slice(0, mid)) ++ ByteString.fromArrayUnsafe(raw.slice(mid, raw.length))
+      bs2 shouldBe a[ByteString.ByteString2]
+      val bss = (0 until raw.length by 4)
+        .map(i => ByteString.fromArrayUnsafe(raw.slice(i, math.min(i + 4, raw.length))))
+        .reduce(_ ++ _)
+      bss shouldBe a[ByteString.ByteStrings]
+
+      for {
+        bs <- Seq(bs1c, bs1, bs2, bss)
+        offset <- Seq(0, 1, 7, 8, mid - 3, mid, raw.length - 9, raw.length)
+        len <- Seq(0, 1, 2, 7, 8, 9, 15, 16, 17, 25)
+        if offset >= 0 && offset + len <= raw.length
+      } {
+        val needle = Array[Byte]('Z') ++ raw.slice(offset, offset + len) ++ Array[Byte]('Z')
+        bs.matchesAt(offset, needle, 1, len) should ===(true)
+        // Flip every byte position in [0, len) to verify overlapping 8-byte tail and boundary splits
+        for (flip <- 0 until len) {
+          val bad = needle.clone()
+          bad(1 + flip) = (bad(1 + flip) ^ 1).toByte
+          bs.matchesAt(offset, bad, 1, len) should ===(false)
+        }
+      }
+    }
+
+    "ByteStrings.indexOf and matchesAt stay accurate across fragmentHint transitions" in {
+      val frags = (0 until 20).map(i => ByteString.fromArrayUnsafe(s"frag-${f"$i%02d"}-payload!".getBytes("US-ASCII")))
+      val bss = frags.reduce(_ ++ _)
+      bss shouldBe a[ByteString.ByteStrings]
+      val raw = bss.toArray
+
+      // Jump forward, backward, and out-of-range repeatedly to exercise locateFragment / fragmentHint
+      val queries = Seq(
+        ('!'.toByte, 0, raw.length),
+        ('!'.toByte, raw.length - 1, raw.length),
+        ('f'.toByte, 0, 5),
+        ('9'.toByte, 100, raw.length),
+        ('0'.toByte, 0, 20),
+        ('!'.toByte, -5, -1),
+        ('!'.toByte, -5, 18),
+        ('!'.toByte, 10, 5),
+        ('!'.toByte, 10, 10),
+        ('9'.toByte, 0, 15),
+        ('9'.toByte, 0, raw.length),
+        ('z'.toByte, 50, raw.length))
+      for ((b, from, to) <- queries) {
+        val expectedUnbounded = raw.indexOf(b, math.max(from, 0))
+        bss.indexOf(b, from) should ===(expectedUnbounded)
+        bss.indexOf[Any](b.toInt, from) should ===(expectedUnbounded)
+
+        val expectedBounded = {
+          val lo = math.max(from, 0)
+          val hi = math.min(to, raw.length)
+          if (lo >= hi) -1
+          else {
+            val idx = raw.indexOf(b, lo)
+            if (idx >= 0 && idx < hi) idx else -1
+          }
+        }
+        bss.indexOf(b, from, to) should ===(expectedBounded)
+      }
+      bss.indexOf[Any]("not-a-byte", 0) should ===(-1)
+      bss.indexOf[Any]("not-a-byte", 100) should ===(-1)
+
+      // Exercise ByteStrings.matchesAt jumping backward and forward across fragments
+      for (offset <- Seq(raw.length - 17, 0, raw.length / 2, 14, raw.length - 1)) {
+        val len = math.min(17, raw.length - offset)
+        val needle = raw.slice(offset, offset + len)
+        bss.matchesAt(offset, needle, 0, len) should ===(true)
+        val bad = needle.clone()
+        bad(len / 2) = (bad(len / 2) ^ 1).toByte
+        bss.matchesAt(offset, bad, 0, len) should ===(false)
+      }
     }
 
     "lastIndexOfSlice handles non-Byte typed Seq safely" in {
