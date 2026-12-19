@@ -220,12 +220,14 @@ class ShardPassivationTimeoutUnitSpec extends PekkoSpec("""
         // Neither e2 nor e1 should receive an automatic stop message
         f.entityProbe.expectNoMessage(200.millis)
 
-        // Activating e4 now exceeds the limit (e2, e3, e4 -> 3 > 2), so LRU evicts e2
+        // Activating e4 now exceeds the limit (e2, e3, e4 -> 3 > 2), so LRU evicts e2.
+        // e4's startup/Ping and e2's IgnoredStop execute concurrently on separate entity actors.
         f.client.send(f.shard, Envelope("e4", Ping))
-        val ref4 = f.expectStarted("e4")
-        f.entityProbe.expectMsg(Received("e4", ref4, Ping))
-        f.client.expectMsg(ref4)
-        f.entityProbe.expectMsg(Received("e2", ref2, IgnoredStop))
+        val ref4 = f.client.expectMsgType[ActorRef]
+        f.entityProbe.receiveN(3).toSet shouldBe Set[Any](
+          Started("e4", ref4),
+          Received("e4", ref4, Ping),
+          Received("e2", ref2, IgnoredStop))
     }
 
     "track entities started via StartEntity in automatic passivation strategies" in withFixture() { f =>
@@ -238,11 +240,13 @@ class ShardPassivationTimeoutUnitSpec extends PekkoSpec("""
       val ref2 = f.expectStarted("e2")
       f.client.expectMsg(StartEntityAck("e2", "s"))
 
-      // Starting e3 exceeds active-entity-limit = 2 and must passivate e1
+      // Starting e3 exceeds active-entity-limit = 2 and must passivate e1.
+      // e3's preStart and e1's IgnoredStop execute concurrently on separate entity actors.
       f.client.send(f.shard, StartEntity("e3"))
-      f.expectStarted("e3")
-      f.entityProbe.expectMsg(Received("e1", ref1, IgnoredStop))
       f.client.expectMsg(StartEntityAck("e3", "s"))
+      val events = f.entityProbe.receiveN(2)
+      events.collect { case Started("e3", ref) => ref } should have size 1
+      events should contain(Received("e1", ref1, IgnoredStop))
       val _ = ref2
     }
 
