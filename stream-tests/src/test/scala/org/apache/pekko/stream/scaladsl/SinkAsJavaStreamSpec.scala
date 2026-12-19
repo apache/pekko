@@ -27,6 +27,8 @@ import pekko.util.ByteString
 
 class SinkAsJavaStreamSpec extends StreamSpec(UnboundedMailboxConfig) {
 
+  override protected def checkAllStagesStoppedAfterTest: Boolean = true
+
   "Java Stream Sink" must {
 
     "work in happy case" in {
