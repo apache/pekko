@@ -93,9 +93,11 @@ private[pekko] class ReplayingSnapshot[C, E, S](override val setup: BehaviorSetu
               Behaviors.unhandled
             } else
               onCommand(cmd)
-          case get: GetState[S @unchecked] => stashInternal(get)
-          case get: GetSeenSequenceNr      => stashInternal(get)
-          case RecoveryPermitGranted       => Behaviors.unhandled // should not happen, we already have the permit
+          case get: GetState[S @unchecked] =>
+            if (receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+          case get: GetSeenSequenceNr =>
+            if (receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+          case RecoveryPermitGranted => Behaviors.unhandled // should not happen, we already have the permit
         }
         .receiveSignal {
           case (_, PoisonPill) =>

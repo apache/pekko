@@ -844,11 +844,12 @@ private[pekko] object Running {
         case in: IncomingCommand[C @unchecked]         => onCommand(in)
         case re: ReplicatedEventEnvelope[E @unchecked] => onReplicatedEvent(re)
         case pe: PublishedEventImpl                    => onPublishedEvent(pe)
-        case get: GetState[S @unchecked]               => stashInternal(get)
-        case getSeqNr: GetSeenSequenceNr               => onGetSeenSequenceNr(getSeqNr)
-        case SnapshotterResponse(r)                    => onDeleteSnapshotResponse(r, visibleState.state)
-        case RecoveryTickEvent(_)                      => Behaviors.unhandled
-        case RecoveryPermitGranted                     => Behaviors.unhandled
+        case get: GetState[S @unchecked]               =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case getSeqNr: GetSeenSequenceNr => onGetSeenSequenceNr(getSeqNr)
+        case SnapshotterResponse(r)      => onDeleteSnapshotResponse(r, visibleState.state)
+        case RecoveryTickEvent(_)        => Behaviors.unhandled
+        case RecoveryPermitGranted       => Behaviors.unhandled
       }
     }
 
@@ -1081,9 +1082,9 @@ private[pekko] object Running {
             onDeleteSnapshotResponse(response, state.state)
         }
       case get: GetState[S @unchecked] =>
-        stashInternal(get)
+        if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
       case get: GetSeenSequenceNr =>
-        stashInternal(get)
+        if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
       case _ =>
         Behaviors.unhandled
     }

@@ -416,26 +416,36 @@ private class RestartSupervisor[T, Thr <: Throwable](
   override protected def handleSignalException(
       ctx: TypedActorContext[Any],
       target: SignalTarget[T]): Catcher[Behavior[T]] = {
-    handleException(ctx,
+    handleException(
+      ctx,
       signalRestart = {
         case e: UnstashException[Any] @unchecked => Behavior.interpretSignal(e.behavior, ctx, PreRestart)
         case _                                   => target(ctx, PreRestart)
+      },
+      activeBehaviorOnStop = {
+        case e: UnstashException[Any] @unchecked => OptionVal.Some(e.behavior)
+        case _                                   => OptionVal.None
       })
   }
   override protected def handleReceiveException(
       ctx: TypedActorContext[Any],
       target: ReceiveTarget[T]): Catcher[Behavior[T]] = {
-    handleException(ctx,
+    handleException(
+      ctx,
       signalRestart = {
         case e: UnstashException[Any] @unchecked => Behavior.interpretSignal(e.behavior, ctx, PreRestart)
         case _                                   => target.signalRestart(ctx)
+      },
+      activeBehaviorOnStop = {
+        case e: UnstashException[Any] @unchecked => OptionVal.Some(e.behavior)
+        case _                                   => OptionVal.None
       })
   }
 
   private def handleException(
       ctx: TypedActorContext[Any],
       signalRestart: Throwable => Unit,
-      activeBehaviorOnStop: Throwable => OptionVal[Behavior[Any]] = _ => OptionVal.None,
+      activeBehaviorOnStop: Throwable => OptionVal[Behavior[Any]],
       suppressTargetOnStop: Boolean = false): Catcher[Behavior[T]] = {
     case NonFatal(t) if isInstanceOfTheThrowableClass(t) =>
       ctx.asScala.cancelAllTimers()
@@ -456,7 +466,8 @@ private class RestartSupervisor[T, Thr <: Throwable](
           case _: Backoff => log(ctx, t, restartCount + 1)
           case _: Restart => log(ctx, t)
         }
-        stopOnPoisonPill(ctx, activeBehaviorOnStop(t), suppressTargetOnStop)
+        val activeToStop = activeBehaviorOnStop(t)
+        stopOnPoisonPill(ctx, activeToStop, suppressTargetOnStop || activeToStop.isDefined)
       } else {
         try signalRestart(t)
         catch {

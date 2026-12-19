@@ -32,7 +32,15 @@ import pekko.actor.testkit.typed.scaladsl.{ LogCapturing, ScalaTestWithActorTest
 import pekko.actor.typed.internal.{ PoisonPill, PoisonPillInterceptor }
 import pekko.actor.typed.scaladsl.Behaviors
 import pekko.actor.typed.{ ActorRef, Behavior, PostStop, PreRestart, SupervisorStrategy }
-import pekko.persistence.AtomicWrite
+import pekko.persistence.{
+  AtomicWrite,
+  DeleteMessagesSuccess,
+  DeleteSnapshotSuccess,
+  JournalProtocol,
+  PersistentRepr,
+  SnapshotMetadata,
+  SnapshotProtocol
+}
 import pekko.persistence.journal.inmem.InmemJournal
 import pekko.persistence.state.DurableStateStoreProvider
 import pekko.persistence.state.javadsl.{ DurableStateStore => JDurableStateStore }
@@ -43,7 +51,14 @@ import pekko.persistence.typed.state.{
   RecoveryCompleted => StateRecoveryCompleted,
   RecoveryFailed => StateRecoveryFailed
 }
-import pekko.persistence.typed.{ PersistenceId, RecoveryCompleted, RecoveryFailed, ReplicaId }
+import pekko.persistence.typed.{
+  DeleteEventsCompleted,
+  DeleteSnapshotsCompleted,
+  PersistenceId,
+  RecoveryCompleted,
+  RecoveryFailed,
+  ReplicaId
+}
 
 import org.scalatest.wordspec.AnyWordSpecLike
 
@@ -215,8 +230,10 @@ class PersistencePoisonPillSupervisionSpec
           case (_, RecoveryCompleted) => lifecycleProbe ! "recoveryCompleted"
           case (_,
                 RecoveryFailed(_)) => // RecoveryFailed can fire before supervision handles JournalFailureException
-          case (_, PreRestart) => lifecycleProbe ! "preRestart"
-          case (_, PostStop)   => lifecycleProbe ! "postStop"
+          case (_, DeleteEventsCompleted(toSeqNr)) => lifecycleProbe ! s"deleteEventsCompleted:$toSeqNr"
+          case (_, DeleteSnapshotsCompleted(_))    => lifecycleProbe ! "deleteSnapshotsCompleted"
+          case (_, PreRestart)                     => lifecycleProbe ! "preRestart"
+          case (_, PostStop)                       => lifecycleProbe ! "postStop"
         })
   }
 
@@ -463,6 +480,109 @@ class PersistencePoisonPillSupervisionSpec
       seqNrProbe.expectMessage(0L)
       lifecycle.expectMessage("postStop")
       lifecycle.expectTerminated(ref, 3.seconds)
+    }
+
+    for (n <- List(1, 2))
+      s"stop when the journal stays down after a failed persist of $n event(s)" in {
+        val pid = s"es-poison-journal-down-$n"
+        val writeProbe = TestProbe[Int]()
+        val attemptProbe = TestProbe[Int]()
+        val writeGate1 = Promise[Unit]()
+        ControlledJournal.configureWrites(pid, List(writeGate1), writeProbe.ref)
+
+        val lifecycle = TestProbe[String]()
+        val reply = TestProbe[String]()
+        val ref = spawn(eventSourced(pid, lifecycle.ref, backoffMin = 100.millis))
+        lifecycle.expectMessage("recoveryCompleted")
+
+        // Every recovery after the initial one fails (journal stays down)
+        ControlledJournal.configureRecovery(
+          pid,
+          List.fill(500)(Promise.failed[Long](TestException("journal down"))),
+          attemptProbe.ref)
+
+        ref ! SaveAll(List("a", "b").take(n), reply.ref)
+        writeProbe.expectMessage(1)
+        writeGate1.failure(TestException("batch write failure"))
+        lifecycle.expectMessage("preRestart")
+
+        ref.unsafeUpcast[Any] ! PoisonPill
+        lifecycle.expectTerminated(ref, 2.seconds)
+      }
+
+    "stop when the journal stays down after stale snapshot and replay responses arrive during backoff before PoisonPill" in {
+      val pid = "es-poison-stale-recovery-responses-journal-down"
+      val attemptProbe = TestProbe[Int]()
+      val gate1 = Promise[Long]()
+      val failingGates = List.fill(500)(Promise.failed[Long](TestException("journal down")))
+      ControlledJournal.configureRecovery(pid, gate1 :: failingGates, attemptProbe.ref)
+
+      val lifecycle = TestProbe[String]()
+      val ref = spawn(eventSourced(pid, lifecycle.ref, backoffMin = 100.millis))
+      attemptProbe.expectMessage(1)
+
+      gate1.failure(TestException("initial recovery failure"))
+      lifecycle.expectMessage("preRestart")
+
+      // Inject stale snapshot/replay responses into RestartSupervisor backoff stash before PoisonPill
+      ref.unsafeUpcast[Any] ! SnapshotProtocol.LoadSnapshotResult(None, Long.MaxValue)
+      ref.unsafeUpcast[Any] ! JournalProtocol.ReplayedMessage(PersistentRepr("stale", 1L, pid))
+      ref.unsafeUpcast[Any] ! PoisonPill
+
+      lifecycle.expectTerminated(ref, 2.seconds)
+    }
+
+    "preserve DeleteMessagesSuccess and DeleteSnapshotSuccess signals during backoff before PoisonPill" in {
+      val pid = "es-poison-delete-responses-preserved"
+      val attemptProbe = TestProbe[Int]()
+      val gate1 = Promise[Long]()
+      val gate2 = Promise[Long]()
+      ControlledJournal.configureRecovery(pid, List(gate1, gate2), attemptProbe.ref)
+
+      val lifecycle = TestProbe[String]()
+      val ref = spawn(eventSourced(pid, lifecycle.ref, backoffMin = testKitSettings.dilated(500.millis)))
+      attemptProbe.expectMessage(1)
+
+      gate1.failure(TestException("transient recovery failure"))
+      lifecycle.expectMessage("preRestart")
+
+      // Delete responses produce user signals and must still be stashed and delivered after recovery
+      ref.unsafeUpcast[Any] ! DeleteMessagesSuccess(5L)
+      ref.unsafeUpcast[Any] ! DeleteSnapshotSuccess(SnapshotMetadata(pid, 5L))
+      ref.unsafeUpcast[Any] ! PoisonPill
+
+      attemptProbe.expectMessage(2)
+      gate2.success(0L)
+
+      lifecycle.expectMessage("recoveryCompleted")
+      lifecycle.expectMessage("deleteEventsCompleted:5")
+      lifecycle.expectMessage("deleteSnapshotsCompleted")
+      lifecycle.expectMessage("postStop")
+      lifecycle.expectTerminated(ref, 3.seconds)
+    }
+
+    "discard GetSeenSequenceNr received after PoisonPill during ReplayingEvents so entity stops when journal stays down" in {
+      val pid = "es-poison-get-seen-seqnr-after-poison-journal-down"
+      val attemptProbe = TestProbe[Int]()
+      val gate1 = Promise[Long]()
+      val failingGates = List.fill(50)(Promise.failed[Long](TestException("journal down")))
+      ControlledJournal.configureRecovery(pid, gate1 :: failingGates, attemptProbe.ref)
+
+      val lifecycle = TestProbe[String]()
+      val seqNrProbe = TestProbe[Long]()
+      val ref = spawn(eventSourced(pid, lifecycle.ref, backoffMin = 100.millis))
+      attemptProbe.expectMessage(1)
+
+      // PoisonPill arrives during ReplayingEvents, followed by a GetSeenSequenceNr (e.g. from
+      // Replicated Event Sourcing background RestartSource while the journal is down).
+      ref.unsafeUpcast[Any] ! PoisonPill
+      ref.unsafeUpcast[Any] ! GetSeenSequenceNr(ReplicaId("dc-a"), seqNrProbe.ref)
+      gate1.failure(TestException("journal down"))
+
+      // GetSeenSequenceNr must not be stashed after PoisonPill; entity must stop immediately
+      // instead of retrying recovery forever.
+      lifecycle.expectMessage("postStop")
+      lifecycle.expectTerminated(ref, 2.seconds)
     }
   }
 

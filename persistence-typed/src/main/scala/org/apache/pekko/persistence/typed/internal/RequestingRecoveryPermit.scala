@@ -20,6 +20,14 @@ import pekko.actor.typed.Behavior
 import pekko.actor.typed.internal.PoisonPill
 import pekko.actor.typed.scaladsl.{ ActorContext, Behaviors }
 import pekko.annotation.{ InternalApi, InternalStableApi }
+import pekko.persistence.{
+  DeleteMessagesFailure,
+  DeleteMessagesSuccess,
+  DeleteSnapshotFailure,
+  DeleteSnapshotSuccess,
+  DeleteSnapshotsFailure,
+  DeleteSnapshotsSuccess
+}
 
 /**
  * INTERNAL API
@@ -52,6 +60,15 @@ private[pekko] class RequestingRecoveryPermit[C, E, S](override val setup: Behav
     requestRecoveryPermit()
 
     def stay(receivedPoisonPill: Boolean): Behavior[InternalProtocol] = {
+      def stashUnlessPoisonPill(msg: InternalProtocol): Behavior[InternalProtocol] =
+        if (receivedPoisonPill) {
+          if (setup.settings.logOnStashing)
+            setup.internalLogger.debug("Discarding message [{}], because actor is to be stopped.", msg)
+          Behaviors.unhandled
+        } else {
+          stashInternal(msg)
+        }
+
       Behaviors
         .receiveMessage[InternalProtocol] {
           case InternalProtocol.RecoveryPermitGranted =>
@@ -60,14 +77,25 @@ private[pekko] class RequestingRecoveryPermit[C, E, S](override val setup: Behav
           case _: InternalProtocol.RecoveryTickEvent =>
             Behaviors.unhandled
 
+          case msg @ InternalProtocol.JournalResponse(_: DeleteMessagesSuccess | _: DeleteMessagesFailure) =>
+            stashUnlessPoisonPill(msg)
+
+          case _: InternalProtocol.JournalResponse =>
+            // Stale write or replay responses from a previous incarnation before restart must not be stashed
+            // into internalStashBuffer, otherwise hasExternalStash would keep retrying recovery on PoisonPill.
+            Behaviors.unhandled
+
+          case msg @ InternalProtocol.SnapshotterResponse(
+                _: DeleteSnapshotSuccess | _: DeleteSnapshotFailure | _: DeleteSnapshotsSuccess |
+                _: DeleteSnapshotsFailure) =>
+            stashUnlessPoisonPill(msg)
+
+          case _: InternalProtocol.SnapshotterResponse =>
+            // Stale snapshot load/save responses from a previous incarnation must not be stashed.
+            Behaviors.unhandled
+
           case other =>
-            if (receivedPoisonPill) {
-              if (setup.settings.logOnStashing)
-                setup.internalLogger.debug("Discarding message [{}], because actor is to be stopped.", other)
-              Behaviors.unhandled
-            } else {
-              stashInternal(other)
-            }
+            stashUnlessPoisonPill(other)
 
         }
         .receiveSignal {

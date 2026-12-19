@@ -100,14 +100,17 @@ private[pekko] class Recovering[C, S](
           Behaviors.unhandled
         } else
           onCommand(cmd)
-      case get: GetPersistenceIdForTestKit      => stashInternal(get)
-      case get: GetState[S @unchecked]          => stashInternal(get)
-      case get: GetStateWithReply[S @unchecked] => stashInternal(get)
-      case RecoveryPermitGranted                => Behaviors.unhandled // should not happen, we already have the permit
-      case UpsertSuccess                        => Behaviors.unhandled
-      case _: UpsertFailure                     => Behaviors.unhandled
-      case DeleteSuccess                        => Behaviors.unhandled
-      case _: DeleteFailure                     => Behaviors.unhandled
+      case get: GetPersistenceIdForTestKit =>
+        if (recoveryState.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+      case get: GetState[S @unchecked] =>
+        if (recoveryState.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+      case get: GetStateWithReply[S @unchecked] =>
+        if (recoveryState.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+      case RecoveryPermitGranted => Behaviors.unhandled // should not happen, we already have the permit
+      case UpsertSuccess         => Behaviors.unhandled
+      case _: UpsertFailure      => Behaviors.unhandled
+      case DeleteSuccess         => Behaviors.unhandled
+      case _: DeleteFailure      => Behaviors.unhandled
     }
   }
 

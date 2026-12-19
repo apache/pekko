@@ -737,12 +737,24 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
 
     "deliver PostStop to newly started behavior when last unstashed message throws after PoisonPill" in {
       val probe = createTestProbe[String]()
+      val childStopping = new CountDownLatch(1)
+      val allowChildStop = new CountDownLatch(1)
       var gen = 0
       val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
         Behaviors
-          .supervise[String](Behaviors.setup { _ =>
+          .supervise[String](Behaviors.setup { ctx =>
             gen += 1
             val currentGen = gen
+            if (currentGen == 1) {
+              ctx.spawn(
+                Behaviors.receiveSignal[String] {
+                  case (_, PostStop) =>
+                    childStopping.countDown()
+                    allowChildStop.await(5, TimeUnit.SECONDS)
+                    Behaviors.same
+                },
+                "slow-child")
+            }
             probe.ref ! s"started-$currentGen"
             Behaviors
               .receiveMessage[String] {
@@ -761,16 +773,18 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
               }
           })
           .onFailure[RuntimeException](
-            SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false)))
+            SupervisorStrategy.restartWithBackoff(20.millis, 20.millis, 0.0).withLoggingEnabled(false)))
 
       val ref = spawn(behavior)
       probe.expectMessage("started-1")
       ref ! "fail"
       probe.expectMessage("preRestart-1")
+      childStopping.await(5, TimeUnit.SECONDS) should ===(true)
 
       // Stash "fail" before PoisonPill so generation 2 throws while processing the last unstashed message
       ref ! "fail"
       ref.unsafeUpcast[Any] ! PoisonPill
+      allowChildStop.countDown()
 
       probe.expectMessage("started-2")
       probe.expectMessage("postStop-2")
@@ -779,12 +793,24 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
 
     "deliver PostStop to newly started behavior when handling deferred PoisonPill throws after restart" in {
       val probe = createTestProbe[String]()
+      val childStopping = new CountDownLatch(1)
+      val allowChildStop = new CountDownLatch(1)
       var gen = 0
       val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
         Behaviors
-          .supervise[String](Behaviors.setup { _ =>
+          .supervise[String](Behaviors.setup { ctx =>
             gen += 1
             val currentGen = gen
+            if (currentGen == 1) {
+              ctx.spawn(
+                Behaviors.receiveSignal[String] {
+                  case (_, PostStop) =>
+                    childStopping.countDown()
+                    allowChildStop.await(5, TimeUnit.SECONDS)
+                    Behaviors.same
+                },
+                "slow-child")
+            }
             probe.ref ! s"started-$currentGen"
             Behaviors
               .receiveMessage[String] {
@@ -805,15 +831,17 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
               }
           })
           .onFailure[RuntimeException](
-            SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false)))
+            SupervisorStrategy.restartWithBackoff(20.millis, 20.millis, 0.0).withLoggingEnabled(false)))
 
       val ref = spawn(behavior)
       probe.expectMessage("started-1")
       ref ! "fail"
       probe.expectMessage("preRestart-1")
+      childStopping.await(5, TimeUnit.SECONDS) should ===(true)
 
       ref ! "ok"
       ref.unsafeUpcast[Any] ! PoisonPill
+      allowChildStop.countDown()
 
       probe.expectMessage("started-2")
       probe.expectMessage("ok-2")
@@ -937,13 +965,25 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
     "deliver PostStop to newly started behavior when deferred PoisonPill hits maxRestarts or unmatched failure" in {
       // Case 1: Backoff strategy hits maxRestarts = 1 while handling deferred PoisonPill in restartCompleted
       val backoffProbe = createTestProbe[String]()
+      val backoffChildStopping = new CountDownLatch(1)
+      val backoffAllowChildStop = new CountDownLatch(1)
       var backoffGen = 0
       val backoffRef = spawn(
         Behaviors.intercept(() => new PoisonPillInterceptor[String])(
           Behaviors
-            .supervise[String](Behaviors.setup { _ =>
+            .supervise[String](Behaviors.setup { ctx =>
               backoffGen += 1
               val currentGen = backoffGen
+              if (currentGen == 1) {
+                ctx.spawn(
+                  Behaviors.receiveSignal[String] {
+                    case (_, PostStop) =>
+                      backoffChildStopping.countDown()
+                      backoffAllowChildStop.await(5, TimeUnit.SECONDS)
+                      Behaviors.same
+                  },
+                  "slow-child")
+              }
               backoffProbe.ref ! s"started-$currentGen"
               Behaviors
                 .receiveMessage[String] {
@@ -965,15 +1005,17 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
             })
             .onFailure[RuntimeException](
               SupervisorStrategy
-                .restartWithBackoff(150.millis, 150.millis, 0.0)
+                .restartWithBackoff(20.millis, 20.millis, 0.0)
                 .withMaxRestarts(1)
                 .withLoggingEnabled(false))))
 
       backoffProbe.expectMessage("started-1")
       backoffRef ! "fail"
       backoffProbe.expectMessage("preRestart-1")
+      backoffChildStopping.await(5, TimeUnit.SECONDS) should ===(true)
       backoffRef ! "ok"
       backoffRef.unsafeUpcast[Any] ! PoisonPill
+      backoffAllowChildStop.countDown()
 
       backoffProbe.expectMessage("started-2")
       backoffProbe.expectMessage("ok-2")
@@ -1028,13 +1070,25 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
 
       // Case 3: Inner SupervisorStrategy.stop returns FailedBehavior when handling deferred PoisonPill
       val innerStopProbe = createTestProbe[String]()
+      val innerChildStopping = new CountDownLatch(1)
+      val innerAllowChildStop = new CountDownLatch(1)
       var innerStopGen = 0
       val innerStopRef = spawn(
         Behaviors.intercept(() => new PoisonPillInterceptor[String])(
           Behaviors
-            .supervise[String](Behaviors.setup { _ =>
+            .supervise[String](Behaviors.setup { ctx =>
               innerStopGen += 1
               val currentGen = innerStopGen
+              if (currentGen == 1) {
+                ctx.spawn(
+                  Behaviors.receiveSignal[String] {
+                    case (_, PostStop) =>
+                      innerChildStopping.countDown()
+                      innerAllowChildStop.await(5, TimeUnit.SECONDS)
+                      Behaviors.same
+                  },
+                  "slow-child")
+              }
               innerStopProbe.ref ! s"started-$currentGen"
               Behaviors
                 .supervise[String](
@@ -1058,13 +1112,15 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
                 .onFailure[IllegalStateException](SupervisorStrategy.stop.withLoggingEnabled(false))
             })
             .onFailure[IllegalArgumentException](
-              SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false))))
+              SupervisorStrategy.restartWithBackoff(20.millis, 20.millis, 0.0).withLoggingEnabled(false))))
 
       innerStopProbe.expectMessage("started-1")
       innerStopRef ! "fail"
       innerStopProbe.expectMessage("preRestart-1")
+      innerChildStopping.await(5, TimeUnit.SECONDS) should ===(true)
       innerStopRef ! "ok"
       innerStopRef.unsafeUpcast[Any] ! PoisonPill
+      innerAllowChildStop.countDown()
 
       innerStopProbe.expectMessage("started-2")
       innerStopProbe.expectMessage("ok-2")
@@ -1151,6 +1207,60 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
       ref ! "fail"
 
       probe.expectMessage("preRestart-1")
+      probe.expectTerminated(ref, 3.seconds)
+      probe.expectNoMessage(100.millis)
+    }
+
+    "deliver PostStop to unstashed behavior when UnstashException triggers stopOnPoisonPill" in {
+      val probe = createTestProbe[String]()
+
+      val ref = spawn(
+        Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+          Behaviors
+            .supervise[String](Behaviors.withStash[String](10) { stash =>
+              def stateB: Behavior[String] =
+                Behaviors
+                  .receiveMessage[String] {
+                    case "boom" => throw new RuntimeException("boom-in-B")
+                    case msg    =>
+                      probe.ref ! s"B:$msg"
+                      Behaviors.same
+                  }
+                  .receiveSignal {
+                    case (_, PostStop) =>
+                      probe.ref ! "postStop-B"
+                      Behaviors.same
+                  }
+
+              def stateA: Behavior[String] =
+                Behaviors
+                  .receiveMessage[String] {
+                    case "go" =>
+                      stash.unstashAll(stateB)
+                    case other =>
+                      stash.stash(other)
+                      Behaviors.same
+                  }
+                  .receiveSignal {
+                    case (_, PoisonPill) =>
+                      probe.ref ! "poison-A"
+                      Behaviors.same
+                    case (_, PostStop) =>
+                      probe.ref ! "postStop-A"
+                      Behaviors.same
+                  }
+
+              stateA
+            })
+            .onFailure[RuntimeException](
+              SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false))))
+
+      ref ! "boom"
+      ref.unsafeUpcast[Any] ! PoisonPill
+      probe.expectMessage("poison-A")
+      ref ! "go"
+
+      probe.expectMessage("postStop-B")
       probe.expectTerminated(ref, 3.seconds)
       probe.expectNoMessage(100.millis)
     }

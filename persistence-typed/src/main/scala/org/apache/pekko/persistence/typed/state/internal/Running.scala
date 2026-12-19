@@ -342,18 +342,21 @@ private[pekko] object Running {
 
     override def onMessage(msg: InternalProtocol): Behavior[InternalProtocol] = {
       msg match {
-        case UpsertSuccess                        => onUpsertSuccess()
-        case UpsertFailure(exc)                   => onUpsertFailed(exc)
-        case in: IncomingCommand[C @unchecked]    => onCommand(in)
-        case get: GetPersistenceIdForTestKit      => stashInternal(get)
-        case get: GetState[S @unchecked]          => stashInternal(get)
-        case get: GetStateWithReply[S @unchecked] => stashInternal(get)
-        case DeleteSuccess                        => onDeleteSuccess()
-        case DeleteFailure(exc)                   => onDeleteFailed(exc)
-        case RecoveryTimeout                      => Behaviors.unhandled
-        case RecoveryPermitGranted                => Behaviors.unhandled
-        case _: GetSuccess[?]                     => Behaviors.unhandled
-        case _: GetFailure                        => Behaviors.unhandled
+        case UpsertSuccess                     => onUpsertSuccess()
+        case UpsertFailure(exc)                => onUpsertFailed(exc)
+        case in: IncomingCommand[C @unchecked] => onCommand(in)
+        case get: GetPersistenceIdForTestKit   =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case get: GetState[S @unchecked] =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case get: GetStateWithReply[S @unchecked] =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case DeleteSuccess         => onDeleteSuccess()
+        case DeleteFailure(exc)    => onDeleteFailed(exc)
+        case RecoveryTimeout       => Behaviors.unhandled
+        case RecoveryPermitGranted => Behaviors.unhandled
+        case _: GetSuccess[?]      => Behaviors.unhandled
+        case _: GetFailure         => Behaviors.unhandled
       }
     }
 

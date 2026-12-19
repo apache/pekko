@@ -117,8 +117,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
       case evt: ReplicatedEventEnvelope[E @unchecked] => onInternalCommand(evt)
       case pe: PublishedEventImpl                     => onInternalCommand(pe)
       case cmd: IncomingCommand[C @unchecked]         => onInternalCommand(cmd)
-      case get: GetState[S @unchecked]                => stashInternal(get)
-      case get: GetSeenSequenceNr                     => stashInternal(get)
+      case get: GetState[S @unchecked]                => onInternalCommand(get)
+      case get: GetSeenSequenceNr                     => onInternalCommand(get)
       case RecoveryPermitGranted                      => Behaviors.unhandled // should not happen, we already have the permit
     }
   }
