@@ -131,7 +131,9 @@ trait ClusterNodeMBean {
 
   /**
    * Send command to issue state transition to LEAVING for the node specified by 'address'.
-   * The address format is `pekko://actor-system-name@hostname:port`
+   * The address format is `pekko://actor-system-name@hostname:port`.
+   *
+   * See [[Cluster#leave]] for behavior when invoked for this node's own address before joining completes.
    */
   def leave(address: String): Unit
 
@@ -148,6 +150,7 @@ trait ClusterNodeMBean {
 private[pekko] class ClusterJmx(cluster: Cluster, log: LoggingAdapter) {
 
   private val mBeanServer = ManagementFactory.getPlatformMBeanServer
+  @volatile private var registered = false
   private val clusterMBeanName =
     if (cluster.settings.JmxMultiMbeansInSameEnabled)
       new ObjectName("pekko:type=Cluster,port=" + cluster.selfUniqueAddress.address.port.getOrElse(""))
@@ -226,6 +229,7 @@ private[pekko] class ClusterJmx(cluster: Cluster, log: LoggingAdapter) {
     }
     try {
       mBeanServer.registerMBean(mbean, clusterMBeanName)
+      registered = true
       logInfo("Registered cluster JMX MBean [{}]", clusterMBeanName)
     } catch {
       case e: InstanceAlreadyExistsException => {
@@ -244,16 +248,19 @@ private[pekko] class ClusterJmx(cluster: Cluster, log: LoggingAdapter) {
    * Unregisters the cluster JMX MBean from MBean server.
    */
   def unregisterMBean(): Unit = {
-    try {
-      mBeanServer.unregisterMBean(clusterMBeanName)
-    } catch {
-      case e: InstanceNotFoundException => {
-        if (cluster.settings.JmxMultiMbeansInSameEnabled) {
-          log.error(e, s"Failed to unregister Cluster JMX MBean with name=$clusterMBeanName")
-        } else {
-          log.warning(
-            s"Could not unregister Cluster JMX MBean with name=$clusterMBeanName as it was not found. " +
-            "If you are running multiple clusters in the same JVM, set 'pekko.cluster.jmx.multi-mbeans-in-same-jvm = on' in config")
+    if (registered) {
+      registered = false
+      try {
+        mBeanServer.unregisterMBean(clusterMBeanName)
+      } catch {
+        case e: InstanceNotFoundException => {
+          if (cluster.settings.JmxMultiMbeansInSameEnabled) {
+            log.error(e, s"Failed to unregister Cluster JMX MBean with name=$clusterMBeanName")
+          } else {
+            log.warning(
+              s"Could not unregister Cluster JMX MBean with name=$clusterMBeanName as it was not found. " +
+              "If you are running multiple clusters in the same JVM, set 'pekko.cluster.jmx.multi-mbeans-in-same-jvm = on' in config")
+          }
         }
       }
     }

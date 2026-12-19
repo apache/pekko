@@ -36,6 +36,7 @@ import pekko.stream.Materializer
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.scaladsl.StreamRefs
+import pekko.testkit.EventFilter
 import pekko.testkit.ImplicitSender
 import pekko.testkit.PekkoSpec
 import pekko.testkit.TestActorRef
@@ -61,6 +62,53 @@ object ClusterSpec {
     """
 
   final case class GossipTo(address: Address)
+
+  private val startupGate = new java.util.concurrent.atomic.AtomicBoolean(false)
+  private val deferredStartupTasks =
+    new java.util.concurrent.ConcurrentLinkedQueue[(Runnable, java.util.concurrent.ExecutorService)]()
+
+  private def releaseStartupGate(): Unit = {
+    startupGate.set(false)
+    var next = deferredStartupTasks.poll()
+    while (next ne null) {
+      val (task, delegate) = next
+      if (!delegate.isShutdown) {
+        try delegate.execute(task)
+        catch { case _: java.util.concurrent.RejectedExecutionException => }
+      }
+      next = deferredStartupTasks.poll()
+    }
+  }
+
+  final class GatedExecutorServiceConfigurator(
+      config: com.typesafe.config.Config,
+      prerequisites: pekko.dispatch.DispatcherPrerequisites)
+      extends pekko.dispatch.ExecutorServiceConfigurator(config, prerequisites) {
+    override def createExecutorServiceFactory(
+        id: String,
+        threadFactory: java.util.concurrent.ThreadFactory): pekko.dispatch.ExecutorServiceFactory =
+      new pekko.dispatch.ExecutorServiceFactory {
+        override def createExecutorService: java.util.concurrent.ExecutorService = {
+          val delegate = java.util.concurrent.Executors.newSingleThreadExecutor(threadFactory)
+          new java.util.concurrent.AbstractExecutorService {
+            override def shutdown(): Unit = delegate.shutdown()
+            override def shutdownNow(): java.util.List[Runnable] = delegate.shutdownNow()
+            override def isShutdown: Boolean = delegate.isShutdown
+            override def isTerminated: Boolean = delegate.isTerminated
+            override def awaitTermination(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean =
+              delegate.awaitTermination(timeout, unit)
+            override def execute(command: Runnable): Unit = {
+              if (startupGate.get()) {
+                deferredStartupTasks.add((command, delegate))
+                if (!startupGate.get()) releaseStartupGate()
+              } else {
+                delegate.execute(command)
+              }
+            }
+          }
+        }
+      }
+  }
 }
 
 class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
@@ -336,6 +384,702 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       } finally shutdown(sys2)
     }
 
+    "detect full cluster shutdown on non-initiating peers and reject joins and promotions" in {
+      val sys2 = ActorSystem(
+        "ShutdownPeerCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val joiner = UniqueAddress(c.selfAddress.copy(port = Some(2553)), 43L)
+        val alreadyJoining = UniqueAddress(c.selfAddress.copy(port = Some(2554)), 44L)
+
+        val selfUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(2)
+        val joiningMember = Member(alreadyJoining, c.selfRoles, Version.Zero)
+        core.updateLatestGossip(Gossip(Gossip.emptyMembers + selfUp + peerUp + joiningMember))
+
+        // Peer initiates full-cluster shutdown, transitioning all Up members (including self) to PreparingForShutdown
+        val peerVclock = VectorClock.Node(Gossip.vclockName(peer))
+        val prepGossip =
+          (core.latestGossip.update(
+            Gossip.emptyMembers +
+            selfUp.copy(MemberStatus.PreparingForShutdown) +
+            peerUp.copy(MemberStatus.PreparingForShutdown)) :+ peerVclock).onlySeen(peer)
+
+        core.receiveGossip(GossipEnvelope(peer, me, prepGossip))
+
+        // Non-initiating peer must immediately record preparingForShutdown = true without bumping vclock/clearing seen
+        core.preparingForShutdown should ===(true)
+        core.latestGossip.version should ===(prepGossip.version)
+        core.latestGossip.seenByNode(me) should ===(true)
+        core.latestGossip.seenByNode(peer) should ===(true)
+
+        // New joins must be rejected on the non-initiating peer
+        core.joining(joiner, c.selfRoles, Version.Zero)
+        core.latestGossip.hasMember(joiner) should ===(false)
+
+        // Already-Joining member must not be promoted to Up during full-cluster shutdown convergence
+        core.membershipState = core.membershipState.copy(
+          latestGossip = core.latestGossip.seen(me).seen(peer).seen(alreadyJoining))
+        core.leaderActionsOnConvergence()
+        core.latestGossip.member(alreadyJoining).status should ===(MemberStatus.Joining)
+        core.latestGossip.member(me).status should ===(MemberStatus.ReadyForShutdown)
+        core.latestGossip.member(peer).status should ===(MemberStatus.ReadyForShutdown)
+
+        // Concurrent merge promoting an existing Joining member to Up after preparingForShutdown == true
+        // must still transition that Up member to PreparingForShutdown instead of leaving it stuck in Up
+        val concurrentPromoteVclock = VectorClock.Node(Gossip.vclockName(alreadyJoining))
+        val concurrentUpGossip =
+          (core.latestGossip.update(
+            Gossip.emptyMembers + joiningMember.copyUp(3)) :+ concurrentPromoteVclock)
+            .onlySeen(peer)
+        core.receiveGossip(GossipEnvelope(peer, me, concurrentUpGossip))
+        core.latestGossip.member(alreadyJoining).status should ===(MemberStatus.PreparingForShutdown)
+      } finally shutdown(sys2)
+    }
+
+    "honor Leave(self) received before Welcome and transition immediately to Leaving upon late Welcome" in {
+      val sys2 = ActorSystem(
+        "LeaveBeforeWelcomeCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+
+        // Start tryingToJoin toward peer
+        ref.receive(ClusterUserAction.JoinTo(peer.address))
+
+        // Leave(self) arrives before Welcome
+        ref.receive(ClusterUserAction.Leave(c.selfAddress))
+
+        // Subsequent JoinSeedNodes must be ignored once leaving before join
+        ref.receive(JoinSeedNodes(Vector(peer.address, c.selfAddress)))
+        core.seedNodeProcess should ===(None)
+
+        // In-flight Welcome arrives from peer with self in Joining
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(me, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+
+        ref.receive(Welcome(peer, welcomeGossip))
+        core.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+      } finally shutdown(sys2)
+    }
+
+    "keep retrying Join after Leave(self) in tryingToJoin when Welcome is lost so node leaves instead of blocking convergence" in {
+      val sys2 = ActorSystem(
+        "RetryLostWelcomeLeaveCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.loglevel = DEBUG
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.cluster.retry-unsuccessful-join-after = 100ms
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val otherSeed = c.selfAddress.copy(port = Some(2553))
+        core.seedNodes = Vector(peer.address, otherSeed)
+
+        // Start tryingToJoin toward peer; assume peer added self but Welcome was lost
+        ref.receive(ClusterUserAction.JoinTo(peer.address))
+
+        // Leave(self) arrives while tryingToJoin without stopping ActorSystem
+        ref.receive(ClusterUserAction.Leave(c.selfAddress))
+
+        // Wait for retry-unsuccessful-join-after to elapse; tick MUST retry Join directly to peer
+        // (staying in tryingToJoin instead of dropping the deadline via becomeUninitialized)
+        val retryAfter = Deadline.now + 150.millis
+        awaitAssert(retryAfter.isOverdue() should ===(true), max = 2.seconds)
+        EventFilter.debug(pattern = s"Trying to join \\[${java.util.regex.Pattern.quote(peer.address.toString)}\\]",
+          occurrences = 1).intercept {
+          ref.receive(LeaderActionsTick)
+        }(sys2)
+        core.seedNodeProcess should ===(None)
+
+        // When retried Join elicits Welcome, node transitions immediately to Leaving
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(me, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+        ref.receive(Welcome(peer, welcomeGossip))
+        core.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+      } finally shutdown(sys2)
+    }
+
+    "preserve in-flight remote Join when retry-unsuccessful-join-after returns to uninitialized before Leave(self)" in {
+      val sys2 = ActorSystem(
+        "RetryFallbackLeaveCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.loglevel = DEBUG
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.cluster.retry-unsuccessful-join-after = 100ms
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val otherSeed = c.selfAddress.copy(port = Some(2553))
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(me, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+
+        // Branch A: retry-unsuccessful-join-after falls back to uninitialized + seedNodeProcess, then Leave(self)
+        // arrives without CoordinatedShutdown, then delayed Welcome arrives -> MUST transition to Leaving
+        val refA = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        refA.underlyingActor.seedNodes = Vector(peer.address, otherSeed)
+        refA.receive(ClusterUserAction.JoinTo(peer.address))
+        val retryAfterA = Deadline.now + 150.millis
+        awaitAssert(retryAfterA.isOverdue() should ===(true), max = 2.seconds)
+        refA.receive(LeaderActionsTick) // becomeUninitialized() + joinSeedNodes(seedNodes)
+        refA.underlyingActor.seedNodeProcess should be(defined)
+
+        refA.receive(ClusterUserAction.Leave(c.selfAddress))
+        refA.underlyingActor.seedNodeProcess should ===(None)
+        refA.receive(Welcome(peer, welcomeGossip))
+        refA.underlyingActor.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+
+        // Late DeferredJoinTo arriving after initialized must be ignored without UnhandledMessage
+        val unhandledProbe = TestProbe()(sys2)
+        sys2.eventStream.subscribe(unhandledProbe.ref, classOf[pekko.actor.UnhandledMessage])
+        refA.receive(ClusterCoreDaemon.DeferredJoinTo(peer.address, 1L))
+        unhandledProbe.expectNoMessage(100.millis)
+
+        // Branch B: same fallback to uninitialized + Leave(self), Welcome lost -> next tick MUST retry Join to peer
+        val refB = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        refB.underlyingActor.seedNodes = Vector(peer.address, otherSeed)
+        refB.receive(ClusterUserAction.JoinTo(peer.address))
+        val retryAfterB1 = Deadline.now + 150.millis
+        awaitAssert(retryAfterB1.isOverdue() should ===(true), max = 2.seconds)
+        refB.receive(LeaderActionsTick) // back to uninitialized + seedNodeProcess
+        refB.receive(ClusterUserAction.Leave(c.selfAddress))
+        val retryAfterB2 = Deadline.now + 150.millis
+        awaitAssert(retryAfterB2.isOverdue() should ===(true), max = 2.seconds)
+        EventFilter.debug(
+          pattern = s"Trying to join \\[${java.util.regex.Pattern.quote(peer.address.toString)}\\]",
+          occurrences = 1).intercept {
+          refB.receive(LeaderActionsTick)
+        }(sys2)
+        refB.receive(Welcome(peer, welcomeGossip))
+        refB.underlyingActor.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+      } finally shutdown(sys2)
+    }
+
+    "allow later JoinTo and JoinSeedNodes after early Leave(self) before joining when CoordinatedShutdown is not running" in {
+      val sys2 = ActorSystem(
+        "EarlyLeaveThenJoinCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val peer = c.selfAddress.copy(port = Some(2552))
+
+        // Case 1: Early Leave(self) before any join starts does NOT block a later explicit JoinTo(self)
+        val ref1 = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        ref1.receive(ClusterUserAction.Leave(c.selfAddress))
+        ref1.receive(ClusterUserAction.JoinTo(c.selfAddress))
+        ref1.underlyingActor.latestGossip.hasMember(c.selfUniqueAddress) should ===(true)
+
+        // Case 2: Leave(self) while seedNodeProcess is active cancels seed discovery and ignores stale JoinTo
+        // from that stopped seedNodeProcess, while still allowing a subsequent explicit JoinSeedNodes / JoinTo
+        val ref2 = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        ref2.receive(JoinSeedNodes(Vector(peer, c.selfAddress)))
+        val stoppedSeedProc = ref2.underlyingActor.seedNodeProcess.get
+        ref2.receive(ClusterUserAction.Leave(c.selfAddress))
+        ref2.underlyingActor.seedNodeProcess should ===(None)
+
+        EventFilter.info(pattern = "Ignoring JoinTo.*stopped seed node process", occurrences = 1).intercept {
+          ref2.tell(ClusterUserAction.JoinTo(peer), stoppedSeedProc)
+        }(sys2)
+        ref2.underlyingActor.latestGossip.members should be(empty)
+
+        ref2.receive(JoinSeedNodes(Vector(peer, c.selfAddress)))
+        ref2.underlyingActor.seedNodeProcess should be(defined)
+        ref2.receive(ClusterUserAction.JoinTo(c.selfAddress))
+        ref2.underlyingActor.latestGossip.hasMember(c.selfUniqueAddress) should ===(true)
+
+        // Case 3: Leave(self) while CoordinatedShutdown IS running aborts further joins and logs them
+        val ref3 = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
+        awaitAssert(CoordinatedShutdown(sys2).shutdownReason() should be(defined))
+        ref3.receive(ClusterUserAction.Leave(c.selfAddress))
+        EventFilter.info(pattern = "Ignoring JoinTo.*leaving or shutting down", occurrences = 1).intercept {
+          ref3.receive(ClusterUserAction.JoinTo(c.selfAddress))
+        }(sys2)
+        ref3.underlyingActor.latestGossip.members should be(empty)
+      } finally shutdown(sys2)
+    }
+
+    "stop seedNodeProcess and abort further joins when joinSeedNodesWasUnsuccessful triggers" in {
+      val sys2 = ActorSystem(
+        "UnsuccessfulJoinCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.loglevel = DEBUG
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.cluster.retry-unsuccessful-join-after = 50ms
+        pekko.cluster.shutdown-after-unsuccessful-join-seed-nodes = 10s
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+
+        ref.receive(JoinSeedNodes(Vector(peer.address, c.selfAddress)))
+        core.seedNodeProcess should be(defined)
+
+        // Transition into tryingToJoin (with an in-flight target) before shutdown-after-unsuccessful-join-seed-nodes expires
+        ref.receive(ClusterUserAction.JoinTo(peer.address))
+        core.seedNodeProcess should ===(None)
+
+        // Expire shutdown-after-unsuccessful-join-seed-nodes deadline while in tryingToJoin
+        core.joinSeedNodesDeadline = Some(Deadline.now - 1.second)
+        ref.receive(LeaderActionsTick)
+
+        core.seedNodeProcess should ===(None)
+        core.joinSeedNodesDeadline should ===(None)
+
+        // CoordinatedShutdown's Leave(self) and subsequent ticks must NOT resume retrying Join after unsuccessful timeout
+        ref.receive(ClusterUserAction.Leave(c.selfAddress))
+        val retryAfter = Deadline.now + 100.millis
+        awaitAssert(retryAfter.isOverdue() should ===(true), max = 2.seconds)
+        EventFilter.debug(
+          pattern = s"Trying to join \\[${java.util.regex.Pattern.quote(peer.address.toString)}\\]",
+          occurrences = 0).intercept {
+          ref.receive(LeaderActionsTick)
+        }(sys2)
+
+        // Late JoinTo must be ignored, and an already-in-flight late Welcome must still leave immediately
+        ref.receive(ClusterUserAction.JoinTo(peer.address))
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(me, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+        ref.receive(Welcome(peer, welcomeGossip))
+        core.latestGossip.member(me).status should ===(MemberStatus.Leaving)
+      } finally shutdown(sys2)
+    }
+
+    "run OnMemberStatusChangedListener Removed callback only once when MemberRemoved arrives before stop" in {
+      val sys2 = ActorSystem(
+        "OnMemberRemovedListener",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+        val listener = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => calls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener)
+        val selfRemoved = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero).copy(MemberStatus.Removed)
+        listener ! MemberRemoved(selfRemoved, MemberStatus.Exiting)
+        probe.expectTerminated(listener)
+        calls.get() should ===(1)
+
+        // Stopping before MemberRemoved arrives must still invoke the callback once in postStop
+        val stopOnlyCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+        val listener2 = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => stopOnlyCalls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener2)
+        sys2.stop(listener2)
+        probe.expectTerminated(listener2)
+        stopOnlyCalls.get() should ===(1)
+      } finally shutdown(sys2)
+    }
+
+    "not leak ClusterJmx MBean or ClusterReadView actor when Cluster startup fails" in {
+      var sysFail: ActorSystem = null
+      var mbeanName: ObjectName = null
+      try {
+        ClusterSpec.startupGate.set(true)
+        sysFail = ActorSystem(
+          "ClusterStartupFail",
+          ConfigFactory.parseString(s"""
+          pekko.actor.provider = cluster
+          pekko.actor.creation-timeout = 150ms
+          pekko.cluster.jmx.enabled = on
+          pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+          pekko.cluster.use-dispatcher = "blocked-cluster-dispatcher"
+          pekko.remote.classic.netty.tcp.port = 0
+          pekko.remote.artery.canonical.port = 0
+          pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+          pekko.coordinated-shutdown.terminate-actor-system = off
+          blocked-cluster-dispatcher {
+            type = Dispatcher
+            executor = "${classOf[ClusterSpec.GatedExecutorServiceConfigurator].getName}"
+          }
+          """))
+        val failedCluster = Cluster(sysFail)
+        failedCluster.isTerminated should ===(true)
+        mbeanName = new ObjectName(s"pekko:type=Cluster,port=${failedCluster.selfAddress.port.get}")
+        ManagementFactory.getPlatformMBeanServer.isRegistered(mbeanName) should ===(false)
+
+        val probe = TestProbe()(sysFail)
+        sysFail.actorSelection("/system/clusterEventBusListener").tell(Identify("rv"), probe.ref)
+        probe.expectMsg(ActorIdentity("rv", None))
+      } finally {
+        ClusterSpec.releaseStartupGate()
+        if (sysFail ne null) shutdown(sysFail)
+        if ((mbeanName ne null) && ManagementFactory.getPlatformMBeanServer.isRegistered(mbeanName))
+          ManagementFactory.getPlatformMBeanServer.unregisterMBean(mbeanName)
+      }
+    }
+
+    "not prematurely remove a healthy Exiting member observed unreachable only by a Down observer or remove self during leaderActionsOnConvergence" in {
+      val sys2 = ActorSystem(
+        "LeaderActionsReachability",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val basePort = me.address.port.get
+        val exitingPeer = UniqueAddress(me.address.copy(port = Some(basePort + 1)), 101L)
+        val downPeer = UniqueAddress(me.address.copy(port = Some(basePort + 2)), 102L)
+
+        // Case 1: Down observer has a stale unreachable record for a healthy Exiting member
+        val meUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val exitingMember =
+          Member(exitingPeer, c.selfRoles, Version.Zero).copyUp(2).copy(MemberStatus.Leaving).copy(MemberStatus.Exiting)
+        val downMember = Member(downPeer, c.selfRoles, Version.Zero).copyUp(3).copy(MemberStatus.Down)
+        val downObsReachability = Reachability.empty.unreachable(downPeer, exitingPeer)
+        val g1 = Gossip(
+          members = Gossip.emptyMembers + meUp + exitingMember + downMember,
+          overview = GossipOverview(reachability = downObsReachability))
+          .seen(me)
+          .seen(exitingPeer)
+        core.membershipState = core.membershipState.copy(latestGossip = g1)
+        core.membershipState.isLeader(me) should ===(true)
+        core.membershipState.convergence(Set.empty) should ===(true)
+
+        core.leaderActionsOnConvergence()
+        core.latestGossip.hasMember(exitingPeer) should ===(true)
+
+        // Case 2: Exiting leader is observed unreachable by another Exiting member; leader must not remove itself
+        val meExiting = meUp.copy(MemberStatus.Leaving).copy(MemberStatus.Exiting)
+        val peerObsSelfReachability = Reachability.empty.unreachable(exitingPeer, me)
+        val g2 = Gossip(
+          members = Gossip.emptyMembers + meExiting + exitingMember,
+          overview = GossipOverview(reachability = peerObsSelfReachability))
+          .seen(me)
+          .seen(exitingPeer)
+        core.membershipState = core.membershipState.copy(latestGossip = g2)
+        core.membershipState.isLeader(me) should ===(true)
+        core.membershipState.convergence(Set.empty) should ===(true)
+
+        core.leaderActionsOnConvergence()
+        core.latestGossip.hasMember(me) should ===(true)
+
+        // Case 3: Crashed Down member observed unreachable ONLY by another Down node must still be removed on convergence
+        val downPeer2 = UniqueAddress(me.address.copy(port = Some(basePort + 3)), 103L)
+        val downMember2 = Member(downPeer2, c.selfRoles, Version.Zero).copyUp(4).copy(MemberStatus.Down)
+        val downOnlyReachability = Reachability.empty.unreachable(downPeer, downPeer2)
+        val g3 = Gossip(
+          members = Gossip.emptyMembers + meUp + downMember + downMember2,
+          overview = GossipOverview(reachability = downOnlyReachability))
+          .seen(me)
+        core.membershipState = core.membershipState.copy(latestGossip = g3)
+        core.membershipState.isLeader(me) should ===(true)
+        core.membershipState.convergence(Set.empty) should ===(true)
+
+        core.leaderActionsOnConvergence()
+        core.latestGossip.hasMember(downPeer2) should ===(false)
+        core.latestGossip.hasMember(me) should ===(true)
+      } finally shutdown(sys2)
+    }
+
+    "bump VectorClock when pruning during concurrent gossip merge would collide with an input clock" in {
+      val sys2 = ActorSystem(
+        "VClockPruneCollision",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val basePort = me.address.port.get
+        val peer2 = UniqueAddress(me.address.copy(port = Some(basePort + 1)), 201L)
+        val peer3 = UniqueAddress(me.address.copy(port = Some(basePort + 2)), 202L)
+        val joiner4 = UniqueAddress(me.address.copy(port = Some(basePort + 3)), 203L)
+
+        val n1 = VectorClock.Node(Gossip.vclockName(me))
+        val n2 = VectorClock.Node(Gossip.vclockName(peer2))
+        val n3 = VectorClock.Node(Gossip.vclockName(peer3))
+
+        val meUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val peer2Up = Member(peer2, c.selfRoles, Version.Zero).copyUp(2)
+        val peer3Down = Member(peer3, c.selfRoles, Version.Zero).copyUp(3).copy(MemberStatus.Down)
+        val joiner4Joining = Member(joiner4, c.selfRoles, Version.Zero)
+
+        // Local gossip merged peer3's concurrent join of joiner4: vc = {n1->2, n3->1}
+        val localGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + joiner4Joining,
+          version = VectorClock() :+ n1 :+ n1 :+ n3)
+          .onlySeen(me)
+        core.membershipState = core.membershipState.copy(latestGossip = localGossip)
+
+        // Remote gossip from peer2 removed peer3 (with tombstone) without knowing about joiner4: vc = {n1->2, n2->1}
+        val remoteGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down,
+          version = VectorClock() :+ n1 :+ n1 :+ n2)
+          .remove(peer3, 1000L)
+          .onlySeen(peer2)
+
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteGossip))
+        core.latestGossip.hasMember(peer3) should ===(false)
+        core.latestGossip.hasMember(joiner4) should ===(true)
+        core.latestGossip.version.compareTo(remoteGossip.version) should ===(VectorClock.After)
+
+        // Receiving the same remoteGossip again must not overwrite and erase joiner4 via VectorClock.Same
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteGossip))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+
+        // Receiving a subsequent update from peer2 ({n1->2, n2->2}) must be Concurrent (not After) and preserve joiner4
+        val remoteGossipNext = (remoteGossip :+ n2).onlySeen(peer2)
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteGossipNext))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+
+        // Status-only change by pruned node must also trigger the collision bump (Member.equals ignores status)
+        val peer4 = UniqueAddress(me.address.copy(port = Some(basePort + 4)), 204L)
+        val n4 = VectorClock.Node(Gossip.vclockName(peer4))
+        val peer4Down = Member(peer4, c.selfRoles, Version.Zero).copyUp(4).copy(MemberStatus.Down)
+        val joiner4Up = joiner4Joining.copyUp(5)
+        val localStatusGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer4Down + joiner4Up,
+          version = VectorClock() :+ n1 :+ n1 :+ n4)
+          .onlySeen(me)
+        val remoteStatusGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer4Down + joiner4Joining,
+          version = VectorClock() :+ n1 :+ n1 :+ n2)
+          .remove(peer4, 2000L)
+          .onlySeen(peer2)
+        core.membershipState = core.membershipState.copy(latestGossip = localStatusGossip)
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteStatusGossip))
+        core.latestGossip.member(joiner4).status should ===(MemberStatus.Up)
+        core.latestGossip.version.compareTo(remoteStatusGossip.version) should ===(VectorClock.After)
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteStatusGossip))
+        core.latestGossip.member(joiner4).status should ===(MemberStatus.Up)
+
+        // 4-node transitive pruning collision:
+        // local (gC) has {n1->1, nD->1, n3->1} with memberX + joiner4;
+        // remote (gB) has {n1->1, n2->1} with tombstone(peer3) and neither memberX nor joiner4.
+        // Without bumping n1 when n3 is pruned, merged.version = {n1->1, n2->1, nD->1} is After gB and
+        // Concurrent with gC, colliding with gB.merge(gD) ({n1->1, n2->1, nD->1} without joiner4)!
+        val peerD = UniqueAddress(me.address.copy(port = Some(basePort + 5)), 205L)
+        val memberX = UniqueAddress(me.address.copy(port = Some(basePort + 6)), 206L)
+        val nD = VectorClock.Node(Gossip.vclockName(peerD))
+        val peerDUp = Member(peerD, c.selfRoles, Version.Zero).copyUp(6)
+        val memberXJoining = Member(memberX, c.selfRoles, Version.Zero)
+        val gC = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp + memberXJoining + joiner4Joining,
+          version = VectorClock() :+ n1 :+ nD :+ n3)
+          .onlySeen(me)
+        val gB = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp,
+          version = VectorClock() :+ n1 :+ n2)
+          .remove(peer3, 3000L)
+          .onlySeen(peer2)
+        val expectedCollidingVc = VectorClock() :+ n1 :+ n2 :+ nD
+        core.membershipState = core.membershipState.copy(latestGossip = gC)
+        core.receiveGossip(GossipEnvelope(peer2, me, gB))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+        core.latestGossip.hasMember(memberX) should ===(true)
+        core.latestGossip.version.compareTo(expectedCollidingVc) should ===(VectorClock.After)
+
+        // Receiving gB.merge(gD) (same base clock {n1->1, n2->1, nD->1} without joiner4) must NOT erase joiner4
+        val mergedBWithoutJoiner4 = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp + memberXJoining,
+          version = expectedCollidingVc)
+          .remove(peer3, 3000L)
+          .onlySeen(peer2)
+        core.receiveGossip(GossipEnvelope(peer2, me, mergedBWithoutJoiner4))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+
+        // Normal removal propagation where merged state equals remoteGossip must NOT needlessly bump vclock
+        val localNoExtra = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp,
+          version = VectorClock() :+ n1 :+ n3)
+          .onlySeen(me)
+        core.membershipState = core.membershipState.copy(latestGossip = localNoExtra)
+        core.receiveGossip(GossipEnvelope(peer2, me, gB))
+        core.latestGossip.version should ===(gB.version)
+      } finally shutdown(sys2)
+    }
+
+    "preserve ClusterReadView state when MemberEvent or MemberRemoved arrives for an old incarnation on selfAddress" in {
+      val sys2 = ActorSystem(
+        "ClusterReadViewIncarnation",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        c.join(c.selfAddress)
+        awaitAssert {
+          c.selfMember.status should ===(MemberStatus.Up)
+          c.state.leader should ===(Some(c.selfAddress))
+        }
+
+        val oldSelfUid = c.selfUniqueAddress.longUid - 1L
+        val oldSelfDown = TestMember.withUniqueAddress(
+          UniqueAddress(c.selfAddress, oldSelfUid),
+          MemberStatus.Down,
+          c.selfRoles,
+          c.selfDataCenter)
+
+        // MemberEvent for an old incarnation sharing selfAddress must not corrupt selfMember
+        sys2.eventStream.publish(MemberDowned(oldSelfDown))
+        awaitAssert {
+          c.state.members.exists(_.uniqueAddress == oldSelfDown.uniqueAddress) should ===(true)
+        }
+        c.selfMember.uniqueAddress should ===(c.selfUniqueAddress)
+        c.selfMember.status should ===(MemberStatus.Up)
+        c.readView.isAvailable should ===(true)
+
+        // MemberRemoved for the old incarnation must only remove the old incarnation, not trigger selfRemoved()
+        sys2.eventStream.publish(MemberRemoved(oldSelfDown.copy(MemberStatus.Removed), MemberStatus.Down))
+        awaitAssert {
+          c.state.members.exists(_.uniqueAddress == oldSelfDown.uniqueAddress) should ===(false)
+        }
+        c.selfMember.uniqueAddress should ===(c.selfUniqueAddress)
+        c.selfMember.status should ===(MemberStatus.Up)
+        c.readView.isAvailable should ===(true)
+        c.state.members.map(_.uniqueAddress) should contain(c.selfUniqueAddress)
+        c.state.leader should ===(Some(c.selfAddress))
+
+        // MemberRemoved for selfUniqueAddress itself must still trigger selfRemoved()
+        val selfRemovedMember = c.selfMember.copy(MemberStatus.Removed)
+        sys2.eventStream.publish(MemberRemoved(selfRemovedMember, MemberStatus.Exiting))
+        awaitAssert {
+          c.selfMember.status should ===(MemberStatus.Removed)
+          c.state.members should be(empty)
+          c.state.leader should ===(None)
+        }
+      } finally shutdown(sys2)
+    }
+
     "leave via CoordinatedShutdown.run when member status is Joining" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
@@ -447,6 +1191,198 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         shutdown(sys2)
       }
 
+    }
+
+    "wait in CoordinatedShutdown PhaseClusterLeave when a remote Join is already in flight so seed node is not stranded with Joining ghost" in {
+      val nodeConfig: String =
+        """
+        pekko.actor.provider = "cluster"
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.gossip-interval = 100ms
+        pekko.cluster.leader-actions-interval = 100ms
+        pekko.cluster.retry-unsuccessful-join-after = 150ms
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """
+
+      val sysSeed = ActorSystem("InFlightJoinShutdownSpec", ConfigFactory.parseString(nodeConfig))
+      val sysJoiner = ActorSystem("InFlightJoinShutdownSpec", ConfigFactory.parseString(nodeConfig))
+      try {
+        val seedCluster = Cluster(sysSeed)
+        val joinerCluster = Cluster(sysJoiner)
+        val joinerRemovedProbe = TestProbe()(sysJoiner)
+        joinerCluster.subscribe(joinerRemovedProbe.ref, classOf[MemberRemoved])
+        joinerRemovedProbe.expectMsgType[CurrentClusterState]
+
+        // Start remote Join from sysJoiner while sysSeed is still uninitialized so Welcome is not yet received,
+        // deterministically placing sysJoiner into `state.members.isEmpty && hasInFlightJoin == true`.
+        joinerCluster.join(seedCluster.selfAddress)
+        awaitAssert {
+          joinerCluster.hasInFlightJoin should ===(true)
+        }
+
+        // Trigger graceful CoordinatedShutdown while Join is in flight and wait until CoordinatedShutdownLeave
+        // has submitted both Leave(self) and Subscribe, then flush clusterCore -> publisher FIFO order.
+        val shutdownFuture =
+          EventFilter.info(pattern = "Received Leave for self .* while trying to join", occurrences = 1).intercept {
+            CoordinatedShutdown(sysJoiner).run(CoordinatedShutdown.UnknownReason)
+          }(sysJoiner)
+        val syncProbe = TestProbe()(sysJoiner)
+        joinerCluster.sendCurrentClusterState(syncProbe.ref)
+        syncProbe.expectMsgType[CurrentClusterState](5.seconds).members should be(empty)
+        shutdownFuture.isCompleted should ===(false)
+
+        // Now bootstrap sysSeed; sysJoiner's retry Join receives Welcome, transitions immediately to Leaving -> Exiting -> Removed
+        seedCluster.join(seedCluster.selfAddress)
+        Await.result(shutdownFuture, 15.seconds) should ===(pekko.Done)
+        joinerCluster.isTerminated should ===(true)
+
+        var selfRemovedOpt: Option[MemberRemoved] = None
+        while (selfRemovedOpt.isEmpty) {
+          val removed = joinerRemovedProbe.expectMsgType[MemberRemoved](10.seconds)
+          if (removed.member.uniqueAddress == joinerCluster.selfUniqueAddress)
+            selfRemovedOpt = Some(removed)
+        }
+        selfRemovedOpt.get.previousStatus should ===(MemberStatus.Exiting)
+
+        // Seed node must converge cleanly with only itself and zero stranded Joining/Leaving ghost member
+        awaitAssert({
+            seedCluster.state.members.map(_.uniqueAddress) should ===(Set(seedCluster.selfUniqueAddress))
+            seedCluster.selfMember.status should ===(MemberStatus.Up)
+          }, max = 10.seconds)
+      } finally {
+        shutdown(sysJoiner)
+        shutdown(sysSeed)
+      }
+    }
+
+    "reject new pre-join attempts during early CoordinatedShutdown phases and ignore late Welcome after ExitingCompleted shutdown" in {
+      val sys2 = ActorSystem(
+        "EarlyShutdownAndPostExitGuard",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.loglevel = DEBUG
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+
+        // Start CoordinatedShutdown so shutdownReason().isDefined before Leave(self) reaches ref
+        CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
+        awaitAssert(CoordinatedShutdown(sys2).shutdownReason() should be(defined))
+
+        var clusterShutdownCalls = 0
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = {
+            clusterShutdownCalls += 1
+            super.shutdown()
+          }
+        }))(sys2)
+        val core = ref.underlyingActor
+
+        // Even before Leave(self) arrives, early CoordinatedShutdown must block JoinTo/JoinSeedNodes
+        // and suppress joinSeedNodesWasUnsuccessful() on overdue deadline ticks
+        core.joinSeedNodesDeadline = Some(Deadline.now - 1.second)
+        ref.receive(LeaderActionsTick)
+        core.joinSeedNodesDeadline should ===(None)
+
+        EventFilter.info(pattern = "Ignoring JoinTo.*leaving or shutting down", occurrences = 1).intercept {
+          ref.receive(ClusterUserAction.JoinTo(peer.address))
+        }(sys2)
+        EventFilter.info(pattern = "Ignoring JoinSeedNodes.*leaving or shutting down", occurrences = 1).intercept {
+          ref.receive(JoinSeedNodes(Vector(peer.address)))
+        }(sys2)
+
+        // Simulate ExitingCompleted invoking shutdown() before async system.stop finishes stopping ClusterCoreDaemon:
+        // a late Welcome or Tick in that window must be ignored without entering initialized or spawning child actors
+        val exitProbe = TestProbe()(sys2)
+        ref.tell(InternalClusterAction.ExitingCompleted, exitProbe.ref)
+        exitProbe.expectMsg(pekko.Done)
+        clusterShutdownCalls should ===(1)
+
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peerUp + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer))).onlySeen(peer)
+        ref.receive(Welcome(peer, welcomeGossip))
+        ref.receive(LeaderActionsTick)
+        core.latestGossip.members should be(empty)
+        val childProbe = TestProbe()(sys2)
+        sys2.actorSelection(ref.path / "heartbeatSender").tell(Identify("hb"), childProbe.ref)
+        childProbe.expectMsg(ActorIdentity("hb", None))
+        sys2.actorSelection(ref.path / "crossDcHeartbeatSender").tell(Identify("xdc"), childProbe.ref)
+        childProbe.expectMsg(ActorIdentity("xdc", None))
+      } finally shutdown(sys2)
+    }
+
+    "not spawn a new seedNodeProcess when tryingToJoin retry tick fires during early CoordinatedShutdown" in {
+      val sys2 = ActorSystem(
+        "EarlyShutdownRetryTick",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.loglevel = DEBUG
+        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.cluster.retry-unsuccessful-join-after = 100ms
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val peer1 = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val peer2 = UniqueAddress(c.selfAddress.copy(port = Some(2553)), 43L)
+        core.seedNodes = Vector(peer1.address, peer2.address)
+
+        // Send Join to peer1 and then peer2 so both are in inFlightJoinTargets while tryingToJoin peer2
+        ref.receive(ClusterUserAction.JoinTo(peer1.address))
+        ref.receive(ClusterUserAction.JoinTo(peer2.address))
+        core.seedNodeProcess should ===(None)
+
+        // Start CoordinatedShutdown before Leave(self) arrives (early phase)
+        CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
+        awaitAssert(CoordinatedShutdown(sys2).shutdownReason() should be(defined))
+
+        // Wait for retry-unsuccessful-join-after to elapse; tick must retry directly without spawning seedNodeProcess
+        val retryAfter = Deadline.now + 150.millis
+        awaitAssert(retryAfter.isOverdue() should ===(true), max = 2.seconds)
+        EventFilter.debug(
+          pattern = s"Trying to join \\[${java.util.regex.Pattern.quote(peer2.address.toString)}\\]",
+          occurrences = 1).intercept {
+          ref.receive(LeaderActionsTick)
+        }(sys2)
+        core.seedNodeProcess should ===(None)
+
+        // Welcome from earlier in-flight target peer1 during early shutdown must still be accepted
+        val peer1Up = Member(peer1, c.selfRoles, Version.Zero).copyUp(1)
+        val selfJoining = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero)
+        val welcomeGossip =
+          (Gossip(Gossip.emptyMembers + peer1Up + selfJoining) :+
+          VectorClock.Node(Gossip.vclockName(peer1))).onlySeen(peer1)
+        ref.receive(Welcome(peer1, welcomeGossip))
+        core.latestGossip.hasMember(c.selfUniqueAddress) should ===(true)
+      } finally shutdown(sys2)
     }
   }
 }

@@ -145,7 +145,7 @@ private[cluster] class Reachability private (
         oldObserverRows.get(subject) match {
           case None =>
             if (status == Reachable && oldObserverRows.forall { case (_, r) => r.status == Reachable }) {
-              // FIXME: how should we have gotten into this state?
+              // Defensive pruning for deserialized/rolling-upgrade records where an observer has only Reachable rows:
               // all Reachable, prune by removing the records of the observer, and bump the version
               new Reachability(records.filterNot(_.observer == observer), newVersions)
             } else
@@ -168,6 +168,29 @@ private[cluster] class Reachability private (
     }
   }
 
+  private def statusRank(status: ReachabilityStatus): Int = status match {
+    case Reachable   => 0
+    case Unreachable => 1
+    case Terminated  => 2
+  }
+
+  private def mergeRecords(r1: Record, r2: Record): Record =
+    if (r1.version > r2.version) r1
+    else if (r2.version > r1.version) r2
+    else if (statusRank(r1.status) >= statusRank(r2.status)) r1
+    else r2
+
+  private def pruneAllReachable(recs: immutable.IndexedSeq[Record]): immutable.IndexedSeq[Record] = {
+    if (recs.isEmpty) recs
+    else {
+      val observersWithNegative = recs.iterator.collect {
+        case r if r.status != Reachable => r.observer
+      }.toSet
+      if (observersWithNegative.isEmpty) Vector.empty
+      else recs.filter(r => observersWithNegative(r.observer))
+    }
+  }
+
   def merge(allowed: immutable.Set[UniqueAddress], other: Reachability): Reachability = {
     val recordBuilder = new immutable.VectorBuilder[Record]
     recordBuilder.sizeHint(math.max(this.records.size, other.records.size))
@@ -176,22 +199,43 @@ private[cluster] class Reachability private (
       val observerVersion1 = this.currentVersion(observer)
       val observerVersion2 = other.currentVersion(observer)
 
-      (this.observerRows(observer), other.observerRows(observer)) match {
-        case (None, None)               =>
-        case (Some(rows1), Some(rows2)) =>
-          // We throw away a complete set of records based on the version here. Couldn't we lose records here? No,
-          // because the observer gossips always the complete set of records. (That's hard to see in the model, because
-          // records also contain the version number for which they were introduced but actually the version number
-          // corresponds to the whole set of records of one observer at one point in time.
-          val rows = if (observerVersion1 > observerVersion2) rows1 else rows2
-          recordBuilder ++= rows.collect { case (_, r) if allowed(r.subject) => r }
-        case (Some(rows1), None) =>
-          if (observerVersion1 > observerVersion2)
-            recordBuilder ++= rows1.collect { case (_, r) if allowed(r.subject) => r }
-        case (None, Some(rows2)) =>
-          if (observerVersion2 > observerVersion1)
-            recordBuilder ++= rows2.collect { case (_, r) if allowed(r.subject) => r }
-      }
+      val obsRecords: Vector[Record] =
+        (this.observerRows(observer), other.observerRows(observer)) match {
+          case (None, None)               => Vector.empty
+          case (Some(rows1), Some(rows2)) =>
+            if (observerVersion1 > observerVersion2)
+              rows1.valuesIterator.filter(r => allowed(r.subject)).toVector
+            else if (observerVersion2 > observerVersion1)
+              rows2.valuesIterator.filter(r => allowed(r.subject)).toVector
+            else {
+              val b = Vector.newBuilder[Record]
+              rows1.foreach {
+                case (s, r1) if allowed(s) =>
+                  rows2.get(s) match {
+                    case Some(r2) => b += mergeRecords(r1, r2)
+                    case None     => b += r1
+                  }
+                case _ =>
+              }
+              rows2.foreach {
+                case (s, r2) if allowed(s) && !rows1.contains(s) =>
+                  b += r2
+                case _ =>
+              }
+              b.result()
+            }
+          case (Some(rows1), None) =>
+            if (observerVersion1 >= observerVersion2)
+              rows1.valuesIterator.filter(r => allowed(r.subject)).toVector
+            else Vector.empty
+          case (None, Some(rows2)) =>
+            if (observerVersion2 >= observerVersion1)
+              rows2.valuesIterator.filter(r => allowed(r.subject)).toVector
+            else Vector.empty
+        }
+
+      if (obsRecords.exists(_.status != Reachable))
+        recordBuilder ++= obsRecords
 
       if (observerVersion2 > observerVersion1)
         newVersions += (observer -> observerVersion2)
@@ -204,7 +248,7 @@ private[cluster] class Reachability private (
 
   def remove(nodes: Iterable[UniqueAddress]): Reachability = {
     val nodesSet: Set[UniqueAddress] = nodes.toSet
-    val newRecords = records.filterNot(r => nodesSet(r.observer) || nodesSet(r.subject))
+    val newRecords = pruneAllReachable(records.filterNot(r => nodesSet(r.observer) || nodesSet(r.subject)))
     val newVersions = versions -- nodes
     Reachability(newRecords, newVersions)
   }
@@ -213,13 +257,13 @@ private[cluster] class Reachability private (
     if (nodes.isEmpty)
       this
     else {
-      val newRecords = records.filterNot(r => nodes(r.observer))
+      val newRecords = pruneAllReachable(records.filterNot(r => nodes(r.observer)))
       val newVersions = versions -- nodes
       Reachability(newRecords, newVersions)
     }
 
   def filterRecords(f: Record => Boolean): Reachability =
-    Reachability(records.filter(f), versions)
+    Reachability(pruneAllReachable(records.filter(f)), versions)
 
   def status(observer: UniqueAddress, subject: UniqueAddress): ReachabilityStatus =
     observerRows(observer) match {
@@ -252,7 +296,7 @@ private[cluster] class Reachability private (
    * @return true if there's no negative (Unreachable, Terminated) observation record at all for
    * any node
    */
-  def isAllReachable: Boolean = records.isEmpty
+  def isAllReachable: Boolean = records.isEmpty || cache.allUnreachableOrTerminated.isEmpty
 
   /**
    * @return all nodes that are Unreachable (i.e. they have been reported as Unreachable by at least one other node).
@@ -299,10 +343,8 @@ private[cluster] class Reachability private (
     }
   }
 
-  // only used for testing
   override def hashCode: Int = versions.hashCode
 
-  // only used for testing
   override def equals(obj: Any): Boolean = obj match {
     case other: Reachability =>
       records.size == other.records.size && versions == other.versions &&

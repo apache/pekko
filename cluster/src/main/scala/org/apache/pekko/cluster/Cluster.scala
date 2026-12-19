@@ -17,6 +17,7 @@ import java.io.Closeable
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.varargs
 import scala.concurrent.Future
@@ -120,9 +121,12 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   }
 
   private val _isTerminated = new AtomicBoolean(false)
+  private val _hasInFlightJoin = new AtomicBoolean(false)
+  private val _latestPublishedGossip = new AtomicReference[Gossip](Gossip.empty)
   private val log = Logging.withMarker(system, ClusterLogClass.ClusterCore)
-  // ClusterJmx is initialized as the last thing in the constructor
+  private val jmxLock = new Object
   private var clusterJmx: Option[ClusterJmx] = None
+  private val readViewRef = new AtomicReference[ClusterReadView](null)
 
   logInfo("Starting up, Pekko version [{}] ...", system.settings.ConfigVersion)
 
@@ -230,17 +234,36 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   }
 
   private[cluster] val readView: ClusterReadView = new ClusterReadView(this)
+  readViewRef.set(readView)
+  if (isTerminated)
+    readView.close()
 
-  system.registerOnTermination(shutdown())
+  if (!isTerminated) {
+    val registeredOnTermination =
+      try {
+        system.registerOnTermination(shutdown())
+        true
+      } catch {
+        case _: java.util.concurrent.RejectedExecutionException =>
+          shutdown()
+          false
+      }
 
-  if (JmxEnabled)
-    clusterJmx = {
-      val jmx = new ClusterJmx(this, log)
-      jmx.createMBean()
-      Some(jmx)
+    if (registeredOnTermination && !isTerminated) {
+      if (JmxEnabled) {
+        jmxLock.synchronized {
+          if (!isTerminated && clusterJmx.isEmpty) {
+            val jmx = new ClusterJmx(this, log)
+            jmx.createMBean()
+            clusterJmx = Some(jmx)
+          }
+        }
+      }
+
+      if (!isTerminated)
+        logInfo("Started up successfully")
     }
-
-  logInfo("Started up successfully")
+  }
 
   // ======================================================
   // ===================== PUBLIC API =====================
@@ -415,6 +438,13 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    * Exiting. Thereafter the member will be removed from the cluster. Normally this is
    * handled automatically, but in case of network failures during this process it might
    * still be necessary to set the node’s status to Down in order to complete the removal.
+   *
+   * If invoked for `selfAddress` while a join attempt is already in flight, the node will
+   * transition to `Leaving` as soon as `Welcome` is received (continuing to retry a lost
+   * `Welcome` so it cannot block cluster convergence). If invoked before any join has started
+   * while `CoordinatedShutdown` is not running, it cancels any in-progress seed-node discovery
+   * without preventing a subsequent explicit `join` or `joinSeedNodes`; if `CoordinatedShutdown`
+   * is running, subsequent join attempts are ignored and logged.
    */
   def leave(address: Address): Unit =
     clusterCore ! ClusterUserAction.Leave(fillLocal(address))
@@ -487,6 +517,18 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   // ===================== INTERNAL API =====================
   // ========================================================
 
+  @InternalApi private[cluster] def latestPublishedGossip: Gossip =
+    _latestPublishedGossip.get()
+
+  @InternalApi private[cluster] def updateLatestPublishedGossip(gossip: Gossip): Unit =
+    _latestPublishedGossip.set(gossip)
+
+  @InternalApi private[cluster] def hasInFlightJoin: Boolean =
+    _hasInFlightJoin.get()
+
+  @InternalApi private[cluster] def setHasInFlightJoin(value: Boolean): Unit =
+    _hasInFlightJoin.set(value)
+
   /**
    * INTERNAL API.
    *
@@ -497,17 +539,23 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    */
   @InternalApi private[cluster] def shutdown(): Unit = {
     if (_isTerminated.compareAndSet(false, true)) {
+      _hasInFlightJoin.set(false)
+      _latestPublishedGossip.set(Gossip.empty)
       logInfo("Shutting down...")
 
       system.stop(clusterDaemons)
 
       // readView might be null if init fails before it is created
-      if (readView ne null)
-        readView.close()
+      val rv = readViewRef.get()
+      if (rv ne null)
+        rv.close()
 
       closeScheduler()
 
-      clusterJmx.foreach { _.unregisterMBean() }
+      jmxLock.synchronized {
+        clusterJmx.foreach(_.unregisterMBean())
+        clusterJmx = None
+      }
 
       logInfo("Successfully shut down")
     }

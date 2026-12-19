@@ -268,5 +268,63 @@ class ReachabilitySpec extends AnyWordSpec with Matchers {
       filtered1.allObservers should ===(Set(nodeB))
     }
 
+    "prune orphaned Reachable records on remove so isAllReachable remains accurate" in {
+      val r = Reachability.empty
+        .unreachable(nodeA, nodeB)
+        .unreachable(nodeA, nodeC)
+        .reachable(nodeA, nodeB)
+      val removed = r.remove(List(nodeC))
+
+      removed.records should be(empty)
+      removed.allUnreachableOrTerminated should be(empty)
+      removed.isAllReachable should ===(true)
+      removed.versions should ===(Map(nodeA -> 3L))
+    }
+
+    "prune orphaned Reachable records on filterRecords and merge" in {
+      val r = Reachability.empty
+        .unreachable(nodeA, nodeB)
+        .unreachable(nodeA, nodeC)
+        .reachable(nodeA, nodeB)
+
+      val filtered = r.filterRecords(_.subject != nodeC)
+      filtered.records should be(empty)
+      filtered.isAllReachable should ===(true)
+
+      val merged = r.merge(Set(nodeA, nodeB), Reachability.empty)
+      merged.records should be(empty)
+      merged.isAllReachable should ===(true)
+    }
+
+    "merge equal observer versions commutatively and associatively" in {
+      val all = Set(nodeA, nodeB, nodeC)
+      val rFull = Reachability.empty
+        .unreachable(nodeA, nodeB)
+        .unreachable(nodeA, nodeC)
+      val rWithoutC = rFull.remove(List(nodeC))
+      val rEmptyRows = rWithoutC.remove(List(nodeB))
+
+      val m12 = rWithoutC.merge(all, rFull)
+      val m21 = rFull.merge(all, rWithoutC)
+      m12 should ===(m21)
+      m12.status(nodeA, nodeC) should ===(Unreachable)
+      m21.status(nodeA, nodeC) should ===(Unreachable)
+
+      val m13 = rWithoutC.merge(all, rEmptyRows)
+      val m31 = rEmptyRows.merge(all, rWithoutC)
+      m13 should ===(m31)
+      m13.status(nodeA, nodeB) should ===(Unreachable)
+
+      val leftAssoc = rWithoutC.merge(all, rFull).merge(all, rEmptyRows)
+      val rightAssoc = rWithoutC.merge(all, rFull.merge(all, rEmptyRows))
+      leftAssoc should ===(rightAssoc)
+
+      // Equal observer version and equal record version tie-breaking: Terminated > Unreachable > Reachable
+      val rUnreach = Reachability(Vector(Record(nodeA, nodeB, Unreachable, 2L)), Map(nodeA -> 2L))
+      val rTerm = Reachability(Vector(Record(nodeA, nodeB, Terminated, 2L)), Map(nodeA -> 2L))
+      rUnreach.merge(all, rTerm) should ===(rTerm.merge(all, rUnreach))
+      rUnreach.merge(all, rTerm).status(nodeA, nodeB) should ===(Terminated)
+    }
+
   }
 }

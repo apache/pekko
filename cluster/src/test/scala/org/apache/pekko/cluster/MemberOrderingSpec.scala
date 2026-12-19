@@ -179,5 +179,33 @@ class MemberOrderingSpec extends AnyWordSpec with Matchers {
       val shuffled = Random.shuffle(expected)
       shuffled.sorted(Member.leaderStatusOrdering) should ===(expected)
     }
+
+    "satisfy strict weak ordering and work with SortedSet" in {
+      val addr1 = Address("pekko", "sys1", "host1", 5000)
+      val addr2 = Address("pekko", "sys1", "host1", 6000)
+      val statuses = Seq(Joining, WeaklyUp, Up, PreparingForShutdown, ReadyForShutdown, Leaving, Exiting, Down)
+      val members = statuses.flatMap(st => Seq(m(addr1, st), m(addr2, st)))
+      val ord = Member.leaderStatusOrdering
+
+      members.foreach { x =>
+        ord.lt(x, x) should ===(false)
+        ord.compare(x, x) should ===(0)
+        ord.equiv(x, x) should ===(true)
+        implicit val ordering: Ordering[Member] = ord
+        val set = SortedSet(x)
+        set.ordering should ===(ord)
+        set.contains(x) should ===(true)
+      }
+
+      for {
+        x <- members
+        y <- members
+      } {
+        val cxy = ord.compare(x, y)
+        val cyx = ord.compare(y, x)
+        Integer.signum(cxy) should ===(-Integer.signum(cyx))
+        if (ord.lt(x, y)) ord.lt(y, x) should ===(false)
+      }
+    }
   }
 }
