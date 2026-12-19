@@ -74,7 +74,11 @@ import pekko.util.{ ConstantFun, OptionVal }
  * INTERNAL API
  */
 @InternalApi private[pekko] sealed abstract class WireTapFunction[T](locationHint: AnyRef)
-    extends SimpleLinearGraphStage[T] {
+    extends GraphStage[FlowShape[T, T]] {
+  val in = Inlet[T]("WireTapFunction.in")
+  val out = Outlet[T]("WireTapFunction.out")
+  override val shape = FlowShape(in, out)
+
   protected def invoke(elem: T): Unit
 
   override def initialAttributes: Attributes =
@@ -83,33 +87,36 @@ import pekko.util.{ ConstantFun, OptionVal }
   override def toString: String = "WireTapFunction"
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-    new GraphStageLogic(shape) with InHandler with OutHandler {
-      private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+    new Logic(inheritedAttributes)
 
-      override def onPull(): Unit = pull(in)
-      override def onPush(): Unit = push(out, grab(in))
+  private final class Logic(inheritedAttributes: Attributes)
+      extends GraphStageLogic(shape) with InHandler with OutHandler {
+    private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 
-      private def supervise(ex: Throwable): Unit = {
-        val directive = try decider(ex)
-        catch {
-          case NonFatal(_) => Supervision.Stop
-        }
-        if (directive == Supervision.Stop) setHandler(in, this)
+    override def onPull(): Unit = pull(in)
+    override def onPush(): Unit = push(out, grab(in))
+
+    private def supervise(ex: Throwable): Unit = {
+      val directive = try decider(ex)
+      catch {
+        case NonFatal(_) => Supervision.Stop
       }
-
-      setHandler(out, this)
-      setHandler(in,
-        new InHandler {
-          override def onPush(): Unit = {
-            val elem = grab(in)
-            try invoke(elem)
-            catch {
-              case NonFatal(ex) => supervise(ex)
-            }
-            push(out, elem)
-          }
-        })
+      if (directive == Supervision.Stop) setHandler(in, this)
     }
+
+    setHandler(out, this)
+    setHandler(in,
+      new InHandler {
+        override def onPush(): Unit = {
+          val elem = grab(in)
+          try invoke(elem)
+          catch {
+            case NonFatal(ex) => supervise(ex)
+          }
+          push(out, elem)
+        }
+      })
+  }
 }
 
 /**

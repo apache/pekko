@@ -37,10 +37,13 @@ class FlowWireTapSpec extends StreamSpec {
       result.connections shouldEqual 2
     }
 
-    "retain the tap name and callback location in both DSLs" in {
+    "retain the port names, tap name and callback location in both DSLs" in {
       val scalaFlow = Flow[Integer].wireTap(_ => ())
       val javaFlow = GraphDslTest.wireTapFlow().asScala
       for ((flow, file) <- Seq(scalaFlow -> "FlowWireTapSpec.scala", javaFlow -> "GraphDslTest.java")) {
+        flow.shape.in.s shouldBe "WireTapFunction.in"
+        flow.shape.out.s shouldBe "WireTapFunction.out"
+
         val graph = Source.single(Integer.valueOf(1)).via(flow).to(Sink.ignore)
         val result = TraversalTestUtils.testMaterialize(graph.traversalBuilder)
         val taps =
