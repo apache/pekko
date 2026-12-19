@@ -421,8 +421,7 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         replyProbe.expectMsg(EndpointWriter.StoppedReading(supervisor))
         deadLetterProbe.expectNoMessage(100.millis)
       } finally {
-        system.eventStream.unsubscribe(deadLetterProbe.ref)
-      }
+        system.eventStream.unsubscribe(deadLetterProbe.ref)\n      }
     }
 
     "recreate the writer after Terminated when ResumeReading arrived while gated before writer termination" in {
@@ -474,6 +473,150 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         idleProbe.expectMsg(ReliableDeliverySupervisor.Idle)
         underlying.maxSilenceTimer.isDefined should ===(true)
         underlying.currentHandle shouldBe None
+        underlying.writer should be(oldWriter)
+      } finally {
+        system.stop(supervisor)
+      }
+    }
+
+    "buffer StopReading and ResumeReading during TakeOver handoff in EndpointWriter" in {
+      val registry = new TestTransport.AssociationRegistry
+      val underlyingTransport =
+        new TestTransport(localAddress.copy(protocol = "test"), registry, schemeIdentifier = "test")
+      underlyingTransport.writeBehavior.pushConstant(true)
+      val protocolTransport = new PekkoProtocolTransport(
+        underlyingTransport,
+        system,
+        new PekkoProtocolSettings(system.settings.config),
+        PekkoPduProtobufCodec)
+
+      val parentProbe = TestProbe()
+      val takeOverProbe = TestProbe()
+      val replyProbe = TestProbe()
+      val echoProbe = TestProbe()
+      val echoActor = system.actorOf(
+        pekko.actor.Props(new pekko.actor.Actor {
+          override def receive: Receive = {
+            case msg => echoProbe.ref ! msg
+          }
+        }),
+        "takeover-handoff-receiver")
+
+      val firstHandle = newProtocolHandle(oldUid, underlyingTransport)
+      val writer = TestActorRef[EndpointWriter](
+        EndpointWriter.props(
+          handleOrActive = Some(firstHandle),
+          localAddress = localAddress,
+          remoteAddress = remoteAddress,
+          refuseUid = None,
+          transport = protocolTransport,
+          settings = RARP(system).provider.remoteSettings,
+          codec = PekkoPduProtobufCodec,
+          receiveBuffers = new ConcurrentHashMap[Link, ResendState],
+          reliableDeliverySupervisor = Some(parentProbe.ref)),
+        parentProbe.ref)
+
+      try {
+        // First handoff: StopReading arrives first (with empty buffer) followed by ResumeReading
+        val firstListener = Await.result(firstHandle.readHandlerPromise.future, 3.seconds)
+        val secondHandle = newProtocolHandle(newUid, underlyingTransport)
+        writer ! EndpointWriter.TakeOver(secondHandle, takeOverProbe.ref)
+        takeOverProbe.expectMsg(EndpointWriter.TookOver(writer, secondHandle))
+
+        writer ! EndpointWriter.StopReading(writer, replyProbe.ref)
+        writer.underlyingActor.buffer.size should ===(1)
+        replyProbe.expectNoMessage(50.millis)
+
+        writer ! EndpointWriter.ResumeReading
+        writer.underlyingActor.buffer.size should ===(2)
+
+        firstListener.notify(AssociationHandle.Disassociated(AssociationHandle.Unknown))
+        replyProbe.expectMsg(EndpointWriter.StoppedReading(writer))
+        val secondListener = Await.result(secondHandle.readHandlerPromise.future, 3.seconds)
+        awaitAssert({
+            writer.underlyingActor.buffer.isEmpty should ===(true)
+          }, 3.seconds)
+
+        val firstSerialized =
+          MessageSerializer.serialize(
+            system.asInstanceOf[pekko.actor.ExtendedActorSystem],
+            "resumed-after-first-handoff")
+        val firstPdu = PekkoPduProtobufCodec.constructMessage(
+          echoActor.path.address,
+          echoActor,
+          firstSerialized,
+          OptionVal.None)
+        secondListener.notify(AssociationHandle.InboundPayload(firstPdu))
+        echoProbe.expectMsg("resumed-after-first-handoff")
+
+        // Second handoff: ResumeReading arrives first (with empty buffer) followed by StopReading
+        val thirdHandle = newProtocolHandle(oldUid + newUid, underlyingTransport)
+        writer ! EndpointWriter.TakeOver(thirdHandle, takeOverProbe.ref)
+        takeOverProbe.expectMsg(EndpointWriter.TookOver(writer, thirdHandle))
+
+        writer ! EndpointWriter.ResumeReading
+        writer.underlyingActor.buffer.size should ===(1)
+
+        writer ! EndpointWriter.StopReading(writer, replyProbe.ref)
+        writer.underlyingActor.buffer.size should ===(2)
+        replyProbe.expectNoMessage(50.millis)
+
+        secondListener.notify(AssociationHandle.Disassociated(AssociationHandle.Unknown))
+        replyProbe.expectMsg(EndpointWriter.StoppedReading(writer))
+        val thirdListener = Await.result(thirdHandle.readHandlerPromise.future, 3.seconds)
+        awaitAssert({
+            writer.underlyingActor.buffer.isEmpty should ===(true)
+          }, 3.seconds)
+
+        val secondSerialized =
+          MessageSerializer.serialize(
+            system.asInstanceOf[pekko.actor.ExtendedActorSystem],
+            "suspended-after-second-handoff")
+        val secondPdu = PekkoPduProtobufCodec.constructMessage(
+          echoActor.path.address,
+          echoActor,
+          secondSerialized,
+          OptionVal.None)
+        thirdListener.notify(AssociationHandle.InboundPayload(secondPdu))
+        echoProbe.expectNoMessage(100.millis)
+
+        writer ! EndpointWriter.ResumeReading
+        echoProbe.expectMsg("suspended-after-second-handoff")
+      } finally {
+        val stopProbe = TestProbe()
+        stopProbe.watch(writer)
+        system.stop(writer)
+        stopProbe.expectTerminated(writer)
+        system.stop(echoActor)
+      }
+    }
+
+    "not recreate the writer on Ungate when StopReading cancels a pending ResumeReading while gated" in {
+      val parentProbe = TestProbe()
+      val supervisor = newSupervisor(initialUid = oldUid, parentProbe.ref)
+      try {
+        val underlying = supervisor.underlyingActor
+        val oldWriter = underlying.writer
+        val writerProbe = TestProbe()
+        val replyProbe = TestProbe()
+
+        writerProbe.watch(oldWriter)
+        supervisor.unwatch(oldWriter)
+        system.stop(oldWriter)
+        writerProbe.expectTerminated(oldWriter)
+
+        underlying.currentHandle = Some(newProtocolHandle(oldUid))
+        underlying.context.become(underlying.gated(writerTerminated = false, earlyUngateRequested = false))
+
+        supervisor.receive(EndpointWriter.ResumeReading)
+        supervisor.receive(EndpointWriter.StopReading(supervisor, replyProbe.ref))
+        replyProbe.expectMsg(EndpointWriter.StoppedReading(supervisor))
+        supervisor.receive(Terminated(oldWriter)(existenceConfirmed = true, addressTerminated = false))
+
+        val idleProbe = TestProbe()
+        supervisor.tell(ReliableDeliverySupervisor.IsIdle, idleProbe.ref)
+        idleProbe.expectMsg(ReliableDeliverySupervisor.Idle)
+        underlying.maxSilenceTimer.isDefined should ===(true)
         underlying.writer should be(oldWriter)
       } finally {
         system.stop(supervisor)
