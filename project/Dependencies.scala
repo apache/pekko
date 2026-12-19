@@ -36,7 +36,7 @@ object Dependencies {
   // (remember to also update the scala-steward pin)
   val agronaVersion = "2.7.2"
   val nettyVersion = "4.2.22.Final"
-  val logbackVersion = "1.6.8"
+  val logbackVersion = "1.6.10"
 
   val jacksonAnnotationsVersion = "2.23"
   val jacksonVersion2 = "2.23.1"
