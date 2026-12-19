@@ -30,7 +30,7 @@ import pekko.actor.{
 import pekko.pattern.internal.CircuitBreakerTelemetryProvider
 
 /**
- * Companion object providing factory methods for Circuit Breaker which runs callbacks in caller's thread
+ * ExtensionId for [[CircuitBreakersRegistry]].
  */
 object CircuitBreakersRegistry extends ExtensionId[CircuitBreakersRegistry] with ExtensionIdProvider {
 
@@ -60,7 +60,7 @@ object CircuitBreakersRegistry extends ExtensionId[CircuitBreakersRegistry] with
 }
 
 /**
- * A CircuitBreakersPanel is a central point collecting all circuit breakers in Akka.
+ * A [[CircuitBreakersRegistry]] is a central point collecting all named circuit breakers in Apache Pekko.
  */
 final class CircuitBreakersRegistry(system: ExtendedActorSystem) extends Extension {
 
