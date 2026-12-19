@@ -18,6 +18,8 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.typed.Behavior
+import pekko.actor.typed.PostStop
+import pekko.actor.typed.PreRestart
 import pekko.actor.typed.Signal
 import pekko.actor.typed.internal.PoisonPill
 import pekko.actor.typed.scaladsl.AbstractBehavior
@@ -113,6 +115,14 @@ private[pekko] class Recovering[C, S](
     case PoisonPill =>
       recoveryState = recoveryState.copy(receivedPoisonPill = true)
       this
+    case PostStop =>
+      tryReturnRecoveryPermit("PostStop")
+      setup.onSignal(recoveryState.state, PostStop, catchAndLog = true)
+      Behaviors.stopped
+    case PreRestart =>
+      tryReturnRecoveryPermit("PreRestart")
+      setup.onSignal(recoveryState.state, PreRestart, catchAndLog = true)
+      Behaviors.stopped
     case signal =>
       if (setup.onSignal(recoveryState.state, signal, catchAndLog = true)) this
       else Behaviors.unhandled

@@ -27,9 +27,11 @@ import pekko.actor.typed.BackoffSupervisorStrategy
 import pekko.actor.typed.Behavior
 import pekko.actor.typed.BehaviorInterceptor
 import pekko.actor.typed.PostStop
+import pekko.actor.typed.PreRestart
 import pekko.actor.typed.Signal
 import pekko.actor.typed.SupervisorStrategy
 import pekko.actor.typed.internal.ActorContextImpl
+import pekko.actor.typed.internal.Supervisor
 import pekko.actor.typed.scaladsl.ActorContext
 import pekko.actor.typed.scaladsl.Behaviors
 import pekko.actor.typed.scaladsl.LoggerOps
@@ -187,70 +189,70 @@ private[pekko] final case class EventSourcedBehaviorImpl[Command, Event, State](
     // do this once, even if the actor is restarted
     initialize(context.asScala)
 
-    Behaviors
-      .supervise {
-        Behaviors.setup[Command] { _ =>
-          val eventSourcedSetup = new BehaviorSetup(
-            ctx.asInstanceOf[ActorContext[InternalProtocol]],
-            persistenceId,
-            emptyState,
-            commandHandler,
-            eventHandler,
-            WriterIdentity.newIdentity(),
-            actualSignalHandler,
-            tagger,
-            eventAdapter,
-            snapshotAdapter,
-            snapshotWhen,
-            recovery,
-            retention,
-            holdingRecoveryPermit = false,
-            settings = settings,
-            stashState = stashState,
-            replication = replication,
-            publishEvents = publishEvents,
-            internalLoggerFactory = () => internalLogger(),
-            retentionInProgress = false)
+    Supervisor.applyWithExternalStash[Command, JournalFailureException](
+      Behaviors.setup[Command] { _ =>
+        val eventSourcedSetup = new BehaviorSetup(
+          ctx.asInstanceOf[ActorContext[InternalProtocol]],
+          persistenceId,
+          emptyState,
+          commandHandler,
+          eventHandler,
+          WriterIdentity.newIdentity(),
+          actualSignalHandler,
+          tagger,
+          eventAdapter,
+          snapshotAdapter,
+          snapshotWhen,
+          recovery,
+          retention,
+          holdingRecoveryPermit = false,
+          settings = settings,
+          stashState = stashState,
+          replication = replication,
+          publishEvents = publishEvents,
+          internalLoggerFactory = () => internalLogger(),
+          retentionInProgress = false)
 
-          // needs to accept Any since we also can get messages from the journal
-          // not part of the user facing Command protocol
-          def interceptor: BehaviorInterceptor[Any, InternalProtocol] = new BehaviorInterceptor[Any, InternalProtocol] {
+        // needs to accept Any since we also can get messages from the journal
+        // not part of the user facing Command protocol
+        def interceptor: BehaviorInterceptor[Any, InternalProtocol] = new BehaviorInterceptor[Any, InternalProtocol] {
 
-            import BehaviorInterceptor._
-            override def aroundReceive(
-                ctx: typed.TypedActorContext[Any],
-                msg: Any,
-                target: ReceiveTarget[InternalProtocol]): Behavior[InternalProtocol] = {
-              val innerMsg = msg match {
-                case res: JournalProtocol.Response           => InternalProtocol.JournalResponse(res)
-                case res: SnapshotProtocol.Response          => InternalProtocol.SnapshotterResponse(res)
-                case RecoveryPermitter.RecoveryPermitGranted => InternalProtocol.RecoveryPermitGranted
-                case internal: InternalProtocol              => internal // such as RecoveryTickEvent
-                case cmd                                     => InternalProtocol.IncomingCommand(cmd.asInstanceOf[Command])
-              }
-              target(ctx, innerMsg)
+          import BehaviorInterceptor._
+          override def aroundReceive(
+              ctx: typed.TypedActorContext[Any],
+              msg: Any,
+              target: ReceiveTarget[InternalProtocol]): Behavior[InternalProtocol] = {
+            val innerMsg = msg match {
+              case res: JournalProtocol.Response           => InternalProtocol.JournalResponse(res)
+              case res: SnapshotProtocol.Response          => InternalProtocol.SnapshotterResponse(res)
+              case RecoveryPermitter.RecoveryPermitGranted => InternalProtocol.RecoveryPermitGranted
+              case internal: InternalProtocol              => internal // such as RecoveryTickEvent
+              case cmd                                     => InternalProtocol.IncomingCommand(cmd.asInstanceOf[Command])
             }
-
-            override def aroundSignal(
-                ctx: typed.TypedActorContext[Any],
-                signal: Signal,
-                target: SignalTarget[InternalProtocol]): Behavior[InternalProtocol] = {
-              if (signal == PostStop) {
-                eventSourcedSetup.cancelRecoveryTimer()
-                // clear stash to be GC friendly
-                stashState.clearStashBuffers()
-              }
-              target(ctx, signal)
-            }
-
-            override def toString: String = "EventSourcedBehaviorInterceptor"
+            target(ctx, innerMsg)
           }
 
-          Behaviors.intercept(() => interceptor)(RequestingRecoveryPermit(eventSourcedSetup)).narrow
+          override def aroundSignal(
+              ctx: typed.TypedActorContext[Any],
+              signal: Signal,
+              target: SignalTarget[InternalProtocol]): Behavior[InternalProtocol] = {
+            if (signal == PostStop) {
+              eventSourcedSetup.cancelRecoveryTimer()
+              // clear stash to be GC friendly
+              stashState.clearStashBuffers()
+            } else if (signal == PreRestart) {
+              eventSourcedSetup.cancelRecoveryTimer()
+            }
+            target(ctx, signal)
+          }
+
+          override def toString: String = "EventSourcedBehaviorInterceptor"
         }
 
-      }
-      .onFailure[JournalFailureException](supervisionStrategy)
+        Behaviors.intercept(() => interceptor)(RequestingRecoveryPermit(eventSourcedSetup)).narrow
+      },
+      supervisionStrategy,
+      () => !stashState.internalStashBuffer.isEmpty || stashState.isUnstashAllInProgress)
   }
 
   @InternalStableApi

@@ -118,7 +118,13 @@ private[pekko] object Running {
       case get: GetPersistenceIdForTestKit      => onGetPersistenceId(get)
       case get: GetState[S @unchecked]          => onGetState(get)
       case get: GetStateWithReply[S @unchecked] => onGetStateWithReply(get)
-      case _                                    => Behaviors.unhandled
+      case _                                    =>
+        if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+          Behaviors.stopped
+        else if (!isInternalStashEmpty || isUnstashAllInProgress)
+          tryUnstashOne(this)
+        else
+          Behaviors.unhandled
     }
 
     override def onSignal: PartialFunction[Signal, Behavior[InternalProtocol]] = {
@@ -185,18 +191,27 @@ private[pekko] object Running {
     // Used by DurableStateBehaviorTestKit to retrieve the persistence id.
     def onGetPersistenceId(get: GetPersistenceIdForTestKit): Behavior[InternalProtocol] = {
       get.replyTo ! setup.persistenceId
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     def onGetState(get: GetState[S]): Behavior[InternalProtocol] = {
       get.replyTo ! state.state
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     // Used by DurableStateBehaviorTestKit to retrieve the state.
     def onGetStateWithReply(get: GetStateWithReply[S]): Behavior[InternalProtocol] = {
       get.replyTo ! GetStateReply(state.state)
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     private def handlePersist(

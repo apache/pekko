@@ -44,7 +44,13 @@ import org.slf4j.event.Level
  */
 @InternalApi private[pekko] object Supervisor {
   def apply[T, Thr <: Throwable](initialBehavior: Behavior[T], strategy: SupervisorStrategy)(
-      implicit ev: ClassTag[Thr]): Behavior[T] = {
+      implicit ev: ClassTag[Thr]): Behavior[T] =
+    applyWithExternalStash(initialBehavior, strategy, RestartSupervisor.NoExternalStash)
+
+  private[pekko] def applyWithExternalStash[T, Thr <: Throwable](
+      initialBehavior: Behavior[T],
+      strategy: SupervisorStrategy,
+      hasExternalStash: () => Boolean)(implicit ev: ClassTag[Thr]): Behavior[T] = {
     if (initialBehavior.isInstanceOf[scaladsl.AbstractBehavior[?]] ||
       initialBehavior
         .isInstanceOf[javadsl.AbstractBehavior[?]]) {
@@ -55,7 +61,8 @@ import org.slf4j.event.Level
 
     strategy match {
       case r: RestartOrBackoff =>
-        Behaviors.intercept[Any, T](() => new RestartSupervisor(initialBehavior, r))(initialBehavior).narrow
+        Behaviors.intercept[Any, T](() => new RestartSupervisor(initialBehavior, r, hasExternalStash))(
+          initialBehavior).narrow
       case r: Resume =>
         // stateless so safe to share
         Behaviors.intercept[Any, T](() => new ResumeSupervisor(r))(initialBehavior).narrow
@@ -183,6 +190,8 @@ private class ResumeSupervisor[T, Thr <: Throwable: ClassTag](ss: Resume) extend
 
 private object RestartSupervisor {
 
+  val NoExternalStash: () => Boolean = () => false
+
   /**
    * Calculates an exponential back off delay.
    */
@@ -207,18 +216,53 @@ private object RestartSupervisor {
       with DeadLetterSuppression
 }
 
-private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior[T], strategy: RestartOrBackoff)
+private class RestartSupervisor[T, Thr <: Throwable](
+    initial: Behavior[T],
+    strategy: RestartOrBackoff,
+    hasExternalStash: () => Boolean)(implicit ev: ClassTag[Thr])
     extends AbstractSupervisor[T, Thr](strategy) {
   import RestartSupervisor._
+
+  def this(initial: Behavior[T], strategy: RestartOrBackoff)(implicit ev: ClassTag[Thr]) =
+    this(initial, strategy, RestartSupervisor.NoExternalStash)(ev)
 
   private var restartingInProgress: OptionVal[(StashBuffer[Any], Set[ActorRef[Nothing]])] = OptionVal.None
   private var restartCount: Int = 0
   private var gotScheduledRestart = true
   private var deadline: OptionVal[Deadline] = OptionVal.None
+  private var receivedPoisonPill = false
 
   private def deadlineHasTimeLeft: Boolean = deadline match {
     case OptionVal.Some(d) => d.hasTimeLeft()
     case _                 => true
+  }
+
+  private def shouldStopOnPoisonPill: Boolean = {
+    if (!receivedPoisonPill || hasExternalStash()) false
+    else
+      restartingInProgress match {
+        case OptionVal.Some((stashBuffer, _)) => stashBuffer.isEmpty
+        case _                                => true
+      }
+  }
+
+  private def stopOnPoisonPill(
+      ctx: TypedActorContext[Any],
+      activeToStop: OptionVal[Behavior[Any]] = OptionVal.None): Behavior[T] = {
+    restartingInProgress match {
+      case OptionVal.Some((stashBuffer, _)) => stashBuffer.clear()
+      case _                                =>
+    }
+    restartingInProgress = OptionVal.None
+    activeToStop match {
+      case OptionVal.Some(active) if Behavior.isAlive(active) =>
+        BehaviorImpl.stopped[T] { () =>
+          Behavior.interpretSignal(active, ctx, PostStop)
+          ()
+        }
+      case _ =>
+        BehaviorImpl.stopped
+    }
   }
 
   override def aroundSignal(ctx: TypedActorContext[Any], signal: Signal, target: SignalTarget[T]): Behavior[T] = {
@@ -232,7 +276,7 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
                 gotScheduledRestart = true
                 Behaviors.same
               } else
-                restartCompleted(ctx)
+                restartCompleted(ctx, fromEmptyBehavior = true)
 
             case _ =>
               throw new IllegalStateException("Unexpected ScheduledRestart when restart not in progress")
@@ -253,6 +297,30 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
           super.aroundSignal(ctx, signal, target)
         }
 
+      case p: PoisonPill =>
+        restartingInProgress match {
+          case OptionVal.Some((stashBuffer, _)) =>
+            receivedPoisonPill = true
+            if (stashBuffer.isEmpty && !hasExternalStash()) {
+              stopOnPoisonPill(ctx)
+            } else {
+              // Keep pre-PoisonPill stashed work so it can be processed on restart, then stop.
+              // PoisonPill is tracked separately instead of being stashed so it is never dropped on stash overflow
+              // and never bypassed by StashBufferImpl.unstashAll.
+              Behaviors.same
+            }
+          case _ =>
+            val previousRestartCount = restartCount
+            // Record before invoking target so a synchronous restart triggered while handling PoisonPill
+            // still observes receivedPoisonPill = true.
+            receivedPoisonPill = true
+            val next = super.aroundSignal(ctx, p, target)
+            if (Behavior.isUnhandled(next) && restartCount == previousRestartCount) {
+              receivedPoisonPill = false
+            }
+            next
+        }
+
       case _ =>
         restartingInProgress match {
           case OptionVal.Some((stashBuffer, children)) =>
@@ -260,18 +328,29 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
               case Terminated(ref) if strategy.stopChildren && children(ref) =>
                 val remainingChildren = children - ref
                 if (remainingChildren.isEmpty && gotScheduledRestart) {
-                  restartCompleted(ctx)
+                  restartCompleted(ctx, fromEmptyBehavior = true)
                 } else {
                   restartingInProgress = OptionVal.Some((stashBuffer, remainingChildren))
                   Behaviors.same
                 }
 
+              case PostStop =>
+                stashBuffer.clear()
+                restartingInProgress = OptionVal.None
+                super.aroundSignal(ctx, signal, target)
+
               case _ =>
-                if (stashBuffer.isFull)
-                  dropped(ctx, signal)
-                else
-                  stashBuffer.stash(signal)
-                Behaviors.same
+                if (receivedPoisonPill) {
+                  // Return Behaviors.same (not unhandled) so non-child Terminated signals do not trigger
+                  // DeathPactException while waiting to drain pre-PoisonPill stashed work.
+                  Behaviors.same
+                } else {
+                  if (stashBuffer.isFull)
+                    dropped(ctx, signal)
+                  else
+                    stashBuffer.stash(signal)
+                  Behaviors.same
+                }
             }
           case _ =>
             super.aroundSignal(ctx, signal, target)
@@ -283,11 +362,15 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
     val m = msg.asInstanceOf[T]
     restartingInProgress match {
       case OptionVal.Some((stashBuffer, _)) =>
-        if (stashBuffer.isFull)
-          dropped(ctx, m)
-        else
-          stashBuffer.stash(m)
-        Behaviors.same
+        if (receivedPoisonPill) {
+          Behaviors.unhandled
+        } else {
+          if (stashBuffer.isFull)
+            dropped(ctx, m)
+          else
+            stashBuffer.stash(m)
+          Behaviors.same
+        }
       case _ =>
         try {
           target(ctx, m)
@@ -333,7 +416,10 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
       })
   }
 
-  private def handleException(ctx: TypedActorContext[Any], signalRestart: Throwable => Unit): Catcher[Behavior[T]] = {
+  private def handleException(
+      ctx: TypedActorContext[Any],
+      signalRestart: Throwable => Unit,
+      activeBehaviorOnStop: Throwable => OptionVal[Behavior[Any]] = _ => OptionVal.None): Catcher[Behavior[T]] = {
     case NonFatal(t) if isInstanceOfTheThrowableClass(t) =>
       ctx.asScala.cancelAllTimers()
       val limited = strategy match {
@@ -348,6 +434,12 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
             BehaviorImpl.failed(t)
         }
 
+      } else if (shouldStopOnPoisonPill) {
+        strategy match {
+          case _: Backoff => log(ctx, t, restartCount + 1)
+          case _: Restart => log(ctx, t)
+        }
+        stopOnPoisonPill(ctx, activeBehaviorOnStop(t))
       } else {
         try signalRestart(t)
         catch {
@@ -364,40 +456,44 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
       case _: Restart => log(ctx, reason)
     }
 
-    val currentRestartCount = restartCount
-    updateRestartCount()
+    if (shouldStopOnPoisonPill) {
+      stopOnPoisonPill(ctx)
+    } else {
+      val currentRestartCount = restartCount
+      updateRestartCount()
 
-    val childrenToStop = if (strategy.stopChildren) ctx.asScala.children.toSet else Set.empty[ActorRef[Nothing]]
-    stopChildren(ctx, childrenToStop)
+      val childrenToStop = if (strategy.stopChildren) ctx.asScala.children.toSet else Set.empty[ActorRef[Nothing]]
+      stopChildren(ctx, childrenToStop)
 
-    val stashCapacity =
-      if (strategy.stashCapacity >= 0) strategy.stashCapacity
-      else ctx.asScala.system.settings.RestartStashCapacity
-    // new generate only if first time or there has been reset to None
-    restartingInProgress = restartingInProgress match {
-      case OptionVal.Some((stashBuffer, _)) =>
-        // keep stashBuffer when exception throw again
-        OptionVal.Some((stashBuffer, childrenToStop))
-      case _ =>
-        OptionVal.Some(
-          (StashBuffer[Any](ctx.asScala.asInstanceOf[scaladsl.ActorContext[Any]], stashCapacity), childrenToStop))
-    }
-    strategy match {
-      case backoff: Backoff =>
-        val restartDelay =
-          calculateDelay(currentRestartCount, backoff.minBackoff, backoff.maxBackoff, backoff.randomFactor)
-        gotScheduledRestart = false
-        ctx.asScala.scheduleOnce(restartDelay, ctx.asScala.self, ScheduledRestart(this))
-        Behaviors.empty
-      case _: Restart =>
-        if (childrenToStop.isEmpty)
-          restartCompleted(ctx)
-        else
-          Behaviors.empty // wait for termination of children
+      val stashCapacity =
+        if (strategy.stashCapacity >= 0) strategy.stashCapacity
+        else ctx.asScala.system.settings.RestartStashCapacity
+      // new generate only if first time or there has been reset to None
+      restartingInProgress = restartingInProgress match {
+        case OptionVal.Some((stashBuffer, _)) =>
+          // keep stashBuffer when exception throw again
+          OptionVal.Some((stashBuffer, childrenToStop))
+        case _ =>
+          OptionVal.Some(
+            (StashBuffer[Any](ctx.asScala.asInstanceOf[scaladsl.ActorContext[Any]], stashCapacity), childrenToStop))
+      }
+      strategy match {
+        case backoff: Backoff =>
+          val restartDelay =
+            calculateDelay(currentRestartCount, backoff.minBackoff, backoff.maxBackoff, backoff.randomFactor)
+          gotScheduledRestart = false
+          ctx.asScala.scheduleOnce(restartDelay, ctx.asScala.self, ScheduledRestart(this))
+          Behaviors.empty
+        case _: Restart =>
+          if (childrenToStop.isEmpty)
+            restartCompleted(ctx, fromEmptyBehavior = false)
+          else
+            Behaviors.empty // wait for termination of children
+      }
     }
   }
 
-  private def restartCompleted(ctx: TypedActorContext[Any]): Behavior[T] = {
+  private def restartCompleted(ctx: TypedActorContext[Any], fromEmptyBehavior: Boolean): Behavior[T] = {
     // probably already done, but doesn't hurt to make sure they are canceled
     ctx.asScala.cancelAllTimers()
 
@@ -408,21 +504,55 @@ private class RestartSupervisor[T, Thr <: Throwable: ClassTag](initial: Behavior
       case _: Restart =>
     }
 
+    var activeBehavior: OptionVal[Behavior[Any]] = OptionVal.None
+
     try {
       val newBehavior = Behavior.validateAsInitial(Behavior.start(initial, ctx.asInstanceOf[TypedActorContext[T]]))
-      val nextBehavior = restartingInProgress match {
+      activeBehavior = OptionVal.Some(newBehavior.unsafeCast)
+      val unstashedBehavior: Behavior[Any] = restartingInProgress match {
         case OptionVal.Some((stashBuffer, _)) =>
           val behavior = stashBuffer.unstashAll(newBehavior.unsafeCast)
           // reset stash state if not more exception throw
           restartingInProgress = OptionVal.None
           behavior
-        case _ => newBehavior
+        case _ => newBehavior.unsafeCast
       }
+      val nextBehavior: Behavior[Any] =
+        if (receivedPoisonPill && Behavior.isAlive(unstashedBehavior)) {
+          val started = Behavior.start(unstashedBehavior, ctx)
+          activeBehavior = OptionVal.Some(started)
+          if (Behavior.isAlive(started)) {
+            val poisoned = Behavior.interpretSignal(started, ctx, PoisonPill)
+            if (Behavior.isUnhandled(poisoned))
+              if (fromEmptyBehavior)
+                BehaviorImpl.stopped[Any] { () =>
+                  Behavior.interpretSignal(started, ctx, PostStop)
+                  ()
+                }
+              else BehaviorImpl.stopped[Any]
+            else if (poisoned._tag == BehaviorTags.StoppedBehavior) {
+              if (fromEmptyBehavior) {
+                val stopped = poisoned.asInstanceOf[BehaviorImpl.StoppedBehavior[Any]]
+                BehaviorImpl.stopped[Any] { () =>
+                  Behavior.interpretSignal(started, ctx, PostStop)
+                  stopped.onPostStop(ctx)
+                }
+              } else poisoned
+            } else if (poisoned == BehaviorImpl.same) started
+            else poisoned
+          } else started
+        } else unstashedBehavior
       nextBehavior.narrow
-    } catch handleException(ctx,
+    } catch handleException(
+        ctx,
         signalRestart = {
           case e: UnstashException[Any] @unchecked => Behavior.interpretSignal(e.behavior, ctx, PreRestart)
           case _                                   => ()
+        },
+        activeBehaviorOnStop = {
+          case e: UnstashException[Any] @unchecked if fromEmptyBehavior => OptionVal.Some(e.behavior)
+          case _ if fromEmptyBehavior                                   => activeBehavior
+          case _                                                        => OptionVal.None
         })
   }
 

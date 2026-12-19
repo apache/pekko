@@ -520,6 +520,303 @@ class InterceptSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike with 
       ref.unsafeUpcast ! PoisonPill
       probe.expectTerminated(ref, probe.remainingOrDefault)
     }
+
+    "stop immediately on PoisonPill received during restartWithBackoff when stash is empty" in {
+      val probe = createTestProbe[String]()
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            probe.ref ! "started"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException("boom")
+                case msg    =>
+                  probe.ref ! msg
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PreRestart) =>
+                  probe.ref ! "preRestart"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! "postStop"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](
+            SupervisorStrategy.restartWithBackoff(10.seconds, 10.seconds, 0.0).withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started")
+      ref ! "fail"
+      probe.expectMessage("preRestart")
+
+      // Send PoisonPill during the 10s backoff window; it must stop immediately rather than waiting 10s or staying alive
+      ref.unsafeUpcast[Any] ! PoisonPill
+      probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "stop immediately on PoisonPill received during restartWithBackoff with stashCapacity = 0" in {
+      val probe = createTestProbe[String]()
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            probe.ref ! "started"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException("boom")
+                case msg    =>
+                  probe.ref ! msg
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PreRestart) =>
+                  probe.ref ! "preRestart"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](
+            SupervisorStrategy
+              .restartWithBackoff(10.seconds, 10.seconds, 0.0)
+              .withStashCapacity(0)
+              .withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started")
+      ref ! "fail"
+      probe.expectMessage("preRestart")
+
+      ref.unsafeUpcast[Any] ! PoisonPill
+      probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "process pre-PoisonPill stashed messages after restartWithBackoff, discard later ones, and stop even when stash is full" in {
+      val probe = createTestProbe[String]()
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            probe.ref ! "started"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException("boom")
+                case msg    =>
+                  probe.ref ! msg
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PreRestart) =>
+                  probe.ref ! "preRestart"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! "postStop"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](
+            SupervisorStrategy
+              .restartWithBackoff(300.millis, 300.millis, 0.0)
+              .withStashCapacity(1)
+              .withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started")
+      ref ! "fail"
+      probe.expectMessage("preRestart")
+
+      // Fill the backoff stash (capacity = 1), then send PoisonPill, then send a post-PoisonPill message
+      ref ! "before-poison"
+      ref.unsafeUpcast[Any] ! PoisonPill
+      ref ! "after-poison"
+
+      probe.expectMessage("started")
+      probe.expectMessage("before-poison")
+      probe.expectMessage("postStop")
+      probe.expectTerminated(ref, 3.seconds)
+      probe.expectNoMessage(100.millis)
+    }
+
+    "preserve PoisonPill intent across synchronous restart when inner behavior handles PoisonPill and then fails" in {
+      val probe = createTestProbe[String]()
+      var generation = 0
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            generation += 1
+            val currentGen = generation
+            probe.ref ! s"started-$currentGen"
+            var gotPoisonPill = false
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException("boom")
+                case "done" =>
+                  probe.ref ! s"done-$currentGen-$gotPoisonPill"
+                  if (gotPoisonPill) Behaviors.stopped else Behaviors.same
+                case msg =>
+                  probe.ref ! s"$msg-$currentGen"
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PoisonPill) =>
+                  gotPoisonPill = true
+                  probe.ref ! s"poison-$currentGen"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! s"postStop-$currentGen"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](SupervisorStrategy.restart.withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started-1")
+
+      // Inner behavior defers PoisonPill, then crashes before stopping
+      ref.unsafeUpcast[Any] ! PoisonPill
+      probe.expectMessage("poison-1")
+      ref ! "fail"
+
+      // Because there is no stashed work, RestartSupervisor stops cleanly instead of restarting and losing PoisonPill
+      probe.expectMessage("postStop-1")
+      probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "not throw DeathPactException when a watched non-child terminates during backoff after PoisonPill" in {
+      val probe = createTestProbe[String]()
+      val watched = spawn(Behaviors.receiveMessage[String] {
+        case "stop" => Behaviors.stopped
+        case _      => Behaviors.same
+      })
+
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { ctx =>
+            ctx.watch(watched)
+            probe.ref ! "started"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException("boom")
+                case msg    =>
+                  probe.ref ! msg
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, Terminated(_)) =>
+                  probe.ref ! "terminated"
+                  Behaviors.same
+                case (_, PreRestart) =>
+                  probe.ref ! "preRestart"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! "postStop"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](
+            SupervisorStrategy.restartWithBackoff(300.millis, 300.millis, 0.0).withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started")
+      ref ! "fail"
+      probe.expectMessage("preRestart")
+
+      // Stash a message before PoisonPill, then send PoisonPill, then stop the watched actor during backoff
+      ref ! "before-poison"
+      ref.unsafeUpcast[Any] ! PoisonPill
+      watched ! "stop"
+      probe.expectTerminated(watched, 3.seconds)
+
+      // Must NOT crash with DeathPactException; must restart, process "before-poison", emit postStop, and stop cleanly
+      probe.expectMessage("started")
+      probe.expectMessage("before-poison")
+      probe.expectMessage("postStop")
+      probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "deliver PostStop to newly started behavior when last unstashed message throws after PoisonPill" in {
+      val probe = createTestProbe[String]()
+      var gen = 0
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            gen += 1
+            val currentGen = gen
+            probe.ref ! s"started-$currentGen"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                case msg    =>
+                  probe.ref ! s"$msg-$currentGen"
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PreRestart) =>
+                  probe.ref ! s"preRestart-$currentGen"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! s"postStop-$currentGen"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](
+            SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started-1")
+      ref ! "fail"
+      probe.expectMessage("preRestart-1")
+
+      // Stash "fail" before PoisonPill so generation 2 throws while processing the last unstashed message
+      ref ! "fail"
+      ref.unsafeUpcast[Any] ! PoisonPill
+
+      probe.expectMessage("started-2")
+      probe.expectMessage("postStop-2")
+      probe.expectTerminated(ref, 3.seconds)
+    }
+
+    "deliver PostStop to newly started behavior when handling deferred PoisonPill throws after restart" in {
+      val probe = createTestProbe[String]()
+      var gen = 0
+      val behavior: Behavior[String] = Behaviors.intercept(() => new PoisonPillInterceptor[String])(
+        Behaviors
+          .supervise[String](Behaviors.setup { _ =>
+            gen += 1
+            val currentGen = gen
+            probe.ref ! s"started-$currentGen"
+            Behaviors
+              .receiveMessage[String] {
+                case "fail" => throw new RuntimeException(s"boom-$currentGen")
+                case msg    =>
+                  probe.ref ! s"$msg-$currentGen"
+                  Behaviors.same
+              }
+              .receiveSignal {
+                case (_, PoisonPill) =>
+                  throw new RuntimeException(s"poison-boom-$currentGen")
+                case (_, PreRestart) =>
+                  probe.ref ! s"preRestart-$currentGen"
+                  Behaviors.same
+                case (_, PostStop) =>
+                  probe.ref ! s"postStop-$currentGen"
+                  Behaviors.same
+              }
+          })
+          .onFailure[RuntimeException](
+            SupervisorStrategy.restartWithBackoff(150.millis, 150.millis, 0.0).withLoggingEnabled(false)))
+
+      val ref = spawn(behavior)
+      probe.expectMessage("started-1")
+      ref ! "fail"
+      probe.expectMessage("preRestart-1")
+
+      ref ! "ok"
+      ref.unsafeUpcast[Any] ! PoisonPill
+
+      probe.expectMessage("started-2")
+      probe.expectMessage("ok-2")
+      probe.expectMessage("postStop-2")
+      probe.expectTerminated(ref, 3.seconds)
+    }
   }
 
 }
