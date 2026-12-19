@@ -105,6 +105,26 @@ final class SubFlow[In, Out, Mat](
     new Flow(delegate.concatSubstreams)
 
   /**
+   * Flatten the sub-flows back into the super-flow by concatenating them in substream order
+   * while allowing up to `parallelism` substreams to be materialized and run concurrently.
+   *
+   * Elements from substream `n + 1` are not emitted until substream `n` has completed,
+   * preserving strict substream ordering while allowing asynchronous or buffered work
+   * inside up to `parallelism` substreams to overlap.
+   *
+   * WARNING: Like `concatSubstreams()`, this is usually a bad idea when combined with `groupBy`
+   * because it can still deadlock even when `parallelism >= maxSubstreams` — elements produced
+   * by a non-head group are held back until the head group completes, which can back-pressure
+   * `groupBy` and stall the head group. Prefer this operator with `splitWhen` or `splitAfter`.
+   *
+   * When `parallelism == 1`, this is equivalent to `concatSubstreams()`.
+   *
+   * @since 2.1.0
+   */
+  def concatSubstreams(parallelism: Int): Flow[In, Out, Mat] =
+    new Flow(delegate.concatSubstreams(parallelism))
+
+  /**
    * Transform this [[Flow]] by appending the given processing steps.
    *
    * {{{
