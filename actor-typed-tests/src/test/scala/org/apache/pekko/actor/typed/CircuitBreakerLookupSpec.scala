@@ -20,7 +20,7 @@ package org.apache.pekko.actor.typed
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.actor.ClassicActorSystemProvider
+import pekko.actor.{ ClassicActorSystemProvider, ExtendedActorSystem }
 import pekko.actor.testkit.typed.scaladsl.{ LogCapturing, ScalaTestWithActorTestKit }
 import pekko.pattern.CircuitBreaker
 
@@ -71,6 +71,20 @@ class CircuitBreakerLookupSpec
       fromJavaClassic shouldBe theSameInstanceAs(fromImplicitSystem)
       other should not be theSameInstanceAs(fromImplicitSystem)
       other.resetTimeout should ===(15.seconds)
+    }
+
+    "require explicit system when both implicit ExtendedActorSystem and typed ActorSystem are in scope" in {
+      val expected = CircuitBreaker("identified")
+      val (fromTyped, fromExtended) = {
+        implicit val typedSystem: ActorSystem[?] = system
+        implicit val extendedSystem: ExtendedActorSystem = system.classicSystem.asInstanceOf[ExtendedActorSystem]
+
+        "CircuitBreaker(\"identified\")" shouldNot compile
+        (CircuitBreaker("identified")(typedSystem), CircuitBreaker("identified")(extendedSystem))
+      }
+
+      fromTyped shouldBe theSameInstanceAs(expected)
+      fromExtended shouldBe theSameInstanceAs(expected)
     }
   }
 }
