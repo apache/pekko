@@ -421,7 +421,8 @@ class ReliableDeliverySupervisorSpec extends PekkoSpec(ReliableDeliverySuperviso
         replyProbe.expectMsg(EndpointWriter.StoppedReading(supervisor))
         deadLetterProbe.expectNoMessage(100.millis)
       } finally {
-        system.eventStream.unsubscribe(deadLetterProbe.ref)\n      }
+        system.eventStream.unsubscribe(deadLetterProbe.ref)
+      }
     }
 
     "recreate the writer after Terminated when ResumeReading arrived while gated before writer termination" in {
