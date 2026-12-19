@@ -606,6 +606,9 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * INTERNAL API
    */
   private var _interpreter: GraphInterpreter = _
+  // Fast-path count of outlets currently holding an Emitting handler so emit/setHandler/complete
+  // avoid reading handlers() or performing handler type checks when no emission is suspended.
+  private var activeEmittings: Int = 0
 
   /**
    * INTERNAL API
@@ -706,8 +709,21 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   /**
    * Assigns callbacks for the events for an [[Outlet]]
    */
-  final protected def setHandler(out: Outlet[?], handler: OutHandler): Unit = {
-    handlers(out.id + inCount) = handler
+  final protected def setHandler(out: Outlet[?], handler: OutHandler): Unit =
+    if (activeEmittings == 0) installHandler(out, handler)
+    else
+      rawHandler(out) match {
+        case e: Emitting[?] if e.inCallback => e.previous = handler
+        case _                              => installHandler(out, handler)
+      }
+
+  private def installHandler(out: Outlet[?], handler: OutHandler): Unit = {
+    val idx = out.id + inCount
+    val wasEmitting = activeEmittings > 0 && handlers(idx).isInstanceOf[Emitting[?]]
+    val isEmitting = handler.isInstanceOf[Emitting[?]]
+    if (wasEmitting && !isEmitting) activeEmittings -= 1
+    else if (!wasEmitting && isEmitting) activeEmittings += 1
+    handlers(idx) = handler
     if (_interpreter ne null) _interpreter.setHandler(conn(out), handler)
   }
 
@@ -717,15 +733,26 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   /**
    * Retrieves the current callback for the events on the given [[Outlet]]
    */
-  final protected def getHandler(out: Outlet[?]): OutHandler = {
-    handlers(out.id + inCount).asInstanceOf[OutHandler]
-  }
+  final protected def getHandler(out: Outlet[?]): OutHandler =
+    if (activeEmittings == 0) rawHandler(out).asInstanceOf[OutHandler]
+    else
+      rawHandler(out) match {
+        case e: Emitting[?] if e.inCallback => e.previous
+        case other                          => other.asInstanceOf[OutHandler]
+      }
+
+  // Avoid casting to the OutHandler interface on hot-path checks (e.g. emit/setHandler/complete),
+  // which would otherwise trigger secondary-super checkcast pollution on stages implementing both
+  // InHandler and OutHandler.
+  private def rawHandler(out: Outlet[?]): AnyRef = handlers(out.id + inCount).asInstanceOf[AnyRef]
 
   private def getNonEmittingHandler(out: Outlet[?]): OutHandler =
-    getHandler(out) match {
-      case e: Emitting[?] => e.previous
-      case other          => other
-    }
+    if (activeEmittings == 0) rawHandler(out).asInstanceOf[OutHandler]
+    else
+      rawHandler(out) match {
+        case e: Emitting[?] => e.previous
+        case other          => other.asInstanceOf[OutHandler]
+      }
 
   /**
    * Requests an element on the given port. Calling this method twice before an element arrived will fail.
@@ -918,10 +945,12 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * Signals that there will be no more elements emitted on the given port.
    */
   final protected def complete[T](out: Outlet[T]): Unit =
-    getHandler(out) match {
-      case e: Emitting[T @unchecked] => e.addFollowUp(new EmittingCompletion[T](e.out, e.previous))
-      case _                         => interpreter.complete(conn(out))
-    }
+    if (activeEmittings == 0) interpreter.complete(conn(out))
+    else
+      rawHandler(out) match {
+        case e: Emitting[?] => e.completeAfterEmission = true
+        case _              => interpreter.complete(conn(out))
+      }
 
   /**
    * Signals failure through the given port.
@@ -979,8 +1008,8 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
         interpreter.fail(portToConn(i), optionalFailureCause.get)
       else
         handlers(i) match {
-          case e: Emitting[Any @unchecked] => e.addFollowUp(new EmittingCompletion[Any](e.out, e.previous))
-          case _                           => interpreter.complete(portToConn(i))
+          case e: Emitting[?] => e.completeAfterEmission = true
+          case _              => interpreter.complete(portToConn(i))
         }
       i += 1
     }
@@ -1207,7 +1236,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    */
   final protected def emitMultiple[T](out: Outlet[T], elems: Iterator[T], andThen: () => Unit): Unit =
     if (elems.hasNext) {
-      if (isAvailable(out)) {
+      if (canEmitImmediately(out)) {
         push(out, elems.next())
         if (elems.hasNext)
           setOrAddEmitting(out, new EmittingIterator[T](out, elems, getNonEmittingHandler(out), andThen))
@@ -1228,7 +1257,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    */
   final protected def emitMultiple[T](out: Outlet[T], elems: Spliterator[T], andThen: () => Unit): Unit = {
     val iter = new EmittingSpliterator[T](out, elems, getNonEmittingHandler(out), andThen)
-    if (isAvailable(out)) {
+    if (canEmitImmediately(out)) {
       if (!iter.tryPush()) {
         andThen()
       } else {
@@ -1255,7 +1284,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * signal (before invoking the `andThen` function).
    */
   final protected def emit[T](out: Outlet[T], elem: T, andThen: () => Unit): Unit =
-    if (isAvailable(out)) {
+    if (canEmitImmediately(out)) {
       push(out, elem)
       andThen()
     } else {
@@ -1277,82 +1306,67 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   /**
    * Abort outstanding (suspended) emissions for the given outlet, if there are any.
    * This will reinstall the replaced handler that was in effect before the `emit`
-   * call.
+   * call. If completion was already requested on `out` (via `complete(out)` or
+   * `completeStage()`), aborting pending emissions completes the outlet rather
+   * than retracting the completion.
    */
   final protected def abortEmitting(out: Outlet[?]): Unit =
-    getHandler(out) match {
-      case e: Emitting[?] => setHandler(out, e.previous)
-      case _              =>
-    }
+    if (activeEmittings > 0)
+      rawHandler(out) match {
+        case e: Emitting[?] =>
+          installHandler(out, e.previous)
+          // Aborting queued elements must not retract an already requested completion.
+          if (e.completeAfterEmission) complete(out)
+        case _ =>
+      }
+
+  // An exhausted spliterator can leave a pull outstanding while older emissions are queued.
+  private def canEmitImmediately(out: Outlet[?]): Boolean =
+    isAvailable(out) && (activeEmittings == 0 || !rawHandler(out).isInstanceOf[Emitting[?]])
 
   private def setOrAddEmitting[T](out: Outlet[T], next: Emitting[T]): Unit =
-    getHandler(out) match {
+    rawHandler(out) match {
       case e: Emitting[?] => e.asInstanceOf[Emitting[T]].addFollowUp(next)
-      case _              => setHandler(out, next)
+      case _              => installHandler(out, next)
     }
 
-  private abstract class Emitting[T](val out: Outlet[T], val previous: OutHandler, andThen: () => Unit)
+  private abstract class Emitting[T](val out: Outlet[T], var previous: OutHandler, andThen: () => Unit)
       extends OutHandler {
     private var followUps: Emitting[T] = _
     private var followUpsTail: Emitting[T] = _
+    var completeAfterEmission = false
+    var inCallback = false
 
     protected def followUp(): Unit = {
-      setHandler(out, previous)
-      andThen()
-      if (followUps ne null) {
-
-        /*
-         * If (while executing andThen() callback) handler was changed to new emitting,
-         * we should add it to the end of emission queue
-         */
-        val currentHandler = getHandler(out)
-        if (currentHandler.isInstanceOf[Emitting[?]])
-          addFollowUp(currentHandler.asInstanceOf[Emitting[T]])
-
-        val next = dequeue()
-        if (next.isInstanceOf[EmittingCompletion[?]]) {
-
-          /*
-           * If next element is emitting completion and there are some elements after it,
-           * we to need pass them before completion
-           */
-          if (next.followUps ne null) {
-            setHandler(out, dequeueHeadAndAddToTail(next))
-          } else {
-            complete(out)
+      val next = followUps
+      if (next eq null) {
+        installHandler(out, previous)
+        andThen()
+      } else {
+        next.previous = previous
+        if (next.followUps ne null) next.followUpsTail = followUpsTail
+        installHandler(out, next)
+        // Keep the queue visible to emit, complete and abort, but expose the previous
+        // handler to the callback, including any replacement it installs.
+        if (andThen ne DoNothing) {
+          next.inCallback = true
+          try andThen()
+          finally {
+            next.inCallback = false
+            if (isClosed(out) && (rawHandler(out) eq next)) installHandler(out, next.previous)
           }
-        } else {
-          setHandler(out, next)
         }
       }
+      if (completeAfterEmission && !isClosed(out)) complete(out)
     }
 
-    def addFollowUp(e: Emitting[T]): Unit =
-      if (followUps eq null) {
-        followUps = e
-        followUpsTail = e
-      } else {
-        followUpsTail.followUps = e
-        followUpsTail = e
-      }
+    // Process one queued emitter without recursively redispatching the same pull.
+    def onQueuedPull(): Unit = onPull()
 
-    private def dequeueHeadAndAddToTail(head: Emitting[T]): Emitting[T] = {
-      val next = head.dequeue()
-      next.addFollowUp(head)
-      head.followUps = null
-      head.followUpsTail = null
-      next
-    }
-
-    /**
-     * Dequeue `this` from the head of the queue, meaning that this object will
-     * not be retained (setHandler will install the followUp). For this reason
-     * the followUpsTail knowledge needs to be passed on to the next runner.
-     */
-    private def dequeue(): Emitting[T] = {
-      val ret = followUps
-      ret.followUpsTail = followUpsTail
-      ret
+    def addFollowUp(e: Emitting[T]): Unit = {
+      if (followUps eq null) followUps = e
+      else followUpsTail.followUps = e
+      followUpsTail = e
     }
 
     override def onDownstreamFinish(cause: Throwable): Unit = previous.onDownstreamFinish(cause)
@@ -1382,18 +1396,27 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
       _andThen: () => Unit)
       extends Emitting[T](_out, _previous, _andThen) with java.util.function.Consumer[T] {
 
-    override def onPull(): Unit = if (!elems.tryAdvance(this)) {
+    override def onPull(): Unit = if (!tryPush()) {
       followUp()
+      drainPendingPull()
     }
+
+    override def onQueuedPull(): Unit = if (!tryPush()) followUp()
+
+    // No element was pushed: use the same demand, including across empty spliterators.
+    // Do not second-guess an ordinary handler; its callback may already have pulled an inlet.
+    @tailrec private def drainPendingPull(): Unit =
+      if (isAvailable(out))
+        rawHandler(out) match {
+          case e: Emitting[?] =>
+            e.onQueuedPull()
+            drainPendingPull()
+          case _ =>
+        }
 
     def tryPush(): Boolean = elems.tryAdvance(this)
 
     override def accept(elem: T): Unit = push(out, elem)
-  }
-
-  private class EmittingCompletion[T](_out: Outlet[T], _previous: OutHandler)
-      extends Emitting[T](_out, _previous, DoNothing) {
-    override def onPull(): Unit = complete(out)
   }
 
   /**
