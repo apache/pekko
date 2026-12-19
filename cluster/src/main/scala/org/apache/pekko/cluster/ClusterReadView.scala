@@ -66,7 +66,15 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
   val selfAddress: Address = cluster.selfAddress
 
   // create actor that subscribes to the cluster eventBus to update current read view state
-  private val eventBusListener: ActorRef = {
+  private val eventBusListener: ActorRef =
+    if (cluster.isTerminated) cluster.system.deadLetters
+    else {
+      val ref = createEventBusListener()
+      if (cluster.isTerminated) ref ! PoisonPill
+      ref
+    }
+
+  private def createEventBusListener(): ActorRef = {
     cluster.system
       .systemActorOf(Props(new Actor with RequiresMessageQueue[UnboundedMessageQueueSemantics] {
           override def preStart(): Unit = cluster.subscribe(this.self, classOf[ClusterDomainEvent])
@@ -95,7 +103,7 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
                   _state.set(oldState.copy(clusterState = oldClusterState.copy(seenBy = seenBy)))
                 case ReachabilityChanged(reachability) =>
                   _state.set(oldState.copy(reachability = reachability))
-                case MemberRemoved(member, _) if member.address == selfAddress =>
+                case MemberRemoved(member, _) if member.uniqueAddress == cluster.selfUniqueAddress =>
                   selfRemoved()
                 case MemberRemoved(member, _) =>
                   _state.set(
@@ -104,7 +112,7 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
                         members = oldClusterState.members - member,
                         unreachable = oldClusterState.unreachable - member)))
                 case UnreachableMember(member) =>
-                  // replace current member with new member (might have different status, only address is used in equals)
+                  // replace current member with new member (might have different status, only uniqueAddress is used in equals)
                   _state.set(
                     oldState.copy(
                       clusterState = oldClusterState.copy(unreachable = oldClusterState.unreachable - member + member)))
@@ -114,11 +122,12 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
                       clusterState = oldClusterState.copy(unreachable = oldClusterState.unreachable - member)))
                 case event: MemberEvent =>
                   val member = event.member
-                  // replace current member with new member (might have different status, only address is used in equals)
+                  // replace current member with new member (might have different status, only uniqueAddress is used in equals)
                   val newUnreachable =
                     if (oldClusterState.unreachable.contains(member)) oldClusterState.unreachable - member + member
                     else oldClusterState.unreachable
-                  val newSelfMember = if (member.address == selfAddress) member else oldState.selfMember
+                  val newSelfMember =
+                    if (member.uniqueAddress == cluster.selfUniqueAddress) member else oldState.selfMember
                   _state.set(
                     oldState.copy(
                       clusterState = oldClusterState
@@ -256,7 +265,7 @@ import pekko.dispatch.UnboundedMessageQueueSemantics
    * Unsubscribe to cluster events.
    */
   def close(): Unit = {
-    if (!eventBusListener.isTerminated)
+    if ((eventBusListener ne cluster.system.deadLetters) && !eventBusListener.isTerminated)
       eventBusListener ! PoisonPill
   }
 

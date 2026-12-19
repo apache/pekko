@@ -144,7 +144,7 @@ object Member {
    */
   private[cluster] val leaderStatusOrdering: Ordering[Member] = Ordering.fromLessThan[Member] { (a, b) =>
     (a.status, b.status) match {
-      case (as, bs) if as == bs => ordering.compare(a, b) <= 0
+      case (as, bs) if as == bs => ordering.compare(a, b) < 0
       case (Down, _)            => false
       case (_, Down)            => true
       case (Exiting, _)         => false
@@ -153,7 +153,7 @@ object Member {
       case (_, Joining)         => true
       case (WeaklyUp, _)        => false
       case (_, WeaklyUp)        => true
-      case _                    => ordering.compare(a, b) <= 0
+      case _                    => ordering.compare(a, b) < 0
     }
   }
 
@@ -183,16 +183,18 @@ object Member {
       a: Set[Member],
       b: Set[Member],
       tombstones: Map[UniqueAddress, Long]): Set[Member] = {
-    // group all members by Address => Seq[Member]
+    // group all members by UniqueAddress => Seq[Member]
     val groupedByAddress = (a.toSeq ++ b.toSeq).groupBy(_.uniqueAddress)
-    // pick highest MemberStatus
+    // pick highest MemberStatus, dropping any tombstoned member regardless of presence in one or both sets
     groupedByAddress.foldLeft(Member.none) {
-      case (acc, (_, members)) =>
-        if (members.size == 2) acc + members.reduceLeft(highestPriorityOf)
+      case (acc, (uniqueAddress, members)) =>
+        if (tombstones.contains(uniqueAddress))
+          acc // removed
+        else if (members.size == 2) acc + members.reduceLeft(highestPriorityOf)
         else {
           val m = members.head
-          if (tombstones.contains(m.uniqueAddress) || MembershipState.removeUnreachableWithMemberStatus(m.status))
-            acc // removed
+          if (MembershipState.removeUnreachableWithMemberStatus(m.status))
+            acc // removed (rolling-upgrade / expired-tombstone fallback)
           else acc + m
         }
     }
@@ -210,8 +212,6 @@ object Member {
       (m1.status, m2.status) match {
         case (Removed, _)              => m1
         case (_, Removed)              => m2
-        case (ReadyForShutdown, _)     => m1
-        case (_, ReadyForShutdown)     => m2
         case (Down, _)                 => m1
         case (_, Down)                 => m2
         case (Exiting, _)              => m1
@@ -222,6 +222,8 @@ object Member {
         case (_, Joining)              => m1
         case (WeaklyUp, _)             => m2
         case (_, WeaklyUp)             => m1
+        case (ReadyForShutdown, _)     => m1
+        case (_, ReadyForShutdown)     => m2
         case (PreparingForShutdown, _) => m1
         case (_, PreparingForShutdown) => m2
         case (Up, Up)                  => m1

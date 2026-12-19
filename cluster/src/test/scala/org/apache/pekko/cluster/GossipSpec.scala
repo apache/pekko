@@ -124,6 +124,19 @@ class GossipSpec extends AnyWordSpec with Matchers {
       state(g1, b1).convergence(Set.empty) should ===(true)
     }
 
+    "elect a single consistent leader when a downed node has observed another member unreachable" in {
+      // e3 is Down and observed a1 unreachable; both a1 and b1 see convergence and must elect the same leader (a1)
+      val r1 = Reachability.empty.unreachable(e3.uniqueAddress, a1.uniqueAddress)
+      val g1 = Gossip(members = SortedSet(a1, b1, e3), overview = GossipOverview(reachability = r1))
+        .seen(a1.uniqueAddress)
+        .seen(b1.uniqueAddress)
+        .seen(e3.uniqueAddress)
+      state(g1, a1).convergence(Set.empty) should ===(true)
+      state(g1, b1).convergence(Set.empty) should ===(true)
+      state(g1, a1).leader should ===(Some(a1.uniqueAddress))
+      state(g1, b1).leader should ===(Some(a1.uniqueAddress))
+    }
+
     "merge members by status priority" in {
       val g1 = Gossip(members = SortedSet(a1, c1, e1))
       val g2 = Gossip(members = SortedSet(a2, c2, e2))
@@ -136,6 +149,32 @@ class GossipSpec extends AnyWordSpec with Matchers {
       merged2.members should ===(SortedSet(a2, c1, e1))
       merged2.members.toSeq.map(_.status) should ===(Seq(Up, Leaving, Up))
 
+    }
+
+    "preserve Leaving, Exiting, and Down over ReadyForShutdown when merging gossip" in {
+      // Every allowed transition must be strictly monotone in Member.highestPriorityOf
+      for {
+        (from, tos) <- MemberStatus.allowedTransitions
+        to <- tos
+      } {
+        val mFrom = TestMember(a1.address, from)
+        val mTo = TestMember(a1.address, to)
+        Member.highestPriorityOf(mFrom, mTo).status should ===(to)
+        Member.highestPriorityOf(mTo, mFrom).status should ===(to)
+      }
+
+      val aReady = TestMember(a1.address, ReadyForShutdown)
+      val bReady = TestMember(b1.address, ReadyForShutdown)
+      val cReady = TestMember(c1.address, ReadyForShutdown)
+      val aLeaving = TestMember(a1.address, Leaving)
+      val bExiting = TestMember(b1.address, Exiting)
+      val cDown = TestMember(c1.address, Down)
+
+      val gReady = Gossip(members = SortedSet(aReady, bReady, cReady))
+      val gPost = Gossip(members = SortedSet(aLeaving, bExiting, cDown))
+
+      gReady.merge(gPost).members.toSeq.map(_.status) should ===(Seq(Leaving, Exiting, Down))
+      gPost.merge(gReady).members.toSeq.map(_.status) should ===(Seq(Leaving, Exiting, Down))
     }
 
     "merge unreachable" in {
@@ -167,6 +206,35 @@ class GossipSpec extends AnyWordSpec with Matchers {
       val merged2 = g2.merge(g1)
       merged2.overview.reachability.allUnreachable should ===(merged1.overview.reachability.allUnreachable)
       merged2.members should ===(merged1.members)
+    }
+
+    "merge tombstones commutatively by keeping the maximum timestamp" in {
+      val g1 = Gossip(members = SortedSet(a1, b1, c1)).remove(c1.uniqueAddress, 100L)
+      val g2 = Gossip(members = SortedSet(a1, b1, c1)).remove(c1.uniqueAddress, 200L)
+
+      val merged12 = g1.merge(g2)
+      val merged21 = g2.merge(g1)
+      merged12.tombstones should ===(merged21.tombstones)
+      merged12.tombstones(c1.uniqueAddress) should ===(200L)
+    }
+
+    "drop tombstoned members even when present on both sides and merge tombstoned removals associatively" in {
+      // Tombstone must dominate even when member is present in both sets
+      val picked = Member.pickHighestPriority(Set(a1, c1), Set(a1, c2), Map(c1.uniqueAddress -> 100L))
+      picked should ===(Set(a1))
+
+      // Associativity when a member is Up, Down, and removed with a tombstone
+      val cUp = TestMember(c2.address, Up)
+      val cDown = TestMember(c2.address, Down)
+      val gUp = Gossip(members = SortedSet(a1, b1, cUp))
+      val gDown = Gossip(members = SortedSet(a1, b1, cDown))
+      val gRemoved = gDown.remove(c2.uniqueAddress, 100L)
+
+      val leftAssoc = gUp.merge(gDown).merge(gRemoved)
+      val rightAssoc = gUp.merge(gDown.merge(gRemoved))
+      leftAssoc.members should ===(SortedSet(a1, b1))
+      rightAssoc.members should ===(SortedSet(a1, b1))
+      leftAssoc.tombstones should ===(rightAssoc.tombstones)
     }
 
     "have leader as first member based on ordering, except Exiting status" in {

@@ -739,6 +739,8 @@ private[cluster] final class ClusterDomainEventPublisher
     val oldState = membershipState
     // keep the latest state to be sent to new subscribers
     membershipState = newState
+    cluster.updateLatestPublishedGossip(
+      if (cluster.isTerminated) Gossip.empty else newState.latestGossip)
     publishDiff(oldState, newState, publish)
   }
 
@@ -748,5 +750,6 @@ private[cluster] final class ClusterDomainEventPublisher
 
   def clearState(): Unit = {
     membershipState = emptyMembershipState
+    cluster.updateLatestPublishedGossip(Gossip.empty)
   }
 }
