@@ -147,7 +147,7 @@ public class RecipeByteStrings extends RecipeTest {
         // #bytestring-chunker2
 
         CompletionStage<List<ByteString>> chunksFuture =
-            chunksStream.limit(10).runWith(Sink.seq(), system);
+            chunksStream.limit(10L).runWith(Sink.seq(), system);
 
         List<ByteString> chunks = chunksFuture.toCompletableFuture().get(3, TimeUnit.SECONDS);
 
@@ -247,7 +247,7 @@ public class RecipeByteStrings extends RecipeTest {
         List<ByteString> got =
             bytes1
                 .via(limiter)
-                .limit(10)
+                .limit(10L)
                 .runWith(Sink.seq(), system)
                 .toCompletableFuture()
                 .get(3, TimeUnit.SECONDS);
@@ -261,7 +261,7 @@ public class RecipeByteStrings extends RecipeTest {
         try {
           bytes2
               .via(limiter)
-              .limit(10)
+              .limit(10L)
               .runWith(Sink.seq(), system)
               .toCompletableFuture()
               .get(3, TimeUnit.SECONDS);
@@ -292,7 +292,7 @@ public class RecipeByteStrings extends RecipeTest {
 
         List<ByteString> got =
             compacted
-                .limit(10)
+                .limit(10L)
                 .runWith(Sink.seq(), system)
                 .toCompletableFuture()
                 .get(3, TimeUnit.SECONDS);

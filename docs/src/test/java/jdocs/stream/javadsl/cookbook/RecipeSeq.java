@@ -62,7 +62,7 @@ public class RecipeSeq extends RecipeTest {
   public void drainSourceToListWithLimit() throws Exception {
     // #collect-bounded
     final CompletionStage<List<String>> limited =
-        Source.from(List.of("a", "b", "c")).limit(3).runWith(Sink.seq(), system);
+        Source.from(List.of("a", "b", "c")).limit(3L).runWith(Sink.seq(), system);
     // #collect-bounded
     assertEquals(List.of("a", "b", "c"), limited.toCompletableFuture().get(1, TimeUnit.SECONDS));
   }

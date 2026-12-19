@@ -595,7 +595,7 @@ public class FlowTest extends StreamTestJupiter {
             .mergeSubstreams();
 
     final CompletionStage<List<List<String>>> future =
-        Source.from(input).via(flow).limit(10).runWith(Sink.seq(), system);
+        Source.from(input).via(flow).limit(10L).runWith(Sink.seq(), system);
     final List<List<String>> result =
         future.toCompletableFuture().get(1, TimeUnit.SECONDS).stream()
             .sorted(Comparator.comparingInt(list -> list.get(0).charAt(0)))
@@ -619,7 +619,7 @@ public class FlowTest extends StreamTestJupiter {
             .concatSubstreams();
 
     final CompletionStage<List<List<String>>> future =
-        Source.from(input).via(flow).limit(10).runWith(Sink.seq(), system);
+        Source.from(input).via(flow).limit(10L).runWith(Sink.seq(), system);
     final List<List<String>> result = future.toCompletableFuture().get(1, TimeUnit.SECONDS);
 
     assertEquals(
@@ -641,7 +641,7 @@ public class FlowTest extends StreamTestJupiter {
             .concatSubstreams();
 
     final CompletionStage<List<List<String>>> future =
-        Source.from(input).via(flow).limit(10).runWith(Sink.seq(), system);
+        Source.from(input).via(flow).limit(10L).runWith(Sink.seq(), system);
     final List<List<String>> result = future.toCompletableFuture().get(1, TimeUnit.SECONDS);
 
     assertEquals(
@@ -715,7 +715,7 @@ public class FlowTest extends StreamTestJupiter {
     // collecting
     final Publisher<String> pub = source.runWith(publisher, system);
     final CompletionStage<List<String>> all =
-        Source.fromPublisher(pub).limit(100).runWith(Sink.seq(), system);
+        Source.fromPublisher(pub).limit(100L).runWith(Sink.seq(), system);
 
     final List<String> result = all.toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(new HashSet<Object>(List.of("a", "b", "c", "d", "e", "f")), new HashSet<>(result));
@@ -767,7 +767,7 @@ public class FlowTest extends StreamTestJupiter {
     // collecting
     final Publisher<String> pub = source.runWith(publisher, system);
     final CompletionStage<List<String>> all =
-        Source.fromPublisher(pub).limit(100).runWith(Sink.seq(), system);
+        Source.fromPublisher(pub).limit(100L).runWith(Sink.seq(), system);
 
     final List<String> result = all.toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(new HashSet<Object>(List.of("a", "b", "c", "d", "e", "f")), new HashSet<>(result));
@@ -979,7 +979,7 @@ public class FlowTest extends StreamTestJupiter {
     assertEquals(List.of(1, 2, 3), result.first());
 
     CompletionStage<List<Integer>> tailFuture =
-        result.second().limit(4).runWith(Sink.seq(), system);
+        result.second().limit(4L).runWith(Sink.seq(), system);
     List<Integer> tailResult = tailFuture.toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(List.of(4, 5, 6), tailResult);
   }
