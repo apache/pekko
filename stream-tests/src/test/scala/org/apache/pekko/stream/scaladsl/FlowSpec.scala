@@ -654,6 +654,47 @@ class FlowSpec extends StreamSpec(ConfigFactory.parseString("""
       source.runWith(Sink.head).futureValue should ===(List(2, 4, 6))
     }
 
+    "implement mapOption with a single stage in both DSLs" in {
+      val scalaFlow = Flow[String].mapOption(Option(_))
+      val javaFlow = pekko.stream.javadsl.Flow.create[String]().mapOption[String](s => java.util.Optional.of(s)).asScala
+      Seq(scalaFlow, javaFlow).map(_.traversalBuilder.inSlots) should ===(Seq(1, 1))
+    }
+
+    "apply mapOption supervision to exceptions and nulls in both DSLs" in {
+      val scalaFlow = Flow[String].mapOption {
+        case "throw" => throw TestException
+        case "null"  => null
+        case "empty" => None
+        case s       => Some(s)
+      }
+      val javaFlow = pekko.stream.javadsl.Flow.create[String]().mapOption[String] {
+        case "throw" => throw TestException
+        case "null"  => null
+        case "empty" => java.util.Optional.empty[String]()
+        case s       => java.util.Optional.of(s)
+      }.asScala
+
+      Seq(scalaFlow, javaFlow).foreach { flow =>
+        Source.single("throw").via(flow).runWith(Sink.head).failed.futureValue should ===(TestException)
+        Source.single("null").via(flow).runWith(Sink.head).failed.futureValue shouldBe a[NullPointerException]
+        Seq(Supervision.resumingDecider, Supervision.restartingDecider).foreach { decider =>
+          Source(List("first", "throw", "null", "empty", "last"))
+            .via(flow.withAttributes(ActorAttributes.supervisionStrategy(decider)))
+            .runWith(Sink.seq).futureValue should ===(Seq("first", "last"))
+        }
+      }
+    }
+
+    "reject Some(null) in mapOption unless supervision skips it" in {
+      val flow = Flow[Int].mapOption(i => Some(if (i == 0) null else i.toString))
+      Source.single(0).via(flow).runWith(Sink.head).failed.futureValue shouldBe a[NullPointerException]
+      Seq(Supervision.resumingDecider, Supervision.restartingDecider).foreach { decider =>
+        Source(0 to 1)
+          .via(flow.withAttributes(ActorAttributes.supervisionStrategy(decider)))
+          .runWith(Sink.seq).futureValue should ===(Seq("1"))
+      }
+    }
+
     "mapOption" in {
       val flow = Flow[Int].mapOption {
         case x if x % 2 == 0 => Some(x * 2)

@@ -91,6 +91,58 @@ import pekko.util.{ ConstantFun, OptionVal }
 /**
  * INTERNAL API
  */
+@InternalApi private[pekko] final class MapOption[In, Out, Result] private (
+    f: In => Result,
+    isDefined: Result => Boolean,
+    get: Result => Out)
+    extends GraphStage[FlowShape[In, Out]] {
+  val in = Inlet[In]("MapOption.in")
+  val out = Outlet[Out]("MapOption.out")
+  override val shape = FlowShape(in, out)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      private def decider =
+        inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+
+      override def onPush(): Unit = {
+        try {
+          val result = f(grab(in))
+          if (isDefined(result)) push(out, get(result))
+          else pull(in)
+        } catch {
+          case NonFatal(ex) =>
+            decider(ex) match {
+              case Supervision.Stop => failStage(ex)
+              case _                => pull(in)
+            }
+        }
+      }
+
+      override def onPull(): Unit = pull(in)
+
+      setHandlers(in, out, this)
+    }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object MapOption {
+  def apply[In, Out](f: In => Option[Out]): Graph[FlowShape[In, Out], pekko.NotUsed] =
+    new MapOption[In, Out, Option[Out]](f, _.isDefined, _.get)
+      .withAttributes(DefaultAttributes.mapOption and SourceLocation.forLambda(f))
+
+  def apply[In, Out](
+      f: pekko.japi.function.Function[? >: In, ? <: java.util.Optional[? <: Out]])
+      : Graph[FlowShape[In, Out], pekko.NotUsed] =
+    new MapOption[In, Out, java.util.Optional[? <: Out]](f.apply, _.isPresent, _.get())
+      .withAttributes(DefaultAttributes.mapOption and SourceLocation.forLambda(f))
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi private[pekko] final case class Filter[T](p: T => Boolean) extends SimpleLinearGraphStage[T] {
   override def initialAttributes: Attributes = DefaultAttributes.filter and SourceLocation.forLambda(p)
 

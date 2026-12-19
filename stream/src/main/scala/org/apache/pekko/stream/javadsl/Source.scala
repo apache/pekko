@@ -39,7 +39,7 @@ import pekko.japi.function.Creator
 import pekko.japi.{ JavaPartialFunction, Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ RangeSource, ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOption, RangeSource, ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
 import pekko.stream.impl.{ LinearTraversalBuilder, UnfoldAsyncJava, UnfoldJava }
 import pekko.util._
 import pekko.{ Done, NotUsed }
@@ -2227,9 +2227,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): javadsl.Source[T, Mat] =
-    new Source(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new Source(delegate.via(MapOption[Out, T](f)))
 
   /**
    * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
