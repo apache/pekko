@@ -419,17 +419,28 @@ object ByteString {
 
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
-      var hIdx = haystackOffset
-      var nIdx = needleOffset
-      var remaining = len
-      while (remaining >= 8) {
-        if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
-        hIdx += 8
-        nIdx += 8
-        remaining -= 8
+      if (len >= 8) {
+        var hIdx = haystackOffset
+        var nIdx = needleOffset
+        var remaining = len
+        while (remaining >= 8) {
+          if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
+              SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
+          hIdx += 8
+          nIdx += 8
+          remaining -= 8
+        }
+        remaining == 0 ||
+        SWARUtil.getLong(bytes, haystackOffset + len - 8, ByteOrder.BIG_ENDIAN) ==
+          SWARUtil.getLong(needle, needleOffset + len - 8, ByteOrder.BIG_ENDIAN)
+      } else {
+        var i = 0
+        while (i < len) {
+          if (bytes(haystackOffset + i) != needle(needleOffset + i)) return false
+          i += 1
+        }
+        true
       }
-      java.util.Arrays.equals(bytes, hIdx, hIdx + remaining, needle, nIdx, nIdx + remaining)
     }
 
     override def slice(from: Int, until: Int): ByteString =
@@ -862,17 +873,29 @@ object ByteString {
 
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
-      var hIdx = startIndex + haystackOffset
-      var nIdx = needleOffset
-      var remaining = len
-      while (remaining >= 8) {
-        if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
-        hIdx += 8
-        nIdx += 8
-        remaining -= 8
+      val base = startIndex + haystackOffset
+      if (len >= 8) {
+        var hIdx = base
+        var nIdx = needleOffset
+        var remaining = len
+        while (remaining >= 8) {
+          if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
+              SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
+          hIdx += 8
+          nIdx += 8
+          remaining -= 8
+        }
+        remaining == 0 ||
+        SWARUtil.getLong(bytes, base + len - 8, ByteOrder.BIG_ENDIAN) ==
+          SWARUtil.getLong(needle, needleOffset + len - 8, ByteOrder.BIG_ENDIAN)
+      } else {
+        var i = 0
+        while (i < len) {
+          if (bytes(base + i) != needle(needleOffset + i)) return false
+          i += 1
+        }
+        true
       }
-      java.util.Arrays.equals(bytes, hIdx, hIdx + remaining, needle, nIdx, nIdx + remaining)
     }
 
     override def copyToArray[B >: Byte](dest: Array[B], start: Int, len: Int): Int = {
@@ -1401,6 +1424,20 @@ object ByteString {
       }
     }
 
+    private[pekko] override def matchesAt(
+        haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
+      if (len == 0) true
+      else if (haystackOffset >= firstLength)
+        second.matchesAt(haystackOffset - firstLength, needle, needleOffset, len)
+      else if (len <= firstLength - haystackOffset)
+        first.matchesAt(haystackOffset, needle, needleOffset, len)
+      else {
+        val firstPart = firstLength - haystackOffset
+        first.matchesAt(haystackOffset, needle, needleOffset, firstPart) &&
+        second.matchesAt(0, needle, needleOffset + firstPart, len - firstPart)
+      }
+    }
+
     override def map[A](f: Byte => Byte): ByteString = {
       val result = new Array[Byte](length)
       val secondLen = length - firstLength
@@ -1688,11 +1725,13 @@ object ByteString {
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
       if (len == 0) return true
+      val firstFrag = bytestrings(0)
       var fragIdx = 0
       var fragOffset = haystackOffset
-      while (fragIdx < bytestrings.length && fragOffset >= bytestrings(fragIdx).length) {
-        fragOffset -= bytestrings(fragIdx).length
-        fragIdx += 1
+      if (haystackOffset >= firstFrag.length) {
+        val located = locateFragment(haystackOffset)
+        fragIdx = (located >>> 32).toInt
+        fragOffset = haystackOffset - located.toInt
       }
       var nIdx = needleOffset
       val end = needleOffset + len
@@ -1888,82 +1927,105 @@ object ByteString {
         new ByteStrings(bytestrings(fullDrops).drop1(remainingToDrop) +: bytestrings.drop(fullDrops + 1), length - n)
     }
 
-    override def indexOf[B >: Byte](elem: B, from: Int): Int = {
-      if (from >= length) -1
-      else {
-        val byteStringsSize = bytestrings.size
-
-        @tailrec
-        def find(bsIdx: Int, relativeIndex: Int, bytesPassed: Int): Int = {
-          if (bsIdx >= byteStringsSize) -1
-          else {
-            val bs = bytestrings(bsIdx)
-
-            if (bs.length <= relativeIndex) {
-              find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-            } else {
-              val subIndexOf = bs.indexOf(elem, relativeIndex)
-              if (subIndexOf < 0) {
-                find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-              } else subIndexOf + bytesPassed
-            }
+    override def indexOf[B >: Byte](elem: B, from: Int): Int = elem match {
+      case byte: Byte => indexOf(byte, from)
+      case _          =>
+        val start = math.max(from, 0)
+        if (start >= length) -1
+        else {
+          val firstFrag = bytestrings(0)
+          val firstLen = firstFrag.length
+          var fragIdx = 0
+          var bytesPassed = 0
+          var relativeIndex = start
+          if (start < firstLen) {
+            val sub = firstFrag.indexOf(elem, start)
+            if (sub >= 0) return sub
+            fragIdx = 1
+            bytesPassed = firstLen
+            relativeIndex = 0
+          } else {
+            val located = locateFragment(start)
+            fragIdx = (located >>> 32).toInt
+            bytesPassed = located.toInt
+            relativeIndex = start - bytesPassed
           }
+          val numFrags = bytestrings.length
+          while (fragIdx < numFrags) {
+            val bs = bytestrings(fragIdx)
+            val subIndexOf = bs.indexOf(elem, relativeIndex)
+            if (subIndexOf >= 0) return subIndexOf + bytesPassed
+            bytesPassed += bs.length
+            fragIdx += 1
+            relativeIndex = 0
+          }
+          -1
         }
-
-        find(0, math.max(from, 0), 0)
-      }
     }
 
     override def indexOf(elem: Byte, from: Int): Int = {
-      if (from >= length) -1
-      else {
-        val byteStringsSize = bytestrings.size
-
-        @tailrec
-        def find(bsIdx: Int, relativeIndex: Int, bytesPassed: Int): Int = {
-          if (bsIdx >= byteStringsSize) -1
-          else {
-            val bs = bytestrings(bsIdx)
-
-            if (bs.length <= relativeIndex) {
-              find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-            } else {
-              val subIndexOf = bs.indexOf(elem, relativeIndex)
-              if (subIndexOf < 0) {
-                find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-              } else subIndexOf + bytesPassed
-            }
-          }
-        }
-
-        find(0, math.max(from, 0), 0)
+      val start = math.max(from, 0)
+      if (start >= length) return -1
+      val firstFrag = bytestrings(0)
+      val firstLen = firstFrag.length
+      var fragIdx = 0
+      var bytesPassed = 0
+      var relativeIndex = start
+      if (start < firstLen) {
+        val sub = firstFrag.indexOf(elem, start)
+        if (sub >= 0) return sub
+        fragIdx = 1
+        bytesPassed = firstLen
+        relativeIndex = 0
+      } else {
+        val located = locateFragment(start)
+        fragIdx = (located >>> 32).toInt
+        bytesPassed = located.toInt
+        relativeIndex = start - bytesPassed
       }
+      val numFrags = bytestrings.length
+      while (fragIdx < numFrags) {
+        val bs = bytestrings(fragIdx)
+        val subIndexOf = bs.indexOf(elem, relativeIndex)
+        if (subIndexOf >= 0) return subIndexOf + bytesPassed
+        bytesPassed += bs.length
+        fragIdx += 1
+        relativeIndex = 0
+      }
+      -1
     }
 
     override def indexOf(elem: Byte, from: Int, to: Int): Int = {
-      if (from >= length || to <= from) -1
-      else {
-        val byteStringsSize = bytestrings.size
-
-        @tailrec
-        def find(bsIdx: Int, relativeIndex: Int, bytesPassed: Int): Int = {
-          if (bsIdx >= byteStringsSize) -1
-          else {
-            val bs = bytestrings(bsIdx)
-
-            if (bs.length <= relativeIndex) {
-              find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-            } else {
-              val subIndexOf = bs.indexOf(elem, relativeIndex, to - bytesPassed)
-              if (subIndexOf < 0) {
-                find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-              } else subIndexOf + bytesPassed
-            }
-          }
-        }
-
-        find(0, math.max(from, 0), 0)
+      val start = math.max(from, 0)
+      val end = math.min(to, length)
+      if (start >= end) return -1
+      val firstFrag = bytestrings(0)
+      val firstLen = firstFrag.length
+      var fragIdx = 0
+      var bytesPassed = 0
+      var relativeIndex = start
+      if (start < firstLen) {
+        val sub = firstFrag.indexOf(elem, start, end)
+        if (sub >= 0) return sub
+        fragIdx = 1
+        bytesPassed = firstLen
+        relativeIndex = 0
+      } else {
+        val located = locateFragment(start)
+        fragIdx = (located >>> 32).toInt
+        bytesPassed = located.toInt
+        relativeIndex = start - bytesPassed
       }
+      val numFrags = bytestrings.length
+      while (fragIdx < numFrags && bytesPassed < end) {
+        val bs = bytestrings(fragIdx)
+        val subIndexOf = bs.indexOf(elem, relativeIndex, end - bytesPassed)
+        if (subIndexOf >= 0) return subIndexOf + bytesPassed
+        bytesPassed += bs.length
+        fragIdx += 1
+        relativeIndex = 0
+      }
+      -1
     }
 
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
