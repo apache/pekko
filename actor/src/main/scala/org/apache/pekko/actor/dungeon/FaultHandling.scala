@@ -41,6 +41,7 @@ import pekko.event.Logging.Error
   private case object NoFailedInfo extends FailedInfo
   private final case class FailedRef(ref: ActorRef) extends FailedInfo
   private case object FailedFatally extends FailedInfo
+  private final case class FailedFatallyRef(ref: ActorRef) extends FailedInfo
 }
 
 private[pekko] trait FaultHandling { this: ActorCell =>
@@ -70,19 +71,27 @@ private[pekko] trait FaultHandling { this: ActorCell =>
    * might well be replaced by ref to a Cancellable in the future (see #2299)
    */
   private var _failed: FailedInfo = NoFailedInfo
-  private def isFailed: Boolean = _failed.isInstanceOf[FailedRef]
-  private def isFailedFatally: Boolean = _failed eq FailedFatally
+  private def isFailed: Boolean = _failed match {
+    case _: FailedRef | _: FailedFatallyRef => true
+    case _                                  => false
+  }
+  private def isFailedFatally: Boolean = _failed match {
+    case FailedFatally | _: FailedFatallyRef => true
+    case _                                   => false
+  }
   private def perpetrator: ActorRef = _failed match {
-    case FailedRef(ref) => ref
-    case _              => null
+    case FailedRef(ref)        => ref
+    case FailedFatallyRef(ref) => ref
+    case _                     => null
   }
   protected def setFailed(perpetrator: ActorRef): Unit = _failed = _failed match {
-    case FailedFatally => FailedFatally
-    case _             => FailedRef(perpetrator)
+    case FailedFatally | _: FailedFatallyRef => FailedFatallyRef(perpetrator)
+    case _                                   => FailedRef(perpetrator)
   }
   private def clearFailed(): Unit = _failed = _failed match {
-    case FailedRef(_) => NoFailedInfo
-    case other        => other
+    case FailedRef(_)        => NoFailedInfo
+    case FailedFatallyRef(_) => FailedFatally
+    case other               => other
   }
   protected def setFailedFatally(): Unit = _failed = FailedFatally
 
@@ -90,11 +99,14 @@ private[pekko] trait FaultHandling { this: ActorCell =>
    * Do re-create the actor in response to a failure.
    */
   protected def faultRecreate(cause: Throwable): Unit =
-    if (actor eq null) {
+    if (!isNormal) {
+      // need to keep that suspend counter balanced
+      faultResume(causedByFailure = null)
+    } else if (actor eq null) {
       system.eventStream.publish(
         Error(self.path.toString, clazz(actor), "changing Recreate into Create after " + cause))
       faultCreate()
-    } else if (isNormal) {
+    } else {
       val failedActor = actor
       if (system.settings.DebugLifecycle) publish(Debug(self.path.toString, clazz(failedActor), "restarting"))
       if (failedActor ne null) {
@@ -112,9 +124,7 @@ private[pekko] trait FaultHandling { this: ActorCell =>
       }
       assert(mailbox.isSuspended, "mailbox must be suspended during restart, status=" + mailbox.currentStatus)
       if (!setChildrenTerminationReason(ChildrenContainer.Recreation(cause))) finishRecreate(cause)
-    } else {
-      // need to keep that suspend counter balanced
-      faultResume(causedByFailure = null)
+      else if (!isFailed) setFailed(self)
     }
 
   /**
@@ -134,11 +144,11 @@ private[pekko] trait FaultHandling { this: ActorCell =>
    *        prompted this action.
    */
   protected def faultResume(causedByFailure: Throwable): Unit = {
-    if (actor eq null) {
+    if (isNormal && (actor eq null) && (causedByFailure ne null)) {
       system.eventStream.publish(
         Error(self.path.toString, clazz(actor), "changing Resume into Create after " + causedByFailure))
       faultCreate()
-    } else if (isFailedFatally && (causedByFailure ne null)) {
+    } else if (isNormal && isFailedFatally && (causedByFailure ne null)) {
       system.eventStream.publish(
         Error(self.path.toString, clazz(actor), "changing Resume into Restart after " + causedByFailure))
       faultRecreate(causedByFailure)
@@ -148,7 +158,7 @@ private[pekko] trait FaultHandling { this: ActorCell =>
       // must happen “atomically”
       try resumeNonRecursive()
       finally if (causedByFailure ne null) {
-          clearFailed()
+          if (!isTerminating) clearFailed()
           // Retire only the child failure retained by handleFailure, not an ordinary user envelope.
           if ((currentMessage ne null) && currentMessage.message.isInstanceOf[Failed]) currentMessage = null
         }
@@ -218,34 +228,34 @@ private[pekko] trait FaultHandling { this: ActorCell =>
   @InternalStableApi
   final def handleInvokeFailure(childrenNotToSuspend: immutable.Iterable[ActorRef], t: Throwable): Unit = {
     // prevent any further messages to be processed until the actor has been restarted
-    try {
-      suspendNonRecursive()
-      // suspend children
-      val skip: Set[ActorRef] = currentMessage match {
-        case Envelope(Failed(_, _, _), child) if !isFailed => setFailed(child); Set(child)
-        case _ if !isFailed                                => setFailed(self); Set.empty
-        case _                                             => Set.empty
-      }
-      suspendChildren(exceptFor = skip ++ childrenNotToSuspend)
-      t match {
-        // tell supervisor
-        case _: InterruptedException =>
-          // ➡➡➡ NEVER SEND THE SAME SYSTEM MESSAGE OBJECT TO TWO ACTORS ⬅⬅⬅
-          parent.sendSystemMessage(Failed(self, new ActorInterruptedException(t), uid))
-        case _ =>
-          // ➡➡➡ NEVER SEND THE SAME SYSTEM MESSAGE OBJECT TO TWO ACTORS ⬅⬅⬅
-          parent.sendSystemMessage(Failed(self, t, uid))
-      }
-    } catch handleNonFatalOrInterruptedException { e =>
-        publish(
-          Error(
-            e,
-            self.path.toString,
-            clazz(actor),
-            "emergency stop: exception in failure handling for " + t.getClass + Logging.stackTraceFor(t)))
-        try children.foreach(stop)
-        finally finishTerminate()
-      }
+    if (!isFailed && !isTerminating)
+      try {
+        suspendNonRecursive()
+        // suspend children
+        val skip: Set[ActorRef] = currentMessage match {
+          case Envelope(Failed(_, _, _), child) => setFailed(child); Set(child)
+          case _                                => setFailed(self); Set.empty
+        }
+        suspendChildren(exceptFor = skip ++ childrenNotToSuspend)
+        t match {
+          // tell supervisor
+          case _: InterruptedException =>
+            // ➡➡➡ NEVER SEND THE SAME SYSTEM MESSAGE OBJECT TO TWO ACTORS ⬅⬅⬅
+            parent.sendSystemMessage(Failed(self, new ActorInterruptedException(t), uid))
+          case _ =>
+            // ➡➡➡ NEVER SEND THE SAME SYSTEM MESSAGE OBJECT TO TWO ACTORS ⬅⬅⬅
+            parent.sendSystemMessage(Failed(self, t, uid))
+        }
+      } catch handleNonFatalOrInterruptedException { e =>
+          publish(
+            Error(
+              e,
+              self.path.toString,
+              clazz(actor),
+              "emergency stop: exception in failure handling for " + t.getClass + Logging.stackTraceFor(t)))
+          try children.foreach(stop)
+          finally finishTerminate()
+        }
   }
 
   private def finishTerminate(): Unit = {
