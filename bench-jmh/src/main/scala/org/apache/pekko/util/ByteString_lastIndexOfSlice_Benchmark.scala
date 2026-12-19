@@ -27,6 +27,7 @@ class ByteString_lastIndexOfSlice_Benchmark {
   val bs = bss.compact // compacted
   val abc = "abc".getBytes(StandardCharsets.UTF_8)
   val hv = "hijklmnopqrstuv".getBytes(StandardCharsets.UTF_8)
+  val hvByteString = ByteString.fromArrayUnsafe(hv)
 
   @Benchmark
   def bss_lastIndexOfSlice: Int = bss.lastIndexOfSlice(abc)
@@ -36,4 +37,13 @@ class ByteString_lastIndexOfSlice_Benchmark {
 
   @Benchmark
   def bs_lastIndexOfSlice_hv: Int = bs.lastIndexOfSlice(hv)
+
+  @Benchmark
+  def bss_lastIndexOfSlice_hv: Int = bss.lastIndexOfSlice(hv)
+
+  @Benchmark
+  def bs_lastIndexOfSlice_hvByteString: Int = bs.lastIndexOfSlice(hvByteString)
+
+  @Benchmark
+  def bss_lastIndexOfSlice_hvByteString: Int = bss.lastIndexOfSlice(hvByteString)
 }
