@@ -2828,6 +2828,89 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       result should ===(0)
       bs.indexOfSlice(Seq[Int](99)) should ===(2) // 'c'=99
       bs.indexOfSlice(Seq[Int](100)) should ===(-1) // 'd'=100 not present
+      // Mixed Seq[Any] where head is Byte and tail or middle is Int/null must preserve Scala == semantics
+      bs.indexOfSlice(Seq[Any]('a'.toByte, 98)) should ===(0)
+      bs.indexOfSlice(Seq[Any]('a'.toByte, 98, 99)) should ===(0)
+      bs.indexOfSlice(Seq[Any]('a'.toByte, 98, 100)) should ===(-1)
+      ByteString("axcabc").indexOfSlice(Seq[Any]('a'.toByte, 98, 'c'.toByte)) should ===(3)
+      ByteString("axcabc").indexOfSlice(Seq[Any]('a'.toByte, null, 'c'.toByte)) should ===(-1)
+    }
+
+    "indexOfSlice delegates to matchesAt and compareBytesTo accurately across all layouts" in {
+      def makeLayouts(raw: Array[Byte]): Seq[ByteString] = {
+        val bs1c = ByteString.fromArrayUnsafe(raw.clone())
+        val padded = Array.fill[Byte](5)('P'.toByte) ++ raw ++ Array.fill[Byte](4)('Q'.toByte)
+        val bs1 = ByteString.fromArrayUnsafe(padded).slice(5, 5 + raw.length)
+        val mid = raw.length / 2
+        val bs2 =
+          ByteString.fromArrayUnsafe(raw.slice(0, mid)) ++ ByteString.fromArrayUnsafe(raw.slice(mid, raw.length))
+        bs2 shouldBe a[ByteString.ByteString2]
+        val chunks = (0 until raw.length by 5).map(i =>
+          ByteString.fromArrayUnsafe(raw.slice(i, math.min(i + 5, raw.length))))
+        val bss = chunks.reduce(_ ++ _)
+        bss shouldBe a[ByteString.ByteStrings]
+        Seq(bs1c, bs1, bs2, bss)
+      }
+
+      val payload =
+        ("a--b--boundary--0123456789abcdef0123456789" + "\r\n--boundary-end\r\n").getBytes("US-ASCII")
+      val layouts = makeLayouts(payload)
+      val needles = Seq(
+        "",
+        "a",
+        "--",
+        "01234567",
+        "012345678",
+        "0123456789abcdef0",
+        "--boundary-end",
+        "not-present-needle-longer-than-16")
+      for {
+        bs <- layouts
+        needleStr <- needles
+      } {
+        val arr = needleStr.getBytes("US-ASCII")
+        val bsCompact = ByteString.fromArrayUnsafe(arr.clone())
+        val bsSliced =
+          if (arr.isEmpty) ByteString.empty
+          else ByteString.fromArrayUnsafe(Array[Byte]('X') ++ arr ++ Array[Byte]('Y')).slice(1, 1 + arr.length)
+        val bs2Needle =
+          if (arr.length >= 2)
+            ByteString.fromArrayUnsafe(arr.slice(0, 1)) ++ ByteString.fromArrayUnsafe(arr.slice(1, arr.length))
+          else bsCompact
+        val bssNeedle =
+          if (arr.length >= 3)
+            ByteString.fromArrayUnsafe(arr.slice(0, 1)) ++
+            ByteString.fromArrayUnsafe(arr.slice(1, 2)) ++
+            ByteString.fromArrayUnsafe(arr.slice(2, arr.length))
+          else bsCompact
+        val vec = arr.toVector
+        for (from <-
+            Seq(Int.MinValue, -2, 0, 1, 7, 8, payload.length - 1, payload.length, payload.length + 2, Int.MaxValue)) {
+          val expected = payload.toVector.indexOfSlice(vec, from)
+          bs.indexOfSlice(arr, from) should ===(expected)
+          bs.indexOfSlice(bsCompact, from) should ===(expected)
+          bs.indexOfSlice(bsSliced, from) should ===(expected)
+          bs.indexOfSlice(bs2Needle, from) should ===(expected)
+          bs.indexOfSlice(bssNeedle, from) should ===(expected)
+          bs.indexOfSlice(vec, from) should ===(expected)
+          bs.indexOfSlice(arr.toList, from) should ===(expected)
+        }
+      }
+
+      // Exercise ByteStrings.compareFragmented prefix match at offset 0 and high-bit / negative bytes
+      val binaryRaw: Array[Byte] = Array[Int](
+        0x80, 0x80, 0xFF, 0x00, 0x7F, 0x80, 0x81, 0xFE, 0xFF, 0x00, 0x7F, 0x80, 0xFE, 0xFF, 0x00, 0x80
+      ).map(_.toByte)
+      val binaryLayouts = makeLayouts(binaryRaw)
+      val prefixBssNeedle = ByteString.fromArrayUnsafe(binaryRaw.slice(0, 2)) ++
+        ByteString.fromArrayUnsafe(binaryRaw.slice(2, 5)) ++
+        ByteString.fromArrayUnsafe(binaryRaw.slice(5, 11))
+      prefixBssNeedle shouldBe a[ByteString.ByteStrings]
+      for (bs <- binaryLayouts) {
+        bs.indexOfSlice(prefixBssNeedle, 0) should ===(0)
+        bs.indexOfSlice(prefixBssNeedle, 1) should ===(-1)
+        bs.indexOfSlice(Array[Byte](0x7F.toByte, 0x80.toByte, 0xFE.toByte, 0xFF.toByte), 0) should ===(10)
+      }
     }
 
     "matchesAt handles word boundaries and all ByteString layouts accurately" in {
