@@ -51,6 +51,8 @@ import com.typesafe.config.ConfigFactory
 class ReplicatorPruningDeltaSpec
     extends PekkoSpec(ConfigFactory.parseString("""
       pekko.actor.provider = cluster
+      pekko.remote.classic.netty.tcp.port = 0
+      pekko.remote.classic.netty.tcp.hostname = 127.0.0.1
       pekko.remote.artery.canonical.port = 0
       pekko.remote.artery.canonical.hostname = 127.0.0.1
       pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
@@ -68,7 +70,7 @@ class ReplicatorPruningDeltaSpec
 
   private def memberOn(port: Int): Member =
     Member(
-      UniqueAddress(Address("pekko", system.name, "127.0.0.1", port), port.toLong),
+      UniqueAddress(Address(cluster.selfAddress.protocol, system.name, "127.0.0.1", port), port.toLong),
       Set("replica", ClusterSettings.DcRolePrefix + cluster.settings.SelfDataCenter),
       Version.Zero).copy(MemberStatus.Up)
 
