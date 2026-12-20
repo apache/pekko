@@ -15,17 +15,21 @@ package org.apache.pekko.stream.scaladsl
 
 import java.util.stream.Collectors
 
+import scala.util.Using
+
 import org.apache.pekko
+import pekko.actor.ActorRef
 import pekko.stream._
 import pekko.stream.impl.PhasedFusingActorMaterializer
 import pekko.stream.impl.StreamSupervisor
 import pekko.stream.impl.StreamSupervisor.Children
 import pekko.stream.testkit.Utils._
 import pekko.stream.testkit._
-import pekko.stream.testkit.scaladsl.TestSource
 import pekko.util.ByteString
 
 class SinkAsJavaStreamSpec extends StreamSpec(UnboundedMailboxConfig) {
+
+  override protected def checkAllStagesStoppedAfterTest: Boolean = true
 
   "Java Stream Sink" must {
 
@@ -58,24 +62,54 @@ class SinkAsJavaStreamSpec extends StreamSpec(UnboundedMailboxConfig) {
     }
 
     "allow overriding the dispatcher using Attributes" in {
-      val probe = TestSource[ByteString]()
-        .to(StreamConverters.asJavaStream().addAttributes(ActorAttributes.dispatcher("pekko.actor.default-dispatcher")))
-        .run()
-      SystemMaterializer(system).materializer
-        .asInstanceOf[PhasedFusingActorMaterializer]
-        .supervisor
-        .tell(StreamSupervisor.GetChildren, testActor)
-      val ref = expectMsgType[Children].children.find(_.path.toString contains "asJavaStream").get
-      assertDispatcher(ref, "pekko.actor.default-dispatcher")
-      probe.sendComplete()
+      val dispatcher = "pekko.actor.default-dispatcher"
+      // Keep another asJavaStream sink alive so the actor name alone cannot identify the new stream.
+      withJavaStreamSink(StreamConverters.asJavaStream()) { existing =>
+        assertDispatcher(existing, ActorAttributes.IODispatcher.dispatcher)
+        withJavaStreamSink(StreamConverters.asJavaStream().addAttributes(ActorAttributes.dispatcher(dispatcher))) {
+          ref =>
+            ref should not be existing
+            assertDispatcher(ref, dispatcher)
+        }
+      }
     }
 
     "work in separate IO dispatcher" in {
-      val materializer = Materializer.createMaterializer(system)
-      TestSource[ByteString]().runWith(StreamConverters.asJavaStream())(materializer)
-      materializer.asInstanceOf[PhasedFusingActorMaterializer].supervisor.tell(StreamSupervisor.GetChildren, testActor)
-      val ref = expectMsgType[Children].children.find(_.path.toString contains "asJavaStream").get
-      assertDispatcher(ref, ActorAttributes.IODispatcher.dispatcher)
+      withJavaStreamSink(StreamConverters.asJavaStream()) { ref =>
+        assertDispatcher(ref, ActorAttributes.IODispatcher.dispatcher)
+      }
+    }
+  }
+
+  private def asJavaStreamChildren(): Set[ActorRef] = {
+    SystemMaterializer(system).materializer
+      .asInstanceOf[PhasedFusingActorMaterializer]
+      .supervisor
+      .tell(StreamSupervisor.GetChildren, testActor)
+    expectMsgType[Children].children.filter(_.path.toString contains "asJavaStream").toSet
+  }
+
+  private def withJavaStreamSink(sink: Sink[ByteString, java.util.stream.Stream[ByteString]])(
+      check: ActorRef => Unit): Unit = {
+    val before = asJavaStreamChildren()
+    val stream = Source.maybe[ByteString].toMat(sink)(Keep.both).run()
+    var watched = Option.empty[ActorRef]
+    // Preserve an assertion failure if waiting for the stream also fails.
+    Using.resource(stream) { _ =>
+      val ref = awaitAssert {
+        val added = asJavaStreamChildren().diff(before)
+        withClue(added) {
+          added.size shouldBe 1
+          added.head
+        }
+      }
+      watched = Some(watch(ref))
+      check(ref)
+    } { case (end, javaStream) =>
+      Using.resource(watched) { _ =>
+        try javaStream.close()
+        finally end.trySuccess(None)
+      } { _.foreach(ref => expectTerminated(ref)) }
     }
   }
 }
