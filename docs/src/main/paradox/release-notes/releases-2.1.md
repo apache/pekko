@@ -123,6 +123,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * TCP: honor `Close` while a `ConfirmedClose` is still draining pending writes ([PR3784](https://github.com/apache/pekko/pull/3784))
 * DNS: fail lookups right away when their TCP request can't be answered, instead of at the resolve timeout ([PR3841](https://github.com/apache/pekko/pull/3841))
 * DNS: when a truncated UDP response makes a lookup fall back to TCP, ignore a late UDP send failure, and TCP responses that are unsolicited or answer a different question ([PR3796](https://github.com/apache/pekko/pull/3796))
+* DNS: queries that fall back to TCP are now written to the connection one at a time. Before, a write that was sent while an earlier one was still pending was rejected, which failed every lookup that was using the connection. A query that is larger than the 65535 bytes that DNS over TCP allows now fails right away, instead of being sent with a wrong length prefix ([PR4537](https://github.com/apache/pekko/pull/4537))
 * Cancel the timers of a classic actor when its `preStart` fails ([PR4330](https://github.com/apache/pekko/pull/4330))
 * Ask: report the temporary reply address as the recipient of a dead letter for a second reply that arrives before the ask actor has stopped ([PR4051](https://github.com/apache/pekko/pull/4051))
 * DNS: do not turn a root marker in the `search-domains` setting into a search suffix ([PR3816](https://github.com/apache/pekko/pull/3816))
