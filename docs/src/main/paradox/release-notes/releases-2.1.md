@@ -168,6 +168,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Cluster Sharding: a `buffer-size` from 1 to 9 no longer crashes the `ShardRegion` when it buffers a message ([#4400](https://github.com/apache/pekko/issues/4400), [PR4419](https://github.com/apache/pekko/pull/4419))
 * Distributed Data: ignore a gossip status message with invalid chunk numbers, instead of crashing the `Replicator` ([#4401](https://github.com/apache/pekko/issues/4401), [PR4413](https://github.com/apache/pekko/pull/4413))
 * Cluster: when the configuration of a joining node is converted between Pekko and Akka names, only replace the leading prefix of setting names and of class and package names. Before, later parts of a setting name and plain values such as `akka` could be changed as well ([#4396](https://github.com/apache/pekko/issues/4396), [PR4474](https://github.com/apache/pekko/pull/4474))
+* Cluster: do not run a `registerOnMemberRemoved` callback twice when the member is removed ([#4437](https://github.com/apache/pekko/issues/4437))
 
 #### Persistence
 

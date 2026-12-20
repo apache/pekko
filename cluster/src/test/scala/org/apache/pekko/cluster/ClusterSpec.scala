@@ -14,6 +14,7 @@
 package org.apache.pekko.cluster
 
 import java.lang.management.ManagementFactory
+import java.util.concurrent.atomic.AtomicInteger
 import javax.management.ObjectName
 
 import scala.concurrent.{ Await, Future, Promise }
@@ -573,6 +574,55 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         core.receiveGossip(GossipEnvelope(peer, me, core.latestGossip))
         events.expectMsgType[PublishChanges]
         core.exitingTasksInProgress should ===(false)
+      } finally shutdown(sys2)
+    }
+
+    "run the OnMemberStatusChangedListener Removed callback only once when MemberRemoved arrives" in {
+      val sys2 = ActorSystem(
+        "OnMemberRemovedListener",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        val calls = new AtomicInteger(0)
+        val listener = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => calls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener)
+        val selfRemoved = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero).copy(MemberStatus.Removed)
+        listener ! MemberRemoved(selfRemoved, MemberStatus.Exiting)
+        // the callback stops the listener, and postStop must not run the callback again
+        probe.expectTerminated(listener)
+        calls.get() should ===(1)
+      } finally shutdown(sys2)
+    }
+
+    "run the OnMemberStatusChangedListener Removed callback once when stopped before MemberRemoved arrives" in {
+      val sys2 = ActorSystem(
+        "OnMemberRemovedListenerStopped",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val probe = TestProbe()(sys2)
+        val calls = new AtomicInteger(0)
+        val listener = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => calls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener)
+        sys2.stop(listener)
+        probe.expectTerminated(listener)
+        calls.get() should ===(1)
       } finally shutdown(sys2)
     }
 
