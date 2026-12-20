@@ -1868,12 +1868,17 @@ private[cluster] class OnMemberStatusChangedListener(callback: Runnable, status:
         done()
   }
 
+  private var isDone = false
+
   private def done(): Unit = {
-    try callback.run()
-    catch {
-      case NonFatal(e) => logError(e, "[{}] callback failed with [{}]", s"On${to.getSimpleName}", e.getMessage)
-    } finally {
-      context.stop(self)
+    if (!isDone) {
+      isDone = true
+      try callback.run()
+      catch {
+        case NonFatal(e) => logError(e, "[{}] callback failed with [{}]", s"On${to.getSimpleName}", e.getMessage)
+      } finally {
+        context.stop(self)
+      }
     }
   }
 
