@@ -15,16 +15,65 @@ package org.apache.pekko.stream.scaladsl
 
 import scala.concurrent.Await
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.stream.AbruptStageTerminationException
 import pekko.stream.AbruptTerminationException
+import pekko.stream.Attributes
 import pekko.stream.Materializer
 import pekko.stream.testkit._
 
 class HeadSinkSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
   """) with ScriptedTest {
+
+  checkHead("head", Sink.head[Int], identity[Int])
+  checkHead("headOption", Sink.headOption[Int], (n: Int) => Some(n))
+
+  private def checkHead[R](name: String, sink: Sink[Int, Future[R]], expected: Int => R): Unit = {
+    s"Sink.$name" must {
+      "use a one-element input buffer" in {
+        sink.getAttributes.get[Attributes.InputBuffer] shouldBe Some(Attributes.InputBuffer(1, 1))
+      }
+
+      "request one element and cancel after receiving it" in {
+        val publisher = TestPublisher.manualProbe[Int]()
+        val result = Source.fromPublisher(publisher).runWith(sink)
+        val subscription = publisher.expectSubscription()
+        subscription.expectRequest(1)
+        subscription.sendNext(42)
+        result.futureValue shouldBe expected(42)
+        subscription.expectCancellation()
+      }
+
+      "return the first element independently on each materialization" in {
+        Source(1 to 3).runWith(sink).futureValue shouldBe expected(1)
+        Source(4 to 6).runWith(sink).futureValue shouldBe expected(4)
+      }
+
+      "propagate failure before receiving an element" in {
+        val ex = new RuntimeException("upstream failure")
+        (Source.failed[Int](ex).runWith(sink).failed.futureValue should be).theSameInstanceAs(ex)
+      }
+
+      "fail when stopped while waiting for the first element" in {
+        val mat = Materializer(system)
+        val waiting = Promise[Unit]()
+        val result = try {
+          val future = Source.unfoldAsync[Int, Int](0) { _ =>
+            waiting.success(())
+            Future.never
+          }.runWith(sink)(mat)
+          waiting.future.futureValue
+          future
+        } finally mat.shutdown()
+
+        result.failed.futureValue shouldBe an[AbruptStageTerminationException]
+      }
+    }
+  }
 
   "A Flow with Sink.head" must {
 
@@ -37,16 +86,6 @@ class HeadSinkSpec extends StreamSpec("""
       // 1
       // #head-operator-example
       result.futureValue shouldEqual 1
-    }
-
-    "yield the first value" in {
-      val p = TestPublisher.manualProbe[Int]()
-      val f: Future[Int] = Source.fromPublisher(p).map(identity).runWith(Sink.head)
-      val proc = p.expectSubscription()
-      proc.expectRequest()
-      proc.sendNext(42)
-      Await.result(f, 100.millis) should be(42)
-      proc.expectCancellation()
     }
 
     "yield the first value when actively constructing" in {
@@ -63,13 +102,6 @@ class HeadSinkSpec extends StreamSpec("""
       proc.expectCancellation()
     }
 
-    "yield the first error" in {
-      val ex = new RuntimeException("ex")
-      (intercept[RuntimeException] {
-        Await.result(Source.failed[Int](ex).runWith(Sink.head), 1.second)
-      } should be).theSameInstanceAs(ex)
-    }
-
     "yield NoSuchElementException for empty stream" in {
       intercept[NoSuchElementException] {
         Await.result(Source.empty[Int].runWith(Sink.head), 1.second)
@@ -79,35 +111,16 @@ class HeadSinkSpec extends StreamSpec("""
   }
   "A Flow with Sink.headOption" must {
 
-    "yield the first value" in {
-      val p = TestPublisher.manualProbe[Int]()
-      val f: Future[Option[Int]] = Source.fromPublisher(p).map(identity).runWith(Sink.headOption)
-      val proc = p.expectSubscription()
-      proc.expectRequest()
-      proc.sendNext(42)
-      Await.result(f, 100.millis) should be(Some(42))
-      proc.expectCancellation()
-    }
-
-    "yield the first error" in {
-      val ex = new RuntimeException("ex")
-      (intercept[RuntimeException] {
-        Await.result(Source.failed[Int](ex).runWith(Sink.head), 1.second)
-      } should be).theSameInstanceAs(ex)
-    }
-
     "yield None for empty stream" in {
       Await.result(Source.empty[Int].runWith(Sink.headOption), 1.second) should be(None)
     }
 
-    "fail on abrupt termination" in {
+    "propagate abrupt termination from the publisher input boundary" in {
       val mat = Materializer(system)
       val source = TestPublisher.probe()
       val f = Source.fromPublisher(source).runWith(Sink.headOption)(mat)
       mat.shutdown()
 
-      // this one always fails with the AbruptTerminationException rather than the
-      // AbruptStageTerminationException for some reason
       f.failed.futureValue shouldBe an[AbruptTerminationException]
     }
 

@@ -71,6 +71,29 @@ public class SinkTest extends StreamTestJupiter {
   }
 
   @Test
+  public void headOptionShouldReturnTheFirstElement() throws Exception {
+    final CompletionStage<Optional<Integer>> result =
+        Source.from(List.of(1, 2, 3)).runWith(Sink.headOption(), system);
+    assertEquals(Optional.of(1), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void lastSinksShouldReturnTheFinalElement() throws Exception {
+    final Source<Integer, ?> source = Source.from(List.of(1, 2, 3));
+    final CompletionStage<Integer> last = source.runWith(Sink.last(), system);
+    final CompletionStage<Optional<Integer>> optional = source.runWith(Sink.lastOption(), system);
+    assertEquals(3, last.toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    assertEquals(Optional.of(3), optional.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void lastOptionShouldReturnAnEmptyOptionalForAnEmptyStream() throws Exception {
+    final CompletionStage<Optional<Integer>> result =
+        Source.<Integer>empty().runWith(Sink.lastOption(), system);
+    assertEquals(Optional.empty(), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void queueShouldReturnAnEmptyOptionalAfterTheLastElement() throws Exception {
     final SinkQueueWithCancel<String> queue = Source.single("A").runWith(Sink.queue(), system);
 

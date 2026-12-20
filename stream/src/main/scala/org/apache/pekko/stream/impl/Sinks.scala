@@ -138,6 +138,134 @@ import org.reactivestreams.Subscriber
 /**
  * INTERNAL API
  */
+@InternalApi private[pekko] sealed abstract class AbstractHeadStage[T, R](inletName: String)
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[R]] {
+  val in: Inlet[T] = Inlet(inletName)
+  override val shape: SinkShape[T] = SinkShape.of(in)
+
+  protected def onElement(p: Promise[R], element: T): Unit
+
+  protected def onEmpty(p: Promise[R]): Unit
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+    val p = Promise[R]()
+    (new GraphStageLogic(shape) with InHandler {
+        override def preStart(): Unit = pull(in)
+
+        override def onPush(): Unit = {
+          onElement(p, grab(in))
+          completeStage()
+        }
+
+        override def onUpstreamFinish(): Unit = {
+          onEmpty(p)
+          completeStage()
+        }
+
+        override def onUpstreamFailure(ex: Throwable): Unit = {
+          p.tryFailure(ex)
+          failStage(ex)
+        }
+
+        override def postStop(): Unit =
+          if (!p.isCompleted) p.failure(new AbruptStageTerminationException(this))
+
+        setHandler(in, this)
+      }, p.future)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class HeadStage[T] extends AbstractHeadStage[T, T]("head.in") {
+  override protected def onElement(p: Promise[T], element: T): Unit =
+    p.trySuccess(element)
+
+  override protected def onEmpty(p: Promise[T]): Unit =
+    p.tryFailure(new NoSuchElementException("head of empty stream"))
+
+  override def toString: String = "HeadStage"
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class HeadOptionStage[T] extends AbstractHeadStage[T, Option[T]]("headOption.in") {
+  override protected def onElement(p: Promise[Option[T]], element: T): Unit =
+    p.trySuccess(Option(element))
+
+  override protected def onEmpty(p: Promise[Option[T]]): Unit =
+    p.trySuccess(None)
+
+  override def toString: String = "HeadOptionStage"
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] sealed abstract class AbstractLastStage[T, R](inletName: String)
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[R]] {
+  private val in = Inlet[T](inletName)
+  override val shape: SinkShape[T] = SinkShape.of(in)
+
+  protected def finish(result: Promise[R], last: OptionVal[T]): Unit
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+    val p = Promise[R]()
+    (new GraphStageLogic(shape) with InHandler {
+        private var last: OptionVal[T] = OptionVal.none
+
+        override def preStart(): Unit = pull(in)
+
+        override def onPush(): Unit = {
+          last = OptionVal.Some(grab(in))
+          pull(in)
+        }
+
+        override def onUpstreamFinish(): Unit = {
+          finish(p, last)
+          completeStage()
+        }
+
+        override def onUpstreamFailure(ex: Throwable): Unit = {
+          p.tryFailure(ex)
+          failStage(ex)
+        }
+
+        override def postStop(): Unit =
+          if (!p.isCompleted) p.failure(new AbruptStageTerminationException(this))
+
+        setHandler(in, this)
+      }, p.future)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class LastStage[T] extends AbstractLastStage[T, T]("last.in") {
+  override protected def finish(p: Promise[T], last: OptionVal[T]): Unit = {
+    if (last.isDefined) p.trySuccess(last.get)
+    else p.tryFailure(new NoSuchElementException("last of empty stream"))
+  }
+
+  override def toString: String = "LastStage"
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class LastOptionStage[T] extends AbstractLastStage[T, Option[T]]("lastOption.in") {
+  override protected def finish(p: Promise[Option[T]], last: OptionVal[T]): Unit =
+    p.trySuccess(last.toOption)
+
+  override def toString: String = "LastOptionStage"
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi private[pekko] final class TakeLastStage[T](n: Int)
     extends GraphStageWithMaterializedValue[SinkShape[T], Future[Seq[T]]] {
   if (n <= 0)
@@ -185,47 +313,6 @@ import org.reactivestreams.Subscriber
   }
 
   override def toString: String = "TakeLastStage"
-}
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] final class HeadOptionStage[T]
-    extends GraphStageWithMaterializedValue[SinkShape[T], Future[Option[T]]] {
-
-  val in: Inlet[T] = Inlet("headOption.in")
-
-  override val shape: SinkShape[T] = SinkShape.of(in)
-
-  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
-    val p: Promise[Option[T]] = Promise()
-    (new GraphStageLogic(shape) with InHandler {
-        override def preStart(): Unit = pull(in)
-
-        def onPush(): Unit = {
-          p.trySuccess(Option(grab(in)))
-          completeStage()
-        }
-
-        override def onUpstreamFinish(): Unit = {
-          p.trySuccess(None)
-          completeStage()
-        }
-
-        override def onUpstreamFailure(ex: Throwable): Unit = {
-          p.tryFailure(ex)
-          failStage(ex)
-        }
-
-        override def postStop(): Unit = {
-          if (!p.isCompleted) p.failure(new AbruptStageTerminationException(this))
-        }
-
-        setHandler(in, this)
-      }, p.future)
-  }
-
-  override def toString: String = "HeadOptionStage"
 }
 
 /**
