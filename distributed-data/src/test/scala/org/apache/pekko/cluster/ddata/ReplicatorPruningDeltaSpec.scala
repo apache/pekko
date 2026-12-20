@@ -289,6 +289,60 @@ class ReplicatorPruningDeltaSpec
       }
     }
 
+    "keep an ORSet element added by the removed node on an unpruned peer until the pruned full state arrives" in
+    withReplicator {
+      (replicator, probe) =>
+        val removed = memberOn(21011)
+        val owner = memberOn(21012)
+        probe.send(replicator, MemberUp(owner))
+
+        val selfUA = cluster.selfUniqueAddress
+        val obsoleteFuture = System.currentTimeMillis() + 3600 * 1000
+        val setKey = ORSetKey[String]("unpruned-peer-set")
+        val pruningMap = Map[UniqueAddress, PruningState](removed.uniqueAddress -> PruningPerformed(obsoleteFuture))
+
+        // This peer has not pruned yet: the only birth dot of "x" is from the removed node.
+        val unpruned = ORSet.empty[String].add(removed.uniqueAddress, "x").resetDelta
+        probe.send(replicator, Internal.Write(setKey.id, DataEnvelope(unpruned), Some(selfUA)))
+        probe.expectMsg(Internal.WriteAck)
+
+        val changedProbe = TestProbe()
+        replicator.tell(Replicator.Subscribe(setKey, changedProbe.ref), changedProbe.ref)
+        replicator ! Replicator.FlushChanges
+        changedProbe.expectMsgType[Replicator.Changed[ORSet[String]]].get(setKey).elements should ===(Set("x"))
+
+        // The owner pruned (which re-homes "x" to the owner) and then added "y". Its first delta after pruning
+        // has seqNr 2, because pruning recorded a NoDeltaPlaceholder as seqNr 1. That delta carries the
+        // PruningPerformed marker but not the re-added "x", so applying it here would clean "x" away.
+        val prunedByOwner = unpruned.prune(removed.uniqueAddress, owner.uniqueAddress)
+        val updatedByOwner = prunedByOwner.add(owner.uniqueAddress, "y")
+        probe.send(
+          replicator,
+          DeltaPropagation(
+            owner.uniqueAddress,
+            reply = true,
+            Map(setKey.id -> Delta(DataEnvelope(updatedByOwner.delta.get, pruningMap), 2L, 2L))))
+        probe.expectMsg(Internal.DeltaNack)
+
+        probe.send(replicator, Replicator.Get(setKey, Replicator.ReadLocal))
+        probe.expectMsgType[Replicator.GetSuccess[ORSet[String]]].get(setKey).elements should ===(Set("x"))
+        replicator ! Replicator.FlushChanges
+        changedProbe.expectNoMessage(100.millis)
+
+        // The owner's full state carries both the marker and the re-added "x": subscribers go straight from
+        // Set("x") to Set("x", "y") without seeing "x" removed.
+        probe.send(
+          replicator,
+          Internal.Write(setKey.id, DataEnvelope(updatedByOwner.resetDelta, pruningMap), Some(owner.uniqueAddress)))
+        probe.expectMsg(Internal.WriteAck)
+
+        replicator ! Replicator.FlushChanges
+        val changed = changedProbe.expectMsgType[Replicator.Changed[ORSet[String]]].get(setKey)
+        changed.elements should ===(Set("x", "y"))
+        changed.modifiedByNodes should ===(Set(owner.uniqueAddress))
+        changedProbe.expectNoMessage(100.millis)
+    }
+
     "avoid redundant durable Store writes on LoadData for already-clean entries with active PruningPerformed" in {
       val removedR = memberOn(21009)
       val leaderA = memberOn(21010)

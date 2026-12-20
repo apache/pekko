@@ -988,9 +988,8 @@ object Replicator {
             cleaned(otherData, pruning) match {
               case d: ReplicatedDelta =>
                 data match {
-                  case drd: DeltaReplicatedData =>
-                    cleaned(drd.mergeDelta(d.asInstanceOf[drd.D]), pruning)
-                  case _ => throw new IllegalArgumentException("Expected DeltaReplicatedData")
+                  case drd: DeltaReplicatedData => drd.mergeDelta(d.asInstanceOf[drd.D])
+                  case _                        => throw new IllegalArgumentException("Expected DeltaReplicatedData")
                 }
               case c => data.merge(c.asInstanceOf[data.T])
             }

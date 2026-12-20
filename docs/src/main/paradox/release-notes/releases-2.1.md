@@ -63,6 +63,11 @@ release. Changes that only affect tests, documentation or the build are not list
   To restart the interval explicitly, call `setReceiveTimeout` again. Typed actors also ignore queued
   notifications from superseded deadlines. Classic actors are unchanged.
   ([PR4326](https://github.com/apache/pekko/pull/4326))
+* Distributed Data: `ORSet.pruningCleanup` now drops an element when the removed node was its only remaining
+  birth dot, instead of keeping it with an empty dot. `ORMap.pruningCleanup` (and so `ORMultiMap`, `LWWMap` and
+  `PNCounterMap`) now also drops the values of the keys that are removed that way. The Replicator also applies
+  this cleanup to incoming `ORSet` and `ORMap` deltas when a `PruningPerformed` marker exists for the removed node.
+  ([#4383](https://github.com/apache/pekko/issues/4383), [PR4475](https://github.com/apache/pekko/pull/4475))
 * Streams: Once a cancellation has closed a `GraphStage` inlet, a later `completeStage()` or `failStage(ex)` no
   longer replaces the cause sent upstream. For example, `cancel(in, cause)` followed by `completeStage()` now sends
   `cause` upstream. With the default `PropagateFailure` strategy, `cancel(in)` followed by `failStage(ex)` now causes
