@@ -68,6 +68,13 @@ release. Changes that only affect tests, documentation or the build are not list
   `PNCounterMap`) now also drops the values of the keys that are removed that way. The Replicator also applies
   this cleanup to incoming `ORSet` and `ORMap` deltas when a `PruningPerformed` marker exists for the removed node.
   ([#4383](https://github.com/apache/pekko/issues/4383), [PR4475](https://github.com/apache/pekko/pull/4475))
+* Distributed Data: while a `PruningPerformed` marker for a removed node is active (`pruning-marker-time-to-live`,
+  6 hours by default and 10 days for durable data), a replica sends the full state of an entry instead of its
+  delta when the delta does not require causal delivery and the data type supports pruning. Of the built-in
+  types this affects `GCounter` and `PNCounter`. It stops a peer that has not received the pruned state yet from
+  losing the count of the removed node until the next full-state gossip. Custom delta-CRDTs that implement
+  `RemovedNodePruning` without `RequiresCausalDeliveryOfDeltas` are also sent in full during that time.
+  ([PR4535](https://github.com/apache/pekko/pull/4535))
 * Streams: Once a cancellation has closed a `GraphStage` inlet, a later `completeStage()` or `failStage(ex)` no
   longer replaces the cause sent upstream. For example, `cancel(in, cause)` followed by `completeStage()` now sends
   `cause` upstream. With the default `PropagateFailure` strategy, `cancel(in)` followed by `failStage(ex)` now causes
