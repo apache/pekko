@@ -143,42 +143,48 @@ class EventSourcedBehaviorRetentionOnlyOneSnapshotSpec
             // tests the Java API as well
             RetentionCriteria.snapshotEvery(numberOfEvents = 3).withDeleteEventsOnSnapshot)))
 
-      (1 to 10).foreach(_ => persistentActor ! Increment)
-      persistentActor ! GetValue(replyProbe.ref)
-      replyProbe.expectMessage(State(10, (0 until 10).toVector))
+      // Step one retention cycle at a time: snapshotting+event-deletion returns to Running before background
+      // event deletion finishes, so bursting 10 commands at once can cause seqNr 6 to skip retention while
+      // retention at seqNr 3 is still deleting events.
+      persistentActor ! Increment // 1
+      persistentActor ! Increment // 2
+      persistentActor ! Increment // 3
       snapshotSignalProbe.expectSnapshotCompleted(3)
-      snapshotSignalProbe.expectSnapshotCompleted(6)
-      snapshotSignalProbe.expectSnapshotCompleted(9)
-
       eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 3
+      deleteSnapshotSignalProbe.expectNoMessage()
+
+      persistentActor ! Increment // 4
+      persistentActor ! Increment // 5
+      persistentActor ! Increment // 6
+      snapshotSignalProbe.expectSnapshotCompleted(6)
       eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 6
+      deleteSnapshotSignalProbe.expectNoMessage()
+
+      persistentActor ! Increment // 7
+      persistentActor ! Increment // 8
+      persistentActor ! Increment // 9
+      snapshotSignalProbe.expectSnapshotCompleted(9)
       eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 9
       deleteSnapshotSignalProbe.expectNoMessage()
 
-      // one at a time since snapshotting+event-deletion switches to running state before deleting events so ordering
-      // if sending many commands in one go is not deterministic
-      persistentActor ! Increment // 11
-      persistentActor ! Increment // 12
-      snapshotSignalProbe.expectSnapshotCompleted(12)
-      eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 12
-      deleteSnapshotSignalProbe.expectNoMessage()
-
-      persistentActor ! Increment // 13
-      persistentActor ! Increment // 14
-      persistentActor ! Increment // 15
-      snapshotSignalProbe.expectSnapshotCompleted(15)
-      eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 15
-      deleteSnapshotSignalProbe.expectNoMessage()
-
-      persistentActor ! Increment // 16
-      persistentActor ! Increment // 17
-      persistentActor ! Increment // 18
-      snapshotSignalProbe.expectSnapshotCompleted(18)
-      eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 18
-      deleteSnapshotSignalProbe.expectNoMessage()
-
+      persistentActor ! GetValue(replyProbe.ref)
+      replyProbe.expectMessage(State(9, (0 until 9).toVector))
       eventProbe.expectNoMessage()
       snapshotSignalProbe.expectNoMessage()
+
+      // Verify state recovers intact from the single retained snapshot after events 1..9 were deleted
+      persistentActor ! StopIt
+      val watchProbe = TestProbe()
+      watchProbe.expectTerminated(persistentActor)
+
+      val replayProbe = TestProbe[(State, Event)]()
+      val recoveredActor = spawn(
+        Behaviors.setup[Command](ctx =>
+          counter(ctx, pid, probe = Some(replayProbe.ref)).withRetention(
+            RetentionCriteria.snapshotEvery(numberOfEvents = 3).withDeleteEventsOnSnapshot)))
+      replayProbe.expectNoMessage()
+      recoveredActor ! GetValue(replyProbe.ref)
+      replyProbe.expectMessage(State(9, (0 until 9).toVector))
     }
 
   }
