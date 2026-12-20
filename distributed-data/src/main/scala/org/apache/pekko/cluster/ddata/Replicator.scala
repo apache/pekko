@@ -964,8 +964,8 @@ object Replicator {
             }
           }
 
-          // cleanup and merge deltaVersions
-          val removedNodes = filteredMergedPruning.keys
+          // cleanup and merge deltaVersions against all merged pruning entries before dropping obsolete markers
+          val removedNodes = mergedPruning.keys
           val cleanedDV = removedNodes.foldLeft(deltaVersions) { (acc, node) =>
             acc.pruningCleanup(node)
           }
@@ -974,31 +974,39 @@ object Replicator {
           }
           val mergedDeltaVersions = cleanedDV.merge(cleanedOtherDV)
 
-          // cleanup both sides before merging, `merge(otherData: ReplicatedData)` will cleanup other.data
+          // cleanup both sides against mergedPruning (including newly-obsolete markers) before dropping obsolete markers
           copy(
-            data = cleaned(data, filteredMergedPruning),
+            data = cleaned(data, mergedPruning),
             deltaVersions = mergedDeltaVersions,
-            pruning = filteredMergedPruning).merge(other.data)
+            pruning = filteredMergedPruning).mergeCleaned(cleaned(other.data, mergedPruning))
         }
 
-      def merge(otherData: ReplicatedData): DataEnvelope = {
+      def merge(otherData: ReplicatedData): DataEnvelope =
         if (otherData == DeletedData) DeletedEnvelope
-        else {
-          val mergedData =
-            cleaned(otherData, pruning) match {
-              case d: ReplicatedDelta =>
-                data match {
-                  case drd: DeltaReplicatedData => drd.mergeDelta(d.asInstanceOf[drd.D])
-                  case _                        => throw new IllegalArgumentException("Expected DeltaReplicatedData")
-                }
-              case c => data.merge(c.asInstanceOf[data.T])
-            }
-          if (data.getClass != mergedData.getClass)
-            throw new IllegalArgumentException(
-              s"Wrong type, existing type [${data.getClass.getName}], got [${mergedData.getClass.getName}]")
-          copy(data = mergedData)
-        }
+        else mergeCleaned(cleaned(otherData, pruning))
+
+      private def mergeCleaned(cleanedOtherData: ReplicatedData): DataEnvelope = {
+        val mergedData =
+          cleanedOtherData match {
+            case d: ReplicatedDelta =>
+              data match {
+                case drd: DeltaReplicatedData => drd.mergeDelta(d.asInstanceOf[drd.D])
+                case _                        => throw new IllegalArgumentException("Expected DeltaReplicatedData")
+              }
+            case c => data.merge(c.asInstanceOf[data.T])
+          }
+        if (data.getClass != mergedData.getClass)
+          throw new IllegalArgumentException(
+            s"Wrong type, existing type [${data.getClass.getName}], got [${mergedData.getClass.getName}]")
+        copy(data = mergedData)
       }
+
+      private[ddata] def hasPruningPerformed: Boolean =
+        pruning.nonEmpty && pruning.valuesIterator.exists(_.isInstanceOf[PruningPerformed])
+
+      private[ddata] def cleanDelta(d: ReplicatedDelta): ReplicatedDelta =
+        if (pruning.isEmpty) d
+        else cleaned(d, pruning).asInstanceOf[ReplicatedDelta]
 
       private[ddata] def cleanedIfNeeded: DataEnvelope =
         if (pruning.isEmpty || data == DeletedData) this
@@ -1008,10 +1016,10 @@ object Replicator {
             case (_, p: PruningPerformed) => !p.isObsolete(currentTime)
             case _                        => true
           }
-          val cleanedDV = filteredPruning.keys.foldLeft(deltaVersions) { (acc, node) =>
+          val cleanedDV = pruning.keys.foldLeft(deltaVersions) { (acc, node) =>
             if (acc.needPruningFrom(node)) acc.pruningCleanup(node) else acc
           }
-          val cleanedData = cleaned(data, filteredPruning)
+          val cleanedData = cleaned(data, pruning)
           if ((cleanedData eq data) && (cleanedDV eq deltaVersions) && filteredPruning.size == pruning.size)
             this
           else
@@ -1481,8 +1489,16 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         deltas.iterator.collect {
           case (key, (d, fromSeqNr, toSeqNr)) if d != NoDeltaPlaceholder =>
             getData(key) match {
-              case Some(envelope) => key -> Delta(envelope.copy(data = d), fromSeqNr, toSeqNr)
-              case None           => key -> Delta(DataEnvelope(d), fromSeqNr, toSeqNr)
+              case Some(envelope) =>
+                val propagated =
+                  if (!d.isInstanceOf[RequiresCausalDeliveryOfDeltas] &&
+                    envelope.data.isInstanceOf[RemovedNodePruning] &&
+                    envelope.hasPruningPerformed)
+                    envelope
+                  else
+                    envelope.copy(data = d)
+                key -> Delta(propagated, fromSeqNr, toSeqNr)
+              case None => key -> Delta(DataEnvelope(d), fromSeqNr, toSeqNr)
             }
         }.toMap)
     }
@@ -1810,7 +1826,11 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         case Some(envelope @ DataEnvelope(existing, _, _)) =>
           modify(Some(existing.asInstanceOf[A])) match {
             case d: DeltaReplicatedData if deltaCrdtEnabled =>
-              (envelope.merge(d.resetDelta.asInstanceOf[existing.T]), deltaOrPlaceholder(d))
+              val cleanedDelta = deltaOrPlaceholder(d).map {
+                case NoDeltaPlaceholder => NoDeltaPlaceholder
+                case rawDelta           => envelope.cleanDelta(rawDelta)
+              }
+              (envelope.merge(d.resetDelta.asInstanceOf[existing.T]), cleanedDelta)
             case d =>
               (envelope.merge(d.asInstanceOf[existing.T]), None)
           }
@@ -1855,6 +1875,10 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
             case Some(d: RequiresCausalDeliveryOfDeltas) =>
               val v = deltaPropagationSelector.currentVersion(key.id)
               (newEnvelope, Some(Delta(newEnvelope.copy(data = d), v, v)))
+            case Some(_)
+                if newEnvelope.data.isInstanceOf[RemovedNodePruning] &&
+                newEnvelope.hasPruningPerformed =>
+              (newEnvelope, None)
             case Some(d) => (newEnvelope.copy(data = d), None)
             case None    => (newEnvelope, None)
           }
