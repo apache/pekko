@@ -387,7 +387,6 @@ class EventSourcedBehaviorRetentionSpec
 
       persistentActor ! Increment // 13
       persistentActor ! Increment // 14
-      persistentActor ! Increment // 11
       persistentActor ! Increment // 15
       snapshotSignalProbe.expectSnapshotCompleted(15)
       eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 9
