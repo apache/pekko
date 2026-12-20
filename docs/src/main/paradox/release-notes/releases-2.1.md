@@ -110,6 +110,9 @@ release. Changes that only affect tests, documentation or the build are not list
   ([PR4458](https://github.com/apache/pekko/pull/4458))
 * Cluster Sharding: `pekko.cluster.sharding.buffer-size` must now be greater than `0`. Creating the classic or typed sharding settings with a value of zero or less fails with an `IllegalArgumentException`. Before, the value was accepted, but every message that needed buffering was dropped ([#4400](https://github.com/apache/pekko/issues/4400), [PR4419](https://github.com/apache/pekko/pull/4419))
 * Classic remoting: `QuarantinedEvent` is now published when a known-UID quarantine is processed even while the outbound writer is still probing (UID unknown) or associated with a different UID; previously it was delayed until `GotUid` or omitted. Repeated quarantines of the same already-quarantined UID no longer re-publish `QuarantinedEvent`. In addition, when a pending passive read handoff completes while no writable endpoint exists and `use-passive-connections = on`, it now creates a writable endpoint (still emitting `AssociatedEvent`) instead of a read-only one, and superseded remote incarnations after a peer restart are fenced quietly with `Disassociate(Unknown)` instead of `Disassociate(Quarantined)` ([#4494](https://github.com/apache/pekko/issues/4494), [PR4495](https://github.com/apache/pekko/pull/4495))
+* Cluster Sharding: `pekko.cluster.sharding.passivation.stop-timeout` must now be greater than zero, or `off` or `none`. A zero or negative value fails with an `IllegalArgumentException` when the sharding settings are created. Before, such a value stopped passivating entities forcefully right away ([PR4517](https://github.com/apache/pekko/pull/4517))
+* Cluster Sharding: with `remember-entities` disabled, an entity started with `ShardRegion.StartEntity` is now tracked by the automatic passivation strategy, so it can be passivated when it is idle or when an active entity limit is exceeded ([PR4517](https://github.com/apache/pekko/pull/4517))
+* Replicated Event Sourcing: a replica now also uses events that reach it via another replica, for example an event written at replica A that replica C reads from replica B. Published events from a replica that is not in `allReplicas` are now accepted instead of dropped. `ReplicaId.toString` now returns only the id, which changes log output and `ReplicationId.toString` ([PR4479](https://github.com/apache/pekko/pull/4479))
 
 ### Bug Fixes
 
@@ -119,6 +122,8 @@ release. Changes that only affect tests, documentation or the build are not list
 * Do not leave a logger running if it finishes starting after `stopDefaultLoggers` has run ([PR3778](https://github.com/apache/pekko/pull/3778))
 * TCP: honor `Close` while a `ConfirmedClose` is still draining pending writes ([PR3784](https://github.com/apache/pekko/pull/3784))
 * DNS: fail lookups right away when their TCP request can't be answered, instead of at the resolve timeout ([PR3841](https://github.com/apache/pekko/pull/3841))
+* DNS: when a truncated UDP response makes a lookup fall back to TCP, ignore a late UDP send failure, and TCP responses that are unsolicited or answer a different question ([PR3796](https://github.com/apache/pekko/pull/3796))
+* DNS: queries that fall back to TCP are now written to the connection one at a time. Before, a write that was sent while an earlier one was still pending was rejected, which failed every lookup that was using the connection. A query that is larger than the 65535 bytes that DNS over TCP allows now fails right away, instead of being sent with a wrong length prefix ([PR4537](https://github.com/apache/pekko/pull/4537))
 * Cancel the timers of a classic actor when its `preStart` fails ([PR4330](https://github.com/apache/pekko/pull/4330))
 * Ask: report the temporary reply address as the recipient of a dead letter for a second reply that arrives before the ask actor has stopped ([PR4051](https://github.com/apache/pekko/pull/4051))
 * DNS: do not turn a root marker in the `search-domains` setting into a search suffix ([PR3816](https://github.com/apache/pekko/pull/3816))
@@ -130,6 +135,9 @@ release. Changes that only affect tests, documentation or the build are not list
 * Retry the execution of a mailbox that the dispatcher's executor has rejected, with a backoff of up to 200 ms. Before, the messages in it were not processed until another message was sent to the same actor ([#3613](https://github.com/apache/pekko/issues/3613), [PR4395](https://github.com/apache/pekko/pull/4395))
 * `retry`: treat a `null` returned by the attempt function as a failed attempt. Before, `retry` could return `null` instead of a `Future` ([#4406](https://github.com/apache/pekko/issues/4406), [PR4414](https://github.com/apache/pekko/pull/4414))
 * Deployment configuration: match actor paths reliably against wildcards at the end of a section, such as `/foo*/bar`. Patterns with the same or overlapping prefixes could hide each other, and a configuration that only had such patterns at the top level was ignored. The longest matching prefix now wins. The same matching is used for the Artery `large-message-destinations` setting ([#4399](https://github.com/apache/pekko/issues/4399), [PR4461](https://github.com/apache/pekko/pull/4461))
+* Typed pub-sub: a topic no longer delivers messages from a topic with the same name but a different message type to its subscribers ([PR4483](https://github.com/apache/pekko/pull/4483))
+* Classic supervision: a failure in an actor that has already failed or is stopping, such as an exception thrown by `SupervisorStrategy.handleChildTerminated` during a restart or shutdown, is no longer reported to its supervisor again. Before, it could leave the mailbox suspended after a `Resume` or `Restart`, count twice toward `maxNrOfRetries`, or restart or stop sibling actors ([PR4515](https://github.com/apache/pekko/pull/4515))
+* Typed supervision: a `PoisonPill` that arrives while a restart supervisor is backing off or restarting the behavior now stops the actor. Before, it could be dropped or delivered to the restarted behavior as an ordinary signal, and the actor kept running ([PR4517](https://github.com/apache/pekko/pull/4517))
 
 #### Remoting
 
@@ -144,6 +152,8 @@ release. Changes that only affect tests, documentation or the build are not list
 * Classic remoting: do not leave priority messages, such as cluster heartbeats, stuck in the buffer after a handshake or handoff ([#4424](https://github.com/apache/pekko/issues/4424), [PR4425](https://github.com/apache/pekko/pull/4425))
 * Classic remoting: do not leak association handles when an outbound association is retried, times out or completes after its actor has stopped, and retry the `Associate` reply to an inbound association when the transport can't accept it yet ([#4424](https://github.com/apache/pekko/issues/4424), [PR4425](https://github.com/apache/pekko/pull/4425))
 * Classic remoting: prevent quarantined and superseded remote incarnations from reviving via read-only `TakeOver` or coexisting across read-only and writable endpoints, preserve `EndpointRegistry` bijections, and avoid wedging outbound readers across `GotUid` and read-only failure races ([#4494](https://github.com/apache/pekko/issues/4494), [PR4495](https://github.com/apache/pekko/pull/4495))
+* Classic remoting: when an inbound connection takes over a read-only endpoint, confirm the takeover only after the old reader has stopped, and stop the old reader after 2 seconds if its connection never closes. Before, a failure of the old reader during the takeover closed the new connection too ([#4494](https://github.com/apache/pekko/issues/4494), [PR4501](https://github.com/apache/pekko/pull/4501))
+* Classic remoting: keep the requests to stop and to resume reading in order while an endpoint writer is connecting, backpressured or handing off, and recreate the writer when reading is resumed while the endpoint is gated. Before, the reader of an outbound connection could stay stopped after a failed passive handoff ([#4491](https://github.com/apache/pekko/issues/4491), [PR4502](https://github.com/apache/pekko/pull/4502))
 
 #### Cluster
 
@@ -169,6 +179,11 @@ release. Changes that only affect tests, documentation or the build are not list
 * Distributed Data: ignore a gossip status message with invalid chunk numbers, instead of crashing the `Replicator` ([#4401](https://github.com/apache/pekko/issues/4401), [PR4413](https://github.com/apache/pekko/pull/4413))
 * Cluster: when the configuration of a joining node is converted between Pekko and Akka names, only replace the leading prefix of setting names and of class and package names. Before, later parts of a setting name and plain values such as `akka` could be changed as well ([#4396](https://github.com/apache/pekko/issues/4396), [PR4474](https://github.com/apache/pekko/pull/4474))
 * Cluster: do not run a `registerOnMemberRemoved` callback twice when the member is removed ([#4437](https://github.com/apache/pekko/issues/4437))
+* Cluster Sharding: during a graceful leave of the node that hosts the `ShardCoordinator`, shard regions and proxies now look for the successor coordinator while the old one is leaving. They no longer stop registering when the departing coordinator acknowledges them, ignore a late acknowledgement from it once the successor has confirmed, and keep the successor when the old node is removed ([PR4473](https://github.com/apache/pekko/pull/4473))
+* Cluster Sharding: a typed entity that is passivated with the default stop message during a supervision restart, recovery or a persist now stops. Before, the stop message could be lost, and messages for the entity were buffered until `passivation.stop-timeout` stopped it ([PR4517](https://github.com/apache/pekko/pull/4517))
+* Cluster Sharding: an entity that is passivated explicitly is removed from the automatic passivation strategy right away, so that a strategy with an active entity limit no longer counts it as active. The passivation stop timers are cancelled when the shard is handed off ([PR4517](https://github.com/apache/pekko/pull/4517))
+* Cluster: the `cluster-leave` phase of Coordinated Shutdown now completes when the node is downed instead of leaving, when the node is not a member of the cluster, and when the cluster is shut down before the node is removed. Before, the phase waited for its timeout in these cases. A `Leave` that was dropped because the node had not joined yet is now sent again ([#4492](https://github.com/apache/pekko/issues/4492), [PR4533](https://github.com/apache/pekko/pull/4533))
+* Cluster: a node that joins the cluster just before the `cluster-exiting` phase of Coordinated Shutdown now waits for its `Exiting` status. Before, the node could be shut down while `Up` or `Leaving`, and `MemberRemoved` reported that previous status ([#4492](https://github.com/apache/pekko/issues/4492), [PR4534](https://github.com/apache/pekko/pull/4534))
 
 #### Persistence
 
@@ -182,6 +197,9 @@ release. Changes that only affect tests, documentation or the build are not list
 * A failed attempt to save a snapshot no longer deletes an earlier snapshot with the same sequence number from the local snapshot store. `SaveSnapshotFailure` now contains the timestamp of the failed attempt, like `SaveSnapshotSuccess`, instead of 0 ([#4390](https://github.com/apache/pekko/issues/4390), [PR4457](https://github.com/apache/pekko/pull/4457))
 * Replicated Event Sourcing: start the version of a replica at 1 when it is first added to a version vector that has one other replica, such as on the first local addition to an `ORSet` ([#4391](https://github.com/apache/pekko/issues/4391), [PR4459](https://github.com/apache/pekko/pull/4459))
 * Persistence Query: the events by slice firehose no longer emits an event again when it was delivered by the catch-up query before the switch to both sources, or when it is the last event of the catch-up query and the firehose has already delivered it ([#4407](https://github.com/apache/pekko/issues/4407), [PR4466](https://github.com/apache/pekko/pull/4466))
+* Typed persistence: the startup error for retention criteria with delete events, and the warning when deleting events, now name `snapshot-is-optional=true`, the setting value that causes them. Before, they said `false` ([PR4484](https://github.com/apache/pekko/pull/4484))
+* Durable State: `lastSequenceNumber` no longer stays one too high when a snapshot adapter throws while the new state is being persisted and the actor is resumed ([PR4500](https://github.com/apache/pekko/pull/4500))
+* `EventSourcedBehavior` and `DurableStateBehavior`: a `PoisonPill` received during recovery or while persisting is no longer forgotten when a failure restarts the behavior, or when internal messages are unstashed afterwards ([PR4517](https://github.com/apache/pekko/pull/4517))
 
 #### Streams
 
@@ -274,10 +292,27 @@ release. Changes that only affect tests, documentation or the build are not list
   A Scala method value without an expected type may now be ambiguous: for example, `Sink.eagerFutureSink[Int, Int]`
   in Scala 3 or `Sink.eagerFutureSink[Int, Int] _` in Scala 2.13. Give it a function type or use a one-argument lambda.
   ([PR3893](https://github.com/apache/pekko/pull/3893))
+* Streams: @ref:[`RestartSourceWithContext.withBackoff`](../stream/operators/RestartSourceWithContext/withBackoff.md) and
+  @ref:[`RestartSourceWithContext.onFailuresWithBackoff`](../stream/operators/RestartSourceWithContext/onFailuresWithBackoff.md)
+  restart a `SourceWithContext` with a backoff and keep the context of each element ([PR4480](https://github.com/apache/pekko/pull/4480))
+* Discovery: `Lookup.withDiscardCache` asks the discovery method to drop any cached result and resolve again.
+  @ref:[DNS discovery](../discovery/index.md#discovery-method-dns) supports it, for both SRV and A/AAAA lookups ([PR4482](https://github.com/apache/pekko/pull/4482))
+* Persistence: `EventWriter.Write` can ask for sequence number gaps to be filled for each write, so that one
+  `EventWriter` can serve producers that expect gaps and producers that don't. The
+  `pekko.persistence.typed.event-writer.fill-sequence-number-gaps` setting still enables it for all writes ([PR4477](https://github.com/apache/pekko/pull/4477))
+* Durable State: a `DurableStateBehavior` can store a @ref:[change event](../typed/durable-state/persistence.md#change-events)
+  with each update and delete, using a `ChangeEventHandler`. The change events can be read with the events by slice
+  queries. The durable state store plugin must implement `DurableStateUpdateWithChangeEventStore`. This API may change
+  ([PR4478](https://github.com/apache/pekko/pull/4478), [PR4500](https://github.com/apache/pekko/pull/4500))
+* `ByteString.containsSlice(Array[Byte])`, so that a byte array does not have to be wrapped in a `Seq` ([PR4518](https://github.com/apache/pekko/pull/4518))
 
 ### Performance
 
 * Avoid copying the chunks of chunked reliable delivery messages when serializing them ([PR3833](https://github.com/apache/pekko/pull/3833))
+* Streams: run `Sink.foreach` as a single stage, instead of a `map` followed by an ignoring sink ([PR4468](https://github.com/apache/pekko/pull/4468))
+* Streams: `Framing.delimiter` no longer searches the same bytes again after a partial match of the delimiter, and compares delimiters without allocating. This matters most for large frames that contain the first byte of a multi-byte delimiter ([PR4504](https://github.com/apache/pekko/pull/4504), [PR4506](https://github.com/apache/pekko/pull/4506))
+* `ByteString`: speed up `indexOf` with a start index on strings made of many fragments, and the comparison of short byte sequences ([PR4507](https://github.com/apache/pekko/pull/4507))
+* `ByteString`: `indexOfSlice` and `lastIndexOfSlice` compare candidate matches up to 8 bytes at a time and avoid boxing when the slice is a `ByteString`. This matters most for longer slices and for strings made of many fragments ([PR4510](https://github.com/apache/pekko/pull/4510), [PR4518](https://github.com/apache/pekko/pull/4518))
 
 ### Removed
 
@@ -288,7 +323,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * netty 4.2.22.Final
 * jackson 2.23.1 (pekko-serialization-jackson) and jackson 3.3.1 (pekko-serialization-jackson3)
 * aeron 1.54.4 and agrona 2.7.2
-* protobuf-java 4.37.0
+* protobuf-java 4.37.1
 * lightbend/config 1.4.10
 * lz4-java 1.16.0
 * zstd-jni 1.6.0-2
