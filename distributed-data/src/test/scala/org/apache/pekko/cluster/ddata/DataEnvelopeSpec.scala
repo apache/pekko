@@ -311,7 +311,7 @@ class DataEnvelopeSpec extends AnyWordSpec with Matchers {
       orMapAfterDelta should ===(orMapAfterFull)
     }
 
-    "clean removed-node data and deltaVersions before dropping an obsolete PruningPerformed marker" in {
+    "clean removed-node data and deltaVersions in cleanedIfNeeded before dropping an obsolete PruningPerformed marker" in {
       val dirtyPm = PNCounterMap.empty[String].increment(node1, "k", 10).increment(node2, "k", 5).resetDelta
       val dirtyDV = VersionVector(node1, 3L).merge(VersionVector(node2, 2L))
       val expiredEnv = DataEnvelope(
@@ -324,8 +324,11 @@ class DataEnvelopeSpec extends AnyWordSpec with Matchers {
       afterCleanIfNeeded.deltaVersions should ===(VersionVector(node2, 2L))
       afterCleanIfNeeded.data.asInstanceOf[PNCounterMap[String]].get("k") should ===(Some(BigInt(5)))
       afterCleanIfNeeded.data.asInstanceOf[PNCounterMap[String]].modifiedByNodes should ===(Set(node2))
+    }
 
-      // Also verify DataEnvelope.merge when an incoming or local PruningPerformed marker is already obsolete
+    "clean removed-node data and deltaVersions in merge when the incoming PruningPerformed marker is obsolete" in {
+      val dirtyPm = PNCounterMap.empty[String].increment(node1, "k", 10).increment(node2, "k", 5).resetDelta
+      val dirtyDV = VersionVector(node1, 3L).merge(VersionVector(node2, 2L))
       val ownerPruned = dirtyPm.prune(node1, node2)
       val mergedFromExpired = DataEnvelope(dirtyPm, deltaVersions = dirtyDV)
         .merge(DataEnvelope(ownerPruned, pruning = Map(node1 -> PruningPerformed(oldObsoleteTime))))
