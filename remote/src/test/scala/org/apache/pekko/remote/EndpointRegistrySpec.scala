@@ -13,7 +13,7 @@
 
 package org.apache.pekko.remote
 
-import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.{ ConcurrentHashMap, CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.annotation.nowarn
@@ -37,7 +37,7 @@ import pekko.remote.transport.{
   Transport
 }
 import pekko.remote.transport.AssociationHandle.DisassociateInfo
-import pekko.testkit.{ PekkoSpec, TestActorRef, TestDuration, TestProbe }
+import pekko.testkit.{ EventFilter, PekkoSpec, TestActorRef, TestDuration, TestProbe }
 
 import com.typesafe.config.ConfigFactory
 
@@ -330,6 +330,9 @@ class EndpointRegistrySpec extends PekkoSpec {
 
       private val testThread = Thread.currentThread()
       private var gates = List.empty[CountDownLatch]
+      private val disassociatedHandles = ConcurrentHashMap.newKeySet[PekkoProtocolHandle]()
+
+      def wasDisassociated(handle: PekkoProtocolHandle): Boolean = disassociatedHandles.contains(handle)
 
       def manager: EndpointManager = managerRef.underlyingActor
 
@@ -354,7 +357,12 @@ class EndpointRegistrySpec extends PekkoSpec {
           override def disassociate(info: DisassociateInfo, log: LoggingAdapter): Unit = {
             if (armPostStopGate.get() && Thread.currentThread() != testThread)
               gate.await(5, TimeUnit.SECONDS)
+            disassociatedHandles.add(this)
             super.disassociate(info, log)
+          }
+          override def disassociate(reason: String, log: LoggingAdapter): Unit = {
+            disassociatedHandles.add(this)
+            super.disassociate(reason, log)
           }
         }
         (handle, armPostStopGate, gate)
@@ -418,6 +426,7 @@ class EndpointRegistrySpec extends PekkoSpec {
         body: EndpointManagerHarness => Unit): Unit = {
       val config = ConfigFactory.parseString(s"""
         pekko {
+          loggers = ["org.apache.pekko.testkit.TestEventListener"]
           actor.provider = remote
           remote {
             artery.enabled = off
@@ -732,6 +741,68 @@ class EndpointRegistrySpec extends PekkoSpec {
         writerProbe.expectMsg(3.seconds.dilated, ReliableDeliverySupervisor.Reconnect)
         gate1.countDown()
         writerProbe.expectNoMessage(200.millis)
+      }
+    }
+
+    "drop a same-UID pending read handoff and resume the writer's reader when GotUid arrives first" in {
+      withEndpointManager("gotuid-drops-pending-handoff") { h =>
+        val writerProbe = TestProbe()(h.remoteSys)
+        val uid1 = 107
+        val (handle1, _, _) = h.newHandle(uid1)
+
+        h.manager.endpoints.registerWritableEndpoint(h.remoteAddr, Some(uid1), writerProbe.ref)
+        h.managerRef ! Transport.InboundAssociation(handle1)
+        val stop = writerProbe.expectMsgType[EndpointWriter.StopReading](3.seconds.dilated)
+        writerProbe.expectMsg(3.seconds.dilated, ReliableDeliverySupervisor.Ungate)
+        h.manager.pendingReadHandoffs.get(writerProbe.ref) should ===(Some(handle1))
+        h.wasDisassociated(handle1) should ===(false)
+
+        // The writer reconnected before its reader answered StopReading: the manager keeps the fresh
+        // outbound reader and disassociates the pending inbound handle itself.
+        h.managerRef.tell(ReliableDeliverySupervisor.GotUid(uid1, h.remoteAddr), writerProbe.ref)
+        writerProbe.expectMsg(3.seconds.dilated, EndpointWriter.ResumeReading)
+        h.wasDisassociated(handle1) should ===(true)
+        h.manager.pendingReadHandoffs.contains(writerProbe.ref) should ===(false)
+
+        // The late StoppedReading for the dropped handoff must not create a read-only endpoint.
+        stop.replyTo ! EndpointWriter.StoppedReading(writerProbe.ref)
+        h.manager.endpoints.readOnlyEndpointFor(h.remoteAddr) should ===(None)
+        h.manager.endpoints.writableEndpointWithPolicyFor(h.remoteAddr) should ===(
+          Some(Pass(writerProbe.ref, Some(uid1))))
+      }
+    }
+
+    "log a warning when rejecting an inbound association or an outbound GotUid for a stale-fenced UID" in {
+      withEndpointManager("stale-fence-warnings") { h =>
+        val writerProbe = TestProbe()(h.remoteSys)
+        val staleUid = 108
+        val newUid = 109
+
+        // The writer reconnects to a restarted peer: GotUid(newUid) fences staleUid.
+        h.manager.endpoints.registerWritableEndpoint(h.remoteAddr, Some(staleUid), writerProbe.ref)
+        h.managerRef.tell(ReliableDeliverySupervisor.GotUid(newUid, h.remoteAddr), writerProbe.ref)
+        h.manager.endpoints.isStaleUid(h.remoteAddr, staleUid) should ===(true)
+
+        val (staleHandle, _, _) = h.newHandle(staleUid)
+        EventFilter
+          .warning(pattern = s"Rejecting inbound association from .* with UID \\[$staleUid\\].*superseded",
+            occurrences = 1)
+          .intercept {
+            h.managerRef ! Transport.InboundAssociation(staleHandle)
+          }(h.remoteSys)
+        h.wasDisassociated(staleHandle) should ===(true)
+        h.manager.endpoints.writableEndpointWithPolicyFor(h.remoteAddr) should ===(
+          Some(Pass(writerProbe.ref, Some(newUid))))
+
+        EventFilter
+          .warning(pattern = s"Outbound association to .* reached UID \\[$staleUid\\].*gated", occurrences = 1)
+          .intercept {
+            h.managerRef.tell(ReliableDeliverySupervisor.GotUid(staleUid, h.remoteAddr), writerProbe.ref)
+          }(h.remoteSys)
+        h.manager.endpoints.writableEndpointWithPolicyFor(h.remoteAddr) should matchPattern {
+          case Some(Gated(_)) =>
+        }
+        h.manager.endpoints.isQuarantined(h.remoteAddr, staleUid) should ===(false)
       }
     }
 
