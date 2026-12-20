@@ -59,15 +59,17 @@ import pekko.util.{ ConstantFun, OptionVal }
  * INTERNAL API
  */
 @InternalApi private[pekko] object WireTapFunction {
-  def apply[T](f: T => Unit): WireTapFunction[T] =
-    new WireTapFunction[T](f) {
-      override protected def invoke(elem: T): Unit = f(elem)
-    }
+  def apply[T](f: T => Unit): WireTapFunction[T] = new ScalaTap(f)
 
-  def apply[T](f: pekko.japi.function.Procedure[T]): WireTapFunction[T] =
-    new WireTapFunction[T](f) {
-      override protected def invoke(elem: T): Unit = f(elem)
-    }
+  def apply[T](f: pekko.japi.function.Procedure[T]): WireTapFunction[T] = new JavaTap(f)
+
+  private final class ScalaTap[T](f: T => Unit) extends WireTapFunction[T](f) {
+    override protected def invoke(elem: T): Unit = f(elem)
+  }
+
+  private final class JavaTap[T](f: pekko.japi.function.Procedure[T]) extends WireTapFunction[T](f) {
+    override protected def invoke(elem: T): Unit = f(elem)
+  }
 }
 
 /**
@@ -87,36 +89,33 @@ import pekko.util.{ ConstantFun, OptionVal }
   override def toString: String = "WireTapFunction"
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-    new Logic(inheritedAttributes)
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 
-  private final class Logic(inheritedAttributes: Attributes)
-      extends GraphStageLogic(shape) with InHandler with OutHandler {
-    private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+      override def onPull(): Unit = pull(in)
+      override def onPush(): Unit = push(out, grab(in))
 
-    override def onPull(): Unit = pull(in)
-    override def onPush(): Unit = push(out, grab(in))
-
-    private def supervise(ex: Throwable): Unit = {
-      val directive = try decider(ex)
-      catch {
-        case NonFatal(_) => Supervision.Stop
-      }
-      if (directive == Supervision.Stop) setHandler(in, this)
-    }
-
-    setHandler(out, this)
-    setHandler(in,
-      new InHandler {
-        override def onPush(): Unit = {
-          val elem = grab(in)
-          try invoke(elem)
-          catch {
-            case NonFatal(ex) => supervise(ex)
-          }
-          push(out, elem)
+      private def supervise(ex: Throwable): Unit = {
+        val directive = try decider(ex)
+        catch {
+          case NonFatal(_) => Supervision.Stop
         }
-      })
-  }
+        if (directive == Supervision.Stop) setHandler(in, this)
+      }
+
+      setHandler(out, this)
+      setHandler(in,
+        new InHandler {
+          override def onPush(): Unit = {
+            val elem = grab(in)
+            try invoke(elem)
+            catch {
+              case NonFatal(ex) => supervise(ex)
+            }
+            push(out, elem)
+          }
+        })
+    }
 }
 
 /**
