@@ -957,6 +957,13 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
       handle.disassociate(AssociationHandle.Quarantined, log)
       true
     } else if (endpoints.isStaleUid(handle.remoteAddress, handle.handshakeInfo.uid)) {
+      // Stale-UID fencing publishes no lifecycle event, so this log is the only trace of the rejection.
+      log.warning(
+        "Rejecting inbound association from [{}] with UID [{}] because that UID belongs to a superseded " +
+        "incarnation of the remote system: {}",
+        handle.remoteAddress,
+        handle.handshakeInfo.uid,
+        staleReason)
       handle.disassociate(staleReason, log)
       true
     } else false
@@ -1033,7 +1040,14 @@ private[remote] class EndpointManager(conf: Config, log: LoggingAdapter)
     } else {
       // The remote UID was only stale-fenced after a peer restart, not quarantined:
       // gate and stop this stale outbound attempt without publishing QuarantinedEvent
-      // or sending Disassociate(Quarantined).
+      // or sending Disassociate(Quarantined). No lifecycle event is published, so log it: the attempt
+      // is repeated after every gate for as long as the UID stays fenced.
+      log.warning(
+        "Outbound association to [{}] reached UID [{}], which belongs to a superseded incarnation of the " +
+        "remote system. Address is now gated for {} ms.",
+        remoteAddress,
+        uid,
+        settings.RetryGateClosedFor.toMillis)
       endpoints.markAsFailed(endpoint, Deadline.now + settings.RetryGateClosedFor)
       context.stop(endpoint)
     }

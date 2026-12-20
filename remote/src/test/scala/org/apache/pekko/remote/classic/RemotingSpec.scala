@@ -1371,6 +1371,10 @@ class RemotingSpec extends PekkoSpec(RemotingSpec.cfg) with ImplicitSender with 
             case AssociatedEvent(f.localAddress, f.remoteAddress, false) => true
             case _                                                       => false
           }
+          // GotUid and the StoppedReading for the pending handoff race here. If GotUid wins, EndpointManager
+          // disassociates pendingHandle1b itself; otherwise it becomes a read-only endpoint. Closing it from
+          // this side makes both orders converge, so the expectDisassociated below does not show which one ran.
+          // The GotUid-first order is asserted deterministically in EndpointRegistrySpec.
           pendingHandle1b.write(PekkoPduProtobufCodec.constructDisassociate(AssociationHandle.Unknown))
           f.expectDisassociated(pendingProbe1b, "pendingHandle1b disassociated")
           f.sendPayloadAndExpect(outboundHandle2, "after-b1-gotuid")
