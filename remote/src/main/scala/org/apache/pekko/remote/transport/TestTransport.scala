@@ -86,7 +86,7 @@ class TestTransport(
               remoteListener <- remoteHandlerFuture
               localListener <- localHandle.readHandlerPromise.future
             } {
-              registry.activateHandlePair(localHandle, (localListener, remoteListener))
+              registry.activateHandlePair(localHandle, remoteHandle, (localListener, remoteListener))
             }
 
             remoteHandlerFuture.map { _ =>
@@ -493,8 +493,9 @@ object TestTransport {
      * INTERNAL API
      */
     @InternalApi
-    private[transport] def activateHandlePair(
+    private[pekko] def activateHandlePair(
         localHandle: TestAssociationHandle,
+        remoteHandle: TestAssociationHandle,
         listeners: (HandleEventListener, HandleEventListener)): Unit = {
       localHandle.pairBinding match {
         case Some(binding) if binding.registry eq this =>
@@ -516,7 +517,9 @@ object TestTransport {
             }
           }
         case _ =>
+          // Handle pair that is not tracked by this registry: no binding to consult, so publish it directly.
           stateLock.synchronized {
+            remoteHandle.writable = true
             localHandle.writable = true
             listenersTable.put(localHandle.key, listeners)
           }
