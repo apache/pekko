@@ -48,10 +48,10 @@ import pekko.util.ByteString
   // has ended is removed (`DropTcpRequest`), so that it doesn't stay here for as long as the connection is open.
   private var pending: Map[Short, TcpRequest] = Map.empty
 
-  // Bounded FIFO buffer of requests waiting to be written to the TCP socket (while connecting or while an
-  // earlier `Tcp.Write` is still awaiting `WriteAck`). Every entry in `writeBuffer` is also present in
-  // `pending` with the same `(id, attempt)`.
-  private var writeBuffer: Vector[TcpRequest] = Vector.empty
+  // Bounded FIFO buffer of pre-framed requests waiting to be written to the TCP socket (while connecting or
+  // while an earlier `Tcp.Write` is still awaiting `WriteAck`). Every entry in `writeBuffer` is also present
+  // in `pending` with the same `(id, attempt)`.
+  private var writeBuffer: Vector[QueuedWrite] = Vector.empty
   private var writeInFlight: Boolean = false
   private var activeConnection: Option[ActorRef] = None
 
@@ -70,10 +70,12 @@ import pekko.util.ByteString
 
   val idle: Receive = {
     case request: TcpRequest =>
-      enqueueWrite(request)
-      log.debug("Connecting to [{}]", ns)
-      tcp ! Tcp.Connect(ns)
-      context.become(connecting)
+      tryEncodeFrame(request).foreach { frame =>
+        enqueueWrite(request, frame)
+        log.debug("Connecting to [{}]", ns)
+        tcp ! Tcp.Connect(ns)
+        context.become(connecting)
+      }
     case _: Tcp.Connected =>
       log.debug("Aborting unexpected TCP connection to [{}] received while idle", ns)
       sender() ! Tcp.Abort
@@ -96,7 +98,7 @@ import pekko.util.ByteString
       connection ! Tcp.Register(self, keepOpenOnPeerClosed = false, useResumeWriting = false)
       sendNextBufferedWrite(connection)
     case request: TcpRequest =>
-      enqueueWrite(request)
+      tryEncodeFrame(request).foreach(enqueueWrite(request, _))
     case DropTcpRequest(request) =>
       dropPending(request)
     case WriteAck                => // ignore stale ack from a previous connection
@@ -106,11 +108,13 @@ import pekko.util.ByteString
 
   def ready(connection: ActorRef, buffer: ByteString = ByteString.empty): Receive = {
     case request: TcpRequest =>
-      if (!writeInFlight && writeBuffer.isEmpty) {
-        pending = pending.updated(request.message.id, request)
-        send(connection, request)
-      } else {
-        enqueueWrite(request)
+      tryEncodeFrame(request).foreach { frame =>
+        if (!writeInFlight && writeBuffer.isEmpty) {
+          pending = pending.updated(request.message.id, request)
+          sendFrame(connection, frame)
+        } else {
+          enqueueWrite(request, frame)
+        }
       }
     case WriteAck if sender() == connection =>
       writeInFlight = false
@@ -156,53 +160,50 @@ import pekko.util.ByteString
       failPendingAndThrow("TCP connection terminated without closing (register timeout?)", None)
   }
 
-  private def enqueueWrite(request: TcpRequest): Unit = {
-    val id = request.message.id
-    val withoutSameId =
-      if (writeBuffer.exists(_.message.id == id)) writeBuffer.filterNot(_.message.id == id)
-      else writeBuffer
-    if (withoutSameId.size >= maxPendingWrites) {
-      val oldest = withoutSameId.head
-      writeBuffer = withoutSameId.tail :+ request
-      if (pending.get(oldest.message.id).exists(_.attempt == oldest.attempt)) {
-        pending -= oldest.message.id
-      }
-      log.warning(
-        "TCP DNS write buffer full ({}) for [{}], dropping oldest pending request [{}] (attempt {})",
-        maxPendingWrites,
-        ns,
-        oldest.message.id,
-        oldest.attempt)
-      answerRecipient ! TcpRequestFailed(
-        oldest,
-        new PekkoException(
-          s"TCP DNS write buffer full ($maxPendingWrites) for [$ns], dropping oldest pending request"))
-    } else {
-      writeBuffer = withoutSameId :+ request
-    }
-    pending = pending.updated(id, request)
-  }
-
-  private def send(connection: ActorRef, request: TcpRequest): Unit = {
+  private def tryEncodeFrame(request: TcpRequest): Option[ByteString] = {
     val bytes = request.message.write()
     if (bytes.length > MaxFramePayloadLength) {
-      dropPending(request)
       answerRecipient ! TcpRequestFailed(
         request,
         new PekkoException(
           s"DNS message size [${bytes.length}] exceeds maximum TCP DNS frame size [$MaxFramePayloadLength]"))
-      sendNextBufferedWrite(connection)
+      None
     } else {
-      writeInFlight = true
-      connection ! Tcp.Write(encodeLength(bytes.length) ++ bytes, WriteAck)
+      Some(encodeLength(bytes.length) ++ bytes)
     }
+  }
+
+  private def enqueueWrite(request: TcpRequest, frame: ByteString): Unit = {
+    val id = request.message.id
+    val withoutSameId =
+      if (writeBuffer.exists(_.request.message.id == id)) writeBuffer.filterNot(_.request.message.id == id)
+      else writeBuffer
+    if (withoutSameId.size >= maxPendingWrites) {
+      log.warning(
+        "TCP DNS write buffer full ({}) for [{}], rejecting request [{}] (attempt {})",
+        maxPendingWrites,
+        ns,
+        id,
+        request.attempt)
+      answerRecipient ! TcpRequestFailed(
+        request,
+        new PekkoException(s"TCP DNS write buffer full ($maxPendingWrites) for [$ns], rejecting request"))
+    } else {
+      writeBuffer = withoutSameId :+ QueuedWrite(request, frame)
+      pending = pending.updated(id, request)
+    }
+  }
+
+  private def sendFrame(connection: ActorRef, frame: ByteString): Unit = {
+    writeInFlight = true
+    connection ! Tcp.Write(frame, WriteAck)
   }
 
   private def sendNextBufferedWrite(connection: ActorRef): Unit =
     if (!writeInFlight && writeBuffer.nonEmpty) {
       val next = writeBuffer.head
       writeBuffer = writeBuffer.tail
-      send(connection, next)
+      sendFrame(connection, next.frame)
     }
 
   private def closeActiveConnection(closeCommand: Tcp.CloseCommand): Unit = {
@@ -225,8 +226,8 @@ import pekko.util.ByteString
 
   private def dropFromWriteBuffer(request: TcpRequest): Unit = {
     val id = request.message.id
-    if (writeBuffer.exists(r => r.message.id == id && r.attempt == request.attempt)) {
-      writeBuffer = writeBuffer.filterNot(r => r.message.id == id && r.attempt == request.attempt)
+    if (writeBuffer.exists(w => w.request.message.id == id && w.request.attempt == request.attempt)) {
+      writeBuffer = writeBuffer.filterNot(w => w.request.message.id == id && w.request.attempt == request.attempt)
     }
   }
 
@@ -290,8 +291,12 @@ import pekko.util.ByteString
   }
 }
 private[internal] object TcpDnsClient {
+  // Safety cap on unwritten TCP fallback queries queued behind an in-flight write on one nameserver socket
+  // (after AsyncDnsResolver deduplication and kernel socket send-buffer absorption).
   private[internal] final val DefaultMaxPendingWrites = 256
-  private final val MaxFramePayloadLength = 0xFFFF
+  private[internal] final val MaxFramePayloadLength = 0xFFFF
+
+  private final case class QueuedWrite(request: TcpRequest, frame: ByteString)
 
   private[internal] case object WriteAck extends Tcp.Event
 
@@ -303,12 +308,4 @@ private[internal] object TcpDnsClient {
     ByteString(((length >> 8) & 0xFF).toByte, (length & 0xFF).toByte)
 
   def decodeLength(data: ByteString): Int = data.readShortBE(0) & 0xFFFF
-
-  def throwFailure(message: String, cause: Option[Throwable]): Unit =
-    cause match {
-      case None =>
-        throw new PekkoException(message)
-      case Some(throwable) =>
-        throw new PekkoException(message, throwable)
-    }
 }

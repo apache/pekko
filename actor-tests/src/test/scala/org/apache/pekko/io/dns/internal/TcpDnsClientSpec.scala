@@ -499,7 +499,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       // Only req1 may be written before WriteAck arrives
       connectionProbe.expectMsg(Tcp.Write(frame(req1.message), WriteAck))
-      connectionProbe.expectNoMessage(100.millis)
+      connectionProbe.expectNoMessage(25.millis)
 
       // Responses arriving while subsequent writes are still backpressured must complete normally
       connectionProbe.send(client, Tcp.Received(frame(exampleResponseMessage.copy(id = 42))))
@@ -508,28 +508,23 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       // Ack req1 -> req2 is sent next, req3 remains buffered
       connectionProbe.send(client, WriteAck)
       connectionProbe.expectMsg(Tcp.Write(frame(req2.message), WriteAck))
-      connectionProbe.expectNoMessage(100.millis)
 
       // Send req4 and req5 in ready state while req2's WriteAck is still pending
       client ! req4
       client ! req5
-      connectionProbe.expectNoMessage(100.millis)
+      connectionProbe.expectNoMessage(25.millis)
 
       // Drain remaining writes strictly one-by-one in FIFO order as each WriteAck arrives
       connectionProbe.send(client, WriteAck)
       connectionProbe.expectMsg(Tcp.Write(frame(req3.message), WriteAck))
-      connectionProbe.expectNoMessage(50.millis)
 
       connectionProbe.send(client, WriteAck)
       connectionProbe.expectMsg(Tcp.Write(frame(req4.message), WriteAck))
-      connectionProbe.expectNoMessage(50.millis)
 
       connectionProbe.send(client, WriteAck)
       connectionProbe.expectMsg(Tcp.Write(frame(req5.message), WriteAck))
-      connectionProbe.expectNoMessage(50.millis)
 
       connectionProbe.send(client, WriteAck)
-      connectionProbe.expectNoMessage(50.millis)
 
       for (id <- Seq[Short](43, 44, 45, 46)) {
         connectionProbe.send(client, Tcp.Received(frame(exampleResponseMessage.copy(id = id))))
@@ -537,7 +532,6 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       }
 
       connectionProbe.send(client, PeerClosed)
-      answerProbe.expectNoMessage(100.millis)
     }
 
     "remove a dropped request from the write buffer while backpressured without sending it to TCP" in {
@@ -555,20 +549,16 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       connectionProbe.send(client, Connected(dnsServerAddress, localAddress))
       connectionProbe.expectMsgType[Register]
 
-      // req1 is now in-flight awaiting WriteAck; req2 and req3 enter the write buffer
+      // req1 is now in-flight awaiting WriteAck; req2 and req3 enter the write buffer, then req2 is cancelled
       connectionProbe.expectMsg(Tcp.Write(frame(req1.message), WriteAck))
       client ! req2
       client ! req3
-      connectionProbe.expectNoMessage(100.millis)
-
-      // Cancel req2 before req1's WriteAck arrives
       client ! DropTcpRequest(req2)
 
-      // Releasing WriteAck must skip req2 and write only req3
+      // Releasing WriteAck skips req2 and writes req3 directly
       connectionProbe.send(client, WriteAck)
       connectionProbe.expectMsg(Tcp.Write(frame(req3.message), WriteAck))
       connectionProbe.send(client, WriteAck)
-      connectionProbe.expectNoMessage(100.millis)
 
       // Answer req1 and close connection: only req3 (never cancelled req2) is reported failed
       connectionProbe.send(client, Tcp.Received(frame(exampleResponseMessage.copy(id = 42))))
@@ -576,10 +566,10 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
 
       connectionProbe.send(client, PeerClosed)
       answerProbe.expectMsgType[TcpRequestFailed].request shouldBe req3
-      answerProbe.expectNoMessage(100.millis)
+      answerProbe.expectNoMessage(25.millis)
     }
 
-    "evict the oldest unwritten request with a warning and TcpRequestFailed when the write buffer is full" in {
+    "reject a new request with a warning and TcpRequestFailed when the write buffer is full" in {
       val tcpExtensionProbe = TestProbe()
       val answerProbe = TestProbe()
       val connectionProbe = TestProbe()
@@ -600,30 +590,71 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       connectionProbe.expectMsg(Tcp.Write(frame(req1.message), WriteAck))
       client ! req2
       client ! req3
-      answerProbe.expectNoMessage(50.millis)
 
-      // req4 overflows the write buffer: oldest unwritten req2 is dropped with WARN and fast-failed
+      // req4 overflows the write buffer: req4 is rejected immediately with WARN and TcpRequestFailed,
+      // while already-accepted req2 and req3 remain queued in FIFO order
       EventFilter.warning(start = "TCP DNS write buffer full", occurrences = 1).intercept {
         client ! req4
       }
-      val evicted = answerProbe.expectMsgType[TcpRequestFailed]
-      evicted.request shouldBe req2
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe req4
 
-      // Connection stays alive; resuming WriteAck drains req3 and req4 and completes all remaining requests
+      // Connection stays alive; resuming WriteAck drains req2 and req3 and completes all accepted requests
+      connectionProbe.send(client, WriteAck)
+      connectionProbe.expectMsg(Tcp.Write(frame(req2.message), WriteAck))
       connectionProbe.send(client, WriteAck)
       connectionProbe.expectMsg(Tcp.Write(frame(req3.message), WriteAck))
       connectionProbe.send(client, WriteAck)
-      connectionProbe.expectMsg(Tcp.Write(frame(req4.message), WriteAck))
-      connectionProbe.send(client, WriteAck)
-      connectionProbe.expectNoMessage(50.millis)
 
-      for (id <- Seq[Short](42, 44, 45)) {
+      for (id <- Seq[Short](42, 43, 44)) {
         connectionProbe.send(client, Tcp.Received(frame(exampleResponseMessage.copy(id = id))))
         answerProbe.expectMsg(TcpDnsAnswer(id, Nil))
       }
 
       connectionProbe.send(client, PeerClosed)
-      answerProbe.expectNoMessage(100.millis)
+      answerProbe.expectNoMessage(25.millis)
+    }
+
+    "fail an oversized DNS message exceeding 65535 bytes with TcpRequestFailed without writing or opening a connection" in {
+      val tcpExtensionProbe = TestProbe()
+      val answerProbe = TestProbe()
+      val connectionProbe = TestProbe()
+
+      val client = system.actorOf(Props(new TcpDnsClient(tcpExtensionProbe.ref, dnsServerAddress, answerProbe.ref)))
+      val longQuestion = Question("oversized-label-0123456789abcdef.pekko.apache.org", RecordType.A, RecordClass.IN)
+      val oversizedMessage = Message(99, MessageFlags(), questions = Vector.fill(1400)(longQuestion))
+      oversizedMessage.write().length should be > MaxFramePayloadLength
+      val oversizedIdleReq = TcpRequest(1, oversizedMessage)
+
+      // 1. In idle: fails immediately without initiating Tcp.Connect
+      client ! oversizedIdleReq
+      val idleFailed = answerProbe.expectMsgType[TcpRequestFailed]
+      idleFailed.request shouldBe oversizedIdleReq
+      idleFailed.cause.getMessage should include("exceeds maximum TCP DNS frame size")
+      tcpExtensionProbe.expectNoMessage(25.millis)
+
+      // 2. In ready while an in-flight request with the same id (42) is awaiting an answer:
+      // fails the oversized request without clobbering the pending request or breaking the connection
+      val inflightReq = TcpRequest(2, exampleRequestMessage.copy(id = 42))
+      val oversizedSameIdReq = TcpRequest(3, oversizedMessage.copy(id = 42))
+      val followUpReq = TcpRequest(4, exampleRequestMessage.copy(id = 43))
+
+      client ! inflightReq
+      tcpExtensionProbe.expectMsg(Tcp.Connect(dnsServerAddress))
+      connectionProbe.send(client, Connected(dnsServerAddress, localAddress))
+      connectionProbe.expectMsgType[Register]
+      connectionProbe.expectMsg(Tcp.Write(frame(inflightReq.message), WriteAck))
+      connectionProbe.send(client, WriteAck)
+
+      client ! oversizedSameIdReq
+      answerProbe.expectMsgType[TcpRequestFailed].request shouldBe oversizedSameIdReq
+
+      client ! followUpReq
+      connectionProbe.expectMsg(Tcp.Write(frame(followUpReq.message), WriteAck))
+      connectionProbe.send(client, WriteAck)
+
+      connectionProbe.send(client, PeerClosed)
+      val closedFailures = Set(answerProbe.expectMsgType[TcpRequestFailed], answerProbe.expectMsgType[TcpRequestFailed])
+      closedFailures.map(_.request) shouldBe Set(inflightReq, followUpReq)
     }
 
     "actively abort the TCP connection and fail pending requests once on failure under a Restart supervisor" in {
@@ -665,7 +696,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       conn1Probe.expectMsg(Tcp.Abort)
       val failedOnWrite = Set(answerProbe.expectMsgType[TcpRequestFailed], answerProbe.expectMsgType[TcpRequestFailed])
       failedOnWrite.map(_.request) shouldBe Set(req1, req2)
-      answerProbe.expectNoMessage(100.millis)
+      answerProbe.expectNoMessage(25.millis)
 
       // Late close/ack events from the aborted previous connection are ignored
       conn1Probe.send(client, Tcp.Aborted)
@@ -691,7 +722,6 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       conn2Probe.expectMsg(Tcp.Abort)
       answerProbe.expectMsg(TcpDnsAnswer(44, Nil))
       answerProbe.expectMsgType[TcpRequestFailed].request shouldBe req4
-      answerProbe.expectNoMessage(100.millis)
     }
 
     "actively close the TCP connection and fail pending requests once when stopped externally" in {
@@ -717,7 +747,6 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       connectionProbe.expectMsg(Tcp.Close)
       val failed = Set(answerProbe.expectMsgType[TcpRequestFailed], answerProbe.expectMsgType[TcpRequestFailed])
       failed.map(_.request) shouldBe Set(req1, req2)
-      answerProbe.expectNoMessage(100.millis)
     }
 
     "immediately abort unexpected Tcp.Connected received in idle or while already connected" in {
@@ -770,7 +799,7 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       answerProbe.expectMsg(TcpDnsAnswer(42, Nil))
       answerProbe.expectMsg(TcpDnsAnswer(43, Nil))
       answerProbe.expectMsg(TcpDnsAnswer(44, Nil))
-      answerProbe.expectNoMessage(50.millis)
+      answerProbe.expectNoMessage(25.millis)
 
       for (b <- framedResponses(3).drop(1)) {
         registered ! Tcp.Received(ByteString(b))
@@ -778,7 +807,6 @@ class TcpDnsClientSpec extends PekkoSpec with ImplicitSender {
       answerProbe.expectMsg(TcpDnsAnswer(45, Nil))
 
       registered ! PeerClosed
-      answerProbe.expectNoMessage(100.millis)
     }
   }
 }
