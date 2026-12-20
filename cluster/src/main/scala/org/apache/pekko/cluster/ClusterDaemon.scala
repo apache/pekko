@@ -213,6 +213,12 @@ private[cluster] object InternalClusterAction {
       with NoSerializationVerificationNeeded
   final case class PublishEvent(event: ClusterDomainEvent) extends PublishMessage
 
+  // Sent by the wait-exiting task so that the membership check runs in the ClusterCoreDaemon.
+  // replyTo is also completed by selfExiting.
+  final case class WaitForExiting(replyTo: Promise[Done])
+      extends DeadLetterSuppression
+      with NoSerializationVerificationNeeded
+
   case object ExitingCompleted
 
 }
@@ -411,11 +417,18 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   val selfExiting = Promise[Done]()
   val coordShutdown = CoordinatedShutdown(context.system)
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExiting, "wait-exiting") { () =>
-    if (latestGossip.members.isEmpty)
-      Future.successful(Done) // not joined yet
-    else
+    if (selfExiting.isCompleted)
+      Future.successful(Done)
+    else {
+      // This task runs outside the actor, so it must not read membershipState itself. The membership
+      // check is done by the actor, in mailbox order with Welcome and other membership messages.
       // Normally released by the publisher. The phase's configured timeout and recovery still apply.
-      selfExiting.future
+      // selfExiting is also completed in postStop, so a stopped actor doesn't strand the task.
+      val waitExiting = Promise[Done]()
+      waitExiting.completeWith(selfExiting.future)
+      self ! WaitForExiting(waitExiting)
+      waitExiting.future
+    }
   }
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "exiting-completed") {
     val sys = context.system
@@ -650,6 +663,10 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     }: Actor.Receive).orElse(receiveExitingCompleted)
 
   def receiveExitingCompleted: Actor.Receive = {
+    case WaitForExiting(replyTo) =>
+      if (latestGossip.members.isEmpty)
+        replyTo.trySuccess(Done) // not joined yet
+    // otherwise replyTo is completed by selfExiting
     case ExitingCompleted =>
       exitingCompleted()
       sender() ! Done // reply to ask

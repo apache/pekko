@@ -219,6 +219,55 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       }
     }
 
+    "wait for Exiting in CoordinatedShutdown when a Welcome is queued ahead of the wait-exiting check" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecWaitExiting",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+
+        val core = c2.clusterCore.asInstanceOf[LocalActorRef]
+        val selfUp = Member(c2.selfUniqueAddress, c2.selfRoles, c2.settings.AppVersion).copyUp(1)
+
+        // Queue a Welcome for the not yet joined node and then start CoordinatedShutdown at cluster-exiting,
+        // while the core is suspended. The wait-exiting task must not decide that the node has not joined
+        // by looking at the core's state from outside, before the core has handled the Welcome.
+        core.suspend()
+        val runFuture =
+          try {
+            awaitCond(core.underlying.mailbox.isSuspended)
+            core ! Welcome(c2.selfUniqueAddress, Gossip(Gossip.emptyMembers + selfUp))
+            val f = CoordinatedShutdown(sys2)
+              .run(CoordinatedShutdown.UnknownReason, Some(CoordinatedShutdown.PhaseClusterExiting))
+            awaitCond(core.underlying.mailbox.numberOfMessages >= 2)
+            f
+          } finally core.resume(causedByFailure = null)
+
+        // The node is now Up and the wait-exiting task waits for Exiting.
+        probe.expectMsgType[MemberUp].member.uniqueAddress should ===(c2.selfUniqueAddress)
+        c2.leave(c2.selfAddress)
+        probe.expectMsgType[MemberLeft]
+        runFuture.isCompleted should ===(false)
+        c2.clusterCore ! LeaderActionsTick
+        probe.expectMsgType[MemberExited]
+        probe.expectMsgType[MemberRemoved].previousStatus should ===(MemberStatus.Exiting)
+        Await.result(runFuture, remainingOrDefault) should ===(Done)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
     "terminate ActorSystem via CoordinatedShutdown.run when a stream involving StreamRefs is running" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
