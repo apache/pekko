@@ -177,7 +177,8 @@ import pekko.cluster.MemberStatus._
     leaderOf(members.filter(_.hasRole(role)))
 
   def leaderOf(mbrs: immutable.SortedSet[Member]): Option[UniqueAddress] = {
-    val reachability = dcReachability
+    // the same view of reachability as `convergence`, so that the nodes that see convergence agree on the leader
+    val reachability = dcReachabilityExcludingDownedObservers
 
     val reachableMembersInDc =
       if (reachability.isAllReachable) mbrs.filter(m => m.dataCenter == selfDc && m.status != Down)
