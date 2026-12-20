@@ -39,7 +39,7 @@ import pekko.japi.function.Creator
 import pekko.japi.{ JavaPartialFunction, Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ RangeSource, ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ RangeSource, ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.stream.impl.{ LinearTraversalBuilder, UnfoldAsyncJava, UnfoldJava }
 import pekko.util._
 import pekko.{ Done, NotUsed }
@@ -2232,9 +2232,9 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
-   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
-   * The stream can end without delivering it. Do not rely on `f` being called for every element.
+   * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
+   * If `f` throws a non-fatal exception, the element is still forwarded. The default supervision
+   * strategy disables the tap for subsequent elements. Resume and Restart keep the tap active.
    *
    * Use this to inspect elements without changing them, for example to record metrics.
    * Use [[#alsoTo]] if the side sink should backpressure the main stream.
@@ -2251,7 +2251,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * '''Cancels when''' downstream cancels; Note that failures of the `f` function will not cause cancellation
    */
   def wireTap(f: function.Procedure[Out]): javadsl.Source[Out, Mat] =
-    new Source(delegate.wireTap(f(_)))
+    new Source(delegate.via(WireTapFunction(f)))
 
   /**
    * Recover allows to send last element on failure and gracefully complete the stream.

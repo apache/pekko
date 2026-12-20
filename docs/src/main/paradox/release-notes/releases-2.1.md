@@ -26,6 +26,10 @@ release. Changes that only affect tests, documentation or the build are not list
 
 ### Behavior Changes
 
+* Streams: `wireTap(f)` now calls `f` synchronously before forwarding each element while the tap is active.
+  A slow callback can delay downstream delivery. Previously, the tap could skip intermediate elements
+  when it had no demand. The `wireTap(Sink)` overload is unchanged.
+  ([#4082](https://github.com/apache/pekko/issues/4082), [PR4516](https://github.com/apache/pekko/pull/4516))
 * Classic TestKit now checks duplicate counts in `expectMsgAllOf` and `expectMsgAllClassOf`.
   Tests that previously passed with too few occurrences of one value or class and too many of another now fail.
   ([#4403](https://github.com/apache/pekko/issues/4403))

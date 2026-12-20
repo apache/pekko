@@ -31,7 +31,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 object SubFlow {
@@ -187,9 +187,9 @@ final class SubFlow[In, Out, Mat](
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
-   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
-   * The stream can end without delivering it. Do not rely on `f` being called for every element.
+   * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
+   * If `f` throws a non-fatal exception, the element is still forwarded. The default supervision
+   * strategy disables the tap for subsequent elements. Resume and Restart keep the tap active.
    *
    * Use this to inspect elements without changing them, for example to record metrics.
    * Use [[#alsoTo]] if the side sink should backpressure the main stream.
@@ -206,7 +206,7 @@ final class SubFlow[In, Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: function.Procedure[Out]): SubFlow[In, Out, Mat] =
-    new SubFlow(delegate.wireTap(f(_)))
+    new SubFlow(delegate.via(WireTapFunction(f)))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is

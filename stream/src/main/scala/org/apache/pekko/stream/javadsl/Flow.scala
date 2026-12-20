@@ -39,7 +39,7 @@ import pekko.japi.Pair
 import pekko.japi.function
 import pekko.japi.function.Creator
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.stream.{ javadsl, _ }
 import pekko.util.ConstantFun
 import pekko.util.Timeout
@@ -731,9 +731,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
-   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
-   * The stream can end without delivering it. Do not rely on `f` being called for every element.
+   * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
+   * If `f` throws a non-fatal exception, the element is still forwarded. The default supervision
+   * strategy disables the tap for subsequent elements. Resume and Restart keep the tap active.
    *
    * Use this to inspect elements without changing them, for example to record metrics.
    * Use [[#alsoTo]] if the side sink should backpressure the main stream.
@@ -750,7 +750,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: function.Procedure[Out]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.wireTap(f(_)))
+    new Flow(delegate.via(WireTapFunction(f)))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is
