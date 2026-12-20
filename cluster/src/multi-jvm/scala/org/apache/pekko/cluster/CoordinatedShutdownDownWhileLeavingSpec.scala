@@ -18,6 +18,8 @@
 package org.apache.pekko.cluster
 
 import scala.concurrent.Await
+import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -79,13 +81,19 @@ abstract class CoordinatedShutdownDownWhileLeavingSpec
       enterBarrier("no-convergence")
 
       runOn(leaving) {
+        val enteredExiting = Promise[Done]()
+        CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseClusterExiting, "entered-exiting") { () =>
+          enteredExiting.trySuccess(Done)
+          Future.successful(Done)
+        }
         val shutdownDone = CoordinatedShutdown(system).run(CoordinatedShutdown.UnknownReason)
+        awaitCond(enteredExiting.isCompleted)
         awaitAssert(statusOf(leaving) should ===(Some(Leaving)))
-        enterBarrier("leaving")
 
-        // cluster-leave is done, cluster-exiting waits for Exiting, which cannot happen
+        // cluster-leave is done, cluster-exiting waits for Exiting, which cannot happen.
+        // Check this before the barrier: the leader downs this node as soon as the barrier is passed.
         shutdownDone.isCompleted should ===(false)
-        statusOf(leaving) should ===(Some(Leaving))
+        enterBarrier("leaving")
         enterBarrier("downed")
 
         // well within the cluster-exiting timeout: it is the downing that completes the shutdown
