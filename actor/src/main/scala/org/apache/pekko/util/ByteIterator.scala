@@ -212,7 +212,8 @@ object ByteIterator {
       }
 
       override def skip(n: Long): Long = {
-        val nSkip = math.min(iterator.len, n.toInt)
+        // bound the distance before narrowing it to an Int
+        val nSkip = math.max(0L, math.min(iterator.len.toLong, n)).toInt
         iterator.drop(nSkip)
         nSkip
       }
@@ -461,16 +462,11 @@ object ByteIterator {
 
       override def skip(n: Long): Long = {
         @tailrec def skipImpl(n: Long, skipped: Long): Long =
-          if (n > 0) {
-            if (!isEmpty) {
-              val m = current.asInputStream.skip(n)
-              normalize()
-              val newN = n - m
-              val newSkipped = skipped + m
-              if (newN > 0) skipImpl(newN, newSkipped)
-              else newSkipped
-            } else 0
-          } else 0
+          if (n > 0 && !isEmpty) {
+            val m = current.asInputStream.skip(n)
+            normalize()
+            skipImpl(n - m, skipped + m)
+          } else skipped
 
         skipImpl(n, 0)
       }

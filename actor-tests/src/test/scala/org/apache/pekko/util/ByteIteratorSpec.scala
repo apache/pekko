@@ -124,5 +124,27 @@ class ByteIteratorSpec extends AnyWordSpec with Matchers {
         (left() ++ right() ++ right()).toList shouldEqual (expected ++ right().iterator.toList)
       }
     }
+
+    "report the number of bytes skipped by asInputStream" in {
+      val inputs = Seq[(String, ByteString)](
+        "empty" -> ByteString.empty,
+        "single" -> ByteString(1, 2, 3, 4),
+        "fragmented" -> (ByteString(1, 2) ++ ByteString(3) ++ ByteString(4)))
+      // the last two are 1 and -1 when truncated to an Int
+      val distances = Seq(Long.MinValue, -1L, 0L, 1L, 2L, 3L, 4L, 5L, Int.MaxValue + 1L, (1L << 32) + 1L, Long.MaxValue)
+
+      for {
+        (name, bytes) <- inputs
+        consumed <- 0 to bytes.size
+        distance <- distances
+      } withClue(s"$name, consumed=$consumed, distance=$distance: ") {
+        val remaining = bytes.toList.drop(consumed)
+        val expected = math.max(0L, math.min(remaining.size.toLong, distance))
+        val in = bytes.iterator.drop(consumed).asInputStream
+
+        in.skip(distance) shouldEqual expected
+        Iterator.continually(in.read()).takeWhile(_ != -1).toList shouldEqual remaining.drop(expected.toInt)
+      }
+    }
   }
 }
