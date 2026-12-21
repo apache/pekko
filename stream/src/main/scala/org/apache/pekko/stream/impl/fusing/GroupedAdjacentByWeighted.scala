@@ -104,7 +104,8 @@ private[pekko] final case class GroupedAdjacentByWeighted[T, R](
       }
 
       private def shouldStartNewGroup(elemKey: R, cost: Long): Boolean = currentKey match {
-        case OptionVal.Some(key) if (elemKey != key) || (currentWeight + cost > maxWeight) => true
+        // weights are not negative, so compare by subtraction: currentWeight + cost can overflow
+        case OptionVal.Some(key) if (elemKey != key) || (cost > maxWeight - currentWeight) => true
         case OptionVal.None if cost > maxWeight                                            => true
         case _                                                                             => false
       }

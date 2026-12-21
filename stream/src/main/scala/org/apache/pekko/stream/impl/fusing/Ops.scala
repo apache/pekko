@@ -2032,7 +2032,8 @@ private[stream] object Collect {
         else {
           hasElements = true
           // if there is place (both weight and number) for `elem` in the current group
-          if (totalWeight + cost <= maxWeight && totalNumber + 1 <= maxNumber) {
+          // weights are not negative, so compare by subtraction: totalWeight + cost can overflow
+          if (cost <= maxWeight - totalWeight && totalNumber + 1 <= maxNumber) {
             builder += elem
             totalWeight += cost
             totalNumber += 1;
