@@ -21,8 +21,7 @@ import scala.concurrent.duration._
 import org.apache.pekko
 import pekko.actor._
 import pekko.pattern.TestActor.NormalException
-import pekko.testkit.WithLogCapturing
-import pekko.testkit.{ ImplicitSender, PekkoSpec, TestProbe, filterException }
+import pekko.testkit.{ ImplicitSender, PekkoSpec, TestDuration, TestProbe, WithLogCapturing, filterException }
 
 object TestActor {
 
@@ -224,25 +223,26 @@ class BackoffOnRestartSupervisorSpec extends PekkoSpec("""
       // stop. IE: If we restart more than maxNrOfRetries in a time range longer than withinTimeRange
       // that is acceptable.
       val options = BackoffOpts
-        .onFailure(TestActor.props(probe.ref), "someChildName", 300.millis, 10.seconds, 0.0)
+        .onFailure(TestActor.props(probe.ref), "someChildName", 50.millis, 10.seconds, 0.0)
+        .withManualReset
         .withMaxNrOfRetries(-1)
-        .withSupervisorStrategy(OneForOneStrategy(withinTimeRange = 1.seconds, maxNrOfRetries = 3) {
+        .withSupervisorStrategy(OneForOneStrategy(withinTimeRange = 1.seconds.dilated, maxNrOfRetries = 3) {
           case _: TestActor.StoppingException => SupervisorStrategy.Stop
         })
       val supervisor = system.actorOf(BackoffSupervisor.props(options))
       probe.expectMsg("STARTED")
       filterException[TestActor.TestException] {
         probe.watch(supervisor)
-        // Throw three times rapidly
+        // Throw three times rapidly within the window (50ms + 100ms + 200ms)
         for (_ <- 1 to 3) {
           supervisor ! "THROW"
           probe.expectMsg("STARTED")
         }
         // Now wait the length of our window, and throw again. We should still restart.
-        Thread.sleep(1000)
+        probe.expectNoMessage(1100.millis.dilated)
         supervisor ! "THROW"
         probe.expectMsg("STARTED")
-        // Now we'll issue three more requests, and should be terminated.
+        // Now we'll issue three more requests within the fresh window, and should be terminated.
         supervisor ! "THROW"
         probe.expectMsg("STARTED")
         supervisor ! "THROW"
@@ -284,6 +284,56 @@ class BackoffOnRestartSupervisorSpec extends PekkoSpec("""
           supervisor ! "PING"
           probe.expectMsg("PING")
         }, 1.second)
+    }
+
+    "reset withinTimeRange budget across windows after multiple restarts with manual reset" in {
+      val probe = TestProbe()
+      val options = BackoffOpts
+        .onFailure(TestActor.props(probe.ref), "child", minBackoff = 50.millis, maxBackoff = 1.second,
+          randomFactor = 0.0)
+        .withManualReset
+        .withSupervisorStrategy(OneForOneStrategy(maxNrOfRetries = 2, withinTimeRange = 1.second.dilated) {
+          case _: TestActor.StoppingException => SupervisorStrategy.Stop
+        })
+      val supervisor = system.actorOf(BackoffSupervisor.props(options))
+      probe.expectMsg("STARTED")
+
+      filterException[TestActor.TestException] {
+        probe.watch(supervisor)
+
+        // Two restarts inside the first window (50ms + 100ms < 1s)
+        supervisor ! "THROW"
+        probe.expectMsg("STARTED")
+        supervisor ! "THROW"
+        probe.expectMsg("STARTED")
+
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(2))
+
+        // Wait until the first window has elapsed; supervisor must stay alive and report reset count
+        probe.expectNoMessage(1100.millis.dilated)
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(0))
+
+        // Two more restarts inside the second window should succeed with restart count and backoff reset
+        supervisor ! "THROW"
+        probe.expectMsg(500.millis.dilated, "STARTED")
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(1))
+        supervisor ! "THROW"
+        probe.expectMsg(500.millis.dilated, "STARTED")
+
+        // Wait until the second window has elapsed (testing direct reset on next failure without GetRestartCount)
+        probe.expectNoMessage(1100.millis.dilated)
+
+        // Exceeding maxNrOfRetries within a single fresh window should still terminate the supervisor
+        supervisor ! "THROW"
+        probe.expectMsg("STARTED")
+        supervisor ! "THROW"
+        probe.expectMsg("STARTED")
+        supervisor ! "THROW"
+        probe.expectTerminated(supervisor)
+      }
     }
   }
 }

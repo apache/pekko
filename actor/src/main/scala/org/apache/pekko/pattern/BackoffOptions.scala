@@ -286,6 +286,11 @@ private[pekko] sealed trait ExtendedBackoffOptions[T <: ExtendedBackoffOptions[T
    *                           does not explicitly handle an exception. As the BackoffSupervisor creates a separate actor to handle the
    *                           backoff process, only a `OneForOneStrategy` makes sense here.
    *                           Note that changing the strategy will replace the previously defined maxNrOfRetries.
+   *                           For `BackoffOpts.onFailure`, a finite `withinTimeRange` on the strategy bounds `maxNrOfRetries` per time
+   *                           window and also resets the restart count used for calculating the exponential back-off delay back to `0`
+   *                           (`minBackoff`) once `withinTimeRange` elapses since the first restart in that window. If the configured
+   *                           back-off delays prevent more than `maxNrOfRetries` restarts from occurring within a single `withinTimeRange`
+   *                           window, the supervisor will continue restarting across subsequent windows rather than terminating.
    */
   def withSupervisorStrategy(supervisorStrategy: OneForOneStrategy): T
 
