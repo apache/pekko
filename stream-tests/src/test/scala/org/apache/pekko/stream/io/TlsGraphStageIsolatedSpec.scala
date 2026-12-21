@@ -1373,6 +1373,33 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
+    for (deferredFailure <- Seq(true, false)) {
+      s"settle a CLOSED unwrap during the handshake after plaintext output cancellation " +
+      s"(deferredFailure=$deferredFailure)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(sessionProtocol = "TLSv1.3")
+          val failure = new SSLException("certificate_unknown")
+          harness.engine.closeInboundOnNextUnwrap = true
+          harness.engine.needWrapOnCloseInbound = true
+          if (deferredFailure) harness.engine.nextWrapFailure = failure
+
+          harness.plainOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
+          awaitAssert(harness.engine.unwrapCount shouldBe 1)
+          // Cancelled while the wrap that settles the handshake waits for ciphertext demand.
+          harness.plainOut.cancel()
+          harness.cipherOut.request(1)
+
+          // Still an engine failure, or an orderly close: neither fails the transport nor stalls.
+          harness.cipherOut.expectComplete()
+          if (deferredFailure)
+            (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+          else harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        }
+      }
+    }
+
     "fail plaintext output when a renegotiation failure is deferred from a CLOSED unwrap to the next wrap" in {
       assertAllStagesStopped {
         val harness = newHarness(requestWrapOnSubsequentUnwrap = false)

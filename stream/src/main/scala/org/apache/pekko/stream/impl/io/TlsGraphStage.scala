@@ -265,9 +265,10 @@ import pekko.util.ByteString
             if (continue) doOutbound(isInboundClosed = false)
 
           case FlushingOutboundPhase =>
-            if (!outboundCloseStarted && !userOutput.isClosed) {
-              // Entered from a CLOSED unwrap during a handshake. A failure that the provider deferred to
-              // this wrap is an engine failure: fail the plaintext output and hand off any terminal alert.
+            if (!outboundCloseStarted) {
+              // Entered from a CLOSED unwrap during a handshake, whether or not the plaintext output is
+              // still open. A failure that the provider deferred to this wrap is an engine failure:
+              // fail the plaintext output and hand off any terminal alert.
               try doWrap()
               catch {
                 case ex: SSLException => failTlsFromEngine(ex)
