@@ -23,8 +23,10 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 import org.lmdbjava.Dbi
+import org.lmdbjava.DbiFlagSet
 import org.lmdbjava.DbiFlags
 import org.lmdbjava.Env
+import org.lmdbjava.EnvFlagSet
 import org.lmdbjava.EnvFlags
 import org.lmdbjava.Txn
 
@@ -164,12 +166,12 @@ final class LmdbDurableStore(config: Config) extends Actor with ActorLogging {
       val env = {
         val mapSize = config.getBytes("lmdb.map-size")
         dir.mkdirs()
-        Env.create().setMapSize(mapSize).setMaxDbs(1).open(dir, EnvFlags.MDB_NOLOCK)
+        Env.builder().mapSize(mapSize).maxDbs(1).flags(EnvFlags.MDB_NOLOCK: EnvFlagSet).open(dir.toPath)
       }
 
-      val db = env.openDbi("ddata", DbiFlags.MDB_CREATE)
+      val db = env.dbiBuilder().name("ddata").defaultComparator().flags(DbiFlags.MDB_CREATE: DbiFlagSet).open()
 
-      val keyBuffer = ByteBuffer.allocateDirect(env.getMaxKeySize)
+      val keyBuffer = ByteBuffer.allocateDirect(env.maxKeySize)
       val valueBuffer = ByteBuffer.allocateDirect(100 * 1024) // will grow when needed
 
       if (debugEnabled)
