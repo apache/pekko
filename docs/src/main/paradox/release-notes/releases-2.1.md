@@ -221,6 +221,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * `Source.queue`: complete or fail the pending offers when the stream terminates ([PR3925](https://github.com/apache/pekko/pull/3925))
 * Taking a `MaterializerState` snapshot no longer fails for a connection that is closed on one side only ([PR3916](https://github.com/apache/pekko/pull/3916))
 * `flatMapConcat` with parallelism: close the Java streams that are already open in later slots on cancellation or failure, and complete without waiting for more demand when the remaining substreams are empty ([PR4092](https://github.com/apache/pekko/pull/4092), [PR4094](https://github.com/apache/pekko/pull/4094), [PR4310](https://github.com/apache/pekko/pull/4310))
+* `flatMapConcat` with parallelism: prefetch materialized substreams queued behind the head, close open Java streams on abrupt materializer shutdown, and drain settled empty or failed future sources behind a completed head without waiting for downstream demand ([PR4416](https://github.com/apache/pekko/pull/4416))
 * `flatMapConcat` and `flatMapMerge`: safely publish the results of pending inner futures to the stage ([PR3949](https://github.com/apache/pekko/pull/3949))
 * `splitAfter`: apply `Resume` to a predicate failure that happens before a substream is opened, and only start a substream when there is an element for it ([PR3952](https://github.com/apache/pekko/pull/3952), [PR3972](https://github.com/apache/pekko/pull/3972))
 * Preserve the command and cancellation cause when a substream sink retries its dispatch ([PR4089](https://github.com/apache/pekko/pull/4089))
@@ -296,6 +297,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Streams: @ref:[`RestartSourceWithContext.withBackoff`](../stream/operators/RestartSourceWithContext/withBackoff.md) and
   @ref:[`RestartSourceWithContext.onFailuresWithBackoff`](../stream/operators/RestartSourceWithContext/onFailuresWithBackoff.md)
   restart a `SourceWithContext` with a backoff and keep the context of each element ([PR4480](https://github.com/apache/pekko/pull/4480))
+* Streams: `SubFlow.concatSubstreams(parallelism)` and Java `SubSource.concatSubstreams(parallelism)` run up to `parallelism` substreams from `splitWhen` or `splitAfter` concurrently while emitting elements in substream order ([PR4416](https://github.com/apache/pekko/pull/4416))
 * Discovery: `Lookup.withDiscardCache` asks the discovery method to drop any cached result and resolve again.
   @ref:[DNS discovery](../discovery/index.md#discovery-method-dns) supports it, for both SRV and A/AAAA lookups ([PR4482](https://github.com/apache/pekko/pull/4482))
 * Persistence: `EventWriter.Write` can ask for sequence number gaps to be filled for each write, so that one
