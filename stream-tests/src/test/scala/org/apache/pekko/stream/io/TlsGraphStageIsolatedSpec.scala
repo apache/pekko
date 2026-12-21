@@ -418,6 +418,8 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var preFinishPlaintextBeforeOverflow = 0
     private var requireApplicationRoomOnFinish = false
     @volatile var closeInboundOnNextUnwrap = false
+    // Like Bouncy Castle JSSE after a local handshake failure: CLOSED with the failure left for the next wrap.
+    @volatile var needWrapOnCloseInbound = false
     @volatile var handshakeRecordSize = Int.MaxValue
     @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
@@ -543,6 +545,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         src.position(src.limit())
         inboundDone = true
         unwrapCount += 1
+        if (needWrapOnCloseInbound) handshakeStatus = NEED_WRAP
         return new SSLEngineResult(CLOSED, handshakeStatus, consumed, 0)
       }
       if (preFinishPlaintextBeforeOverflow > 0) {
@@ -1318,6 +1321,67 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.cipherOut.expectNext(CloseCiphertext)
         harness.cipherOut.expectComplete()
         harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+      }
+    }
+
+    "fail plaintext output when a handshake failure is deferred from a CLOSED unwrap to the next wrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(sessionProtocol = "TLSv1.3")
+        val failure = new SSLException("certificate_unknown")
+        harness.engine.closeInboundOnNextUnwrap = true
+        harness.engine.needWrapOnCloseInbound = true
+        harness.engine.nextWrapFailure = failure
+
+        harness.plainOut.request(1)
+        harness.cipherOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.plainIn.expectCancellation()
+        harness.cipherIn.expectCancellation()
+        harness.engine.wrapCalls shouldBe 1
+        harness.sessionVerified.isCompleted shouldBe false
+      }
+    }
+
+    "wait for ciphertext demand before reporting a handshake failure deferred from a CLOSED unwrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(sessionProtocol = "TLSv1.3")
+        val failure = new SSLException("certificate_unknown")
+        harness.engine.closeInboundOnNextUnwrap = true
+        harness.engine.needWrapOnCloseInbound = true
+        harness.engine.nextWrapFailure = failure
+
+        harness.plainOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+        awaitAssert(harness.engine.unwrapCount shouldBe 1)
+        // The outcome of the handshake is not known until the engine has wrapped.
+        harness.plainOut.expectNoMessage(100.millis)
+
+        harness.cipherOut.request(1)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+      }
+    }
+
+    for (wrapClose <- Seq(true, false)) {
+      s"complete when the peer closes during the initial handshake (wrapClose=$wrapClose)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(wrapOnCloseInbound = wrapClose, sessionProtocol = "TLSv1.3")
+          harness.engine.closeInboundOnNextUnwrap = true
+          harness.engine.needWrapOnCloseInbound = true
+
+          harness.plainOut.request(1)
+          harness.cipherOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
+
+          if (wrapClose) harness.cipherOut.expectNext(CloseCiphertext)
+          harness.cipherOut.expectComplete()
+          harness.plainOut.expectComplete()
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+        }
       }
     }
 

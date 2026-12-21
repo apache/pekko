@@ -267,6 +267,10 @@ import pekko.util.ByteString
             // Do not turn a provider failure into successful completion while closing.
             // The pump reports the original failure without attempting another wrap.
             doWrap()
+            // After a close during the first handshake the engine may have nothing more to write.
+            if (phase == FlushingOutboundPhase && !outboundCloseStarted && engine.isInboundDone &&
+              lastHandshakeStatus != NEED_WRAP && !engine.isOutboundDone)
+              finishLocalWriteClose()
 
           case PeerClosePhase =>
             if (inboundEofWithoutClose)
@@ -670,8 +674,15 @@ import pekko.util.ByteString
 
           case CLOSED =>
             if (sessionEstablished) flushToUser() else userOutBuffer.clear()
-            // A TLS 1.3 close_notify only closes the inbound direction, so keep draining accepted plaintext.
-            if (phase.toInt != InboundClosedPhase || engine.isOutboundDone || !drainingAcceptedUserInput)
+            if (!sessionEstablished && lastHandshakeStatus == NEED_WRAP && !engine.isOutboundDone &&
+              !transportOutput.isClosed) {
+              // The first handshake ended without a session and the engine has output of its own. A provider
+              // can report a local handshake failure as CLOSED and throw it from the next wrap, so this is
+              // not yet known to be an orderly close: wrap before settling the plaintext output.
+              if (transportOutBuffer.position() > 0) flushToTransport()
+              nextPhase(FlushingOutboundPhase)
+            } else if (phase.toInt != InboundClosedPhase || engine.isOutboundDone || !drainingAcceptedUserInput)
+              // A TLS 1.3 close_notify only closes the inbound direction, so keep draining accepted plaintext.
               finishLocalWriteClose()
 
           case BUFFER_UNDERFLOW =>
