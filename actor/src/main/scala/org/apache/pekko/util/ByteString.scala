@@ -2338,7 +2338,9 @@ object ByteString {
   // *must* be overridden by derived classes.
   override def take(n: Int): ByteString =
     throw new UnsupportedOperationException("Method take is not implemented in ByteString")
-  override def takeRight(n: Int): ByteString = slice(length - n, length)
+  override def takeRight(n: Int): ByteString =
+    if (n <= 0) ByteString.empty // length - n could overflow
+    else slice(length - n, length)
 
   // these methods are optimized in derived classes utilising the maximum knowledge about data layout available to them:
   // *must* be overridden by derived classes.
