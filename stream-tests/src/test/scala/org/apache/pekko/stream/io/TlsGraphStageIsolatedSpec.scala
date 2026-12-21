@@ -1324,24 +1324,29 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
-    "fail plaintext output when a handshake failure is deferred from a CLOSED unwrap to the next wrap" in {
-      assertAllStagesStopped {
-        val harness = newHarness(sessionProtocol = "TLSv1.3")
-        val failure = new SSLException("certificate_unknown")
-        harness.engine.closeInboundOnNextUnwrap = true
-        harness.engine.needWrapOnCloseInbound = true
-        harness.engine.nextWrapFailure = failure
+    for (alertOnFailure <- Seq(true, false)) {
+      s"fail plaintext output when a handshake failure is deferred from a CLOSED unwrap to the next wrap " +
+      s"(alertOnFailure=$alertOnFailure)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(wrapOnCloseInbound = alertOnFailure, sessionProtocol = "TLSv1.3")
+          val failure = new SSLException("certificate_unknown")
+          harness.engine.closeInboundOnNextUnwrap = true
+          harness.engine.needWrapOnCloseInbound = true
+          harness.engine.nextWrapFailure = failure
 
-        harness.plainOut.request(1)
-        harness.cipherOut.request(1)
-        harness.cipherIn.sendNext(TlsRecord)
+          harness.plainOut.request(1)
+          harness.cipherOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
 
-        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.plainIn.expectCancellation()
-        harness.cipherIn.expectCancellation()
-        harness.engine.wrapCalls shouldBe 1
-        harness.sessionVerified.isCompleted shouldBe false
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          // An engine failure does not fail the transport, and a terminal alert is handed off to it.
+          if (alertOnFailure) harness.cipherOut.expectNext(CloseCiphertext)
+          harness.cipherOut.expectComplete()
+          (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+          harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          harness.engine.closeOutboundCalls shouldBe 0
+          harness.sessionVerified.isCompleted shouldBe false
+        }
       }
     }
 
@@ -1356,12 +1361,36 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.plainOut.request(1)
         harness.cipherIn.sendNext(TlsRecord)
         awaitAssert(harness.engine.unwrapCount shouldBe 1)
-        // The outcome of the handshake is not known until the engine has wrapped.
+        // The outcome of the handshake is not known until the engine has wrapped, so neither
+        // plaintext side is settled yet.
         harness.plainOut.expectNoMessage(100.millis)
+        harness.plainIn.expectNoMessage(100.millis)
 
         harness.cipherOut.request(1)
         (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectComplete()
+        (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+      }
+    }
+
+    "fail plaintext output when a renegotiation failure is deferred from a CLOSED unwrap to the next wrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(requestWrapOnSubsequentUnwrap = false)
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(1)
+        harness.plainIn.sendNext(NegotiateNewSession)
+        awaitAssert(harness.engine.handshakesStarted shouldBe 2)
+
+        val failure = new SSLException("handshake_failure")
+        harness.engine.closeInboundOnNextUnwrap = true
+        harness.engine.needWrapOnCloseInbound = true
+        harness.engine.nextWrapFailure = failure
+        harness.plainOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectComplete()
+        (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
       }
     }
 
