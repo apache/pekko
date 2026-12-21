@@ -421,7 +421,10 @@ object Dependencies {
     TestDependencies.scalatestScalaCheck,
     TestDependencies.junit,
     TestDependencies.commonsIo,
-    TestDependencies.jimfs)
+    TestDependencies.jimfs,
+    // for the TLS tests with the SSLEngine of Bouncy Castle
+    Docs.bcprov,
+    Docs.bctls)
 
   lazy val streamTestsTck = l ++= Seq(
     TestDependencies.scalatest,
