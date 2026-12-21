@@ -344,6 +344,7 @@ private[cluster] object ClusterCoreDaemon {
   val MaxGossipsBeforeShuttingDownMyself = 5
   val MaxTicksBeforeShuttingDownMyself = 4
 
+  private[cluster] final case class DeferredJoinTo(address: Address, generation: Long)
 }
 
 /**
@@ -405,7 +406,19 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   var joinSeedNodesDeadline: Option[Deadline] = None
   var leaderActionCounter = 0
   var selfDownCounter = 0
+
   var preparingForShutdown = false
+  private var selfLeavingBeforeJoin = false
+  private var joinAbortedForShutdown = false
+  private var coreShutdownInvoked = false
+  private var deferredJoinGeneration = 0L
+  private var inFlightJoinTargets = Set.empty[Address]
+  private var inFlightJoinAppVersion: Option[Version] = None
+
+  private def isStoppedSeedNodeProcess(ref: ActorRef): Boolean =
+    ref.path.parent == self.path &&
+    (ref.path.name.startsWith("firstSeedNodeProcess-") || ref.path.name.startsWith("joinSeedNodeProcess-")) &&
+    !seedNodeProcess.contains(ref)
 
   var exitingTasksInProgress = false
 
@@ -413,6 +426,12 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   // asynchronous stop arrives. Neither later gossip nor pruning may restart the tasks.
   private var exitingTasksCompleted = false
   private def canStartExiting: Boolean = !exitingTasksInProgress && !exitingTasksCompleted
+
+  private def isLeavingOrShuttingDown: Boolean =
+    joinAbortedForShutdown || selfLeavingBeforeJoin || coreShutdownInvoked || coordShutdown.shutdownReason().isDefined
+
+  private def syncInFlightJoinFlag(): Unit =
+    cluster.setHasInFlightJoin(inFlightJoinTargets.nonEmpty && !exitingTasksCompleted && !coreShutdownInvoked)
 
   val selfExiting = Promise[Done]()
   val coordShutdown = CoordinatedShutdown(context.system)
@@ -520,6 +539,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     failureDetectorReaperTask.cancel()
     leaderActionsTask.cancel()
     publishStatsTask.foreach { _.cancel() }
+    cluster.setHasInFlightJoin(false)
     // A forced stop (e.g. Down) may never publish Exiting. Don't strand the shutdown task.
     selfExiting.trySuccess(Done)
   }
@@ -530,10 +550,32 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         logInfo("Received InitJoin message from [{}], but this node is not initialized yet", sender())
         sender() ! InitJoinNack(selfAddress)
       case ClusterUserAction.JoinTo(address) =>
-        join(address)
+        if (isStoppedSeedNodeProcess(sender())) {
+          logInfo("Ignoring JoinTo [{}] from stopped seed node process", address)
+        } else if (isLeavingOrShuttingDown) {
+          logInfo("Ignoring JoinTo [{}] because node is leaving or shutting down", address)
+        } else {
+          deferredJoinGeneration += 1L
+          join(address)
+        }
+      case DeferredJoinTo(address, gen) =>
+        if (gen == deferredJoinGeneration && !isLeavingOrShuttingDown)
+          join(address)
+        else
+          logDebug("Ignoring stale deferred JoinTo [{}]", address)
       case JoinSeedNodes(newSeedNodes) =>
-        resetJoinSeedNodesDeadline()
-        joinSeedNodes(newSeedNodes)
+        if (isLeavingOrShuttingDown) {
+          logInfo(
+            "Ignoring JoinSeedNodes [{}] because node is leaving or shutting down",
+            newSeedNodes.mkString(", "))
+        } else {
+          deferredJoinGeneration += 1L
+          resetJoinSeedNodesDeadline()
+          joinSeedNodes(newSeedNodes)
+        }
+      case ClusterUserAction.Leave(address) =>
+        if (address == selfAddress) leaveWhileUninitialized()
+        else logInfo("Ignoring leave for [{}] when not part of a cluster yet", address)
       case ClusterUserAction.SetAppVersionLater =>
         setAppVersionLater()
       case ClusterUserAction.SetAppVersion(version) =>
@@ -543,8 +585,12 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       case Welcome(from, gossip) =>
         welcome(from.address, from, gossip)
       case _: Tick =>
-        if (joinSeedNodesDeadline.exists(_.isOverdue()))
-          joinSeedNodesWasUnsuccessful()
+        if (!coreShutdownInvoked && joinSeedNodesDeadline.exists(_.isOverdue())) {
+          if (coordShutdown.shutdownReason().isDefined)
+            joinSeedNodesDeadline = None
+          else
+            joinSeedNodesWasUnsuccessful()
+        }
     }: Actor.Receive).orElse(receiveExitingCompleted)
 
   def tryingToJoin(joinWith: Address, deadline: Option[Deadline]): Actor.Receive =
@@ -555,25 +601,68 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         logInfo("Received InitJoin message from [{}], but this node is not a member yet", sender())
         sender() ! InitJoinNack(selfAddress)
       case ClusterUserAction.JoinTo(address) =>
-        becomeUninitialized()
-        join(address)
+        if (isStoppedSeedNodeProcess(sender())) {
+          logInfo("Ignoring JoinTo [{}] from stopped seed node process", address)
+        } else if (isLeavingOrShuttingDown) {
+          logInfo("Ignoring JoinTo [{}] because node is leaving or shutting down", address)
+        } else {
+          deferredJoinGeneration += 1L
+          becomeUninitialized()
+          join(address)
+        }
+      case DeferredJoinTo(address, gen) =>
+        if (gen == deferredJoinGeneration && !isLeavingOrShuttingDown) {
+          becomeUninitialized()
+          join(address)
+        } else {
+          logDebug("Ignoring stale deferred JoinTo [{}]", address)
+        }
       case JoinSeedNodes(newSeedNodes) =>
-        resetJoinSeedNodesDeadline()
-        becomeUninitialized()
-        joinSeedNodes(newSeedNodes)
+        if (isLeavingOrShuttingDown) {
+          logInfo(
+            "Ignoring JoinSeedNodes [{}] because node is leaving or shutting down",
+            newSeedNodes.mkString(", "))
+        } else {
+          deferredJoinGeneration += 1L
+          resetJoinSeedNodesDeadline()
+          becomeUninitialized()
+          joinSeedNodes(newSeedNodes)
+        }
+      case ClusterUserAction.Leave(address) =>
+        if (address == selfAddress) leaveWhileTryingToJoin(joinWith)
+        else logInfo("Ignoring leave for [{}] when not part of a cluster yet", address)
       case ClusterUserAction.SetAppVersionLater =>
         setAppVersionLater()
       case ClusterUserAction.SetAppVersion(version) =>
         setAppVersion(version)
       case msg: SubscriptionMessage => publisher.forward(msg)
       case _: Tick                  =>
-        if (joinSeedNodesDeadline.exists(_.isOverdue()))
-          joinSeedNodesWasUnsuccessful()
-        else if (deadline.exists(_.isOverdue())) {
-          // join attempt failed, retry
-          becomeUninitialized()
-          if (seedNodes.nonEmpty) joinSeedNodes(seedNodes)
-          else join(joinWith)
+        if (!coreShutdownInvoked) {
+          if (joinSeedNodesDeadline.exists(_.isOverdue())) {
+            if (coordShutdown.shutdownReason().isDefined)
+              joinSeedNodesDeadline = None
+            else
+              joinSeedNodesWasUnsuccessful()
+          } else if (deadline.exists(_.isOverdue())) {
+            // join attempt failed, retry
+            if (isLeavingOrShuttingDown) {
+              // A Join was already sent; keep retrying directly so a lost Welcome from any in-flight target
+              // is recovered without spawning a new seedNodeProcess while leaving or shutting down.
+              val targets = if (inFlightJoinTargets.nonEmpty) inFlightJoinTargets else Set(joinWith)
+              val primary = if (targets.contains(joinWith)) joinWith else targets.head
+              inFlightJoinAppVersion.foreach { appVersion =>
+                targets.foreach { target =>
+                  if (target != primary)
+                    clusterCore(target) ! Join(selfUniqueAddress, cluster.selfRoles, appVersion)
+                }
+              }
+              join(primary)
+            } else {
+              becomeUninitialized()
+              if (seedNodes.nonEmpty) joinSeedNodes(seedNodes)
+              else join(joinWith)
+            }
+          }
         }
     }: Actor.Receive).orElse(receiveExitingCompleted)
 
@@ -598,13 +687,56 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     }
   }
 
+  private def leaveWhileUninitialized(): Unit = {
+    deferredJoinGeneration += 1L
+    joinSeedNodesDeadline = None
+    stopSeedNodeProcess()
+    if (inFlightJoinTargets.nonEmpty) {
+      val target = inFlightJoinTargets.head
+      leaveWhileTryingToJoin(target)
+      val joinDeadline = RetryUnsuccessfulJoinAfter match {
+        case d: FiniteDuration => Some(Deadline.now + d)
+        case _                 => None
+      }
+      context.become(tryingToJoin(target, joinDeadline))
+    } else if (coordShutdown.shutdownReason().isDefined) {
+      joinAbortedForShutdown = true
+      selfLeavingBeforeJoin = true
+      logInfo("Leaving before join while CoordinatedShutdown is running; aborting further join attempts")
+    } else {
+      logDebug(
+        "Ignoring Leave for self [{}] while uninitialized (stopped any in-progress seed node discovery)",
+        selfAddress)
+    }
+  }
+
+  private def leaveWhileTryingToJoin(joinWith: Address): Unit = {
+    deferredJoinGeneration += 1L
+    joinSeedNodesDeadline = None
+    stopSeedNodeProcess()
+    selfLeavingBeforeJoin = true
+    if (coordShutdown.shutdownReason().isDefined)
+      joinAbortedForShutdown = true
+    logInfo(
+      "Received Leave for self [{}] while trying to join [{}]; will leave immediately upon Welcome",
+      selfAddress,
+      joinWith)
+  }
+
   private def joinSeedNodesWasUnsuccessful(): Unit = {
     logWarning(
       "Joining of seed-nodes [{}] was unsuccessful after configured " +
       "shutdown-after-unsuccessful-join-seed-nodes [{}]. Running CoordinatedShutdown.",
       seedNodes.mkString(", "),
       ShutdownAfterUnsuccessfulJoinSeedNodes)
+    deferredJoinGeneration += 1L
     joinSeedNodesDeadline = None
+    inFlightJoinTargets = Set.empty
+    inFlightJoinAppVersion = None
+    syncInFlightJoinFlag()
+    joinAbortedForShutdown = true
+    selfLeavingBeforeJoin = true
+    becomeUninitialized()
     CoordinatedShutdown(context.system).run(CoordinatedShutdown.ClusterJoinUnsuccessfulReason)
   }
 
@@ -626,6 +758,9 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     // make sure that join process is stopped
     stopSeedNodeProcess()
     joinSeedNodesDeadline = None
+    inFlightJoinTargets = Set.empty
+    inFlightJoinAppVersion = None
+    syncInFlightJoinFlag()
     context.become(initialized)
   }
 
@@ -653,6 +788,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       case ClassicQuarantinedEvent(address, uid) => quarantined(UniqueAddress(address, uid))
       case ClusterUserAction.JoinTo(address)     =>
         logInfo("Trying to join [{}] when already part of a cluster, ignoring", address)
+      case DeferredJoinTo(address, _) =>
+        logDebug("Ignoring stale deferred JoinTo [{}] when already part of a cluster", address)
       case JoinSeedNodes(nodes) =>
         logInfo("Trying to join seed nodes [{}] when already part of a cluster, ignoring", nodes.mkString(", "))
       case ClusterUserAction.SetAppVersionLater =>
@@ -817,7 +954,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
       seedNodes = newSeedNodes // keep them for retry
       seedNodeProcess = if (newSeedNodes == immutable.IndexedSeq(selfAddress)) {
-        self ! ClusterUserAction.JoinTo(selfAddress)
+        self ! DeferredJoinTo(selfAddress, deferredJoinGeneration)
         None
       } else {
         // use unique name of this actor, stopSeedNodeProcess doesn't wait for termination
@@ -844,7 +981,9 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
    * which will reply with a `Welcome` message.
    */
   def join(address: Address): Unit = {
-    if (!acceptedProtocols.contains(address.protocol))
+    if (coreShutdownInvoked)
+      logDebug("Ignoring join to [{}] because cluster core is already shutting down", address)
+    else if (!acceptedProtocols.contains(address.protocol))
       logWarning(
         "Trying to join member with wrong protocol, but was ignored, expected any of {} but was [{}]",
         acceptedProtocols,
@@ -878,9 +1017,10 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
                 "[{}] when the appVersion Future has been completed.",
                 address)
               import pekko.pattern.pipe
-              // easiest to just try again via JoinTo when the promise has been completed
-              val pipeMessage = promise.future.map(_ => ClusterUserAction.JoinTo(address)).recover {
-                case _ => ClusterUserAction.JoinTo(address)
+              // easiest to just try again via DeferredJoinTo when the promise has been completed
+              val gen = deferredJoinGeneration
+              val pipeMessage = promise.future.map(_ => DeferredJoinTo(address, gen)).recover {
+                case _ => DeferredJoinTo(address, gen)
               }
               pipe(pipeMessage).to(self)
               None
@@ -896,6 +1036,9 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
             case d: FiniteDuration => Some(Deadline.now + d)
             case _                 => None
           }
+          inFlightJoinTargets += address
+          inFlightJoinAppVersion = Some(appVersion)
+          syncInFlightJoinFlag()
           context.become(tryingToJoin(address, joinDeadline))
           logDebug("Trying to join [{}]", address)
           clusterCore(address) ! Join(selfUniqueAddress, cluster.selfRoles, appVersion)
@@ -907,7 +1050,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   def stopSeedNodeProcess(): Unit = {
     seedNodeProcess match {
       case Some(s) =>
-        // manual join, abort current seedNodeProcess
+        // manual join or leave, abort current seedNodeProcess
         context.stop(s)
         seedNodeProcess = None
       case None => // no seedNodeProcess in progress
@@ -1032,26 +1175,49 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
    */
   def welcome(joinWith: Address, from: UniqueAddress, gossip: Gossip): Unit = {
     require(latestGossip.members.isEmpty, "Join can only be done from empty state")
-    if (joinWith != from.address)
+    if (coreShutdownInvoked)
+      logDebug("Ignoring welcome from [{}] because cluster core is already shutting down", from.address)
+    else if (joinWith != from.address && !(isLeavingOrShuttingDown && inFlightJoinTargets.contains(from.address)))
       logInfo("Ignoring welcome from [{}] when trying to join with [{}]", from.address, joinWith)
     else {
       membershipState = membershipState.copy(latestGossip = gossip).seen()
       logInfo("Welcome from [{}]", from.address)
       assertLatestGossip()
       publishMembershipState()
+      detectPrepareForShutdown()
+      becomeInitialized()
+      if (selfLeavingBeforeJoin)
+        leaving(selfAddress)
       if (from != selfUniqueAddress)
         gossipTo(from, sender())
-      becomeInitialized()
+    }
+  }
+
+  private def isSelfTerminatingInGossip: Boolean =
+    latestGossip.hasMember(selfUniqueAddress) &&
+    removeUnreachableWithMemberStatus(latestGossip.member(selfUniqueAddress).status)
+
+  private def detectPrepareForShutdown(): Unit = {
+    val selfTerminating = isSelfTerminatingInGossip
+    if (!preparingForShutdown) {
+      if (latestGossip.members.exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+        logDebug("Detected full cluster shutdown")
+        if (selfTerminating) preparingForShutdown = true
+        else startPrepareForShutdown()
+      }
+    } else if (!selfTerminating &&
+      latestGossip.members.exists(m => MembershipState.allowedToPrepareToShutdown(m.status))) {
+      startPrepareForShutdown()
     }
   }
 
   def startPrepareForShutdown(): Unit = {
-    if (!preparingForShutdown) {
-      preparingForShutdown = true
-      val changedMembers = latestGossip.members.collect {
-        case m if MembershipState.allowedToPrepareToShutdown(m.status) =>
-          m.copy(status = PreparingForShutdown)
-      }
+    preparingForShutdown = true
+    val changedMembers = latestGossip.members.collect {
+      case m if MembershipState.allowedToPrepareToShutdown(m.status) =>
+        m.copy(status = PreparingForShutdown)
+    }
+    if (changedMembers.nonEmpty) {
       val newGossip = latestGossip.update(changedMembers)
       updateLatestGossip(newGossip)
       changedMembers.foreach { member =>
@@ -1100,6 +1266,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     // ExitingCompleted sent via CoordinatedShutdown to continue the leaving process.
     exitingTasksInProgress = false
     exitingTasksCompleted = true
+    syncInFlightJoinFlag()
     // status Removed also before joining
     if (membershipState.selfMember.status != MemberStatus.Removed) {
       // mark as seen
@@ -1149,7 +1316,14 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   /**
    * This method is called when a member sees itself as Exiting or Down.
    */
-  def shutdown(): Unit = cluster.shutdown()
+  def shutdown(): Unit = {
+    coreShutdownInvoked = true
+    inFlightJoinTargets = Set.empty
+    inFlightJoinAppVersion = None
+    syncInFlightJoinFlag()
+    stopSeedNodeProcess()
+    cluster.shutdown()
+  }
 
   /**
    * State transition to DOWN.
@@ -1286,8 +1460,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       val comparison = remoteGossip.version.compareTo(localGossip.version)
 
       val (winningGossip, talkback, gossipType) = comparison match {
-        case VectorClock.Same =>
-          // same version
+        case VectorClock.Same if sameGossipState(remoteGossip, localGossip) =>
+          // same version and same payload
           val talkback = !exitingTasksInProgress && !remoteGossip.seenByNode(selfUniqueAddress)
           (remoteGossip.mergeSeen(localGossip), talkback, Same)
         case VectorClock.Before =>
@@ -1298,27 +1472,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
           val talkback = !exitingTasksInProgress && !remoteGossip.seenByNode(selfUniqueAddress)
           (remoteGossip, talkback, Newer)
         case _ =>
-          // conflicting versions, merge
-          // We can see that a removal was done when it is not in one of the gossips has status
-          // Down or Exiting in the other gossip.
-          // Perform the same pruning (clear of VectorClock) as the leader did when removing a member.
-          // Removal of member itself is handled in merge (pickHighestPriority)
-          val prunedLocalGossip = localGossip.members.foldLeft(localGossip) { (g, m) =>
-            if (removeUnreachableWithMemberStatus(m.status) && !remoteGossip.members.contains(m)) {
-              gossipLogger.logDebug("Pruned conflicting local gossip: {}", m)
-              g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
-            } else
-              g
-          }
-          val prunedRemoteGossip = remoteGossip.members.foldLeft(remoteGossip) { (g, m) =>
-            if (removeUnreachableWithMemberStatus(m.status) && !localGossip.members.contains(m)) {
-              gossipLogger.logDebug("Pruned conflicting remote gossip: {}", m)
-              g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
-            } else
-              g
-          }
-
-          (prunedRemoteGossip.merge(prunedLocalGossip), true, Merge)
+          // conflicting versions (or equal VectorClock carrying divergent state after pruning / mixed-version merge)
+          (mergeConflictingGossips(remoteGossip, localGossip), true, Merge)
       }
 
       // Don't mark gossip state as seen while exiting is in progress, e.g.
@@ -1371,6 +1526,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
       }
 
+      detectPrepareForShutdown()
+
       if (selfStatus == Down && localGossip.member(selfUniqueAddress).status != Down) {
         logWarning("Received gossip where this member has been downed, from [{}]", from.address)
         shutdownSelfWhenDown()
@@ -1382,6 +1539,66 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         gossipTo(from, sender())
       }
       gossipType
+    }
+  }
+
+  private def mergeConflictingGossips(remoteGossip: Gossip, localGossip: Gossip): Gossip = {
+    // We can see that a removal was done when it is not in one of the gossips and has status
+    // Down or Exiting in the other gossip.
+    // Perform the same pruning (clear of VectorClock) as the leader did when removing a member.
+    // Removal of member itself is handled in merge (pickHighestPriority)
+    val prunedLocalGossip = localGossip.members.foldLeft(localGossip) { (g, m) =>
+      if (removeUnreachableWithMemberStatus(m.status) && !remoteGossip.members.contains(m)) {
+        gossipLogger.logDebug("Pruned conflicting local gossip: {}", m)
+        g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
+      } else
+        g
+    }
+    val prunedRemoteGossip = remoteGossip.members.foldLeft(remoteGossip) { (g, m) =>
+      if (removeUnreachableWithMemberStatus(m.status) && !localGossip.members.contains(m)) {
+        gossipLogger.logDebug("Pruned conflicting remote gossip: {}", m)
+        g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
+      } else
+        g
+    }
+
+    // Only bump self's vclockNode when VectorClock pruning collapses merged.version to Same/Before
+    // either input while its payload differs (including equal-version divergent inputs). Ordinary
+    // concurrent merges with a removal do not bump self, preserving deterministic merged versions
+    // across peers and avoiding extra convergence rounds.
+    val merged = prunedRemoteGossip.merge(prunedLocalGossip)
+    if (isVClockPruningCollision(merged, remoteGossip) || isVClockPruningCollision(merged, localGossip))
+      merged :+ vclockNode
+    else
+      merged
+  }
+
+  private def isVClockPruningCollision(merged: Gossip, input: Gossip): Boolean = {
+    val cmp = merged.version.compareTo(input.version)
+    (cmp == VectorClock.Same || cmp == VectorClock.Before) && !sameGossipState(merged, input)
+  }
+
+  private def sameGossipState(a: Gossip, b: Gossip): Boolean =
+    sameMembers(a.members, b.members) &&
+    a.tombstones == b.tombstones &&
+    a.overview.reachability == b.overview.reachability
+
+  private def sameMembers(a: immutable.SortedSet[Member], b: immutable.SortedSet[Member]): Boolean = {
+    if (a.size != b.size) false
+    else {
+      val itA = a.iterator
+      val itB = b.iterator
+      var equal = true
+      while (equal && itA.hasNext) {
+        val m1 = itA.next()
+        val m2 = itB.next()
+        equal = m1.uniqueAddress == m2.uniqueAddress &&
+          m1.status == m2.status &&
+          m1.upNumber == m2.upNumber &&
+          m1.roles == m2.roles &&
+          m1.appVersion == m2.appVersion
+      }
+      equal
     }
   }
 
@@ -1473,10 +1690,14 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   }
 
   def checkForPrepareForShutdown(): Unit = {
-    if (MembershipState.allowedToPrepareToShutdown(
-        latestGossip.member(selfUniqueAddress).status) &&
-      latestGossip.members
-        .exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+    val selfTerminating = isSelfTerminatingInGossip
+    if (!preparingForShutdown &&
+      latestGossip.members.exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+      logDebug("Detected full cluster shutdown")
+      if (selfTerminating) preparingForShutdown = true
+      else self ! ClusterUserAction.PrepareForShutdown
+    } else if (preparingForShutdown && !selfTerminating &&
+      latestGossip.members.exists(m => MembershipState.allowedToPrepareToShutdown(m.status))) {
       logDebug("Detected full cluster shutdown")
       self ! ClusterUserAction.PrepareForShutdown
     }

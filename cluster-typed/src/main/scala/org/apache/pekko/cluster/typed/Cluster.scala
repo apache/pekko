@@ -166,13 +166,27 @@ object SetAppVersionLater {
  * Exiting. Thereafter the member will be removed from the cluster. Normally this is
  * handled automatically, but in case of network failures during this process it might
  * still be necessary to set the node’s status to Down in order to complete the removal.
+ *
+ * If sent for `selfMember.address` while a join attempt is already in flight, the node will
+ * transition to `Leaving` as soon as `Welcome` is received (continuing to retry a lost
+ * `Welcome` so it cannot block cluster convergence). If sent before any join has started
+ * while `CoordinatedShutdown` is not running, it cancels any in-progress seed-node discovery
+ * without preventing a subsequent explicit [[Join]] or [[JoinSeedNodes]]; if `CoordinatedShutdown`
+ * is running, subsequent join attempts are ignored and logged.
  */
 final case class Leave(address: Address) extends ClusterCommand
 
 object Leave {
 
   /**
-   * Java API
+   * Java API: Send command to issue state transition to LEAVING for the node specified by 'address'.
+   *
+   * If sent for `selfMember().address()` while a join attempt is already in flight, the node will
+   * transition to `Leaving` as soon as `Welcome` is received (continuing to retry a lost
+   * `Welcome` so it cannot block cluster convergence). If sent before any join has started
+   * while `CoordinatedShutdown` is not running, it cancels any in-progress seed-node discovery
+   * without preventing a subsequent explicit `Join` or `JoinSeedNodes`; if `CoordinatedShutdown`
+   * is running, subsequent join attempts are ignored and logged.
    */
   def create(address: Address): Leave = Leave(address)
 }

@@ -131,7 +131,9 @@ trait ClusterNodeMBean {
 
   /**
    * Send command to issue state transition to LEAVING for the node specified by 'address'.
-   * The address format is `pekko://actor-system-name@hostname:port`
+   * The address format is `pekko://actor-system-name@hostname:port`.
+   *
+   * See [[Cluster#leave]] for behavior when invoked for this node's own address before joining completes.
    */
   def leave(address: String): Unit
 
