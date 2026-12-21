@@ -170,7 +170,7 @@ jobs:
           PEKKO_GPG_SECRET_KEY: ${{ secrets.PEKKO_GPG_SECRET_KEY }}
 
       - name: Upload source dist
-        uses: apache/tooling-actions/upload-to-atr@526e3c794e47ba6d24d0263346261ef29c530714
+        uses: apache/tooling-actions/upload-to-atr@d2badc71f7908ccb4ec94fe2f64b2f85f061b5a2
         with:
           project: pekko
           version: ${{ steps.generate-source-archive.outputs.version }}
