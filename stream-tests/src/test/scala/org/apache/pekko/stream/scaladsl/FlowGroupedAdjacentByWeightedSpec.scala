@@ -96,6 +96,29 @@ class FlowGroupedAdjacentByWeightedSpec extends StreamSpec("""
         .expectComplete()
     }
 
+    "not group an element with others when the total weight overflows" in {
+      // 1 + Long.MaxValue overflows to a negative total
+      Source(List(1L, Long.MaxValue, 2L))
+        .groupedAdjacentByWeighted(_ => 1, 10L)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(1L))
+        .expectNext(Seq(Long.MaxValue))
+        .expectNext(Seq(2L))
+        .expectComplete()
+    }
+
+    "start a new group when elements within maxWeight overflow the total weight" in {
+      Source(List(Long.MaxValue - 1, 2L, Long.MaxValue - 2, 1L, 1L, 1L))
+        .groupedAdjacentByWeighted(_ => 1, Long.MaxValue)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(Long.MaxValue - 1))
+        .expectNext(Seq(2L, Long.MaxValue - 2))
+        .expectNext(Seq(1L, 1L, 1L))
+        .expectComplete()
+    }
+
     "fail when costFn throws and supervision decides to stop" in {
       val ex = new RuntimeException("cost boom")
       Source(List(1, 2, 3))
