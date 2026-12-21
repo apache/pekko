@@ -70,8 +70,10 @@ object ByteIterator {
                 bai.clear()
                 this
               } else {
-                val result = MultiByteArrayIterator(List(this, bai))
+                // clone, because clearing an operand must not clear the fragments of the result
+                val result = MultiByteArrayIterator(List(this.clone, bai.clone))
                 this.clear()
+                bai.clear()
                 result
               }
             case mbai: MultiByteArrayIterator => this ++: mbai
@@ -305,7 +307,8 @@ object ByteIterator {
         else {
           bi match {
             case bai: ByteArrayIterator =>
-              iterators = this.iterators :+ bai
+              // clone, because clearing the operand must not clear the appended fragment
+              iterators = this.iterators :+ bai.clone
               bai.clear()
               this
             case mbai: MultiByteArrayIterator =>
@@ -490,7 +493,11 @@ abstract class ByteIterator extends BufferedIterator[Byte] {
   def ++(that: IterableOnce[Byte]): ByteIterator = {
     val it = that.iterator
     if (it.isEmpty) this
-    else ByteIterator.ByteArrayIterator(it.toArray)
+    else {
+      val appended = ByteIterator.ByteArrayIterator(it.toArray)
+      // toByteString hands over the remaining bytes of this iterator without copying them
+      toByteString.iterator ++ appended
+    }
   }
 
   // *must* be overridden by derived classes. This construction is necessary

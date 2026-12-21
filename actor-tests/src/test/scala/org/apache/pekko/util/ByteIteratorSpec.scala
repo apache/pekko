@@ -89,5 +89,40 @@ class ByteIteratorSpec extends AnyWordSpec with Matchers {
         }
       }
     }
+
+    "keep the remaining elements of both operands of ++ in order" in {
+      val shared = Array[Byte](1, 2, 3, 4, 5, 6)
+      val multi = ByteString(11, 12) ++ ByteString(13, 14)
+
+      // iterators are mutable, so every combination needs fresh ones
+      val byteIterators = Seq[(String, () => ByteIterator)](
+        "empty" -> (() => ByteString.empty.iterator),
+        "single" -> (() => ByteString(21, 22).iterator),
+        "partially consumed single" -> (() => ByteString(31, 32, 33).iterator.drop(1)),
+        "start of shared array" -> (() => ByteArrayIterator(shared, 0, 3)),
+        "end of shared array" -> (() => ByteArrayIterator(shared, 3, 6)),
+        "multi" -> (() => multi.iterator),
+        "partially consumed multi" -> (() => multi.iterator.drop(1)),
+        "multi with a consumed fragment" -> (() => multi.iterator.drop(3)),
+        "exhausted multi" -> (() => multi.iterator.drop(4)))
+      val collections = Seq[(String, () => IterableOnce[Byte])](
+        "empty List" -> (() => List.empty[Byte]),
+        "List" -> (() => List[Byte](41, 42)),
+        "Iterator" -> (() => Iterator[Byte](51, 52)),
+        "ByteString" -> (() => multi))
+
+      for {
+        (leftName, left) <- byteIterators
+        (rightName, right) <- byteIterators ++ collections
+      } withClue(s"$leftName ++ $rightName: ") {
+        val expected = left().toList ++ right().iterator.toList
+
+        (left() ++ right()).toList shouldEqual expected
+        (left() ++ right()).len shouldEqual expected.size
+        (left() ++ right()).toByteString.toList shouldEqual expected
+        // appending to an already concatenated iterator
+        (left() ++ right() ++ right()).toList shouldEqual (expected ++ right().iterator.toList)
+      }
+    }
   }
 }
