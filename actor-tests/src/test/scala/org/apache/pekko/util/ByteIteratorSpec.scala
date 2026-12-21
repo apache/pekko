@@ -146,5 +146,19 @@ class ByteIteratorSpec extends AnyWordSpec with Matchers {
         Iterator.continually(in.read()).takeWhile(_ != -1).toList shouldEqual remaining.drop(expected.toInt)
       }
     }
+
+    "read back with getLongPart what putLongPart wrote" in {
+      for {
+        byteOrder <- Seq(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN)
+        n <- 1 to java.lang.Long.BYTES
+        mask = -1L >>> (java.lang.Long.SIZE - 8 * n)
+        // every single bit that fits in n bytes, and values with several bytes set
+        value <- (0 until 8 * n).map(1L << _) ++ Seq(0L, mask, 0x0102030405060708L & mask, 0xF1E2D3C4B5A69788L & mask)
+      } withClue(s"$byteOrder, n=$n, value=$value: ") {
+        val bytes = ByteString.newBuilder.putLongPart(value, n)(byteOrder).result()
+
+        bytes.iterator.getLongPart(n)(byteOrder) shouldEqual value
+      }
+    }
   }
 }

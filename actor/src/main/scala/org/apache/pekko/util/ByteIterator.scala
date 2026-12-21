@@ -651,7 +651,7 @@ abstract class ByteIterator extends BufferedIterator[Byte] {
       x
     } else if (byteOrder == ByteOrder.LITTLE_ENDIAN) {
       var x = 0L
-      (0 until n).foreach(i => x |= (next() & 0xFF) << 8 * i)
+      (0 until n).foreach(i => x |= (next() & 0xFFL) << 8 * i)
       x
     } else throw new IllegalArgumentException("Unknown byte order " + byteOrder)
   }
