@@ -117,17 +117,7 @@ object StreamConverters {
    * to handle multiple invocations.
    */
   def javaCollector[T, R](collectorFactory: () => java.util.stream.Collector[T, ? <: Any, R]): Sink[T, Future[R]] =
-    Flow[T]
-      .fold {
-        new FirstCollectorState[T,
-          R](collectorFactory.asInstanceOf[() => java.util.stream.Collector[T, Any, R]]): CollectorState[
-          T, R]
-      } { (state, elem) =>
-        state.update(elem)
-      }
-      .map(state => state.finish())
-      .toMat(Sink.head)(Keep.right)
-      .withAttributes(DefaultAttributes.javaCollector)
+    Sink.fromGraph(new JavaCollectorSink[T, R](collectorFactory.asInstanceOf[() => Collector[T, Any, R]]))
 
   /**
    * Creates a sink which materializes into a ``Future`` which will be completed with result of the Java 8 ``Collector`` transformation

@@ -26,9 +26,12 @@ triggered, and after the stream completes, an optional finisher transforms the a
 materializes into a @scala[`Future`]@java[`CompletionStage`] holding the final result. All processing
 happens sequentially on the stream's materialized execution context.
 
-Since each materialization of the sink must start with a fresh accumulator, the factory is invoked once per
-materialization. Use @ref:[javaCollectorParallelUnordered](javaCollectorParallelUnordered.md) if parallel
-collection is needed.
+Each materialization starts with no container. The sink calls the factory on the first element or, for
+an empty stream, on normal completion. If upstream fails before the first element, it never calls the factory.
+A supervision restart discards the container. If the first accumulation fails, even resuming requires a fresh
+container. In both cases the sink calls the factory again when needed.
+
+Use @ref:[javaCollectorParallelUnordered](javaCollectorParallelUnordered.md) if parallel collection is needed.
 
 @ref:[`Sink.collect`](../Sink/collect.md) provides a simpler API for common collection scenarios.
 

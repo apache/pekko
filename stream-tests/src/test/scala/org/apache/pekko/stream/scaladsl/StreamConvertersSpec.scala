@@ -30,7 +30,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.stream.ActorAttributes
+import pekko.stream.{ AbruptStageTerminationException, ActorAttributes, Materializer, Supervision }
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.TestSink
@@ -373,6 +373,100 @@ class StreamConvertersSpec extends StreamSpec with DefaultTimeout {
         .map(_.toString)
         .runWith(StreamConverters.javaCollector(() => Collectors.joining(", ")))
         .futureValue should ===("")
+    }
+
+    "initialize lazily per materialization and not finish after upstream failure" in {
+      val failure = TE("upstream")
+      var calls = Vector.empty[String]
+      val sink = StreamConverters.javaCollector(() => {
+        calls :+= "factory"
+        new TestCollector(
+          () => {
+            calls :+= "supplier"
+            () => {
+              calls :+= "get"
+              Array(0)
+            }
+          },
+          () => {
+            calls :+= "accumulator"
+            (a: Array[Int], n: Int) => {
+              calls :+= s"accept $n"
+              a(0) += n
+            }
+          },
+          () => throw TE("sequential collector must not combine"),
+          () => {
+            calls :+= "finisher"
+            (a: Array[Int]) => {
+              calls :+= "finish"
+              a(0)
+            }
+          })
+      })
+
+      calls shouldBe empty
+      assert(Source.failed[Int](failure).runWith(sink).failed.futureValue eq failure)
+      calls shouldBe empty
+      Source.empty[Int].runWith(sink).futureValue shouldBe 0
+      calls shouldBe Vector("factory", "finisher", "supplier", "get", "finish")
+
+      calls = Vector.empty
+      Source(1 to 2).runWith(sink).futureValue shouldBe 3
+      calls shouldBe Vector("factory", "accumulator", "supplier", "get", "accept 1", "accept 2", "finisher", "finish")
+
+      calls = Vector.empty
+      val result = Source(1 to 2).map(n => if (n == 2) throw failure else n).runWith(sink)
+      assert(result.failed.futureValue eq failure)
+      calls shouldBe Vector("factory", "accumulator", "supplier", "get", "accept 1")
+    }
+
+    "resume with only a previously established container and restart with a fresh one" in {
+      def collect(input: List[Int], decider: Supervision.Decider): (Int, Int) = {
+        var factories = 0
+        val sink = StreamConverters.javaCollector(() => {
+          factories += 1
+          new TestCollector(
+            supplier _,
+            () =>
+              (a: Array[Int], n: Int) => {
+                a(0) += n
+                if (n == 2) throw TE("after mutation")
+              },
+            combiner _,
+            finisher _)
+        })
+        val result = Source(input).runWith(sink.withAttributes(ActorAttributes.supervisionStrategy(decider)))
+        (result.futureValue, factories)
+      }
+
+      // A failed first update has not published a container. Later mutations cannot be rolled back.
+      collect(List(2, 3), Supervision.resumingDecider) shouldBe ((3, 2))
+      collect(List(1, 2, 3), Supervision.resumingDecider) shouldBe ((6, 1))
+      collect(List(1, 2, 3), Supervision.restartingDecider) shouldBe ((3, 2))
+      collect(List(1, 2), Supervision.restartingDecider) shouldBe ((0, 2))
+    }
+
+    "fail when supervision drops the only result" in {
+      val failure = TE("finisher")
+      val sink = StreamConverters.javaCollector(() =>
+        new TestCollector(supplier _, accumulator _, combiner _, () => (_: Array[Int]) => throw failure))
+
+      for (source <- List(Source.empty[Int], Source.single(1))) {
+        assert(source.runWith(sink).failed.futureValue eq failure)
+        for (decider <- List[Supervision.Decider](Supervision.resumingDecider, Supervision.restartingDecider)) {
+          val result = source.runWith(sink.withAttributes(ActorAttributes.supervisionStrategy(decider)))
+          result.failed.futureValue shouldBe a[NoSuchElementException]
+        }
+      }
+    }
+
+    "fail the materialized result on abrupt termination" in {
+      val mat = Materializer(system)
+      val sink = StreamConverters.javaCollector(() => Collectors.summingInt[Int](intIdentity))
+      val result = Source.maybe[Int].runWith(sink)(mat)
+      mat.shutdown()
+      result.failed.futureValue shouldBe a[AbruptStageTerminationException]
     }
 
     "work parallelly in the happy case" in {
