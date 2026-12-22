@@ -160,5 +160,77 @@ class ByteIteratorSpec extends AnyWordSpec with Matchers {
         bytes.iterator.getLongPart(n)(byteOrder) shouldEqual value
       }
     }
+
+    // the bytes 1 to 4 as a whole array, as a slice of a larger array, and as fragments
+    val oneToFour = Seq[(String, ByteString)](
+      "compact" -> ByteString(1, 2, 3, 4),
+      "sliced" -> ByteString(0, 1, 2, 3, 4, 5).drop(1).dropRight(1),
+      "fragmented" -> (ByteString(1, 2) ++ ByteString(3, 4)))
+
+    "throw NoSuchElementException for head when there are no remaining elements" in {
+      for ((name, bytes) <- oneToFour) withClue(s"$name: ") {
+        bytes.iterator.drop(3).head shouldEqual 4
+        a[NoSuchElementException] should be thrownBy bytes.iterator.drop(4).head
+        a[NoSuchElementException] should be thrownBy bytes.iterator.take(0).head
+      }
+    }
+
+    "keep the remaining elements when the function passed to foreach throws" in {
+      for ((name, bytes) <- oneToFour; failAt <- 1 to 4) withClue(s"$name, failAt=$failAt: ") {
+        val it = bytes.iterator
+        an[IllegalStateException] should be thrownBy it.foreach { byte =>
+          if (byte == failAt) throw new IllegalStateException("expected")
+        }
+        it.toList shouldEqual bytes.toList.drop(failAt)
+      }
+    }
+
+    "fail getByteString when there are not enough elements" in {
+      for ((name, bytes) <- oneToFour) withClue(s"$name: ") {
+        val it = bytes.iterator
+        a[NoSuchElementException] should be thrownBy it.getByteString(5)
+        // the failed call does not consume anything
+        it.getByteString(3) shouldEqual ByteString(1, 2, 3)
+        it.getByteString(1) shouldEqual ByteString(4)
+        it.getByteString(0) shouldEqual ByteString.empty
+      }
+    }
+
+    "match List semantics for slice with extreme arguments" in {
+      val indexes = Seq(Int.MinValue, Int.MinValue + 1, -1, 0, 1, 2, 3, 4, 5, Int.MaxValue)
+      for ((name, bytes) <- oneToFour; from <- indexes; until <- indexes)
+        withClue(s"$name, from=$from, until=$until: ") {
+          bytes.iterator.slice(from, until).toList shouldEqual bytes.toList.slice(from, until)
+        }
+    }
+
+    "check the bounds of a read from asInputStream without overflow" in {
+      for ((name, bytes) <- oneToFour) withClue(s"$name: ") {
+        val in = bytes.iterator.asInputStream
+        an[IndexOutOfBoundsException] should be thrownBy in.read(new Array[Byte](2), 1, Int.MaxValue)
+        an[IndexOutOfBoundsException] should be thrownBy in.read(new Array[Byte](2), Int.MaxValue, 1)
+        in.read() shouldEqual 1
+      }
+    }
+
+    "throw NoSuchElementException when there are not enough elements for a multi-value read" in {
+      implicit val byteOrder: ByteOrder = ByteOrder.BIG_ENDIAN
+      for ((name, bytes) <- oneToFour) withClue(s"$name: ") {
+        a[NoSuchElementException] should be thrownBy bytes.iterator.getBytes(new Array[Byte](5))
+        a[NoSuchElementException] should be thrownBy bytes.iterator.getShorts(new Array[Short](3))
+        a[NoSuchElementException] should be thrownBy bytes.iterator.getInts(new Array[Int](2))
+        a[NoSuchElementException] should be thrownBy bytes.iterator.getLongs(new Array[Long](1))
+        a[NoSuchElementException] should be thrownBy bytes.iterator.getFloats(new Array[Float](2))
+        a[NoSuchElementException] should be thrownBy bytes.iterator.getDoubles(new Array[Double](1))
+      }
+    }
+
+    "copy nothing when copyToArray starts at or after the end of the array" in {
+      for ((name, bytes) <- oneToFour; start <- Seq(2, 3, Int.MaxValue)) withClue(s"$name, start=$start: ") {
+        val it = bytes.iterator
+        it.copyToArray(new Array[Byte](2), start, 1) shouldEqual 0
+        it.toList shouldEqual bytes.toList
+      }
+    }
   }
 }
