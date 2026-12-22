@@ -2777,6 +2777,41 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       ByteStringBuilder.newCapacity(maxCapacity, Int.MaxValue) should ===(Int.MaxValue)
     }
 
+    // the bytes 1 to 4 in every layout, where the sliced layouts have a 9 before and after each slice
+    def oneToFour: Seq[(String, ByteString)] = {
+      def sliced(bytes: Byte*): ByteString = ByteString((9.toByte +: bytes :+ 9.toByte).toArray).drop(1).dropRight(1)
+      Seq(
+        "compact" -> ByteString1C(Array[Byte](1, 2, 3, 4)),
+        "sliced" -> sliced(1, 2, 3, 4),
+        "two fragments" -> (ByteString(1, 2) ++ ByteString(3, 4)),
+        "two sliced fragments" -> (sliced(1, 2) ++ sliced(3, 4)),
+        "three fragments" -> (ByteString(1) ++ ByteString(2, 3) ++ ByteString(4)),
+        "three sliced fragments" -> (sliced(1) ++ sliced(2, 3) ++ sliced(4)))
+    }
+
+    "treat a negative offset as 0 in startsWith" in {
+      val prefixes = Seq[Vector[Byte]](
+        Vector(1), Vector(1, 2, 3), Vector(1, 2, 3, 4), Vector(2), Vector(9), Vector(9, 1), Vector(1, 2, 3, 4, 9),
+        Vector(9, 1, 2, 3, 4, 9))
+      for ((name, bytes) <- oneToFour; prefix <- prefixes; offset <- Seq(Int.MinValue, -2, -1, 0, 1))
+        withClue(s"$name, prefix=$prefix, offset=$offset: ") {
+          val expected = bytes.toVector.startsWith(prefix, offset)
+          bytes.startsWith(prefix.toArray, offset) should ===(expected)
+          bytes.startsWith(prefix, offset) should ===(expected)
+          bytes.startsWith(ByteString(prefix.toArray), offset) should ===(expected)
+        }
+    }
+
+    "treat a negative offset as 0 in copyToBuffer" in {
+      for ((name, bytes) <- oneToFour; offset <- Seq(Int.MinValue, -2, -1, 0); capacity <- Seq(2, 4, 6))
+        withClue(s"$name, offset=$offset, capacity=$capacity: ") {
+          val buffer = ByteBuffer.allocate(capacity)
+          bytes.copyToBuffer(buffer, offset) should ===(math.min(capacity, 4))
+          buffer.flip()
+          ByteString(buffer) should ===(ByteString(1, 2, 3, 4).take(capacity))
+        }
+    }
+
     "throw IndexOutOfBoundsException when apply is called with an out-of-bounds index" in {
       val bs1C = ByteString1C(Array[Byte](1, 2, 3))
       an[IndexOutOfBoundsException] should be thrownBy bs1C(-1)

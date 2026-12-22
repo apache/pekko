@@ -388,8 +388,9 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
-      var hIdx = offset
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
+      var hIdx = from
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
         if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
@@ -461,7 +462,7 @@ object ByteString {
       writeToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int =
-      writeToBuffer(buffer, offset)
+      writeToBuffer(buffer, math.max(offset, 0))
 
     /** INTERNAL API: Specialized for internal use, writing multiple ByteString1C into the same ByteBuffer. */
     private[pekko] def writeToBuffer(buffer: ByteBuffer, offset: Int): Int = {
@@ -614,7 +615,7 @@ object ByteString {
       writeToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int =
-      writeToBuffer(buffer, offset)
+      writeToBuffer(buffer, math.max(offset, 0))
 
     /** INTERNAL API: Specialized for internal use, writing multiple ByteString1C into the same ByteBuffer. */
     private[pekko] def writeToBuffer(buffer: ByteBuffer, offset: Int): Int = {
@@ -833,8 +834,9 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
-      var hIdx = startIndex + offset
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
+      var hIdx = startIndex + from
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
         if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
@@ -1395,19 +1397,19 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
       if (needleLen == 0) return true
-      val lo = math.max(offset, 0)
-      if (lo >= firstLength) {
+      if (from >= firstLength) {
         // range starts entirely in second
-        second.matchesAt(lo - firstLength, bytes, 0, needleLen)
-      } else if (lo + needleLen <= firstLength) {
+        second.matchesAt(from - firstLength, bytes, 0, needleLen)
+      } else if (from + needleLen <= firstLength) {
         // range ends entirely in first
-        first.matchesAt(lo, bytes, 0, needleLen)
+        first.matchesAt(from, bytes, 0, needleLen)
       } else {
         // range spans both fragments
-        val firstPart = firstLength - lo
-        first.matchesAt(lo, bytes, 0, firstPart) &&
+        val firstPart = firstLength - from
+        first.matchesAt(from, bytes, 0, firstPart) &&
         second.matchesAt(0, bytes, firstPart, needleLen - firstPart)
       }
     }
@@ -1777,7 +1779,7 @@ object ByteString {
       copyToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int = {
-      var remainingOffset = offset
+      var remainingOffset = math.max(offset, 0)
       var written = 0
       var i = 0
       val count = bytestrings.length
@@ -2095,11 +2097,12 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
       if (needleLen == 0) return true
-      // Locate the fragment that contains position `offset`
+      // Locate the fragment that contains position `from`
       var fragIdx = 0
-      var fragOffset = offset
+      var fragOffset = from
       while (fragIdx < bytestrings.length && fragOffset >= bytestrings(fragIdx).length) {
         fragOffset -= bytestrings(fragIdx).length
         fragIdx += 1
@@ -2672,7 +2675,7 @@ object ByteString {
   def containsSlice(slice: Array[Byte]): Boolean = indexOfSlice(slice, 0) != -1
 
   override def startsWith[B >: Byte](iterable: scala.collection.IterableOnce[B], offset: Int): Boolean = {
-    var i = offset
+    var i = math.max(offset, 0)
     val it = iterable.iterator
     while (it.hasNext) {
       if (i >= length || apply(i) != it.next()) return false
@@ -2685,14 +2688,15 @@ object ByteString {
    * Tests whether this ByteString starts with the given slice.
    *
    * @param bytes the slice to test
-   * @param offset the offset to start testing from
+   * @param offset the offset to start testing from. A negative offset is treated as 0.
    * @return true if this ByteString starts with the given slice
    * @since 2.0.0
    */
   def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
-    if (length - offset < bytes.length) false
+    val from = math.max(offset, 0)
+    if (length - from < bytes.length) false
     else {
-      var i = offset
+      var i = from
       var j = 0
       while (j < bytes.length) {
         // we know that byteString is at least as long as bytes,
@@ -2902,7 +2906,7 @@ object ByteString {
    * and the buffer's current position. This method will not overflow the buffer.
    *
    * @param buffer a ByteBuffer to copy bytes to
-   * @param offset the offset within this ByteString to start copying from
+   * @param offset the offset within this ByteString to start copying from. A negative offset is treated as 0.
    * @return the number of bytes actually copied
    * @since 2.0.0
    */
