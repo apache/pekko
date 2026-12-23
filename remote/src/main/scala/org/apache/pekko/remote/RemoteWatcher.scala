@@ -192,7 +192,7 @@ private[pekko] class RemoteWatcher(
     }
   }
 
-  protected def shouldReapUnreachable(@nowarn("msg=never used") address: Address): Boolean = true
+  protected[pekko] def shouldReapUnreachable(@nowarn("msg=never used") address: Address): Boolean = true
 
   def reapUnreachable(): Unit =
     watchingNodes.foreach { a =>

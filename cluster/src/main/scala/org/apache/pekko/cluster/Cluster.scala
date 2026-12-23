@@ -68,15 +68,6 @@ object Cluster extends ExtensionId[Cluster] with ExtensionIdProvider {
 }
 
 /**
- * This module is responsible cluster membership information. Changes to the cluster
- * information is retrieved through `subscribe`. Commands to operate the cluster is
- * available through methods in this class, such as [[#join]], [[#down]] and [[#leave]].
- *
- * Each cluster [[Member]] is identified by its [[pekko.actor.Address]], and
- * the cluster address of this actor system is [[#selfAddress]]. A member also has a status;
- * initially [[MemberStatus]] `Joining` followed by [[MemberStatus]] `Up`.
- */
-/**
  * INTERNAL API
  *
  * Pre-indexed per-address view of the latest membership and tombstones published by
@@ -113,6 +104,15 @@ private[cluster] final class PublishedClusterMembers(
     val byAddress: Map[Address, Map[UniqueAddress, Member]],
     val tombstonesByAddress: Map[Address, Set[UniqueAddress]])
 
+/**
+ * This module is responsible cluster membership information. Changes to the cluster
+ * information is retrieved through `subscribe`. Commands to operate the cluster is
+ * available through methods in this class, such as [[#join]], [[#down]] and [[#leave]].
+ *
+ * Each cluster [[Member]] is identified by its [[pekko.actor.Address]], and
+ * the cluster address of this actor system is [[#selfAddress]]. A member also has a status;
+ * initially [[MemberStatus]] `Joining` followed by [[MemberStatus]] `Up`.
+ */
 class Cluster(val system: ExtendedActorSystem) extends Extension {
 
   import ClusterEvent._
