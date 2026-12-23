@@ -38,7 +38,6 @@ import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.scaladsl.StreamRefs
 import pekko.testkit.ImplicitSender
-import pekko.stream.scaladsl.StreamRefs
 import pekko.testkit.EventFilter
 import pekko.testkit.PekkoSpec
 import pekko.testkit.TestActorRef
@@ -1381,10 +1380,10 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         CoordinatedShutdown(sys2).run(CoordinatedShutdown.UnknownReason)
         awaitAssert(CoordinatedShutdown(sys2).shutdownReason() should be(defined))
 
-        var clusterShutdownCalls = 0
+        val clusterShutdownCalls = new java.util.concurrent.atomic.AtomicInteger(0)
         val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
           override def shutdown(): Unit = {
-            clusterShutdownCalls += 1
+            clusterShutdownCalls.incrementAndGet()
             super.shutdown()
           }
         }))(sys2)
@@ -1408,7 +1407,7 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         val exitProbe = TestProbe()(sys2)
         ref.tell(InternalClusterAction.ExitingCompleted, exitProbe.ref)
         exitProbe.expectMsg(pekko.Done)
-        clusterShutdownCalls should ===(1)
+        clusterShutdownCalls.get() should ===(1)
 
         val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
         val selfJoining = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero)
