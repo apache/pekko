@@ -2718,6 +2718,23 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       bssTR.takeRight(3) should ===(ByteString("bcd"))
     }
 
+    "have takeRight behaviour that matches Vector for extreme values" in {
+      val byteStrings = Seq[(String, ByteString)](
+        "empty" -> ByteString.empty,
+        "compact" -> ByteString1C.fromString("abcd"),
+        "sliced" -> ByteString1.fromString("xabcdx").drop(1).dropRight(1),
+        "two fragments" -> (ByteString("ab") ++ ByteString("cd")),
+        "three fragments" -> (ByteString("a") ++ ByteString("bc") ++ ByteString("d")))
+      val counts = (Int.MinValue to Int.MinValue + 6) ++ (-1 to 5) ++ (Int.MaxValue - 1 to Int.MaxValue)
+
+      for {
+        (name, bytes) <- byteStrings
+        n <- counts
+      } withClue(s"$name, n=$n: ") {
+        bytes.takeRight(n).toVector should ===(bytes.toVector.takeRight(n))
+      }
+    }
+
     "throw IndexOutOfBoundsException when apply is called with an out-of-bounds index" in {
       val bs1C = ByteString1C(Array[Byte](1, 2, 3))
       an[IndexOutOfBoundsException] should be thrownBy bs1C(-1)
