@@ -41,10 +41,10 @@ class PredicateSinkBenchmark {
   @Param(Array("1", "0"))
   var target: Int = 0
 
-  private implicit var system: ActorSystem = _
-  private var existsGraph: RunnableGraph[Future[Boolean]] = _
-  private var forallGraph: RunnableGraph[Future[Boolean]] = _
-  private var noneGraph: RunnableGraph[Future[Boolean]] = _
+  private implicit var system: ActorSystem = null
+  private var existsGraph: RunnableGraph[Future[Boolean]] = null
+  private var forallGraph: RunnableGraph[Future[Boolean]] = null
+  private var noneGraph: RunnableGraph[Future[Boolean]] = null
 
   @Setup
   def setup(): Unit = {
