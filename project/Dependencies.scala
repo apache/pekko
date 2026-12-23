@@ -49,7 +49,7 @@ object Dependencies {
 
   val reactiveStreamsVersion = "1.0.4"
 
-  val zstdJniVersion = "1.6.0-2"
+  val zstdJniVersion = "1.6.0-3"
 
   // for the ML-KEM key exchange examples in the docs, which run as tests
   val bouncyCastleVersion = "1.87"
