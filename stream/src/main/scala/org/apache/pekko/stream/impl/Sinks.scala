@@ -400,9 +400,9 @@ import org.reactivestreams.Subscriber
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, Future[R]) = {
     val result = Promise[R]()
     val logic = new GraphStageLogic(shape) with InHandler {
-      private var collector: java.util.stream.Collector[T, Any, R] = _
-      private var accumulator: java.util.function.BiConsumer[Any, T] = _
-      private var container: Any = _
+      private var collector: java.util.stream.Collector[T, Any, R] = null
+      private var accumulator: java.util.function.BiConsumer[Any, T] = null
+      private var container: Any = null
 
       setHandler(in, this)
 
