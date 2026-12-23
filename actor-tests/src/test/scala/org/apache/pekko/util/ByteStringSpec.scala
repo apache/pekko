@@ -2735,6 +2735,48 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       }
     }
 
+    "bound the offset and length passed to fromArrayUnsafe like fromArray" in {
+      val array = Array[Byte](1, 2, 3, 4)
+      val arguments = Seq(Int.MinValue, -1, 0, 1, 3, 4, 5, Int.MaxValue)
+      for (offset <- arguments; length <- arguments) withClue(s"offset=$offset, length=$length: ") {
+        val unsafe = ByteString.fromArrayUnsafe(array, offset, length)
+        unsafe should ===(ByteString.fromArray(array, offset, length))
+        unsafe.toVector should ===(ByteString.fromArray(array, offset, length).toVector)
+      }
+    }
+
+    "reject a putLongPart size that does not fit in a Long" in {
+      for (byteOrder <- Seq(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN); n <- Seq(Int.MinValue, -1, 9, Int.MaxValue))
+        withClue(s"$byteOrder, n=$n: ") {
+          val builder = ByteString.newBuilder.putByte(1).putByte(2)
+          an[IllegalArgumentException] should be thrownBy builder.putLongPart(5L, n)(byteOrder)
+          // the rejected call does not change the builder
+          builder.putLongPart(5L, 0)(byteOrder).result() should ===(ByteString(1, 2))
+        }
+    }
+
+    "ignore empty arrays passed to putByteArrayUnsafe" in {
+      val empty = Array.emptyByteArray
+      val builder = ByteString.newBuilder
+      builder.putByteArrayUnsafe(empty).putByteArrayUnsafe(Array[Byte](1)).putByteArrayUnsafe(empty)
+        .putByteArrayUnsafe(Array[Byte](2))
+      builder.result() should ===(ByteString(1, 2))
+      ByteString.newBuilder.putByteArrayUnsafe(empty).result() should ===(ByteString.empty)
+    }
+
+    "grow the buffer of a builder without Int overflow" in {
+      ByteStringBuilder.newCapacity(0, 1) should ===(16)
+      ByteStringBuilder.newCapacity(16, 17) should ===(32)
+      ByteStringBuilder.newCapacity(16, 100) should ===(128)
+
+      val oneGiB = 1 << 30
+      val maxCapacity = Int.MaxValue - 8
+      ByteStringBuilder.newCapacity(oneGiB / 2, oneGiB) should ===(oneGiB)
+      ByteStringBuilder.newCapacity(16, oneGiB + 1) should ===(maxCapacity)
+      ByteStringBuilder.newCapacity(oneGiB, oneGiB + 1) should ===(maxCapacity)
+      ByteStringBuilder.newCapacity(maxCapacity, Int.MaxValue) should ===(Int.MaxValue)
+    }
+
     "throw IndexOutOfBoundsException when apply is called with an out-of-bounds index" in {
       val bs1C = ByteString1C(Array[Byte](1, 2, 3))
       an[IndexOutOfBoundsException] should be thrownBy bs1C(-1)
