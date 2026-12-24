@@ -19,10 +19,11 @@ import org.apache.pekko
 import pekko.actor.{ ActorRef, Props, Terminated }
 import pekko.stream.impl.{ GraphStageIsland, GraphStageTag, Phase, PhaseIsland, PhasedFusingActorMaterializer }
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
-import pekko.stream.scaladsl.RunnableGraph
+import pekko.stream.scaladsl.{ Keep, RunnableGraph, Sink, Source }
 import pekko.stream.stage._
-import pekko.stream.testkit.StreamSpec
+import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.{ ActorAttributes, ActorMaterializerSettings, Attributes, ClosedShape, SystemMaterializer }
 import pekko.testkit.TestProbe
 
@@ -85,6 +86,33 @@ class LifecycleInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       val materializedShells = shells.result()
       materializedShells.map(s => if (s.logics eq null) 0 else s.logics.length) shouldBe Vector(0, 1)
       materializedShells.map(_.isInitialized) shouldBe Vector(false, true)
+    }
+
+    "keep running when an empty shell is fused into it" in {
+      val directUpstream = TestPublisher.probe[Int]()
+      val directDownstream = TestSubscriber.probe[Int]()
+      val host = new SimpleLinearGraphStage[Int] {
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler with OutHandler {
+            // Connects both sides directly, so the fused shell has no logic of its own.
+            override def preStart(): Unit =
+              Source.fromPublisher(directUpstream).to(Sink.fromSubscriber(directDownstream)).run()(
+                subFusingMaterializer)
+            override def onPush(): Unit = push(out, grab(in))
+            override def onPull(): Unit = pull(in)
+            setHandlers(in, out, this)
+          }
+      }
+      val (upstream, downstream) = TestSource[Int]().via(host).toMat(TestSink[Int]())(Keep.both).run()
+
+      directDownstream.request(1)
+      directUpstream.sendNext(1)
+      directDownstream.expectNext(1)
+      downstream.request(1)
+      upstream.sendNext(2)
+      downstream.expectNext(2)
+      upstream.sendComplete()
+      downstream.expectComplete()
     }
   }
 

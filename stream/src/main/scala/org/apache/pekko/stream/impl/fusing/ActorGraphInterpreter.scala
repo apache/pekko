@@ -951,6 +951,12 @@ import org.reactivestreams.Subscription
   val subFusingMaterializerImpl = new SubFusingActorMaterializerImpl(_initial.mat, registerShell)
 
   def tryInit(shell: GraphInterpreterShell): Boolean =
+    // Every connection is owned by logics, and boundaries are logics too, so a shell without any logic has nothing to
+    // run. That happens when all operators of an island ended up in other islands.
+    if (shell.logics.length == 0) false
+    else tryInitNonEmpty(shell)
+
+  private def tryInitNonEmpty(shell: GraphInterpreterShell): Boolean =
     try {
       currentLimit = shell.init(self, subFusingMaterializerImpl, enqueueToShortCircuit, currentLimit)
       if (GraphInterpreter.Debug)
@@ -1000,15 +1006,8 @@ import org.reactivestreams.Subscription
         }
     }
 
-  private def hasConnection(connections: Array[Connection]): Boolean = {
-    var i = 0
-    while (i < connections.length && (connections(i) eq null)) i += 1
-    i < connections.length
-  }
-
   override def preStart(): Unit = {
-    // An empty initial shell may still have a null connection slot, but has no stream work.
-    if (_initial.logics.length != 0 || hasConnection(_initial.connections)) tryInit(_initial)
+    tryInit(_initial)
     // Release reference to initial shell to avoid keeping it alive after it is shut down
     // when the actor is still alive hosting other subfused interpreters
     _initial = null
