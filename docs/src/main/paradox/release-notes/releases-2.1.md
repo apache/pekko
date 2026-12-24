@@ -305,6 +305,7 @@ release. Changes that only affect tests, documentation or the build are not list
   with each update and delete, using a `ChangeEventHandler`. The change events can be read with the events by slice
   queries. The durable state store plugin must implement `DurableStateUpdateWithChangeEventStore`. This API may change
   ([PR4478](https://github.com/apache/pekko/pull/4478), [PR4500](https://github.com/apache/pekko/pull/4500))
+* Durable State: the Java `DurableStateBehavior` has a `stashCapacity` method, to give one entity a stash capacity other than the configured one ([PR3846](https://github.com/apache/pekko/pull/3846))
 * `ByteString.containsSlice(Array[Byte])`, so that a byte array does not have to be wrapped in a `Seq` ([PR4518](https://github.com/apache/pekko/pull/4518))
 
 ### Performance
