@@ -738,5 +738,129 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       }
 
     }
+
+    "not remove an Exiting member observed unreachable only by a Down member" in {
+      val sys2 = ActorSystem(
+        "LeaderActionsExitingDownObs",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val basePort = me.address.port.get
+        val exitingPeer = UniqueAddress(me.address.copy(port = Some(basePort + 1)), 101L)
+        val downPeer = UniqueAddress(me.address.copy(port = Some(basePort + 2)), 102L)
+
+        val meUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val exitingMember =
+          Member(exitingPeer, c.selfRoles, Version.Zero).copyUp(2).copy(MemberStatus.Leaving).copy(MemberStatus.Exiting)
+        val downMember = Member(downPeer, c.selfRoles, Version.Zero).copyUp(3).copy(MemberStatus.Down)
+        val g1 = Gossip(
+          members = Gossip.emptyMembers + meUp + exitingMember + downMember,
+          overview = GossipOverview(reachability = Reachability.empty.unreachable(downPeer, exitingPeer)))
+          .seen(me)
+          .seen(exitingPeer)
+        core.membershipState = core.membershipState.copy(latestGossip = g1)
+        core.membershipState.isLeader(me) should ===(true)
+        core.membershipState.convergence(Set.empty) should ===(true)
+
+        core.leaderActionsOnConvergence()
+        core.latestGossip.hasMember(exitingPeer) should ===(true)
+      } finally shutdown(sys2)
+    }
+
+    "not remove itself in leaderActionsOnConvergence when Exiting and observed unreachable" in {
+      val sys2 = ActorSystem(
+        "LeaderActionsNoSelfRemove",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val basePort = me.address.port.get
+        val exitingPeer = UniqueAddress(me.address.copy(port = Some(basePort + 1)), 101L)
+
+        val meExiting =
+          Member(me, c.selfRoles, Version.Zero).copyUp(1).copy(MemberStatus.Leaving).copy(MemberStatus.Exiting)
+        val exitingMember =
+          Member(exitingPeer, c.selfRoles, Version.Zero).copyUp(2).copy(MemberStatus.Leaving).copy(MemberStatus.Exiting)
+        val g1 = Gossip(
+          members = Gossip.emptyMembers + meExiting + exitingMember,
+          overview = GossipOverview(reachability = Reachability.empty.unreachable(exitingPeer, me)))
+          .seen(me)
+          .seen(exitingPeer)
+        core.membershipState = core.membershipState.copy(latestGossip = g1)
+        core.membershipState.isLeader(me) should ===(true)
+        core.membershipState.convergence(Set.empty) should ===(true)
+
+        core.leaderActionsOnConvergence()
+        core.latestGossip.hasMember(me) should ===(true)
+      } finally shutdown(sys2)
+    }
+
+    "still remove a Down member observed unreachable only by another Down member" in {
+      val sys2 = ActorSystem(
+        "LeaderActionsRemoveDown",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val basePort = me.address.port.get
+        val downPeer1 = UniqueAddress(me.address.copy(port = Some(basePort + 1)), 101L)
+        val downPeer2 = UniqueAddress(me.address.copy(port = Some(basePort + 2)), 102L)
+
+        val meUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val downMember1 = Member(downPeer1, c.selfRoles, Version.Zero).copyUp(2).copy(MemberStatus.Down)
+        val downMember2 = Member(downPeer2, c.selfRoles, Version.Zero).copyUp(3).copy(MemberStatus.Down)
+        val g1 = Gossip(
+          members = Gossip.emptyMembers + meUp + downMember1 + downMember2,
+          overview = GossipOverview(reachability = Reachability.empty.unreachable(downPeer1, downPeer2)))
+          .seen(me)
+        core.membershipState = core.membershipState.copy(latestGossip = g1)
+        core.membershipState.isLeader(me) should ===(true)
+        core.membershipState.convergence(Set.empty) should ===(true)
+
+        core.leaderActionsOnConvergence()
+        core.latestGossip.hasMember(downPeer2) should ===(false)
+        core.latestGossip.hasMember(me) should ===(true)
+      } finally shutdown(sys2)
+    }
   }
 }

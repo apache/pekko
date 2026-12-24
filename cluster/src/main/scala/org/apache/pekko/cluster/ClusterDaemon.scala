@@ -1524,10 +1524,13 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
    */
   def leaderActionsOnConvergence(): Unit = {
 
+    val observedByNonDowned = membershipState.dcReachabilityExcludingDownedObservers.allUnreachableOrTerminated
     val removedUnreachable = for {
       node <- membershipState.dcReachability.allUnreachableOrTerminated
+      if node != selfUniqueAddress
       m = latestGossip.member(node)
-      if m.dataCenter == selfDc && removeUnreachableWithMemberStatus(m.status)
+      if m.dataCenter == selfDc && removeUnreachableWithMemberStatus(m.status) &&
+      (m.status == Down || observedByNonDowned(node))
     } yield m
 
     val removedExitingConfirmed = exitingConfirmed.filter { n =>

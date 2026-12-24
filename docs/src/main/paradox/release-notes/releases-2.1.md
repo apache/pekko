@@ -185,6 +185,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Cluster: the `cluster-leave` phase of Coordinated Shutdown now completes when the node is downed instead of leaving, when the node is not a member of the cluster, and when the cluster is shut down before the node is removed. Before, the phase waited for its timeout in these cases. A `Leave` that was dropped because the node had not joined yet is now sent again ([#4492](https://github.com/apache/pekko/issues/4492), [PR4533](https://github.com/apache/pekko/pull/4533))
 * Cluster: a node that joins the cluster just before the `cluster-exiting` phase of Coordinated Shutdown now waits for its `Exiting` status. Before, the node could be shut down while `Up` or `Leaving`, and `MemberRemoved` reported that previous status ([#4492](https://github.com/apache/pekko/issues/4492), [PR4534](https://github.com/apache/pekko/pull/4534))
 * Cluster: ignore the reachability observations of `Down` members when electing the leader, as is already done when checking for convergence. Before, two nodes could both act as leader until the `Down` member was removed ([#4438](https://github.com/apache/pekko/issues/4438))
+* Cluster: ignore the reachability observations of `Down` members when removing `Exiting` members on convergence, while still removing `Down` members promptly, and never let an `Exiting` leader remove itself ([#4438](https://github.com/apache/pekko/issues/4438))
 
 #### Persistence
 
