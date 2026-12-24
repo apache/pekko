@@ -51,6 +51,10 @@ release. Changes that only affect tests, documentation or the build are not list
 * `mergeLatest` now backpressures each input until the list for its last update has been emitted. Before, a slow downstream could leave an unbounded number of lists queued in the stage ([PR4284](https://github.com/apache/pekko/pull/4284))
 * A `recover` function that returns `null` now fails the stream with a descriptive `NullPointerException` instead of a `RuntimeException` without a message ([PR4036](https://github.com/apache/pekko/pull/4036))
 * Classic supervision: a positive `withinTimeRange` of less than one millisecond is now treated as one millisecond by `OneForOneStrategy` and `AllForOneStrategy`. Before, it was rounded down to zero ([PR4280](https://github.com/apache/pekko/pull/4280))
+* `BackoffOpts.onFailure`: with a finite `withinTimeRange` on the supervisor strategy, the restart count is now reset when that time
+  has elapsed since the first restart of the current window. Before, it was only reset if there was exactly one restart in the
+  window, so a child that failed rarely could still reach `maxNrOfRetries` and be stopped. A child whose failures are always
+  spread over more than one window is now restarted without limit ([PR4462](https://github.com/apache/pekko/pull/4462))
 * Cluster Sharding Typed: Dynamic `ShardedDaemonProcess` worker startup (`initWithContext`/rescaling)
   now confirms the scale state using the coordinator's Distributed Data read consistency
   (`ReadMajorityPlus`/`ReadAll` with `waiting-for-state-timeout`) instead of `ReadLocal`, and requires
