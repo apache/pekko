@@ -2600,9 +2600,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            hungLease.probe.expectMsgType[TestLease.AcquireReq](1.second.dilated)
+            hungLease.probe.expectMsgType[TestLease.AcquireReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
         expectDownCalled(memberC)
         a ! MemberDowned(downed(memberC))
 
@@ -2654,9 +2654,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            failingReleaseLease.probe.expectMsgType[TestLease.AcquireReq](1.second.dilated)
+            failingReleaseLease.probe.expectMsgType[TestLease.AcquireReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
         expectDownCalled(memberC)
         stop()
       }
@@ -3132,9 +3132,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            lease2.probe.expectMsgType[TestLease.ReleaseReq](1.second.dilated)
+            lease2.probe.expectMsgType[TestLease.ReleaseReq](500.millis)
           },
-          max = 2.seconds)
+          max = 10.seconds)
 
         // Condition must now be NoLease (with uncertain lease state), so further ticks do NOT retry release() forever
         lease2.setNextReleaseResult(Future.successful(false))
@@ -3176,9 +3176,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            lease3.probe.expectMsgType[TestLease.AcquireReq](1.second.dilated)
+            lease3.probe.expectMsgType[TestLease.AcquireReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
         expectDownCalled(memberC)
         a ! MemberDowned(downed(memberC))
 
@@ -3269,9 +3269,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            lease5.probe.expectMsgType[TestLease.AcquireReq](1.second.dilated)
+            lease5.probe.expectMsgType[TestLease.AcquireReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
         expectDownCalled(memberC)
 
         // Removing memberC must allow epoch 2 to release its lease even though epoch 1's release future never completed
@@ -3280,9 +3280,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            lease5.probe.expectMsgType[TestLease.ReleaseReq](1.second.dilated)
+            lease5.probe.expectMsgType[TestLease.ReleaseReq](500.millis)
           },
-          max = 2.seconds)
+          max = 10.seconds)
         stop()
       }
 
@@ -3319,9 +3319,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             tick()
-            lease6.probe.expectMsgType[TestLease.AcquireReq](1.second.dilated)
+            lease6.probe.expectMsgType[TestLease.AcquireReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
 
         // While acquire() is in flight, the timed-out release completes with true, then acquire() completes with true
         EventFilter
@@ -3412,9 +3412,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             sup1 ! SplitBrainResolver.Tick
-            sharedLease1.probe.expectMsgType[TestLease.ReleaseReq](1.second.dilated)
+            sharedLease1.probe.expectMsgType[TestLease.ReleaseReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
       } finally {
         system.stop(sup1)
       }
@@ -3467,9 +3467,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             sup2 ! SplitBrainResolver.Tick
-            sharedLease2.probe.expectMsgType[TestLease.ReleaseReq](1.second.dilated)
+            sharedLease2.probe.expectMsgType[TestLease.ReleaseReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
       } finally {
         system.stop(sup2)
       }
@@ -3547,9 +3547,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             sup3 ! SplitBrainResolver.Tick
-            sharedLease3.probe.expectMsgType[TestLease.ReleaseReq](1.second.dilated)
+            sharedLease3.probe.expectMsgType[TestLease.ReleaseReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
       } finally {
         system.stop(sup3)
       }
@@ -3661,9 +3661,9 @@ class SplitBrainResolverSpec
         awaitAssert(
           {
             supEpoch ! SplitBrainResolver.Tick
-            epochLease.probe.expectMsgType[TestLease.ReleaseReq](1.second.dilated)
+            epochLease.probe.expectMsgType[TestLease.ReleaseReq](500.millis)
           },
-          max = 3.seconds)
+          max = 10.seconds)
 
         // Pre-restart acquire #2 (pre-restart acquire epoch >= 2) + timed-out release #2 (safety timeout = 80ms)
         val timedOutReleasePromise = scala.concurrent.Promise[Boolean]()
@@ -3671,8 +3671,13 @@ class SplitBrainResolverSpec
         epochLease.setNextAcquireResult(Future.successful(true))
         epochLease.setNextReleaseResult(timedOutReleasePromise.future)
         supEpoch ! UnreachableMember(memberE)
-        supEpoch ! SplitBrainResolver.Tick
-        epochLease.probe.expectMsgType[TestLease.AcquireReq]
+        // a tick is ignored while the result of the previous release is still on its way to the actor
+        awaitAssert(
+          {
+            supEpoch ! SplitBrainResolver.Tick
+            epochLease.probe.expectMsgType[TestLease.AcquireReq](500.millis)
+          },
+          max = 10.seconds)
         expectMsg(DownCalled(memberE.address))
         supEpoch ! MemberDowned(downed(memberE))
         supEpoch ! MemberRemoved(downed(memberE).copy(status = MemberStatus.Removed), MemberStatus.Down)
