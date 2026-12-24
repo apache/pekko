@@ -399,6 +399,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var closeOutboundCalls = 0
     @volatile var unwrapFailure: SSLException = _
     @volatile var wrapOnLocalFailure = false
+    @volatile var handshakeRecordsBeforeAlert = 0
     @volatile var taskBeforeTerminalWrap = false
     @volatile var terminalTasksRun = 0
     @volatile var pendingDelegatedTasks = 0
@@ -466,6 +467,11 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         throwLocalFailure(failure)
       }
       if (outboundClosePending && (closeWrapFailure ne null)) throw closeWrapFailure
+      if (outboundClosePending && handshakeRecordsBeforeAlert > 0) {
+        handshakeRecordsBeforeAlert -= 1
+        dst.put(HandshakeCiphertext.head)
+        return new SSLEngineResult(OK, NEED_WRAP, 0, 1)
+      }
       if (outboundClosePending && taskBeforeTerminalWrap) {
         taskBeforeTerminalWrap = false
         handshakeStatus = SSLEngineResult.HandshakeStatus.NEED_TASK
@@ -918,36 +924,47 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
-    "propagate the original closing failure when flushing after plaintext output cancellation" in {
-      assertAllStagesStopped {
-        val harness = newHarness(closing = EagerClose)
-        finishInitialHandshake(harness)
-        val failure = new SSLException("local close wrap failed")
-        harness.engine.wrapOnCloseOutbound = true
-        harness.engine.closeWrapFailure = failure
+    for {
+      useLegacyActor <- List(false, true)
+      demandFirst <- List(false, true)
+    } {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      val demand = if (demandFirst) "with" else "without"
+      s"propagate the original closing failure after plaintext output cancellation $demand demand ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = EagerClose, useLegacyActor = useLegacyActor)
+          finishInitialHandshake(harness)
+          val failure = new SSLException("local close wrap failed")
+          harness.engine.wrapOnCloseOutbound = true
+          harness.engine.closeWrapFailure = failure
 
-        harness.plainOut.cancel()
-        harness.cipherOut.request(1)
+          if (demandFirst) harness.cipherOut.request(1)
+          harness.plainOut.cancel()
+          if (!demandFirst) harness.cipherOut.request(1)
 
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.engine.wrapCalls shouldBe 1
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          harness.engine.wrapCalls shouldBe 1
+        }
       }
     }
 
-    "propagate the original closing failure when wrapping after plaintext input completion" in {
-      assertAllStagesStopped {
-        val harness = newHarness(closing = EagerClose)
-        finishInitialHandshake(harness)
-        val failure = new SSLException("local close wrap failed")
-        harness.engine.wrapOnCloseOutbound = true
-        harness.engine.closeWrapFailure = failure
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"propagate the original closing failure when wrapping after plaintext input completion ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = EagerClose, useLegacyActor = useLegacyActor)
+          finishInitialHandshake(harness)
+          val failure = new SSLException("local close wrap failed")
+          harness.engine.wrapOnCloseOutbound = true
+          harness.engine.closeWrapFailure = failure
 
-        harness.plainIn.sendComplete()
-        harness.cipherOut.request(1)
+          harness.plainIn.sendComplete()
+          harness.cipherOut.request(1)
 
-        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.engine.wrapCalls shouldBe 1
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          harness.engine.wrapCalls shouldBe 1
+        }
       }
     }
 
@@ -965,29 +982,34 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
-    "handle a post-handshake wrap failure after IgnoreComplete leaves the TLS write side open" in {
-      assertAllStagesStopped {
-        val harness = newHarness(closing = IgnoreComplete, sessionProtocol = "TLSv1.3")
-        finishInitialHandshake(harness)
-        harness.cipherOut.request(2)
-        harness.plainIn.sendNext(SendBytes(ByteString("a")))
-        harness.plainIn.expectRequest()
-        harness.plainIn.sendComplete()
-        // No batch timer is advanced. Receiving the small write acknowledges that plaintext completion flushed it.
-        harness.cipherOut.expectNext(ApplicationCiphertext)
-        harness.engine.isOutboundDone shouldBe false
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"handle a post-handshake wrap failure after IgnoreComplete leaves the TLS write side open ($engine)" in {
+        assertAllStagesStopped {
+          val harness =
+            newHarness(closing = IgnoreComplete, sessionProtocol = "TLSv1.3", useLegacyActor = useLegacyActor)
+          finishInitialHandshake(harness)
+          harness.cipherOut.request(2)
+          harness.plainIn.sendNext(SendBytes(ByteString("a")))
+          harness.plainIn.expectRequest()
+          harness.plainIn.sendComplete()
+          // No batch timer is advanced. Receiving the small write acknowledges that plaintext completion flushed it.
+          harness.cipherOut.expectNext(ApplicationCiphertext)
+          harness.engine.isOutboundDone shouldBe false
 
-        val failure = new SSLException("local post-handshake wrap failed")
-        harness.engine.wrapOnLocalFailure = true
-        harness.engine.nextWrapFailure = failure
-        harness.cipherIn.sendNext(TlsRecord)
+          val failure = new SSLException("local post-handshake wrap failed")
+          harness.engine.wrapOnLocalFailure = true
+          harness.engine.nextWrapFailure = failure
+          harness.cipherIn.sendNext(TlsRecord)
 
-        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
-        harness.cipherOut.expectNext(CloseCiphertext)
-        harness.cipherOut.expectComplete()
-        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
-        // One application wrap, the failed post-handshake wrap, and the provider's terminal output.
-        harness.engine.wrapCalls shouldBe 3
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          harness.cipherOut.expectNext(CloseCiphertext)
+          harness.cipherOut.expectComplete()
+          if (useLegacyActor) harness.cipherIn.expectCancellation()
+          else harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          // One application wrap, the failed post-handshake wrap, and the provider's terminal output.
+          harness.engine.wrapCalls shouldBe 3
+        }
       }
     }
 
@@ -1193,24 +1215,136 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
-    "fail plaintext only when an inbound error arrives while waiting for the peer close" in {
-      assertAllStagesStopped {
-        val harness = newHarness(closing = EagerClose)
-        finishInitialHandshake(harness)
-        harness.engine.wrapOnCloseOutbound = true
-        harness.plainIn.sendComplete()
-        harness.cipherOut.request(2)
-        harness.cipherOut.expectNext(CloseCiphertext)
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"fail plaintext only when an inbound error arrives while waiting for the peer close ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = EagerClose, useLegacyActor = useLegacyActor)
+          finishInitialHandshake(harness)
+          harness.engine.wrapOnCloseOutbound = true
+          harness.plainIn.sendComplete()
+          harness.cipherOut.request(2)
+          harness.cipherOut.expectNext(CloseCiphertext)
 
-        val failure = new SSLException("local close unwrap failed")
+          val failure = new SSLException("local close unwrap failed")
+          harness.engine.unwrapFailure = failure
+          harness.cipherIn.sendNext(TlsRecord)
+
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          harness.cipherOut.expectComplete()
+          harness.engine.failedUnwraps shouldBe 1
+          harness.engine.wrapCalls shouldBe 1 // only the successful close wrap above
+          if (useLegacyActor) harness.cipherIn.expectCancellation() // the actor cancels its inputs without a cause
+          else harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        }
+      }
+    }
+
+    "terminate the legacy actor when an unwrap fails with accepted plaintext left" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose, useLegacyActor = true)
+        finishInitialHandshake(harness)
+        harness.plainIn.sendNext(SendBytes(ByteString("a" * 65536)))
+        harness.cipherOut.requestNext(ApplicationCiphertext)
+
+        val failure = new SSLException("local unwrap failed")
         harness.engine.unwrapFailure = failure
+        harness.plainOut.request(1)
         harness.cipherIn.sendNext(TlsRecord)
 
         (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.request(1)
         harness.cipherOut.expectComplete()
-        harness.engine.failedUnwraps shouldBe 1
-        harness.engine.wrapCalls shouldBe 1 // only the successful close wrap above
-        harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        harness.plainIn.expectCancellation()
+        harness.cipherIn.expectCancellation()
+      }
+    }
+
+    for (inbound <- List(true, false); alert <- List(true, false)) {
+      val failed = if (inbound) "read" else "write"
+      val outcome = if (alert) "send the alert" else "terminate"
+      s"$outcome when a $failed of an established session fails in the legacy actor" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = EagerClose, useLegacyActor = true)
+          finishInitialHandshake(harness)
+          harness.engine.wrapOnLocalFailure = alert
+
+          val failure = new SSLException(s"local $failed failed")
+          harness.cipherOut.request(2)
+          if (inbound) {
+            harness.engine.unwrapFailure = failure
+            harness.cipherIn.sendNext(TlsRecord)
+          } else {
+            harness.engine.nextWrapFailure = failure
+            harness.plainIn.sendNext(SendBytes(ByteString("a")))
+          }
+
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          if (alert) harness.cipherOut.expectNext(CloseCiphertext)
+          harness.cipherOut.expectComplete()
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+        }
+      }
+    }
+
+    "send the alert after the records that are ahead of it in the legacy actor" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose, useLegacyActor = true)
+        finishInitialHandshake(harness)
+        harness.engine.wrapOnLocalFailure = true
+        harness.engine.handshakeRecordsBeforeAlert = 2
+        val failure = new SSLException("local read failed")
+        harness.engine.unwrapFailure = failure
+
+        harness.cipherOut.request(3)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectNext(HandshakeCiphertext, HandshakeCiphertext, CloseCiphertext)
+        harness.cipherOut.expectComplete()
+      }
+    }
+
+    "not write an alert to a cancelled transport output in the legacy actor" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose, useLegacyActor = true, negotiatedPacketSize = TlsRecord.size,
+          negotiatedApplicationSize = 1)
+        finishInitialHandshake(harness)
+        harness.cipherIn.sendNext(TlsRecord)
+        harness.plainOut.expectNext().asInstanceOf[SessionBytes].bytes shouldBe ByteString("A")
+        harness.cipherIn.expectRequest()
+
+        harness.engine.wrapOnLocalFailure = true
+        val failure = new SSLException("local read failed")
+        harness.engine.unwrapFailure = failure
+        // There is no plaintext demand, so this record is still waiting when the transport output is cancelled.
+        harness.cipherIn.sendNext(TlsRecord)
+        harness.cipherOut.request(1)
+        harness.cipherOut.cancel()
+        harness.plainOut.request(1)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.engine.wrapCalls shouldBe 0
+      }
+    }
+
+    "complete the legacy actor when the closing write fails after transport EOF" in {
+      assertAllStagesStopped {
+        val harness = newHarness(wrapOnCloseInbound = true, useLegacyActor = true)
+        finishInitialHandshake(harness)
+        // Leave accepted plaintext behind, which makes the actor write again after the EOF.
+        harness.plainIn.sendNext(SendBytes(ByteString("a" * 65536)))
+        harness.cipherOut.requestNext(ApplicationCiphertext)
+        harness.engine.nextWrapFailure = new SSLException("local close wrap failed")
+
+        harness.cipherIn.sendComplete()
+        harness.cipherOut.request(1)
+
+        harness.plainOut.expectComplete()
+        harness.cipherOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        harness.engine.wrapCalls shouldBe 2
       }
     }
 

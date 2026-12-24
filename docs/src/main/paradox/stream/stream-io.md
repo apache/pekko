@@ -288,6 +288,12 @@ demand for up to three seconds. It stops waiting as soon as it hands the output 
 or the downstream cancels. A timeout discards the undelivered output; a successful handoff does
 not guarantee that the peer received it.
 
+The `legacy-actor` engine drops the alert if there is not enough demand when the engine fails. A
+failure while a session is closing fails the plaintext output with the original error, and also the
+ciphertext output if writing the locally requested `close_notify` was what failed. Once the engine
+has processed a transport EOF without the peer's `close_notify`, such a failure is not reported and
+both outputs complete.
+
 Unless a clean shutdown is already waiting for the peer's reply, cancelling the transport output
 ends the session, because nothing more can be sent to the peer. That
 teardown is not silent: once the session is established, the operator still delivers the inbound
