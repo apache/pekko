@@ -128,6 +128,22 @@ class GraphMergePrioritizedSpec extends TwoStreamsSetup {
       }
     }
 
+    "select an inlet when the ready priorities add up to more than Int.MaxValue" in {
+      val probe = TestSubscriber.manualProbe[Int]()
+
+      // The delayed consumer lets every inlet become ready before the first weighted selection.
+      threeSourceMerge(
+        Source.single(1),
+        Source.single(2),
+        Source.single(3),
+        Seq(Int.MaxValue, Int.MaxValue, 1),
+        probe).run()
+
+      probe.expectSubscription().request(3)
+      Set.fill(3)(probe.expectNext()) shouldBe Set(1, 2, 3)
+      probe.expectComplete()
+    }
+
     "stream data when only one source produces" in {
       val elementCount = 10
       val source1 = Source.fromIterator(() => Iterator.continually(1).take(elementCount))
