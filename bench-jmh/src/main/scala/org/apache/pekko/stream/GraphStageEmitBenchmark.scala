@@ -67,7 +67,7 @@ object GraphStageEmitBenchmark {
 }
 
 @State(Scope.Benchmark)
-@OutputTimeUnit(TimeUnit.MILLISECONDS)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
 @BenchmarkMode(Array(Mode.AverageTime))
 @Fork(3)
 @Warmup(iterations = 5, time = 1)

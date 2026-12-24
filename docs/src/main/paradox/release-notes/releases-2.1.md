@@ -264,6 +264,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * `Sink.count`: use the right inlet name, `countSink.in`, in debug output ([PR4455](https://github.com/apache/pekko/pull/4455))
 * Do not lose the demand of a subscriber that requests an unbounded number of elements more than once while its subscription is being established. Before, the stream could stall ([#4393](https://github.com/apache/pekko/issues/4393), [PR4460](https://github.com/apache/pekko/pull/4460))
 * `StreamRefs`: reject demand, completion and failure messages from an actor that is not the established partner of the sending side. Before, a second subscriber could cause more elements to be sent than the partner had requested, or end the stream ([#4380](https://github.com/apache/pekko/issues/4380), [PR4464](https://github.com/apache/pekko/pull/4464))
+* `GraphStage`: when `completeStage` or `complete(out)` is called from the callback of an `emit`, push the elements that are still queued for that outlet before it completes. Before, they were lost ([PR3914](https://github.com/apache/pekko/pull/3914))
 
 #### TestKit
 
