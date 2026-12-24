@@ -112,7 +112,8 @@ import pekko.pattern.{
       context.system.scheduler.scheduleOnce(restartDelay, self, BackoffSupervisor.StartChild)
       restartCount += 1
 
-    case StartChild => // Ignore it, we will schedule a new one once current child terminated.
+    case StartChild               => // Ignore it, we will schedule a new one once current child terminated.
+    case _: AutoResetRestartCount => // Ignore it, current child is already terminating.
   }
 
   def onTerminated: Receive = {

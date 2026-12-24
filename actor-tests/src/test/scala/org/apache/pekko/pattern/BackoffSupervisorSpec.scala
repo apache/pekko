@@ -13,6 +13,8 @@
 
 package org.apache.pekko.pattern
 
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+
 import scala.concurrent.duration._
 import scala.util.control.NoStackTrace
 
@@ -50,6 +52,39 @@ object BackoffSupervisorSpec {
       case msg    =>
         probe ! msg
         context.parent ! BackoffSupervisor.Reset
+    }
+  }
+
+  object SlowStoppingChild {
+    def props(
+        probe: ActorRef,
+        enteringPostStop: CountDownLatch,
+        allowPostStopToFinish: CountDownLatch): Props =
+      Props(new SlowStoppingChild(probe, enteringPostStop, allowPostStopToFinish))
+  }
+
+  class SlowStoppingChild(
+      probe: ActorRef,
+      enteringPostStop: CountDownLatch,
+      allowPostStopToFinish: CountDownLatch)
+      extends Actor {
+    private var blockInPostStop = false
+
+    def receive: Receive = {
+      case "boom" =>
+        throw new TestException
+      case "boom-slow-stop" =>
+        blockInPostStop = true
+        throw new TestException
+      case msg =>
+        probe ! msg
+    }
+
+    override def postStop(): Unit = {
+      if (blockInPostStop) {
+        enteringPostStop.countDown()
+        allowPostStopToFinish.await(15, TimeUnit.SECONDS)
+      }
     }
   }
 }
@@ -425,6 +460,255 @@ class BackoffSupervisorSpec extends PekkoSpec with ImplicitSender with Eventuall
 
         supervisor ! stopMessage
         supervisorWatcher.expectTerminated(supervisor)
+      }
+    }
+
+    "not let a stale AutoReset timer from a previous withinTimeRange window reset restartCount in a new window" in {
+      filterException[TestException] {
+        val supervisorWatcher = TestProbe()
+        val supervisor = create(
+          BackoffOpts
+            .onFailure(Child.props(testActor), "c1", 50.millis, 5.seconds.dilated, 0.0)
+            .withAutoReset(2800.millis.dilated)
+            .withSupervisorStrategy(OneForOneStrategy(maxNrOfRetries = 2, withinTimeRange = 2000.millis.dilated) {
+              case _: TestException => SupervisorStrategy.Restart
+            }))
+        supervisorWatcher.watch(supervisor)
+
+        supervisor ! BackoffSupervisor.GetCurrentChild
+        val c1 = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+        watch(c1)
+        c1 ! "boom"
+        expectTerminated(c1)
+
+        val c2 = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(c1)
+          ref
+        }
+
+        // Let window 1 (2000ms) elapse while c2's AutoReset (2800ms) still has ~650ms remaining
+        expectNoMessage(2150.millis.dilated)
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(0))
+
+        // Crash c2 to open window 2 (2000ms budget) with restartCount = 1
+        watch(c2)
+        c2 ! "boom"
+        expectTerminated(c2)
+
+        val c3 = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(c2)
+          ref
+        }
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(1))
+
+        // Wait past c2's original 2800ms AutoReset deadline while keeping > 1s left in window 2 and < 2800ms for c3
+        expectNoMessage(850.millis.dilated)
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(1))
+
+        // Exhausting the remaining retry budget inside window 2 must still terminate the supervisor
+        watch(c3)
+        c3 ! "boom"
+        expectTerminated(c3)
+
+        val c4 = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(c3)
+          ref
+        }
+        c4 ! "boom"
+        supervisorWatcher.expectTerminated(supervisor)
+      }
+    }
+
+    "not let a stale withinTimeRange timer from a window cleared by AutoReset reset a newer window" in {
+      filterException[TestException] {
+        val supervisorWatcher = TestProbe()
+        val supervisor = create(
+          BackoffOpts
+            .onFailure(Child.props(testActor), "c1", 50.millis, 5.seconds.dilated, 0.0)
+            .withAutoReset(1400.millis.dilated)
+            .withSupervisorStrategy(OneForOneStrategy(maxNrOfRetries = 2, withinTimeRange = 2200.millis.dilated) {
+              case _: TestException => SupervisorStrategy.Restart
+            }))
+        supervisorWatcher.watch(supervisor)
+
+        supervisor ! BackoffSupervisor.GetCurrentChild
+        val c1 = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+        watch(c1)
+        c1 ! "boom"
+        expectTerminated(c1)
+
+        val c2 = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(c1)
+          ref
+        }
+
+        // Let c2 run past AutoReset (1400ms) while window 1's 2200ms timer is still ~600ms away
+        expectNoMessage(1550.millis.dilated)
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(0))
+
+        // Crash c2 at ~1600ms to open window 2 (closes at ~3800ms) with restartCount = 1; c3 AutoReset is at ~3050ms
+        watch(c2)
+        c2 ! "boom"
+        expectTerminated(c2)
+
+        val c3 = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(c2)
+          ref
+        }
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(1))
+
+        // Wait past window 1's stale 2200ms timer (~2400ms total), well before c3's 3050ms AutoReset and window 2's 3800ms end
+        expectNoMessage(750.millis.dilated)
+        supervisor ! BackoffSupervisor.GetRestartCount
+        expectMsg(BackoffSupervisor.RestartCount(1))
+
+        watch(c3)
+        c3 ! "boom"
+        expectTerminated(c3)
+
+        val c4 = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(c3)
+          ref
+        }
+        c4 ! "boom"
+        supervisorWatcher.expectTerminated(supervisor)
+      }
+    }
+
+    "reset restartCount when withinTimeRange elapses while a failed child is still stopping" in {
+      filterException[TestException] {
+        val enteringPostStop = new CountDownLatch(1)
+        val allowPostStopToFinish = new CountDownLatch(1)
+        val supervisor = create(
+          BackoffOpts
+            .onFailure(
+              SlowStoppingChild.props(testActor, enteringPostStop, allowPostStopToFinish),
+              "c1",
+              50.millis,
+              5.seconds.dilated,
+              0.0)
+            .withManualReset
+            .withSupervisorStrategy(OneForOneStrategy(maxNrOfRetries = 2, withinTimeRange = 1500.millis.dilated) {
+              case _: TestException => SupervisorStrategy.Restart
+            }))
+
+        def awaitNewChild(previous: ActorRef): ActorRef = awaitAssert {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          ref should !==(previous)
+          ref
+        }
+
+        try {
+          supervisor ! BackoffSupervisor.GetCurrentChild
+          val c1 = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          c1 ! "boom"
+          val c2 = awaitNewChild(c1)
+
+          // Second failure of the window: hold the child in postStop until the window has elapsed
+          c2 ! "boom-slow-stop"
+          enteringPostStop.await(10, TimeUnit.SECONDS) shouldBe true
+          expectNoMessage(1700.millis.dilated)
+          allowPostStopToFinish.countDown()
+
+          val c3 = awaitNewChild(c2)
+          supervisor ! BackoffSupervisor.GetRestartCount
+          expectMsg(BackoffSupervisor.RestartCount(0))
+
+          // The retry budget is fresh again, so another failure must not terminate the supervisor
+          c3 ! "boom"
+          awaitNewChild(c3)
+          supervisor ! BackoffSupervisor.GetRestartCount
+          expectMsg(BackoffSupervisor.RestartCount(1))
+        } finally {
+          allowPostStopToFinish.countDown()
+        }
+      }
+    }
+
+    "not reset restartCount when AutoReset expires while a failed child is still stopping" in {
+      filterException[TestException] {
+        def assertNoResetDuringSlowPostStop(useOnStop: Boolean): Unit = {
+          val enteringPostStop = new CountDownLatch(1)
+          val allowPostStopToFinish = new CountDownLatch(1)
+          val childProps = SlowStoppingChild.props(testActor, enteringPostStop, allowPostStopToFinish)
+          val supervisorWatcher = TestProbe()
+          val supervisor =
+            if (useOnStop)
+              create(
+                BackoffOpts
+                  .onStop(childProps, "c1", 50.millis, 5.seconds.dilated, 0.0)
+                  .withAutoReset(1500.millis.dilated)
+                  .withDefaultStoppingStrategy
+                  .withMaxNrOfRetries(2))
+            else
+              create(
+                BackoffOpts
+                  .onFailure(childProps, "c1", 50.millis, 5.seconds.dilated, 0.0)
+                  .withAutoReset(1500.millis.dilated)
+                  .withMaxNrOfRetries(2))
+          supervisorWatcher.watch(supervisor)
+
+          try {
+            supervisor ! BackoffSupervisor.GetCurrentChild
+            val c1 = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+            watch(c1)
+            c1 ! "boom"
+            expectTerminated(c1)
+
+            val c2 = awaitAssert {
+              supervisor ! BackoffSupervisor.GetCurrentChild
+              val ref = expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+              ref should !==(c1)
+              ref
+            }
+            awaitAssert {
+              supervisor ! BackoffSupervisor.GetRestartCount
+              expectMsg(BackoffSupervisor.RestartCount(1))
+            }
+
+            // Fail c2 well before its 1500ms AutoReset and hold it in postStop
+            c2 ! "boom-slow-stop"
+            enteringPostStop.await(10, TimeUnit.SECONDS) shouldBe true
+
+            // Let c2's 1500ms AutoReset timer fire while c2 is still terminating
+            expectNoMessage(1700.millis.dilated)
+          } finally {
+            allowPostStopToFinish.countDown()
+          }
+
+          awaitAssert {
+            supervisor ! BackoffSupervisor.GetRestartCount
+            expectMsg(BackoffSupervisor.RestartCount(2))
+          }
+
+          val c3 = awaitAssert {
+            supervisor ! BackoffSupervisor.GetCurrentChild
+            expectMsgType[BackoffSupervisor.CurrentChild].ref.get
+          }
+          c3 ! "boom"
+          supervisorWatcher.expectTerminated(supervisor)
+        }
+
+        assertNoResetDuringSlowPostStop(useOnStop = false)
+        assertNoResetDuringSlowPostStop(useOnStop = true)
       }
     }
   }

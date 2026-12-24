@@ -16,8 +16,8 @@ package org.apache.pekko.pattern.internal
 import scala.concurrent.duration.FiniteDuration
 
 import org.apache.pekko
-import pekko.actor.SupervisorStrategy.{ Directive, Escalate }
-import pekko.actor.{ Actor, ActorLogging, OneForOneStrategy, Props, SupervisorStrategy, Terminated }
+import pekko.actor.SupervisorStrategy.{ Directive, Escalate, Stop }
+import pekko.actor.{ Actor, ActorLogging, ActorRef, OneForOneStrategy, Props, SupervisorStrategy, Terminated }
 import pekko.annotation.InternalApi
 import pekko.pattern.{
   BackoffReset,
@@ -54,6 +54,11 @@ import pekko.pattern.{
   import BackoffSupervisor._
   import context.dispatcher
 
+  // Tracks a child stopped by supervisorStrategy on failure while its postStop/Terminated is in flight.
+  // Voluntary self-stops (context.stop(self)) leave this unset: an AutoReset that is handled before their
+  // Terminated still finds a child that did not fail.
+  private var terminatingChild: Option[ActorRef] = None
+
   override val supervisorStrategy: SupervisorStrategy = {
     val decider = super.supervisorStrategy.decider
     strategy match {
@@ -63,7 +68,12 @@ import pekko.pattern.{
             val defaultDirective: Directive =
               decider.applyOrElse(ex, (_: Any) => Escalate)
 
-            strategy.decider.applyOrElse(ex, (_: Any) => defaultDirective)
+            strategy.decider.applyOrElse(ex, (_: Any) => defaultDirective) match {
+              case stop: Stop =>
+                terminatingChild = Some(sender())
+                stop
+              case other => other
+            }
         }
       case s => s
     }
@@ -71,6 +81,7 @@ import pekko.pattern.{
 
   def onTerminated: Receive = {
     case Terminated(ref) if child.contains(ref) =>
+      terminatingChild = None
       child = None
       if (finalStopMessageReceived) {
         context.stop(self)
@@ -96,7 +107,11 @@ import pekko.pattern.{
 
   }
 
-  def receive: Receive = onTerminated.orElse(handleBackoff)
+  private def ignoreTerminatingChildAutoReset: Receive = {
+    case AutoResetRestartCount(c, _) if terminatingChild.contains(c) =>
+  }
+
+  def receive: Receive = onTerminated.orElse(ignoreTerminatingChildAutoReset).orElse(handleBackoff)
 
   protected def handleMessageToChild(msg: Any): Unit = child match {
     case Some(c) =>
