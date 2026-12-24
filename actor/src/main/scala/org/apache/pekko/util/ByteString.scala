@@ -313,46 +313,13 @@ object ByteString {
       -1
     }
 
-    private[pekko] override def indexOfFirstAndLast(
+    private[pekko] override def indexOfFirstAndLastUnchecked(
         firstByte: Byte,
         lastByte: Byte,
         lastOffset: Int,
         from: Int,
-        to: Int): Int = {
-      if (lastOffset <= 0) return -1
-      val start = math.max(from, 0)
-      val end = math.min(to, length - lastOffset)
-      if (start >= end) return -1
-      val searchLength = end - start
-      var offset = start
-      if (searchLength >= java.lang.Long.BYTES) {
-        val firstPattern = SWARUtil.compilePattern(firstByte)
-        val lastPattern = SWARUtil.compilePattern(lastByte)
-        val lastSwarOffset = end - java.lang.Long.BYTES
-        while (offset <= lastSwarOffset) {
-          val firstWord = SWARUtil.getLong(bytes, offset, ByteOrder.BIG_ENDIAN)
-          val lastWord = SWARUtil.getLong(bytes, offset + lastOffset, ByteOrder.BIG_ENDIAN)
-          val matched = SWARUtil.applyPattern(firstWord, firstPattern) & SWARUtil.applyPattern(lastWord, lastPattern)
-          if (matched != 0L) return offset + SWARUtil.getIndex(matched)
-          offset += java.lang.Long.BYTES
-        }
-        if (offset < end) {
-          // Positions in [lastSwarOffset, offset) were already checked with no matches,
-          // so any matching lane in [lastSwarOffset, end) lies in [offset, end).
-          val firstWord = SWARUtil.getLong(bytes, lastSwarOffset, ByteOrder.BIG_ENDIAN)
-          val lastWord = SWARUtil.getLong(bytes, lastSwarOffset + lastOffset, ByteOrder.BIG_ENDIAN)
-          val matched = SWARUtil.applyPattern(firstWord, firstPattern) & SWARUtil.applyPattern(lastWord, lastPattern)
-          if (matched != 0L) return lastSwarOffset + SWARUtil.getIndex(matched)
-        }
-        -1
-      } else {
-        while (offset < end) {
-          if (bytes(offset) == firstByte && bytes(offset + lastOffset) == lastByte) return offset
-          offset += 1
-        }
-        -1
-      }
-    }
+        to: Int): Int =
+      SWARUtil.indexOfFirstAndLast(bytes, firstByte, lastByte, lastOffset, from, to)
 
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
       elem match {
@@ -798,46 +765,15 @@ object ByteString {
 
     }
 
-    private[pekko] override def indexOfFirstAndLast(
+    private[pekko] override def indexOfFirstAndLastUnchecked(
         firstByte: Byte,
         lastByte: Byte,
         lastOffset: Int,
         from: Int,
         to: Int): Int = {
-      if (lastOffset <= 0) return -1
-      val start = math.max(from, 0)
-      val end = math.min(to, length - lastOffset)
-      if (start >= end) return -1
-      val searchLength = end - start
-      var offset = start
-      if (searchLength >= java.lang.Long.BYTES) {
-        val firstPattern = SWARUtil.compilePattern(firstByte)
-        val lastPattern = SWARUtil.compilePattern(lastByte)
-        val lastSwarOffset = end - java.lang.Long.BYTES
-        while (offset <= lastSwarOffset) {
-          val baseOffset = startIndex + offset
-          val firstWord = SWARUtil.getLong(bytes, baseOffset, ByteOrder.BIG_ENDIAN)
-          val lastWord = SWARUtil.getLong(bytes, baseOffset + lastOffset, ByteOrder.BIG_ENDIAN)
-          val matched = SWARUtil.applyPattern(firstWord, firstPattern) & SWARUtil.applyPattern(lastWord, lastPattern)
-          if (matched != 0L) return offset + SWARUtil.getIndex(matched)
-          offset += java.lang.Long.BYTES
-        }
-        if (offset < end) {
-          val baseOffset = startIndex + lastSwarOffset
-          val firstWord = SWARUtil.getLong(bytes, baseOffset, ByteOrder.BIG_ENDIAN)
-          val lastWord = SWARUtil.getLong(bytes, baseOffset + lastOffset, ByteOrder.BIG_ENDIAN)
-          val matched = SWARUtil.applyPattern(firstWord, firstPattern) & SWARUtil.applyPattern(lastWord, lastPattern)
-          if (matched != 0L) return lastSwarOffset + SWARUtil.getIndex(matched)
-        }
-        -1
-      } else {
-        while (offset < end) {
-          val baseOffset = startIndex + offset
-          if (bytes(baseOffset) == firstByte && bytes(baseOffset + lastOffset) == lastByte) return offset
-          offset += 1
-        }
-        -1
-      }
+      val index =
+        SWARUtil.indexOfFirstAndLast(bytes, firstByte, lastByte, lastOffset, startIndex + from, startIndex + to)
+      if (index == -1) -1 else index - startIndex
     }
 
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
@@ -1415,44 +1351,33 @@ object ByteString {
       }
     }
 
-    private[pekko] override def indexOfFirstAndLast(
+    private[pekko] override def indexOfFirstAndLastUnchecked(
         firstByte: Byte,
         lastByte: Byte,
         lastOffset: Int,
         from: Int,
         to: Int): Int = {
-      if (lastOffset <= 0) return -1
-      val start = math.max(from, 0)
-      val end = math.min(to, length - lastOffset)
-      if (start >= end) return -1
+      val firstLength = first.length
       // 1. Both bytes lie within `first`
-      val firstInteriorEnd = math.min(end, firstLength - lastOffset)
-      if (start < firstInteriorEnd) {
-        val idx = first.indexOfFirstAndLast(firstByte, lastByte, lastOffset, start, firstInteriorEnd)
-        if (idx >= 0) return idx
+      val interiorEnd = math.min(to, firstLength - lastOffset)
+      if (from < interiorEnd) {
+        val index = first.indexOfFirstAndLastUnchecked(firstByte, lastByte, lastOffset, from, interiorEnd)
+        if (index != -1) return index
       }
-      // 2. First byte lies in `first` and second byte lies in `second`
-      var p = math.max(start, firstLength - lastOffset)
-      val boundaryEnd = math.min(end, firstLength)
-      if (boundaryEnd - p >= java.lang.Long.BYTES) {
-        while (p < boundaryEnd) {
-          val hit = first.indexOf(firstByte, p, boundaryEnd)
-          if (hit == -1) p = boundaryEnd
-          else if (second.byteAtUnchecked(hit + lastOffset - firstLength) == lastByte) return hit
-          else p = hit + 1
-        }
-      } else {
-        while (p < boundaryEnd) {
-          if (first.byteAtUnchecked(p) == firstByte &&
-            second.byteAtUnchecked(p + lastOffset - firstLength) == lastByte) return p
-          p += 1
-        }
+      // 2. The first byte lies in `first` and the last byte in `second`: at most `lastOffset` positions
+      var i = math.max(from, firstLength - lastOffset)
+      val boundaryEnd = math.min(to, firstLength)
+      while (i < boundaryEnd) {
+        if (first.byteAtUnchecked(i) == firstByte &&
+          second.byteAtUnchecked(i + lastOffset - firstLength) == lastByte) return i
+        i += 1
       }
       // 3. Both bytes lie within `second`
-      if (end > firstLength) {
-        val secondStart = math.max(start - firstLength, 0)
-        val idx = second.indexOfFirstAndLast(firstByte, lastByte, lastOffset, secondStart, end - firstLength)
-        if (idx >= 0) return firstLength + idx
+      val secondFrom = math.max(from - firstLength, 0)
+      val secondTo = to - firstLength
+      if (secondFrom < secondTo) {
+        val index = second.indexOfFirstAndLastUnchecked(firstByte, lastByte, lastOffset, secondFrom, secondTo)
+        if (index != -1) return firstLength + index
       }
       -1
     }
@@ -2162,78 +2087,47 @@ object ByteString {
       -1
     }
 
-    private[pekko] override def indexOfFirstAndLast(
+    private[pekko] override def indexOfFirstAndLastUnchecked(
         firstByte: Byte,
         lastByte: Byte,
         lastOffset: Int,
         from: Int,
         to: Int): Int = {
-      if (lastOffset <= 0) return -1
-      val start = math.max(from, 0)
-      val end = math.min(to, length - lastOffset)
-      if (start >= end) return -1
-      val firstFrag = bytestrings(0)
       var fragIdx = 0
       var fragStart = 0
-      if (start >= firstFrag.length) {
-        val located = locateFragment(start)
+      if (from >= bytestrings(0).length) {
+        val located = locateFragment(from)
         fragIdx = (located >>> 32).toInt
         fragStart = located.toInt
       }
-      val numFrags = bytestrings.length
-      // Monotonic target cursor for cross-fragment second-byte lookups: keeps total steps O(N + numFrags)
-      var targetIdx = fragIdx
-      var targetStart = fragStart
-      while (fragIdx < numFrags && fragStart < end) {
+      // Fragment holding the last byte of a pair that crosses fragments. It only moves forward, so the whole search
+      // visits each fragment at most twice, however many fragments `lastOffset` spans.
+      var lastIdx = fragIdx
+      var lastStart = fragStart
+      while (fragStart < to) {
         val frag = bytestrings(fragIdx)
         val fragEnd = fragStart + frag.length
-        val pStart = math.max(start, fragStart)
-        val pEnd = math.min(end, fragEnd)
-        // 1. Both bytes lie within the current fragment: run two-byte SWAR directly on `frag`
-        val interiorEnd = math.min(pEnd, fragEnd - lastOffset)
-        if (pStart < interiorEnd) {
-          val subIdx =
-            frag.indexOfFirstAndLast(firstByte, lastByte, lastOffset, pStart - fragStart, interiorEnd - fragStart)
-          if (subIdx >= 0) return fragStart + subIdx
+        // 1. Both bytes lie within `frag`
+        val interiorFrom = math.max(from, fragStart)
+        val interiorEnd = math.min(to, fragEnd - lastOffset)
+        if (interiorFrom < interiorEnd) {
+          val index = frag.indexOfFirstAndLastUnchecked(
+            firstByte, lastByte, lastOffset, interiorFrom - fragStart, interiorEnd - fragStart)
+          if (index != -1) return fragStart + index
         }
-        // 2. First byte lies in `frag`, second byte lies in a subsequent fragment
-        var p = math.max(pStart, fragEnd - lastOffset)
-        if (p < pEnd) {
-          if (targetIdx <= fragIdx) {
-            targetIdx = fragIdx + 1
-            targetStart = fragEnd
-          }
-          if (pEnd - p >= java.lang.Long.BYTES) {
-            var localP = p - fragStart
-            val localEnd = pEnd - fragStart
-            while (localP < localEnd) {
-              val hitLocal = frag.indexOf(firstByte, localP, localEnd)
-              if (hitLocal == -1) {
-                localP = localEnd
-              } else {
-                val hitGlobal = fragStart + hitLocal
-                val secondPos = hitGlobal + lastOffset
-                while (secondPos >= targetStart + bytestrings(targetIdx).length) {
-                  targetStart += bytestrings(targetIdx).length
-                  targetIdx += 1
-                }
-                if (bytestrings(targetIdx).byteAtUnchecked(secondPos - targetStart) == lastByte) return hitGlobal
-                localP = hitLocal + 1
-              }
+        // 2. The first byte lies in `frag` and the last byte in a later fragment: at most `lastOffset` positions
+        var i = math.max(interiorFrom, fragEnd - lastOffset)
+        val boundaryEnd = math.min(to, fragEnd)
+        while (i < boundaryEnd) {
+          if (frag.byteAtUnchecked(i - fragStart) == firstByte) {
+            val lastPos = i + lastOffset
+            while (lastPos >= lastStart + bytestrings(lastIdx).length) {
+              lastStart += bytestrings(lastIdx).length
+              lastIdx += 1
             }
-          } else {
-            while (p < pEnd) {
-              if (frag.byteAtUnchecked(p - fragStart) == firstByte) {
-                val secondPos = p + lastOffset
-                while (secondPos >= targetStart + bytestrings(targetIdx).length) {
-                  targetStart += bytestrings(targetIdx).length
-                  targetIdx += 1
-                }
-                if (bytestrings(targetIdx).byteAtUnchecked(secondPos - targetStart) == lastByte) return p
-              }
-              p += 1
-            }
+            if (bytestrings(lastIdx).byteAtUnchecked(lastPos - lastStart) == lastByte) return i
           }
+          i += 1
         }
         fragStart = fragEnd
         fragIdx += 1
@@ -2649,32 +2543,37 @@ object ByteString {
    * such that `this(p) == firstByte && this(p + lastOffset) == lastByte`, or `-1` if none exists.
    * Requires `lastOffset >= 1` (returns `-1` when `lastOffset <= 0`).
    *
-   * Concrete subclasses override this with an 8-byte two-byte SWAR joint filter so callers
-   * searching high-false-start multi-byte delimiters (e.g. `\r\n`, `\r\n\r\n`, `\n\n`, or
-   * protocol/multipart boundaries) can opt in without adding overhead to `indexOfSlice`.
+   * This checks both bytes of 8 positions at a time, so occurrences of `firstByte` alone do not stop the search.
+   * Prefer it to `indexOf(firstByte)` for multi-byte delimiters whose first byte is frequent in the data
+   * (e.g. `\r\n\r\n`, or a multipart boundary). It reads twice as much memory, so `indexOf` stays faster when
+   * the first byte is rare, which is why `indexOfSlice` does not use it.
    */
   @InternalApi
-  private[pekko] def indexOfFirstAndLast(
+  private[pekko] final def indexOfFirstAndLast(
       firstByte: Byte,
       lastByte: Byte,
       lastOffset: Int,
       from: Int,
-      to: Int): Int = {
+      to: Int): Int =
     if (lastOffset <= 0) -1
     else {
       val start = math.max(from, 0)
       val end = math.min(to, length - lastOffset)
       if (start >= end) -1
-      else {
-        var i = start
-        while (i < end) {
-          if (byteAtUnchecked(i) == firstByte && byteAtUnchecked(i + lastOffset) == lastByte) return i
-          i += 1
-        }
-        -1
-      }
+      else indexOfFirstAndLastUnchecked(firstByte, lastByte, lastOffset, start, end)
     }
-  }
+
+  /**
+   * INTERNAL API: [[indexOfFirstAndLast]] without range checks.
+   * Requires `lastOffset >= 1` and `0 <= from < to <= length - lastOffset`.
+   */
+  @InternalApi
+  private[pekko] def indexOfFirstAndLastUnchecked(
+      firstByte: Byte,
+      lastByte: Byte,
+      lastOffset: Int,
+      from: Int,
+      to: Int): Int
 
   override def indexOfSlice[B >: Byte](slice: scala.collection.Seq[B], from: Int): Int =
     slice match {

@@ -159,6 +159,60 @@ private[pekko] object SWARUtil {
     else (java.lang.Long.SIZE - 1 - java.lang.Long.numberOfTrailingZeros(word)) >>> 3
 
   /**
+   * Finds the smallest index `p` in `[from, to)` such that
+   * `array(p) == firstByte && array(p + lastOffset) == lastByte`, or returns -1 if none exists.
+   * Does not range check - assumes that `0 <= from` and `to + lastOffset <= array.length`.
+   *
+   * @param array      the byte array to search
+   * @param firstByte  the byte to find at `p`
+   * @param lastByte   the byte to find at `p + lastOffset`
+   * @param lastOffset the distance between the two bytes
+   * @param from       the first index to check (inclusive)
+   * @param to         the last index to check (exclusive)
+   * @return the smallest matching index in `array`, or -1
+   */
+  def indexOfFirstAndLast(
+      array: Array[Byte],
+      firstByte: Byte,
+      lastByte: Byte,
+      lastOffset: Int,
+      from: Int,
+      to: Int): Int = {
+    val lastWordIndex = to - java.lang.Long.BYTES
+    var i = from
+    if (i <= lastWordIndex) {
+      val firstPattern = compilePattern(firstByte)
+      val lastPattern = compilePattern(lastByte)
+      while (i <= lastWordIndex) {
+        val matches = applyPatterns(array, firstPattern, lastPattern, lastOffset, i)
+        if (matches != 0L) return i + getIndex(matches)
+        i += java.lang.Long.BYTES
+      }
+      if (i < to) {
+        // The final word overlaps the previous one. The positions they share did not match, so the first match in it
+        // is still the smallest one.
+        val matches = applyPatterns(array, firstPattern, lastPattern, lastOffset, lastWordIndex)
+        if (matches != 0L) return lastWordIndex + getIndex(matches)
+      }
+    } else {
+      while (i < to) {
+        if (array(i) == firstByte && array(i + lastOffset) == lastByte) return i
+        i += 1
+      }
+    }
+    -1
+  }
+
+  /** Has the highest bit set in each byte where both the word at `index` and the one `lastOffset` later match. */
+  private def applyPatterns(
+      array: Array[Byte], firstPattern: Long, lastPattern: Long, lastOffset: Int, index: Int): Long =
+    // a byte of the combined word is zero only where both bytes match
+    applyPattern(
+      (getLong(array, index, ByteOrder.BIG_ENDIAN) ^ firstPattern) |
+      (getLong(array, index + lastOffset, ByteOrder.BIG_ENDIAN) ^ lastPattern),
+      0L)
+
+  /**
    * Returns the long value at the specified index in the given byte array.
    * Uses big-endian byte order. Uses a VarHandle byte array view if supported.
    * Does not range check - assumes caller has checked bounds.
