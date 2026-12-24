@@ -2456,7 +2456,7 @@ private[pekko] object TakeWithin {
 
   override def createLogic(attr: Attributes) =
     new GraphStageLogic(shape) with InHandler with OutHandler {
-      private val hasCustomEnclosingSupervision = InflightSources.hasCustomSupervision(attr)
+      private val enclosingDecider = InflightSources.enclosingDecider(attr)
       var attempt = 0
       private var javaRecoveryStream: java.util.stream.BaseStream[T, ?] = _
 
@@ -2498,12 +2498,14 @@ private[pekko] object TakeWithin {
                           attempt += 1
                           switchTo(source)
                       }
-                    case iterableSource: IterableSource[T @unchecked]
-                        if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
-                      emitMultiple(out, iterableSource.elements, () => completeStage())
-                    case iteratorSource: IteratorSource[T @unchecked]
-                        if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
-                      emitMultiple(out, iteratorSource.createIterator(), () => completeStage())
+                    case iterableSource: IterableSource[T @unchecked] =>
+                      emitAll(
+                        InflightSources.iteratorSource(
+                          source,
+                          () => iterableSource.elements.iterator,
+                          enclosingDecider))
+                    case iteratorSource: IteratorSource[T @unchecked] =>
+                      emitAll(InflightSources.iteratorSource(source, iteratorSource.createIterator, enclosingDecider))
                     case rangeSource: RangeSource[T @unchecked] =>
                       emitMultiple(out, rangeSource.range.iterator.asInstanceOf[Iterator[T]], () => completeStage())
                     case repeatSource: RepeatSource[T @unchecked] =>
@@ -2524,6 +2526,20 @@ private[pekko] object TakeWithin {
           }
         } else
           failStage(ex)
+      }
+
+      // As with the other value-presented sources, a failure here fails the stage and is not recovered again.
+      private def emitAll(recovery: InflightSources.InflightSource[T]): Unit = {
+        val handler = new OutHandler {
+          override def onPull(): Unit =
+            if (recovery.hasNext) {
+              push(out, recovery.next())
+              if (recovery.isClosed) completeStage()
+            } else completeStage()
+        }
+        setHandler(out, handler)
+        if (isAvailable(out)) handler.onPull()
+        else if (recovery.isClosed) completeStage()
       }
 
       def switchTo(source: Graph[SourceShape[T], M]): Unit = {

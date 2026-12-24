@@ -57,7 +57,7 @@ import pekko.util.OptionVal
 
   override def createLogic(enclosingAttributes: Attributes) =
     new GraphStageLogic(shape) with OutHandler with InHandler {
-      private val hasCustomEnclosingSupervision = InflightSources.hasCustomSupervision(enclosingAttributes)
+      private val enclosingDecider = InflightSources.enclosingDecider(enclosingAttributes)
       var sources = Set.empty[SubSinkInlet[T]]
       var pendingSingleSources = 0
       var pendingInflightSources = 0
@@ -96,6 +96,10 @@ import pekko.util.OptionVal
           case single: SingleSource[T] @unchecked =>
             push(out, single.elem)
             removeSource(single)
+          case supervised: InflightSupervisedIteratorSource[T] @unchecked if !supervised.hasNext =>
+            // Supervision skipped all the elements that were left, so serve the demand from the next source.
+            removeSource(supervised)
+            if (queue.nonEmpty && isAvailable(out)) pushOut()
           case inflight: InflightSource[T] @unchecked =>
             push(out, inflight.next())
             if (inflight.isClosed) removeSource(inflight)
@@ -137,12 +141,12 @@ import pekko.util.OptionVal
                   case Some(elem) => addCompletedFutureElem(elem)
                   case None       => addPendingFutureElem(future)
                 }
-              case iterable: IterableSource[T] @unchecked
-                  if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
-                addInflightIteratorSource(iterable.elements.iterator)
-              case iterator: IteratorSource[T] @unchecked
-                  if !InflightSources.usesCustomSupervision(source, hasCustomEnclosingSupervision) =>
-                addInflightIteratorSource(iterator.createIterator())
+              case iterable: IterableSource[T] @unchecked =>
+                addInflightIteratorSource(
+                  InflightSources.iteratorSource(source, () => iterable.elements.iterator, enclosingDecider))
+              case iterator: IteratorSource[T] @unchecked =>
+                addInflightIteratorSource(
+                  InflightSources.iteratorSource(source, iterator.createIterator, enclosingDecider))
               case range: RangeSource[T] @unchecked                         => addInflightRangeSource(range.range)
               case repeat: RepeatSource[T] @unchecked                       => addInflightRepeatSource(repeat.elem)
               case javaStream: JavaStreamSource[T, ?] @unchecked            => addInflightJavaStreamSource(javaStream)
@@ -176,8 +180,9 @@ import pekko.util.OptionVal
         }
       }
 
-      private def addInflightIteratorSource(iterator: Iterator[T]): Unit =
-        if (iterator.hasNext) addInflightSource(new InflightIteratorSource[T](iterator))
+      private def addInflightIteratorSource(inflight: InflightSource[T]): Unit =
+        // Before an immediate push, also check that supervision does not skip everything that is left.
+        if (!inflight.isClosed && (!isAvailable(out) || queue.nonEmpty || inflight.hasNext)) addInflightSource(inflight)
 
       private def addInflightRangeSource(range: immutable.Range): Unit =
         if (range.nonEmpty) addInflightSource(new InflightRangeSource[T](range))

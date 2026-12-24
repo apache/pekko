@@ -27,7 +27,7 @@ import scala.util.{ Success, Try }
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.stream.{ ActorAttributes, Attributes, Graph, SourceShape, Supervision }
-import pekko.stream.impl.{ AtomicTraversalBuilder, LinearTraversalBuilder, TraversalBuilder }
+import pekko.stream.impl.{ AtomicTraversalBuilder, LinearTraversalBuilder, ReactiveStreamsCompliance }
 import pekko.util.OptionVal
 
 /**
@@ -41,32 +41,51 @@ import pekko.util.OptionVal
 private[fusing] object InflightSources {
 
   @tailrec
-  private def hasCustomSupervision(attrs: List[Attributes.Attribute]): Boolean =
-    attrs match {
-      case (strategy: ActorAttributes.SupervisionStrategy) :: _ =>
-        strategy.decider ne Supervision.stoppingDecider
-      case _ :: tail => hasCustomSupervision(tail)
-      case Nil       => false
+  private def findDecider(attributes: List[Attributes.Attribute]): Supervision.Decider =
+    attributes match {
+      case (strategy: ActorAttributes.SupervisionStrategy) :: _ => strategy.decider
+      case _ :: tail                                            => findDecider(tail)
+      case Nil                                                  => null
     }
 
-  private[fusing] def hasCustomSupervision(attrs: Attributes): Boolean =
-    hasCustomSupervision(attrs.attributeList)
+  /** The decider of the stage that wants to run a value-presented source without materializing it. */
+  private[fusing] def enclosingDecider(attributes: Attributes): Supervision.Decider = {
+    val decider = findDecider(attributes.attributeList)
+    if (decider eq null) Supervision.stoppingDecider else decider
+  }
 
-  private[fusing] def usesCustomSupervision(
+  /**
+   * The decider that a value-presented `source` would use if it was materialized: the attributes closest to
+   * the source win, as they do when a traversal is materialized.
+   */
+  private def effectiveDecider(
       source: Graph[SourceShape[?], ?],
-      enclosingHasCustomSupervision: Boolean): Boolean =
-    enclosingHasCustomSupervision || hasCustomSupervisionInBuilder(source.traversalBuilder)
-
-  private def hasCustomSupervisionInBuilder(tb: TraversalBuilder): Boolean =
-    hasCustomSupervision(tb.attributes) ||
-    (tb match {
-      case l: LinearTraversalBuilder =>
-        l.pendingBuilder match {
-          case OptionVal.Some(a: AtomicTraversalBuilder) => hasCustomSupervision(a.attributes)
-          case _                                         => false
+      enclosing: Supervision.Decider): Supervision.Decider = {
+    val builder = source.traversalBuilder
+    val inner = builder match {
+      case linear: LinearTraversalBuilder =>
+        linear.pendingBuilder match {
+          case OptionVal.Some(atomic: AtomicTraversalBuilder) => findDecider(atomic.attributes.attributeList)
+          case _                                              => null
         }
-      case _ => false
-    })
+      case _ => null
+    }
+    val decider = if (inner eq null) findDecider(builder.attributes.attributeList) else inner
+    if (decider eq null) enclosing else decider
+  }
+
+  /**
+   * Runs the iterator of an `IterableSource` or `IteratorSource` with the supervision that `source` would use
+   * if it was materialized.
+   */
+  private[fusing] def iteratorSource[T](
+      source: Graph[SourceShape[?], ?],
+      createIterator: () => Iterator[T],
+      enclosing: Supervision.Decider): InflightSource[T] = {
+    val decider = effectiveDecider(source, enclosing)
+    if (decider eq Supervision.stoppingDecider) new InflightIteratorSource[T](createIterator())
+    else new InflightSupervisedIteratorSource[T](createIterator, decider)
+  }
 
   /**
    * Common base. The optimized value-presented variants below have no
@@ -89,6 +108,61 @@ private[fusing] object InflightSources {
     override def hasNext: Boolean = iterator.hasNext
     override def next(): T = iterator.next()
     override def isClosed: Boolean = !hasNext
+  }
+
+  /**
+   * Applies a supervision decider in the same way as the `IteratorSource` stage. `isClosed` only looks for a
+   * next element, while `hasNext` also takes it from the iterator, because a decider that skips a failing
+   * element can find that there is nothing left. Call `hasNext` only when there is demand.
+   */
+  private[fusing] final class InflightSupervisedIteratorSource[T](
+      createIterator: () => Iterator[T],
+      decider: Supervision.Decider) extends InflightSource[T] {
+    private var iterator: Iterator[T] = _
+    private var taken: T = _
+    private var exhausted = false
+
+    override def hasNext: Boolean = isTaken || advance(take = true)
+    override def next(): T =
+      if (hasNext) {
+        val elem = taken
+        taken = null.asInstanceOf[T]
+        elem
+      } else throw new NoSuchElementException("next called after completion")
+    override def isClosed: Boolean = !isTaken && !advance(take = false)
+
+    private def isTaken: Boolean = taken != null
+
+    private def advance(take: Boolean): Boolean =
+      !exhausted && {
+        val found =
+          try tryAdvance(take)
+          catch {
+            case NonFatal(ex) =>
+              decider(ex) match {
+                case Supervision.Stop => throw ex
+                // Without an iterator there is nothing to resume.
+                case Supervision.Resume  => (iterator ne null) && tryAdvance(take)
+                case Supervision.Restart =>
+                  iterator = createIterator()
+                  tryAdvance(take)
+              }
+          }
+        exhausted = !found
+        found
+      }
+
+    private def tryAdvance(take: Boolean): Boolean = {
+      if (iterator eq null) iterator = createIterator()
+      iterator.hasNext && {
+        if (take) {
+          val elem = iterator.next()
+          ReactiveStreamsCompliance.requireNonNullElement(elem)
+          taken = elem
+        }
+        true
+      }
+    }
   }
 
   /**

@@ -446,5 +446,31 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
         .failed
         .futureValue shouldBe a[BoomException]
     }
+
+    "emit the elements before a failure when a custom decider stops an iterator source" in {
+      val logged = new AtomicInteger(0)
+      val logAndStop: Supervision.Decider = _ => {
+        logged.incrementAndGet()
+        Supervision.Stop
+      }
+      val failing = Source
+        .fromIterator(() => Iterator(1, 2, 3, 4).map(v => if (v == 4) throw new BoomException else v))
+        .withAttributes(ActorAttributes.supervisionStrategy(logAndStop))
+      val probe = Source.single(failing).flatMapConcat(2, identity).runWith(TestSink[Int]())
+      (1 to 3).foreach(probe.requestNext(_))
+      probe.request(1).expectError() shouldBe a[BoomException]
+      logged.get() should ===(1)
+    }
+
+    "continue with the next source when supervision skips the last elements of an iterator" in {
+      def failing(elems: Int*) = Source
+        .fromIterator(() => elems.iterator.map(v => if (v < 0) throw new BoomException else v))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source(List(failing(1, -1), failing(-1), failing(-1, 2), failing(3)))
+        .flatMapConcat(2, identity)
+        .runWith(Sink.seq)
+        .futureValue
+        .sorted should ===(Seq(1, 2, 3))
+    }
   }
 }

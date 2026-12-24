@@ -872,5 +872,30 @@ class FlowRecoverWithSpec
         .failed
         .futureValue should ===(ex)
     }
+
+    "fail without recovering again when a custom decider stops a recovery iterator" in {
+      val recoveries = new AtomicInteger(0)
+      val stop: Supervision.Decider = _ => Supervision.Stop
+      val probe = Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable =>
+          recoveries.incrementAndGet()
+          Source.fromIterator(() => Iterator(1, 2).map(v => if (v == 2) throw ex else v))
+        }
+        .withAttributes(ActorAttributes.supervisionStrategy(stop))
+        .runWith(TestSink[Int]())
+      probe.requestNext(1)
+      probe.request(1).expectError(ex)
+      recoveries.get() should ===(1)
+    }
+
+    "complete without demand when the recovery iterator is empty" in {
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => Source.fromIterator(() => Iterator.empty) }
+        .runWith(TestSink[Int]())
+        .ensureSubscription()
+        .expectComplete()
+    }
   }
 }
