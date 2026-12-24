@@ -17,6 +17,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.Attributes
 import pekko.stream.Attributes.Attribute
+import pekko.stream.impl.fusing.GraphInterpreter
 import pekko.stream.scaladsl.AttributesSpec.{ WhateverAttribute, whateverAttribute }
 import pekko.stream.testkit.StreamSpec
 
@@ -26,6 +27,14 @@ class FromMaterializerSpec extends StreamSpec {
   val myAttributes = Attributes(MyAttribute())
 
   "Source.fromMaterializer" should {
+
+    "expose the current interpreter" in {
+      val source = Source.fromMaterializer { (mat, _) =>
+        Source.single(GraphInterpreter.currentInterpreter.materializer eq mat)
+      }
+
+      source.runWith(Sink.head).futureValue shouldBe true
+    }
 
     "expose materializer" in {
       val source = Source.fromMaterializer { (mat, _) =>
@@ -127,6 +136,14 @@ class FromMaterializerSpec extends StreamSpec {
 
   "Flow.fromMaterializer" should {
 
+    "expose the current interpreter" in {
+      val flow = Flow.fromMaterializer { (mat, _) =>
+        Flow.fromSinkAndSource(Sink.ignore, Source.single(GraphInterpreter.currentInterpreter.materializer eq mat))
+      }
+
+      Source.empty.via(flow).runWith(Sink.head).futureValue shouldBe true
+    }
+
     "expose materializer" in {
       val flow = Flow.fromMaterializer { (mat, _) =>
         Flow.fromSinkAndSource(Sink.ignore, Source.single(mat.isShutdown))
@@ -226,6 +243,14 @@ class FromMaterializerSpec extends StreamSpec {
   }
 
   "Sink.fromMaterializer" should {
+
+    "expose the current interpreter" in {
+      val sink = Sink.fromMaterializer { (mat, _) =>
+        Sink.fold(GraphInterpreter.currentInterpreter.materializer eq mat)((acc, _: NotUsed) => acc)
+      }
+
+      Source.empty.runWith(sink).flatten.futureValue shouldBe true
+    }
 
     "expose materializer" in {
       val sink = Sink.fromMaterializer { (mat, _) =>

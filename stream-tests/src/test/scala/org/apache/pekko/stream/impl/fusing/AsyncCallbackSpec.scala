@@ -13,7 +13,10 @@
 
 package org.apache.pekko.stream.impl.fusing
 
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+
 import scala.concurrent.{ Await, Future, Promise }
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.Done
@@ -23,7 +26,8 @@ import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.stream.stage._
 import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
-import pekko.testkit.{ PekkoSpec, TestProbe }
+import pekko.stream.testkit.scaladsl.TestSink
+import pekko.testkit._
 
 class AsyncCallbackSpec extends PekkoSpec("""
     pekko.stream.materializer.debug.fuzzing-mode = off
@@ -140,6 +144,48 @@ class AsyncCallbackSpec extends PekkoSpec("""
       out.expectComplete()
 
       probe.expectMsg(Stopped)
+    }
+
+    "keep the order of events invoked before, during and after the start" in {
+      val probe = TestProbe()
+      val starting = new CountDownLatch(1)
+      val continue = new CountDownLatch(1)
+      val stage = new GraphStageWithMaterializedValue[SourceShape[Int], AsyncCallback[Int]] {
+        private val out = Outlet[Int]("out")
+        override val shape: SourceShape[Int] = SourceShape(out)
+
+        override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, AsyncCallback[Int]) = {
+          var callback: AsyncCallback[Int] = null
+          val logic = new GraphStageLogic(shape) with OutHandler {
+            callback = getAsyncCallback[Int](probe.ref ! _)
+            (0 until 10).foreach(callback.invoke)
+
+            override def preStart(): Unit = {
+              callback.invoke(10)
+              starting.countDown()
+              continue.await(10.seconds.dilated.toMillis, TimeUnit.MILLISECONDS)
+            }
+            override def onPull(): Unit = ()
+            setHandler(out, this)
+          }
+          (logic, callback)
+        }
+      }
+
+      val (callback, out) = Source
+        .fromGraph(stage)
+        .toMat(TestSink[Int]())(Keep.both)
+        // Events that the actor dispatches to itself give way to its mailbox after each step.
+        .withAttributes(ActorAttributes.syncProcessingLimit(1))
+        .run()
+
+      try {
+        starting.await(3.seconds.dilated.toMillis, TimeUnit.MILLISECONDS) shouldBe true
+        (11 to 20).foreach(callback.invoke)
+      } finally continue.countDown()
+
+      (0 to 20).foreach(n => probe.expectMsg(n))
+      out.cancel()
     }
 
     "fail the feedback future if stage is stopped" in {
