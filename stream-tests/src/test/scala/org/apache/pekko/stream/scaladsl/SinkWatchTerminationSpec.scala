@@ -29,7 +29,7 @@ import org.apache.pekko
 import pekko.Done
 import pekko.stream._
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
-import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
+import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
 import pekko.stream.testkit.scaladsl.TestSource
 
 class SinkWatchTerminationSpec extends StreamSpec {
@@ -537,6 +537,21 @@ class SinkWatchTerminationSpec extends StreamSpec {
       Source.failed[Int](new RuntimeException("upstream")).runWith(watched).futureValue shouldBe Done
     }
 
+    "cancel at once like Sink.cancelled when the cancellation strategy has a delay" in {
+      import Attributes.CancellationStrategy
+      import CancellationStrategy.{ AfterDelay, PropagateFailure }
+      val upstream = TestPublisher.manualProbe[Int]()
+      val done = Source
+        .fromPublisher(upstream)
+        .runWith(
+          Sink
+            .cancelled[Int]
+            .watchTermination(Keep.right)
+            .withAttributes(Attributes(CancellationStrategy(AfterDelay(1.hour, PropagateFailure)))))
+      upstream.expectSubscription().expectCancellation()
+      done.futureValue shouldBe Done
+    }
+
     "watch empty Sink.combine like Sink.cancelled without losing its empty collection" in {
       val empty = Sink.combine[Int, Int, Future[Done]](Seq.empty)(Broadcast[Int](_))
       val (pending, (results, done)) = Source.maybe[Int].toMat(empty.watchTermination(Keep.both))(Keep.both).run()
@@ -923,9 +938,12 @@ class SinkWatchTerminationSpec extends StreamSpec {
           }
       }
 
+      val delayedCancel = Attributes(
+        Attributes.CancellationStrategy(
+          Attributes.CancellationStrategy.AfterDelay(5.seconds, Attributes.CancellationStrategy.PropagateFailure)))
       val (probe, done) = TestSource[Int]()
         .toMat(Sink.fromGraph(cancellingSink).watchTermination(Keep.right))(Keep.both)
-        .withAttributes(Attributes.cancellationStrategy(Attributes.CancellationStrategy.AfterDelay(5.seconds)))
+        .withAttributes(delayedCancel)
         .run()
 
       probe.sendNext(1)

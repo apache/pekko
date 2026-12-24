@@ -53,10 +53,6 @@ import org.apache.pekko.util.OptionVal
         case MaterializeAtomic(cancel: CancelSink, outToSlots) =>
           val stage = new CancelledSinkStage(cancel.shape)
           steps += MaterializeAtomic(GraphStageModule(cancel.shape, cancel.attributes, stage), outToSlots)
-        case MaterializeAtomic(module: GraphStageModule[?, ?], outToSlots)
-            if module.stage.getClass.getName == "org.apache.pekko.stream.impl.fusing.GraphStages$CancelledSink$" =>
-          val stage = new CancelledSinkStage(module.shape.asInstanceOf[SinkShape[Any]])
-          steps += MaterializeAtomic(GraphStageModule(module.shape, module.attributes, stage), outToSlots)
         case EnterIsland(SinkModuleIslandTag) => steps += EnterIsland(GraphStageTag)
         case other                            => steps += other
       }
@@ -116,7 +112,12 @@ import org.apache.pekko.util.OptionVal
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new GraphStageLogic(shape) {
         setHandler(shape.in, eagerTerminateInput)
-        override def preStart(): Unit = cancel(shape.in)
+        override def preStart(): Unit = {
+          // CancelSink ignores the inherited strategy and cancels at once, so a watched one must not
+          // drain its upstream during a CancellationStrategy.AfterDelay.
+          attributes = attributes.and(Attributes.CancellationStrategy.Default)
+          cancel(shape.in)
+        }
       }
   }
 
