@@ -750,62 +750,79 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
 class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGraphStageDeferredCloseSpec.config) {
 
+  private def expectInputsCancelled(harness: DeferredCloseHarness, failure: Throwable, useLegacyActor: Boolean): Unit =
+    if (useLegacyActor) {
+      // The actor cancels its inputs without a cause.
+      harness.plainIn.expectCancellation()
+      harness.cipherIn.expectCancellation()
+    } else {
+      harness.plainIn.expectCancellationWithCause(failure)
+      harness.cipherIn.expectCancellationWithCause(failure)
+    }
+
   "TlsGraphStage deferred close handling" must {
 
-    "reset the delegated task budget between pumps" in {
-      assertAllStagesStopped {
-        val harness = newHarness(requestWrapOnSubsequentUnwrap = false)
-        harness.engine.pendingDelegatedTasks = 1024
-        finishInitialHandshake(harness)
-        harness.engine.delegatedTasksRun shouldBe 1024
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"reset the delegated task budget between pumps ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(requestWrapOnSubsequentUnwrap = false, useLegacyActor = useLegacyActor)
+          harness.engine.pendingDelegatedTasks = 1024
+          finishInitialHandshake(harness)
+          harness.engine.delegatedTasksRun shouldBe 1024
 
-        harness.engine.pendingDelegatedTasks = 1024
-        harness.cipherIn.sendNext(TlsRecord)
-        awaitAssert(harness.engine.delegatedTasksRun shouldBe 2048)
-        harness.engine.unwrapCount shouldBe 2
+          harness.engine.pendingDelegatedTasks = 1024
+          harness.cipherIn.sendNext(TlsRecord)
+          awaitAssert(harness.engine.delegatedTasksRun shouldBe 2048)
+          harness.engine.unwrapCount shouldBe 2
 
-        harness.plainOut.cancel()
-        harness.plainIn.expectCancellation()
-        harness.cipherIn.expectCancellation()
-        harness.cipherOut.expectComplete()
+          harness.plainOut.cancel()
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+          harness.cipherOut.expectComplete()
+        }
       }
     }
 
-    "fail without executing a delegated task beyond the pump limit" in {
-      assertAllStagesStopped {
-        val harness = newHarness()
-        harness.engine.pendingDelegatedTasks = 1025
-        harness.plainOut.request(1)
-        harness.cipherIn.sendNext(TlsRecord)
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"fail without executing a delegated task beyond the pump limit ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(useLegacyActor = useLegacyActor)
+          harness.engine.pendingDelegatedTasks = 1025
+          harness.plainOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
 
-        val failure = harness.plainOut.expectError()
-        failure shouldBe a[IllegalStateException]
-        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.plainIn.expectCancellationWithCause(failure)
-        harness.cipherIn.expectCancellationWithCause(failure)
-        harness.engine.delegatedTasksRun shouldBe 1024
-        harness.engine.wrapCalls shouldBe 0
+          val failure = harness.plainOut.expectError()
+          failure shouldBe a[IllegalStateException]
+          failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          expectInputsCancelled(harness, failure, useLegacyActor)
+          harness.engine.delegatedTasksRun shouldBe 1024
+          harness.engine.wrapCalls shouldBe 0
+        }
       }
     }
 
-    "count delegated tasks across consecutive engine operations in the same pump" in {
-      assertAllStagesStopped {
-        val harness = newHarness()
-        harness.engine.handshakeRecordSize = TlsRecord.size
-        harness.engine.delegatedTasksPerUnwrap = 600
-        harness.plainOut.request(1)
-        // One upstream element, replayed within the same pump after the first unwrap finishes the handshake.
-        harness.cipherIn.sendNext(TlsRecord ++ TlsRecord)
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"count delegated tasks across consecutive engine operations in the same pump ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(useLegacyActor = useLegacyActor)
+          harness.engine.handshakeRecordSize = TlsRecord.size
+          harness.engine.delegatedTasksPerUnwrap = 600
+          harness.plainOut.request(1)
+          // One upstream element, replayed within the same pump after the first unwrap finishes the handshake.
+          harness.cipherIn.sendNext(TlsRecord ++ TlsRecord)
 
-        val failure = harness.plainOut.expectError()
-        failure shouldBe a[IllegalStateException]
-        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.plainIn.expectCancellationWithCause(failure)
-        harness.cipherIn.expectCancellationWithCause(failure)
-        harness.engine.unwrapCount shouldBe 2
-        harness.engine.delegatedTasksRun shouldBe 1024
+          val failure = harness.plainOut.expectError()
+          failure shouldBe a[IllegalStateException]
+          failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          expectInputsCancelled(harness, failure, useLegacyActor)
+          harness.engine.unwrapCount shouldBe 2
+          harness.engine.delegatedTasksRun shouldBe 1024
+        }
       }
     }
 
