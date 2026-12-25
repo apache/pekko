@@ -26,6 +26,12 @@ release. Changes that only affect tests, documentation or the build are not list
 
 ### Behavior Changes
 
+* Streams: in the Java DSL, `withAttributes` on a `FlowWithContext` now replaces the attributes of the wrapped flow,
+  as in the Scala DSL, instead of adding an enclosing scope in which the attributes of the wrapped flow won.
+  `named`, `async` and `addAttributes` keep the existing attributes and give the new ones precedence.
+  To keep a setting on one stage, set it on that stage before composing it with `via`.
+  `SourceWithContext.getAttributes` in the Java DSL now returns the attributes that were set on the context source.
+  ([PR3943](https://github.com/apache/pekko/pull/3943))
 * Streams: `wireTap(f)` now calls `f` synchronously before forwarding each element while the tap is active.
   A slow callback can delay downstream delivery. Previously, the tap could skip intermediate elements
   when it had no demand. The `wireTap(Sink)` overload is unchanged.
@@ -277,6 +283,8 @@ release. Changes that only affect tests, documentation or the build are not list
 
 ### Additions
 
+* Streams: `addAttributes`, `named` and all `async` overloads of `SourceWithContext` and `FlowWithContext` now return
+  the context type in both DSLs, so that further context operators can be chained ([PR3943](https://github.com/apache/pekko/pull/3943))
 * Named `CircuitBreaker` lookup (`CircuitBreaker.apply(id)` and `CircuitBreaker.lookup(id, system)`) now accepts any
   `ClassicActorSystemProvider` (including classic and typed `ActorSystem` instances) instead of requiring
   `ExtendedActorSystem`. Binary compatibility is preserved via deprecated `ExtendedActorSystem` overloads
