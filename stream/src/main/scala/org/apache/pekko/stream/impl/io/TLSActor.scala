@@ -488,6 +488,8 @@ import pekko.util.ByteString
                 s"remaining=${transportInBuffer.remaining}, out=${userOutBuffer.position()}, " +
                 "(https://github.com/apache/pekko/issues/442)")
             }
+            // The wrap can complete a renegotiation, so emit plaintext of the current session before it.
+            if (sessionEstablished && userOutBuffer.position() > 0) flushToUser()
             transportInChoppingBlock.putBack(transportInBuffer)
           case FINISHED =>
             flushToUser()
