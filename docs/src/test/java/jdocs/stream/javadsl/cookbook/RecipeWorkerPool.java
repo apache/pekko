@@ -80,7 +80,7 @@ public class RecipeWorkerPool extends RecipeTest {
 
         FiniteDuration timeout = FiniteDuration.create(200, TimeUnit.MILLISECONDS);
         CompletionStage<List<String>> future =
-            processedJobs.map(m -> m.msg).limit(10).runWith(Sink.seq(), system);
+            processedJobs.map(m -> m.msg).limit(10L).runWith(Sink.seq(), system);
         List<String> got = future.toCompletableFuture().get(1, TimeUnit.SECONDS);
         assertTrue(got.contains("1 done"));
         assertTrue(got.contains("2 done"));
