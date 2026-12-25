@@ -12,12 +12,14 @@
  */
 
 import scala.sys.process.Process
+import scala.util.Random
 import sjsonnew.BasicJsonProtocol._
 import sbt._
 import Keys._
 
-import java.io.File
+import java.io.{ File, IOException }
 import java.lang.Boolean.getBoolean
+import java.net.{ InetSocketAddress, ServerSocket }
 import sbtassembly.AssemblyPlugin.assemblySettings
 import sbtassembly.{ AssemblyKeys, MergeStrategy }
 import AssemblyKeys._
@@ -359,6 +361,7 @@ object MultiJvmPlugin extends AutoPlugin {
     log.info(logName)
     val classesHostsJavas = getClassesHostsJavas(classes, IndexedSeq.empty, IndexedSeq.empty, "")
     val hosts = classesHostsJavas.map(_._2)
+    val serverPortOption = "-Dmultinode.server-port=" + freeServerPort()
     val processes = classes.zipWithIndex.map {
       case (testClass, index) =>
         val className = multiSimpleName(testClass)
@@ -368,7 +371,9 @@ object MultiJvmPlugin extends AutoPlugin {
         val optionsFromFile =
           optionsFile.map(IO.read(_)).map(_.trim.replace("\\n", " ").split("\\s+").toList).getOrElse(Seq.empty[String])
         val multiNodeOptions = getMultiNodeCommandLineOptions(hosts, index, classes.size)
-        val allJvmOptions = options.jvm ++ multiNodeOptions ++ optionsFromFile ++ options.extra(className)
+        // first, because the last -D wins and a port in the options of the build has to take precedence
+        val allJvmOptions =
+          serverPortOption +: (options.jvm ++ multiNodeOptions ++ optionsFromFile ++ options.extra(className))
         val runOptions = options.run(testClass)
         val connectInput = input && index == 0
         log.debug("Starting %s for %s".format(jvmName, testClass))
@@ -376,6 +381,31 @@ object MultiJvmPlugin extends AutoPlugin {
         (testClass, Jvm.startJvm(javaBin, allJvmOptions, runOptions, jvmLogger, connectInput), jvmLogger)
     }
     testResults(name, processes, log)
+  }
+
+  /**
+   * A port for the test conductor of one local run, so that several runs on the same machine don't
+   * end up on the same conductor. The nodes start at the same time and most of their other ports are
+   * ephemeral, so stay below the ephemeral ranges of the common platforms: otherwise another node
+   * could take the port before the conductor binds to it.
+   */
+  private def freeServerPort(): Int = {
+    def isFree(port: Int): Boolean = {
+      val socket = new ServerSocket()
+      try {
+        socket.setReuseAddress(false)
+        socket.bind(new InetSocketAddress(port))
+        true
+      } catch {
+        case _: IOException => false
+      } finally socket.close()
+    }
+
+    Iterator
+      .continually(10000 + Random.nextInt(32768 - 10000))
+      .take(100)
+      .find(isFree)
+      .getOrElse(sys.error("Found no free port for the test conductor"))
   }
 
   def processExitCodes(name: String, processes: Seq[(String, Process)], log: Logger): (String, sbt.TestResult) = {
