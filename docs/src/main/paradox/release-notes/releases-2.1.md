@@ -313,6 +313,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Avoid copying the chunks of chunked reliable delivery messages when serializing them ([PR3833](https://github.com/apache/pekko/pull/3833))
 * Streams: run `Sink.foreach` as a single stage, instead of a `map` followed by an ignoring sink ([PR4468](https://github.com/apache/pekko/pull/4468))
 * Streams: `Framing.delimiter` no longer searches the same bytes again after a partial match of the delimiter, and compares delimiters without allocating. This matters most for large frames that contain the first byte of a multi-byte delimiter ([PR4504](https://github.com/apache/pekko/pull/4504), [PR4506](https://github.com/apache/pekko/pull/4506))
+* Fan-out publishers: signal the demand of all the subscribers to the upstream in batches, and no longer request elements that no subscriber asked for ([PR4078](https://github.com/apache/pekko/pull/4078))
 * `ByteString`: speed up `indexOf` with a start index on strings made of many fragments, and the comparison of short byte sequences ([PR4507](https://github.com/apache/pekko/pull/4507))
 * `ByteString`: `indexOfSlice` and `lastIndexOfSlice` compare candidate matches up to 8 bytes at a time and avoid boxing when the slice is a `ByteString`. This matters most for longer slices and for strings made of many fragments ([PR4510](https://github.com/apache/pekko/pull/4510), [PR4518](https://github.com/apache/pekko/pull/4518))
 
