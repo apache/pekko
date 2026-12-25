@@ -2741,10 +2741,16 @@ trait FlowOps[+Out, +Mat] {
           .map(_.via(flow))
           .via(new FlattenMerge(breadth))
     }
+    val concat = new SubFlowImpl.ConcatBack[Out, Repr] {
+      override def apply[T](flow: Flow[Out, T, NotUsed], parallelism: Int): Repr[T] =
+        via(new GroupBy(maxSubstreams, f, allowClosedSubstreamRecreation))
+          .map(_.via(flow))
+          .via(new FlattenConcat(parallelism))
+    }
     val finish: (Sink[Out, NotUsed]) => Closed = s =>
       via(new GroupBy(maxSubstreams, f, allowClosedSubstreamRecreation))
         .to(Sink.foreach(_.runWith(s)(GraphInterpreter.currentInterpreter.materializer)))
-    new SubFlowImpl(Flow[Out], merge, finish)
+    new SubFlowImpl(Flow[Out], merge, finish, concat)
   }
 
   /**
@@ -2777,11 +2783,15 @@ trait FlowOps[+Out, +Mat] {
       override def apply[T](flow: Flow[Out, T, NotUsed], breadth: Int): Repr[T] =
         via(Split.when(p)).map(_.via(flow)).via(new FlattenMerge(breadth))
     }
+    val concat = new SubFlowImpl.ConcatBack[Out, Repr] {
+      override def apply[T](flow: Flow[Out, T, NotUsed], parallelism: Int): Repr[T] =
+        via(Split.when(p)).map(_.via(flow)).via(new FlattenConcat(parallelism))
+    }
 
     val finish: Sink[Out, NotUsed] => Closed = s =>
       via(Split.when(p)).to(Sink.foreach(_.runWith(s)(GraphInterpreter.currentInterpreter.materializer)))
 
-    new SubFlowImpl(Flow[Out], merge, finish)
+    new SubFlowImpl(Flow[Out], merge, finish, concat)
   }
 
   /**
@@ -2804,9 +2814,13 @@ trait FlowOps[+Out, +Mat] {
       override def apply[T](flow: Flow[Out, T, NotUsed], breadth: Int): Repr[T] =
         via(Split.after(p)).map(_.via(flow)).via(new FlattenMerge(breadth))
     }
+    val concat = new SubFlowImpl.ConcatBack[Out, Repr] {
+      override def apply[T](flow: Flow[Out, T, NotUsed], parallelism: Int): Repr[T] =
+        via(Split.after(p)).map(_.via(flow)).via(new FlattenConcat(parallelism))
+    }
     val finish: Sink[Out, NotUsed] => Closed = s =>
       via(Split.after(p)).to(Sink.foreach(_.runWith(s)(GraphInterpreter.currentInterpreter.materializer)))
-    new SubFlowImpl(Flow[Out], merge, finish)
+    new SubFlowImpl(Flow[Out], merge, finish, concat)
   }
 
   /**

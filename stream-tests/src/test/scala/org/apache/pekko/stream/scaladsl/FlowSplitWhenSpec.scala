@@ -443,6 +443,81 @@ class FlowSplitWhenSpec extends StreamSpec("""
       }
     }
 
+    "preserve substream order while executing substreams concurrently with concatSubstreams(parallelism)" in {
+      val firstStarted = Promise[Done]()
+      val secondStarted = Promise[Done]()
+      val thirdStarted = Promise[Done]()
+      val releaseFirst = Promise[Done]()
+
+      val resultFuture = Source(List(1, 2, 10, 20, 100, 200))
+        .splitWhen(n => n == 10 || n == 100)
+        .fold(Vector.empty[Int])(_ :+ _)
+        .mapAsync(1) { group =>
+          group.head match {
+            case 1 =>
+              firstStarted.trySuccess(Done)
+              releaseFirst.future.map(_ => group)(system.dispatcher)
+            case 10 =>
+              secondStarted.trySuccess(Done)
+              Future.successful(group)
+            case _ =>
+              thirdStarted.trySuccess(Done)
+              Future.successful(group)
+          }
+        }
+        .concatSubstreams(3)
+        .runWith(Sink.seq)
+
+      Await.result(firstStarted.future, remainingOrDefault) shouldBe Done
+      Await.result(secondStarted.future, remainingOrDefault) shouldBe Done
+      Await.result(thirdStarted.future, remainingOrDefault) shouldBe Done
+
+      releaseFirst.success(Done)
+
+      Await.result(resultFuture, remainingOrDefault) shouldBe Seq(Vector(1, 2), Vector(10, 20), Vector(100, 200))
+    }
+
+    "preserve multi-element and empty substreams with concatSubstreams(parallelism) and reject invalid parallelism" in {
+      // Consecutive/trailing zeros produce substreams `[0]` that become empty after `filter(_ != 0)`.
+      for (parallelism <- List(1, 3)) {
+        val result = Source(List(1, 2, 0, 0, 3, 4, 0, 5, 0))
+          .splitWhen(_ == 0)
+          .filter(_ != 0)
+          .concatSubstreams(parallelism)
+          .runWith(Sink.seq)
+
+        Await.result(result, remainingOrDefault) shouldBe Seq(1, 2, 3, 4, 5)
+      }
+
+      for (invalid <- List(0, -1)) {
+        an[IllegalArgumentException] mustBe thrownBy {
+          Source.single(1).splitWhen(_ => false).concatSubstreams(invalid)
+        }
+      }
+    }
+
+    "not trigger substream subscription timeout under slow downstream with concatSubstreams(parallelism)" in {
+      for (parallelism <- List(1, 2)) {
+        // `fold` pulls through the split boundary so substream 2 is handed over and starts its
+        // subscription timer while downstream pauses with no demand after receiving `Vector(1)`.
+        val probe = Source(List(1, 2, 3))
+          .splitWhen(_ => true)
+          .fold(Vector.empty[Int])(_ :+ _)
+          .concatSubstreams(parallelism)
+          .toMat(TestSink[Vector[Int]]())(Keep.right)
+          .withAttributes(ActorAttributes
+            .streamSubscriptionTimeout(150.milliseconds, StreamSubscriptionTimeoutTerminationMode.cancel))
+          .run()
+
+        probe.request(1)
+        probe.expectNext(Vector(1))
+        probe.expectNoMessage(350.milliseconds)
+        probe.request(2)
+        probe.expectNext(Vector(2), Vector(3))
+        probe.expectComplete()
+      }
+    }
+
   }
 
 }
