@@ -112,7 +112,7 @@ object Dependencies {
       .excludeAll(ExclusionRule(organization = "org.scala-lang"))
     val jacksonCbor3 = "tools.jackson.dataformat" % "jackson-dataformat-cbor" % jacksonVersion3
 
-    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.16.0"
+    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.17.0"
 
     val zstdJni = "com.github.luben" % "zstd-jni" % zstdJniVersion
 
