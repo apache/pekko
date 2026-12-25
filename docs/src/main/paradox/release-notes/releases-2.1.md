@@ -306,6 +306,10 @@ release. Changes that only affect tests, documentation or the build are not list
   with each update and delete, using a `ChangeEventHandler`. The change events can be read with the events by slice
   queries. The durable state store plugin must implement `DurableStateUpdateWithChangeEventStore`. This API may change
   ([PR4478](https://github.com/apache/pekko/pull/4478), [PR4500](https://github.com/apache/pekko/pull/4500))
+* Streams: @ref:[`mapAsyncPartitioned`](../stream/operators/Source-or-Flow/mapAsyncPartitioned.md) has an overload with a
+  `perPartitionConcurrency` parameter, to run more than one operation per key at a time and still emit the results in order.
+  A Scala method value without an expected type, such as `Flow[Int].mapAsyncPartitioned[Int, Int] _`, is now ambiguous.
+  Give it a function type or use a lambda ([PR4038](https://github.com/apache/pekko/pull/4038))
 * `ByteString.containsSlice(Array[Byte])`, so that a byte array does not have to be wrapped in a `Seq` ([PR4518](https://github.com/apache/pekko/pull/4518))
 
 ### Performance

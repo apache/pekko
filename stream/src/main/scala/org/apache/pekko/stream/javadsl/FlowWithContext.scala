@@ -318,10 +318,11 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
     viaScala(_.mapAsync[Out2](parallelism)(o => stageToScala(f.apply(o))))
 
   /**
-   * Context-preserving variant of [[pekko.stream.javadsl.Flow.mapAsyncPartitioned]].
+   * Context-preserving variant of
+   * [[Flow.mapAsyncPartitioned[T,P](parallelism:Int,partitioner* Flow.mapAsyncPartitioned]].
    *
    * @since 1.1.0
-   * @see [[pekko.stream.javadsl.Flow.mapAsyncPartitioned]]
+   * @see [[Flow.mapAsyncPartitioned[T,P](parallelism:Int,partitioner* Flow.mapAsyncPartitioned]]
    */
   def mapAsyncPartitioned[Out2, P](
       parallelism: Int,
@@ -329,6 +330,26 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
       f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: Out2]])
       : FlowWithContext[In, CtxIn, Out2, CtxOut, Mat] = {
     viaScala(_.mapAsyncPartitioned(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
+  }
+
+  /**
+   * Context-preserving variant of
+   * [[Flow.mapAsyncPartitioned[T,P](parallelism:Int,perPartitionConcurrency* Flow.mapAsyncPartitioned]].
+   * Allows up to `perPartitionConcurrency` operations in flight per key and emits results in input order.
+   * A successful null result is paired with its original context, as in the single-limit overload.
+   * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
+   * and `perPartitionConcurrency` must not exceed `parallelism`.
+   *
+   * @since 2.1.0
+   */
+  def mapAsyncPartitioned[Out2, P](
+      parallelism: Int,
+      perPartitionConcurrency: Int,
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: Out2]])
+      : FlowWithContext[In, CtxIn, Out2, CtxOut, Mat] = {
+    viaScala(_.mapAsyncPartitioned(parallelism, perPartitionConcurrency)(partitioner(_))((a, b) =>
+      stageToScala(f(a, b))))
   }
 
   /**

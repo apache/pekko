@@ -1293,6 +1293,55 @@ public class FlowTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustAllowConcurrentOperationsForOnePartitionAndKeepOrder() throws Exception {
+    final CompletableFuture<Integer> first = new CompletableFuture<>();
+    final CompletableFuture<Integer> secondStarted = new CompletableFuture<>();
+    final Flow<Integer, Integer, NotUsed> flow =
+        Flow.of(Integer.class)
+            .mapAsyncPartitioned(
+                3,
+                2,
+                n -> 0,
+                (n, key) -> {
+                  if (n == 1) return first;
+                  secondStarted.complete(n);
+                  return CompletableFuture.completedFuture(n);
+                });
+    final CompletionStage<List<Integer>> result =
+        Source.from(List.of(1, 2)).via(flow).runWith(Sink.seq(), system);
+    assertEquals(2, secondStarted.get(3, TimeUnit.SECONDS));
+    first.complete(1);
+    assertEquals(List.of(1, 2), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptContravariantPartitionFunctions() throws Exception {
+    final Function<Object, Integer> partitioner = value -> value.toString().length();
+    final Function2<Object, Object, CompletionStage<Integer>> mapper =
+        (value, key) -> CompletableFuture.completedFuture("".equals(value) ? null : (Integer) key);
+    final Source<String, NotUsed> source = Source.from(List.of("a", "", "xyz"));
+    final Flow<String, Integer, NotUsed> flow =
+        Flow.of(String.class).<Integer, Integer>mapAsyncPartitioned(3, 2, partitioner, mapper);
+    assertEquals(
+        List.of(1, 3),
+        source
+            .via(flow)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+
+    assertEquals(
+        List.of(Pair.create(1, "a"), Pair.create(null, ""), Pair.create(3, "xyz")),
+        source
+            .asSourceWithContext(value -> value)
+            .<Integer, Integer>mapAsyncPartitioned(3, 2, partitioner, mapper)
+            .asSource()
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseMapAsyncPartitionedUnordered() throws Exception {
     final TestKit probe = new TestKit(system);
     final Iterable<String> input = List.of("1a", "1b", "2c");
