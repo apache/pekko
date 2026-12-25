@@ -315,6 +315,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * Streams: `Framing.delimiter` no longer searches the same bytes again after a partial match of the delimiter, and compares delimiters without allocating. This matters most for large frames that contain the first byte of a multi-byte delimiter ([PR4504](https://github.com/apache/pekko/pull/4504), [PR4506](https://github.com/apache/pekko/pull/4506))
 * `ByteString`: speed up `indexOf` with a start index on strings made of many fragments, and the comparison of short byte sequences ([PR4507](https://github.com/apache/pekko/pull/4507))
 * `ByteString`: `indexOfSlice` and `lastIndexOfSlice` compare candidate matches up to 8 bytes at a time and avoid boxing when the slice is a `ByteString`. This matters most for longer slices and for strings made of many fragments ([PR4510](https://github.com/apache/pekko/pull/4510), [PR4518](https://github.com/apache/pekko/pull/4518))
+* Stream TLS: add the opt-in setting `pekko.stream.materializer.tls.idle-transport-buffer-return` (default `off`) to return empty pooled direct transport buffer pairs to the buffer pool while a TLS session is idle, and allocate the application write buffer on the first non-empty write ([PR3933](https://github.com/apache/pekko/pull/3933))
 
 ### Removed
 
