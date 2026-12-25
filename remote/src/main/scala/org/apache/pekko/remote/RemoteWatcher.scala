@@ -192,9 +192,11 @@ private[pekko] class RemoteWatcher(
     }
   }
 
+  protected def shouldReapUnreachable(@nowarn("msg=never used") address: Address): Boolean = true
+
   def reapUnreachable(): Unit =
     watchingNodes.foreach { a =>
-      if (!unreachable(a) && !failureDetector.isAvailable(a)) {
+      if (shouldReapUnreachable(a) && !unreachable(a) && !failureDetector.isAvailable(a)) {
         log.warning("Detected unreachable: [{}]", a)
         quarantine(a, addressUids.get(a), "Deemed unreachable by remote failure detector", harmless = false)
         publishAddressTerminated(a)

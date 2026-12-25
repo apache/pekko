@@ -17,6 +17,7 @@ import java.io.Closeable
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.varargs
 import scala.concurrent.Future
@@ -65,6 +66,43 @@ object Cluster extends ExtensionId[Cluster] with ExtensionIdProvider {
       case _             => false
     }
 }
+
+/**
+ * INTERNAL API
+ *
+ * Pre-indexed per-address view of the latest membership and tombstones published by
+ * [[ClusterDomainEventPublisher]], allowing [[ClusterRemoteWatcher]] to perform O(1)
+ * per-address lookups without consulting [[ClusterReadView]] or scanning all members.
+ */
+@InternalApi
+private[cluster] object PublishedClusterMembers {
+  val empty: PublishedClusterMembers = new PublishedClusterMembers(Map.empty, Map.empty)
+
+  def fromGossip(gossip: Gossip, selfAddress: Address): PublishedClusterMembers =
+    if (gossip.members.isEmpty && gossip.tombstones.isEmpty) empty
+    else {
+      var byAddress = Map.empty[Address, Map[UniqueAddress, Member]]
+      gossip.members.foreach { m =>
+        if (m.address != selfAddress && !gossip.tombstones.contains(m.uniqueAddress)) {
+          val atAddr = byAddress.getOrElse(m.address, Map.empty)
+          byAddress = byAddress.updated(m.address, atAddr.updated(m.uniqueAddress, m))
+        }
+      }
+      var tombstonesByAddress = Map.empty[Address, Set[UniqueAddress]]
+      gossip.tombstones.keysIterator.foreach { ua =>
+        if (ua.address != selfAddress) {
+          val atAddr = tombstonesByAddress.getOrElse(ua.address, Set.empty)
+          tombstonesByAddress = tombstonesByAddress.updated(ua.address, atAddr + ua)
+        }
+      }
+      new PublishedClusterMembers(byAddress, tombstonesByAddress)
+    }
+}
+
+@InternalApi
+private[cluster] final class PublishedClusterMembers(
+    val byAddress: Map[Address, Map[UniqueAddress, Member]],
+    val tombstonesByAddress: Map[Address, Set[UniqueAddress]])
 
 /**
  * This module is responsible cluster membership information. Changes to the cluster
@@ -120,6 +158,8 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   }
 
   private val _isTerminated = new AtomicBoolean(false)
+  private val _hasInFlightJoin = new AtomicBoolean(false)
+  private val _publishedClusterMembers = new AtomicReference[PublishedClusterMembers](PublishedClusterMembers.empty)
   private val log = Logging.withMarker(system, ClusterLogClass.ClusterCore)
   // ClusterJmx is initialized as the last thing in the constructor
   private var clusterJmx: Option[ClusterJmx] = None
@@ -415,6 +455,13 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    * Exiting. Thereafter the member will be removed from the cluster. Normally this is
    * handled automatically, but in case of network failures during this process it might
    * still be necessary to set the node’s status to Down in order to complete the removal.
+   *
+   * If invoked for `selfAddress` while a join attempt is already in flight, the node will
+   * transition to `Leaving` as soon as `Welcome` is received (continuing to retry a lost
+   * `Welcome` so it cannot block cluster convergence). If invoked before any join has started
+   * while `CoordinatedShutdown` is not running, it cancels any in-progress seed-node discovery
+   * without preventing a subsequent explicit `join` or `joinSeedNodes`; if `CoordinatedShutdown`
+   * is running, subsequent join attempts are ignored and logged.
    */
   def leave(address: Address): Unit =
     clusterCore ! ClusterUserAction.Leave(fillLocal(address))
@@ -487,6 +534,18 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   // ===================== INTERNAL API =====================
   // ========================================================
 
+  @InternalApi private[cluster] def publishedClusterMembers: PublishedClusterMembers =
+    _publishedClusterMembers.get()
+
+  @InternalApi private[cluster] def updatePublishedClusterMembers(published: PublishedClusterMembers): Unit =
+    _publishedClusterMembers.set(published)
+
+  @InternalApi private[cluster] def hasInFlightJoin: Boolean =
+    _hasInFlightJoin.get()
+
+  @InternalApi private[cluster] def setHasInFlightJoin(value: Boolean): Unit =
+    _hasInFlightJoin.set(value)
+
   /**
    * INTERNAL API.
    *
@@ -497,6 +556,8 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    */
   @InternalApi private[cluster] def shutdown(): Unit = {
     if (_isTerminated.compareAndSet(false, true)) {
+      _hasInFlightJoin.set(false)
+      _publishedClusterMembers.set(PublishedClusterMembers.empty)
       logInfo("Shutting down...")
 
       system.stop(clusterDaemons)

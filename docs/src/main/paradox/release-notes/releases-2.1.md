@@ -114,6 +114,8 @@ release. Changes that only affect tests, documentation or the build are not list
 * Cluster Sharding: with `remember-entities` disabled, an entity started with `ShardRegion.StartEntity` is now tracked by the automatic passivation strategy, so it can be passivated when it is idle or when an active entity limit is exceeded ([PR4517](https://github.com/apache/pekko/pull/4517))
 * Replicated Event Sourcing: a replica now also uses events that reach it via another replica, for example an event written at replica A that replica C reads from replica B. Published events from a replica that is not in `allReplicas` are now accepted instead of dropped. `ReplicaId.toString` now returns only the id, which changes log output and `ReplicationId.toString` ([PR4479](https://github.com/apache/pekko/pull/4479))
 
+* Cluster: when `CoordinatedShutdown` runs `cluster-leave` while a remote `Join` is already in flight (`Welcome` not yet received), the phase now waits for `Welcome` to transition the node to `Leaving` instead of completing immediately and stranding the node as `Joining` on the seed node. If `Welcome` never arrives, `cluster-leave` now runs until its configured phase timeout. Calling `Cluster.leave(selfAddress)` while a join is in flight similarly retries a lost `Welcome` and transitions to `Leaving` upon arrival ([#4436](https://github.com/apache/pekko/issues/4436), [PR4456](https://github.com/apache/pekko/pull/4456))
+
 ### Bug Fixes
 
 #### Actors
@@ -274,6 +276,12 @@ release. Changes that only affect tests, documentation or the build are not list
 * Stream TestKit: `TestSubscriber.Probe` now reuses a subscription that was already observed with `expectSubscription` in `request` and `cancel` ([PR4279](https://github.com/apache/pekko/pull/4279))
 * Stream TestKit: keep the brackets of lists and connections in the `snapshotString` output ([PR4351](https://github.com/apache/pekko/pull/4351))
 * `TestActorRef` and the `CallingThreadDispatcher` now process messages that an actor unstashes on another thread, without waiting for the next message from the test thread ([#1825](https://github.com/apache/pekko/issues/1825), [PR4106](https://github.com/apache/pekko/pull/4106))
+
+* Cluster: rank `ReadyForShutdown` below `Leaving`, `Exiting`, and `Down` during gossip merges and propagate full-cluster shutdown detection on non-initiating peers ([#4435](https://github.com/apache/pekko/issues/4435), [PR4456](https://github.com/apache/pekko/pull/4456))
+* Cluster: merge gossip tombstones commutatively/associatively, enforce strict `Member.leaderStatusOrdering`, and resolve `VectorClock` pruning collisions during gossip merges ([#4439](https://github.com/apache/pekko/issues/4439), [PR4456](https://github.com/apache/pekko/pull/4456))
+* Cluster: prune all-`Reachable` observer rows in `Reachability` and merge equal-version observer rows commutatively ([#4440](https://github.com/apache/pekko/issues/4440), [PR4456](https://github.com/apache/pekko/pull/4456))
+* Cluster: prevent forged `DeathWatchNotification` and lost watches on quarantined associations in `ClusterRemoteWatcher` after fast same-address node restarts ([#4441](https://github.com/apache/pekko/issues/4441), [PR4456](https://github.com/apache/pekko/pull/4456))
+* Cluster: match self by `UniqueAddress` instead of `Address` in `ClusterReadView` so events for an older incarnation on the same `host:port` do not overwrite or clear live state ([#4442](https://github.com/apache/pekko/issues/4442), [PR4456](https://github.com/apache/pekko/pull/4456))
 
 ### Additions
 
