@@ -40,7 +40,7 @@ jobs:
         env:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
         run: |-
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 35 sbt \
             -Djava.security.egd=file:/dev/urandom \
             -Dpekko.test.sigar=true \
             -Dpekko.cluster.assert=on \
@@ -97,7 +97,7 @@ jobs:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
         # note that this is not running any multi-jvm tests because multi-in-test=false
         run: |-
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 35 sbt \
           -Djava.security.egd=file:/dev/urandom \
           -Dpekko.remote.artery.enabled=off \
           -Dpekko.test.timefactor=2 \
@@ -184,7 +184,7 @@ jobs:
             EXTRA_JVM_OPTS="$EXTRA_JVM_OPTS -Dpekko.persistence.dispatchers.default-stream-dispatcher.fork-join-executor.virtualize=on"
             EXTRA_JVM_OPTS="$EXTRA_JVM_OPTS -Dpekko.test.stream-dispatcher.fork-join-executor.virtualize=on"
           fi
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 150 sbt \
             -Dpekko.cluster.assert=on \
             -Dpekko.log.timestamps=true \
             -Dpekko.test.timefactor=$TIMEFACTOR \
