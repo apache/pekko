@@ -60,10 +60,25 @@ public class StreamConvertersToJava extends AbstractJavaTest {
 
     Sink<Integer, java.util.stream.Stream<Integer>> sink = StreamConverters.<Integer>asJavaStream();
 
-    Stream<Integer> jStream = source.runWith(sink, system);
+    long evenCount;
+    try (Stream<Integer> jStream = source.runWith(sink, system)) {
+      evenCount = jStream.count();
+    }
 
     // #asJavaStream
-    assertEquals(5, jStream.count());
+    assertEquals(5, evenCount);
+  }
+
+  @Test
+  public void demonstrateConverterToJavaStreamOnSink() {
+    // #asJavaStreamOnSink
+    Source<Integer, NotUsed> source = Source.range(0, 9).filter(i -> i % 2 == 0);
+    long evenCount;
+    try (Stream<Integer> jStream = source.runWith(Sink.asJavaStream(), system)) {
+      evenCount = jStream.count();
+    }
+    // #asJavaStreamOnSink
+    assertEquals(5, evenCount);
   }
 
   @Test
