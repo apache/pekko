@@ -1,0 +1,83 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Binary Compatibility
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 1.*
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check-binary-compatibility:
+    name: Check / Binary Compatibility
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    if: github.repository == 'apache/pekko'
+    strategy:
+      fail-fast: false
+    env:
+      DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: 0
+          persist-credentials: false
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install sbt
+        uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+
+      - name: Cache Coursier cache
+        uses: coursier/cache-action@ee0650f98295f27a505e4bfd284c9bfaa913a465 # 9.0.1
+
+      - name: Enable jvm-opts
+        run: cp .jvmopts-ci .jvmopts
+
+      - name: Compile code
+        run: sbt +compile
+
+      - name: Check if the dependency task in the built correctly
+        run: sbt dependWalkerCheck
+
+      - name: Report MiMa Binary Issues
+        run: |-
+          # MiMa checks published binary compatibility. The next-Scala lane is
+          # compile/test only and can produce different synthetic signatures from
+          # the current published Scala 3 LTS artifacts.
+          scala_2_13="$(sed -n 's/.*val scala213Version = "\(.*\)".*/\1/p' project/Dependencies.scala)"
+          scala_3="$(sed -n 's/.*val scala3Version = "\(.*\)".*/\1/p' project/Dependencies.scala)"
+          sbt "++${scala_2_13}!" mimaReportBinaryIssues "++${scala_3}!" mimaReportBinaryIssues
+
+      - name: Check correct MiMa filter directories
+        run: |
+          sbt checkMimaFilterDirectories

@@ -1,0 +1,143 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package org.apache.pekko.remote
+
+import scala.annotation.nowarn
+
+import org.apache.pekko
+import pekko.actor.{ ActorSystem, Address }
+import pekko.event.Logging.LogLevel
+import pekko.event.{ Logging, LoggingAdapter }
+
+@nowarn("msg=@SerialVersionUID (has no effect|does nothing)")
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+sealed trait RemotingLifecycleEvent extends Serializable {
+  def logLevel: Logging.LogLevel
+}
+
+@nowarn("msg=@SerialVersionUID (has no effect|does nothing)")
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+sealed trait AssociationEvent extends RemotingLifecycleEvent {
+  def localAddress: Address
+  def remoteAddress: Address
+  def inbound: Boolean
+  protected def eventName: String
+  final def getRemoteAddress: Address = remoteAddress
+  final def getLocalAddress: Address = localAddress
+  final def isInbound: Boolean = inbound
+  override def toString: String = s"$eventName [$localAddress]${if (inbound) " <- " else " -> "}[$remoteAddress]"
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class AssociatedEvent(localAddress: Address, remoteAddress: Address, inbound: Boolean)
+    extends AssociationEvent {
+
+  protected override def eventName: String = "Associated"
+  override def logLevel: Logging.LogLevel = Logging.DebugLevel
+
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class DisassociatedEvent(localAddress: Address, remoteAddress: Address, inbound: Boolean)
+    extends AssociationEvent {
+  protected override def eventName: String = "Disassociated"
+  override def logLevel: Logging.LogLevel = Logging.DebugLevel
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class AssociationErrorEvent(
+    cause: Throwable,
+    localAddress: Address,
+    remoteAddress: Address,
+    inbound: Boolean,
+    logLevel: Logging.LogLevel)
+    extends AssociationEvent {
+  protected override def eventName: String = "AssociationError"
+  override def toString: String = s"${super.toString}: Error [${cause.getMessage}] [${Logging.stackTraceFor(cause)}]"
+  def getCause: Throwable = cause
+}
+
+@SerialVersionUID(1L)
+@nowarn("msg=deprecated")
+final case class RemotingListenEvent(listenAddresses: Set[Address]) extends RemotingLifecycleEvent {
+  def getListenAddresses: java.util.Set[Address] = {
+    import scala.jdk.CollectionConverters._
+    listenAddresses.asJava
+  }
+  override def logLevel: Logging.LogLevel = Logging.InfoLevel
+  override def toString: String = "Remoting now listens on addresses: " + listenAddresses.mkString("[", ", ", "]")
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+case object RemotingShutdownEvent extends RemotingLifecycleEvent {
+  override def logLevel: Logging.LogLevel = Logging.InfoLevel
+  override val toString: String = "Remoting shut down"
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class RemotingErrorEvent(cause: Throwable) extends RemotingLifecycleEvent {
+  def getCause: Throwable = cause
+  override def logLevel: Logging.LogLevel = Logging.ErrorLevel
+  override def toString: String = s"Remoting error: [${cause.getMessage}] [${Logging.stackTraceFor(cause)}]"
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class QuarantinedEvent(address: Address, longUid: Long) extends RemotingLifecycleEvent {
+
+  override def logLevel: Logging.LogLevel = Logging.WarningLevel
+  override val toString: String =
+    s"Association to [$address] having UID [$longUid] is irrecoverably failed. UID is now quarantined and all " +
+    "messages to this UID will be delivered to dead letters. Remote ActorSystem must be restarted to recover " +
+    "from this situation."
+}
+
+/**
+ * The `uniqueAddress` was quarantined but it was due to normal shutdown or cluster leaving/exiting.
+ */
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class GracefulShutdownQuarantinedEvent(uniqueAddress: UniqueAddress, reason: String)
+    extends RemotingLifecycleEvent {
+  override def logLevel: Logging.LogLevel = Logging.InfoLevel
+  override val toString: String =
+    s"Association to [${uniqueAddress.address}] having UID [${uniqueAddress.uid}] has been stopped. All " +
+    s"messages to this UID will be delivered to dead letters. Reason: $reason "
+}
+
+@SerialVersionUID(1L)
+@deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
+final case class ThisActorSystemQuarantinedEvent(localAddress: Address, remoteAddress: Address)
+    extends RemotingLifecycleEvent {
+  override def logLevel: LogLevel = Logging.WarningLevel
+  override val toString: String = s"The remote system $remoteAddress has quarantined this system $localAddress."
+}
+
+/**
+ * INTERNAL API
+ */
+@nowarn("msg=deprecated")
+private[remote] class EventPublisher(system: ActorSystem, log: LoggingAdapter, logLevel: Logging.LogLevel) {
+  def notifyListeners(message: RemotingLifecycleEvent): Unit = {
+    system.eventStream.publish(message)
+    if (message.logLevel <= logLevel) log.log(message.logLevel, "{}", message)
+  }
+}

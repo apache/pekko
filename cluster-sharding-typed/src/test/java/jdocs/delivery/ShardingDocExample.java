@@ -1,0 +1,396 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2020-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package jdocs.delivery;
+
+// #imports
+import org.apache.pekko.Done;
+import org.apache.pekko.actor.Address;
+import org.apache.pekko.actor.typed.ActorRef;
+import org.apache.pekko.actor.typed.Behavior;
+import org.apache.pekko.actor.typed.delivery.ConsumerController;
+import org.apache.pekko.actor.typed.javadsl.AbstractBehavior;
+import org.apache.pekko.actor.typed.javadsl.ActorContext;
+import org.apache.pekko.actor.typed.javadsl.Behaviors;
+import org.apache.pekko.actor.typed.javadsl.Receive;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletionStage;
+
+// #imports
+
+// #producer
+import org.apache.pekko.cluster.sharding.typed.delivery.ShardingProducerController;
+
+// #producer
+
+// #init
+import org.apache.pekko.cluster.sharding.typed.delivery.ShardingConsumerController;
+import org.apache.pekko.cluster.sharding.typed.ShardingEnvelope;
+import org.apache.pekko.cluster.sharding.typed.javadsl.ClusterSharding;
+import org.apache.pekko.cluster.sharding.typed.javadsl.Entity;
+import org.apache.pekko.cluster.sharding.typed.javadsl.EntityTypeKey;
+import org.apache.pekko.cluster.typed.Cluster;
+import org.apache.pekko.actor.typed.ActorSystem;
+
+// #init
+
+interface ShardingDocExample {
+
+  // #consumer
+
+  interface DB {
+    CompletionStage<Done> save(String id, TodoList.State state);
+
+    CompletionStage<TodoList.State> load(String id);
+  }
+
+  public class TodoList {
+    interface Command {}
+
+    public record AddTask(String item) implements Command {}
+
+    public record CompleteTask(String item) implements Command {}
+
+    private record InitialState(State state) implements Command {}
+
+    private record SaveSuccess(ActorRef<ConsumerController.Confirmed> confirmTo)
+        implements Command {}
+
+    private static class DBError implements Command {
+      final Exception cause;
+
+      private DBError(Throwable cause) {
+        if (cause instanceof Exception exception) this.cause = exception;
+        else this.cause = new RuntimeException(cause.getMessage(), cause);
+      }
+    }
+
+    private record CommandDelivery(
+        Command command, ActorRef<ConsumerController.Confirmed> confirmTo) implements Command {}
+
+    public static class State {
+      public final List<String> tasks;
+
+      public State(List<String> tasks) {
+        this.tasks = List.copyOf(tasks);
+      }
+
+      public State add(String task) {
+        ArrayList<String> copy = new ArrayList<>(tasks);
+        copy.add(task);
+        return new State(copy);
+      }
+
+      public State remove(String task) {
+        ArrayList<String> copy = new ArrayList<>(tasks);
+        copy.remove(task);
+        return new State(copy);
+      }
+    }
+
+    public static Behavior<Command> create(
+        String id, DB db, ActorRef<ConsumerController.Start<Command>> consumerController) {
+      return Init.create(id, db, consumerController);
+    }
+
+    private static Behavior<Command> onDBError(DBError error) throws Exception {
+      throw error.cause;
+    }
+
+    static class Init extends AbstractBehavior<Command> {
+
+      private final String id;
+      private final DB db;
+      private final ActorRef<ConsumerController.Start<Command>> consumerController;
+
+      private Init(
+          ActorContext<Command> context,
+          String id,
+          DB db,
+          ActorRef<ConsumerController.Start<Command>> consumerController) {
+        super(context);
+        this.id = id;
+        this.db = db;
+        this.consumerController = consumerController;
+      }
+
+      static Behavior<Command> create(
+          String id, DB db, ActorRef<ConsumerController.Start<Command>> consumerController) {
+        return Behaviors.setup(
+            context -> {
+              context.pipeToSelf(
+                  db.load(id),
+                  (state, exc) -> {
+                    if (exc == null) return new InitialState(state);
+                    else return new DBError(exc);
+                  });
+
+              return new Init(context, id, db, consumerController);
+            });
+      }
+
+      @Override
+      public Receive<Command> createReceive() {
+        return newReceiveBuilder()
+            .onMessage(InitialState.class, this::onInitialState)
+            .onMessage(DBError.class, TodoList::onDBError)
+            .build();
+      }
+
+      private Behavior<Command> onInitialState(InitialState initial) {
+        ActorRef<ConsumerController.Delivery<Command>> deliveryAdapter =
+            getContext()
+                .messageAdapter(
+                    ConsumerController.deliveryClass(),
+                    d -> new CommandDelivery(d.message(), d.confirmTo()));
+        consumerController.tell(new ConsumerController.Start<>(deliveryAdapter));
+
+        return Active.create(id, db, initial.state);
+      }
+    }
+
+    static class Active extends AbstractBehavior<Command> {
+
+      private final String id;
+      private final DB db;
+      private State state;
+
+      private Active(ActorContext<Command> context, String id, DB db, State state) {
+        super(context);
+        this.id = id;
+        this.db = db;
+        this.state = state;
+      }
+
+      static Behavior<Command> create(String id, DB db, State state) {
+        return Behaviors.setup(context -> new Active(context, id, db, state));
+      }
+
+      @Override
+      public Receive<Command> createReceive() {
+        return newReceiveBuilder()
+            .onMessage(CommandDelivery.class, this::onDelivery)
+            .onMessage(SaveSuccess.class, this::onSaveSuccess)
+            .onMessage(DBError.class, TodoList::onDBError)
+            .build();
+      }
+
+      private Behavior<Command> onDelivery(CommandDelivery delivery) {
+        if (delivery.command() instanceof AddTask addTask) {
+          state = state.add(addTask.item());
+          save(state, delivery.confirmTo());
+          return this;
+        } else if (delivery.command() instanceof CompleteTask completeTask) {
+          state = state.remove(completeTask.item());
+          save(state, delivery.confirmTo());
+          return this;
+        } else {
+          return Behaviors.unhandled();
+        }
+      }
+
+      private void save(State newState, ActorRef<ConsumerController.Confirmed> confirmTo) {
+        getContext()
+            .pipeToSelf(
+                db.save(id, newState),
+                (state, exc) -> {
+                  if (exc == null) return new SaveSuccess(confirmTo);
+                  else return new DBError(exc);
+                });
+      }
+
+      private Behavior<Command> onSaveSuccess(SaveSuccess success) {
+        success.confirmTo().tell(ConsumerController.confirmed());
+        return this;
+      }
+    }
+  }
+
+  // #consumer
+
+  // #producer
+  public class TodoService {
+
+    interface Command {}
+
+    public record UpdateTodo(
+        String listId, String item, boolean completed, ActorRef<Response> replyTo)
+        implements Command {}
+
+    public enum Response {
+      ACCEPTED,
+      REJECTED,
+      MAYBE_ACCEPTED
+    }
+
+    private record Confirmed(ActorRef<Response> originalReplyTo) implements Command {}
+
+    private record TimedOut(ActorRef<Response> originalReplyTo) implements Command {}
+
+    private record WrappedRequestNext(ShardingProducerController.RequestNext<TodoList.Command> next)
+        implements Command {}
+
+    public static Behavior<Command> create(
+        ActorRef<ShardingProducerController.Command<TodoList.Command>> producerController) {
+      return Init.create(producerController);
+    }
+
+    static class Init extends AbstractBehavior<TodoService.Command> {
+
+      static Behavior<Command> create(
+          ActorRef<ShardingProducerController.Command<TodoList.Command>> producerController) {
+        return Behaviors.setup(
+            context -> {
+              ActorRef<ShardingProducerController.RequestNext<TodoList.Command>>
+                  requestNextAdapter =
+                      context.messageAdapter(
+                          ShardingProducerController.requestNextClass(), WrappedRequestNext::new);
+              producerController.tell(new ShardingProducerController.Start<>(requestNextAdapter));
+
+              return new Init(context);
+            });
+      }
+
+      private Init(ActorContext<Command> context) {
+        super(context);
+      }
+
+      @Override
+      public Receive<Command> createReceive() {
+        return newReceiveBuilder()
+            .onMessage(WrappedRequestNext.class, w -> Active.create(w.next()))
+            .onMessage(
+                UpdateTodo.class,
+                command -> {
+                  // not hooked up with shardingProducerController yet
+                  command.replyTo().tell(Response.REJECTED);
+                  return this;
+                })
+            .build();
+      }
+    }
+
+    static class Active extends AbstractBehavior<TodoService.Command> {
+
+      private ShardingProducerController.RequestNext<TodoList.Command> requestNext;
+
+      static Behavior<Command> create(
+          ShardingProducerController.RequestNext<TodoList.Command> requestNext) {
+        return Behaviors.setup(context -> new Active(context, requestNext));
+      }
+
+      private Active(
+          ActorContext<Command> context,
+          ShardingProducerController.RequestNext<TodoList.Command> requestNext) {
+        super(context);
+        this.requestNext = requestNext;
+      }
+
+      @Override
+      public Receive<Command> createReceive() {
+        return newReceiveBuilder()
+            .onMessage(WrappedRequestNext.class, this::onRequestNext)
+            .onMessage(UpdateTodo.class, this::onUpdateTodo)
+            .onMessage(Confirmed.class, this::onConfirmed)
+            .onMessage(TimedOut.class, this::onTimedOut)
+            .build();
+      }
+
+      private Behavior<Command> onRequestNext(WrappedRequestNext w) {
+        requestNext = w.next();
+        return this;
+      }
+
+      private Behavior<Command> onUpdateTodo(UpdateTodo command) {
+        Integer buffered = requestNext.getBufferedForEntitiesWithoutDemand().get(command.listId());
+        if (buffered != null && buffered >= 100) {
+          command.replyTo().tell(Response.REJECTED);
+        } else {
+          TodoList.Command requestMsg;
+          if (command.completed()) requestMsg = new TodoList.CompleteTask(command.item());
+          else requestMsg = new TodoList.AddTask(command.item());
+          getContext()
+              .ask(
+                  Done.class,
+                  requestNext.askNextTo(),
+                  Duration.ofSeconds(5),
+                  askReplyTo ->
+                      new ShardingProducerController.MessageWithConfirmation<>(
+                          command.listId(), requestMsg, askReplyTo),
+                  (done, exc) -> {
+                    if (exc == null) return new Confirmed(command.replyTo());
+                    else return new TimedOut(command.replyTo());
+                  });
+        }
+        return this;
+      }
+
+      private Behavior<Command> onConfirmed(Confirmed confirmed) {
+        confirmed.originalReplyTo().tell(Response.ACCEPTED);
+        return this;
+      }
+
+      private Behavior<Command> onTimedOut(TimedOut timedOut) {
+        timedOut.originalReplyTo().tell(Response.MAYBE_ACCEPTED);
+        return this;
+      }
+    }
+  }
+
+  // #producer
+
+  static void illustrateInit() {
+    Behaviors.setup(
+        context -> {
+          // #init
+          final DB db = theDatabaseImplementation();
+
+          ActorSystem<Void> system = context.getSystem();
+
+          EntityTypeKey<ConsumerController.SequencedMessage<TodoList.Command>> entityTypeKey =
+              EntityTypeKey.create(ShardingConsumerController.entityTypeKeyClass(), "todo");
+
+          ActorRef<ShardingEnvelope<ConsumerController.SequencedMessage<TodoList.Command>>> region =
+              ClusterSharding.get(system)
+                  .init(
+                      Entity.of(
+                          entityTypeKey,
+                          entityContext ->
+                              ShardingConsumerController.create(
+                                  start ->
+                                      TodoList.create(entityContext.getEntityId(), db, start))));
+
+          Address selfAddress = Cluster.get(system).selfMember().address();
+          String producerId = "todo-producer-" + selfAddress.hostPort();
+
+          ActorRef<ShardingProducerController.Command<TodoList.Command>> producerController =
+              context.spawn(
+                  ShardingProducerController.create(
+                      TodoList.Command.class, producerId, region, Optional.empty()),
+                  "producerController");
+
+          context.spawn(TodoService.create(producerController), "producer");
+          // #init
+
+          return Behaviors.empty();
+        });
+  }
+
+  static DB theDatabaseImplementation() {
+    return null;
+  }
+}

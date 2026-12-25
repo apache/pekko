@@ -1,0 +1,237 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2018-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package jdocs.ddata;
+
+import java.io.Serializable;
+import java.time.Duration;
+import java.util.HashSet;
+import java.util.Optional;
+import java.util.Set;
+import org.apache.pekko.actor.AbstractActor;
+import org.apache.pekko.actor.ActorRef;
+import org.apache.pekko.actor.Props;
+import org.apache.pekko.cluster.ddata.*;
+import org.apache.pekko.cluster.ddata.Replicator.GetFailure;
+import org.apache.pekko.cluster.ddata.Replicator.GetResponse;
+import org.apache.pekko.cluster.ddata.Replicator.GetSuccess;
+import org.apache.pekko.cluster.ddata.Replicator.NotFound;
+import org.apache.pekko.cluster.ddata.Replicator.ReadConsistency;
+import org.apache.pekko.cluster.ddata.Replicator.ReadMajority;
+import org.apache.pekko.cluster.ddata.Replicator.Update;
+import org.apache.pekko.cluster.ddata.Replicator.UpdateFailure;
+import org.apache.pekko.cluster.ddata.Replicator.UpdateSuccess;
+import org.apache.pekko.cluster.ddata.Replicator.UpdateTimeout;
+import org.apache.pekko.cluster.ddata.Replicator.WriteConsistency;
+import org.apache.pekko.cluster.ddata.Replicator.WriteMajority;
+
+@SuppressWarnings("unchecked")
+public class ShoppingCart extends AbstractActor {
+
+  // #read-write-majority
+  private final WriteConsistency writeMajority = new WriteMajority(Duration.ofSeconds(3));
+  private static final ReadConsistency readMajority = new ReadMajority(Duration.ofSeconds(3));
+  // #read-write-majority
+
+  public static final String GET_CART = "getCart";
+
+  public record AddItem(LineItem item) {}
+
+  public record RemoveItem(String productId) {}
+
+  public record Cart(Set<LineItem> items) {}
+
+  public record LineItem(String productId, String title, int quantity) implements Serializable {
+    @Override
+    public String toString() {
+      return "LineItem [productId="
+          + productId
+          + ", title="
+          + title
+          + ", quantity="
+          + quantity
+          + "]";
+    }
+  }
+
+  public static Props props(String userId) {
+    return Props.create(ShoppingCart.class, userId);
+  }
+
+  private final ActorRef replicator = DistributedData.get(getContext().getSystem()).replicator();
+  private final SelfUniqueAddress node =
+      DistributedData.get(getContext().getSystem()).selfUniqueAddress();
+
+  @SuppressWarnings("unused")
+  private final String userId;
+
+  private final Key<LWWMap<String, LineItem>> dataKey;
+
+  public ShoppingCart(String userId) {
+    this.userId = userId;
+    this.dataKey = LWWMapKey.create("cart-" + userId);
+  }
+
+  @Override
+  public Receive createReceive() {
+    return matchGetCart().orElse(matchAddItem()).orElse(matchRemoveItem()).orElse(matchOther());
+  }
+
+  // #get-cart
+  private Receive matchGetCart() {
+    return receiveBuilder()
+        .matchEquals(GET_CART, s -> receiveGetCart())
+        .match(
+            GetSuccess.class,
+            this::isResponseToGetCart,
+            g -> receiveGetSuccess((GetSuccess<LWWMap<String, LineItem>>) g))
+        .match(
+            NotFound.class,
+            this::isResponseToGetCart,
+            n -> receiveNotFound((NotFound<LWWMap<String, LineItem>>) n))
+        .match(
+            GetFailure.class,
+            this::isResponseToGetCart,
+            f -> receiveGetFailure((GetFailure<LWWMap<String, LineItem>>) f))
+        .build();
+  }
+
+  private void receiveGetCart() {
+    Optional<Object> ctx = Optional.of(getSender());
+    replicator.tell(
+        new Replicator.Get<LWWMap<String, LineItem>>(dataKey, readMajority, ctx), getSelf());
+  }
+
+  private boolean isResponseToGetCart(GetResponse<?> response) {
+    return response.key().equals(dataKey)
+        && (response.getRequest().orElse(null) instanceof ActorRef);
+  }
+
+  private void receiveGetSuccess(GetSuccess<LWWMap<String, LineItem>> g) {
+    Set<LineItem> items = new HashSet<>(g.dataValue().getEntries().values());
+    ActorRef replyTo = (ActorRef) g.getRequest().get();
+    replyTo.tell(new Cart(items), getSelf());
+  }
+
+  private void receiveNotFound(NotFound<LWWMap<String, LineItem>> n) {
+    ActorRef replyTo = (ActorRef) n.getRequest().get();
+    replyTo.tell(new Cart(new HashSet<>()), getSelf());
+  }
+
+  private void receiveGetFailure(GetFailure<LWWMap<String, LineItem>> f) {
+    // ReadMajority failure, try again with local read
+    Optional<Object> ctx = Optional.of(getSender());
+    replicator.tell(
+        new Replicator.Get<LWWMap<String, LineItem>>(dataKey, Replicator.readLocal(), ctx),
+        getSelf());
+  }
+
+  // #get-cart
+
+  // #add-item
+  private Receive matchAddItem() {
+    return receiveBuilder().match(AddItem.class, this::receiveAddItem).build();
+  }
+
+  private void receiveAddItem(AddItem add) {
+    Update<LWWMap<String, LineItem>> update =
+        new Update<>(dataKey, LWWMap.create(), writeMajority, cart -> updateCart(cart, add.item()));
+    replicator.tell(update, getSelf());
+  }
+
+  // #add-item
+
+  private LWWMap<String, LineItem> updateCart(LWWMap<String, LineItem> data, LineItem item) {
+    if (data.contains(item.productId())) {
+      LineItem existingItem = data.get(item.productId()).get();
+      int newQuantity = existingItem.quantity() + item.quantity();
+      LineItem newItem = new LineItem(item.productId(), item.title(), newQuantity);
+      return data.put(node, item.productId(), newItem);
+    } else {
+      return data.put(node, item.productId(), item);
+    }
+  }
+
+  private Receive matchRemoveItem() {
+    return receiveBuilder()
+        .match(RemoveItem.class, this::receiveRemoveItem)
+        .match(
+            GetSuccess.class,
+            this::isResponseToRemoveItem,
+            g -> receiveRemoveItemGetSuccess((GetSuccess<LWWMap<String, LineItem>>) g))
+        .match(
+            GetFailure.class,
+            this::isResponseToRemoveItem,
+            f -> receiveRemoveItemGetFailure((GetFailure<LWWMap<String, LineItem>>) f))
+        .match(
+            NotFound.class,
+            this::isResponseToRemoveItem,
+            n -> {
+              /* nothing to remove */
+            })
+        .build();
+  }
+
+  // #remove-item
+  private void receiveRemoveItem(RemoveItem rm) {
+    // Try to fetch latest from a majority of nodes first, since ORMap
+    // remove must have seen the item to be able to remove it.
+    Optional<Object> ctx = Optional.of(rm);
+    replicator.tell(
+        new Replicator.Get<LWWMap<String, LineItem>>(dataKey, readMajority, ctx), getSelf());
+  }
+
+  private void receiveRemoveItemGetSuccess(GetSuccess<LWWMap<String, LineItem>> g) {
+    RemoveItem rm = (RemoveItem) g.getRequest().get();
+    removeItem(rm.productId());
+  }
+
+  private void receiveRemoveItemGetFailure(GetFailure<LWWMap<String, LineItem>> f) {
+    // ReadMajority failed, fall back to best effort local value
+    RemoveItem rm = (RemoveItem) f.getRequest().get();
+    removeItem(rm.productId());
+  }
+
+  private void removeItem(String productId) {
+    Update<LWWMap<String, LineItem>> update =
+        new Update<>(dataKey, LWWMap.create(), writeMajority, cart -> cart.remove(node, productId));
+    replicator.tell(update, getSelf());
+  }
+
+  private boolean isResponseToRemoveItem(GetResponse<?> response) {
+    return response.key().equals(dataKey)
+        && (response.getRequest().orElse(null) instanceof RemoveItem);
+  }
+
+  // #remove-item
+
+  private Receive matchOther() {
+    return receiveBuilder()
+        .match(
+            UpdateSuccess.class,
+            u -> {
+              // ok
+            })
+        .match(
+            UpdateTimeout.class,
+            t -> {
+              // will eventually be replicated
+            })
+        .match(
+            UpdateFailure.class,
+            f -> {
+              throw new IllegalStateException("Unexpected failure: " + f);
+            })
+        .build();
+  }
+}

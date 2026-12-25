@@ -1,0 +1,163 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2020-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package jdocs.delivery;
+
+// #imports
+import org.apache.pekko.actor.typed.ActorRef;
+import org.apache.pekko.actor.typed.Behavior;
+import org.apache.pekko.actor.typed.delivery.ProducerController;
+import org.apache.pekko.actor.typed.javadsl.AbstractBehavior;
+import org.apache.pekko.actor.typed.javadsl.ActorContext;
+import org.apache.pekko.actor.typed.javadsl.Behaviors;
+import org.apache.pekko.actor.typed.javadsl.Receive;
+import java.math.BigInteger;
+import java.util.Optional;
+
+// #imports
+
+// #consumer
+import org.apache.pekko.actor.typed.delivery.ConsumerController;
+
+// #consumer
+
+import org.apache.pekko.actor.typed.ActorSystem;
+
+import java.util.UUID;
+
+interface PointToPointDocExample {
+
+  // #producer
+  public class FibonacciProducer extends AbstractBehavior<FibonacciProducer.Command> {
+
+    private long n = 0;
+    private BigInteger b = BigInteger.ONE;
+    private BigInteger a = BigInteger.ZERO;
+
+    interface Command {}
+
+    private record WrappedRequestNext(
+        ProducerController.RequestNext<FibonacciConsumer.Command> next) implements Command {}
+
+    private FibonacciProducer(ActorContext<Command> context) {
+      super(context);
+    }
+
+    public static Behavior<Command> create(
+        ActorRef<ProducerController.Command<FibonacciConsumer.Command>> producerController) {
+      return Behaviors.setup(
+          context -> {
+            ActorRef<ProducerController.RequestNext<FibonacciConsumer.Command>> requestNextAdapter =
+                context.messageAdapter(
+                    ProducerController.requestNextClass(), WrappedRequestNext::new);
+            producerController.tell(new ProducerController.Start<>(requestNextAdapter));
+
+            return new FibonacciProducer(context);
+          });
+    }
+
+    @Override
+    public Receive<Command> createReceive() {
+      return newReceiveBuilder()
+          .onMessage(WrappedRequestNext.class, w -> onWrappedRequestNext(w))
+          .build();
+    }
+
+    private Behavior<Command> onWrappedRequestNext(WrappedRequestNext w) {
+      getContext().getLog().info("Generated fibonacci {}: {}", n, a);
+      w.next().sendNextTo().tell(new FibonacciConsumer.FibonacciNumber(n, a));
+
+      if (n == 1000) {
+        return Behaviors.stopped();
+      } else {
+        n = n + 1;
+        b = a.add(b);
+        a = b;
+        return this;
+      }
+    }
+  }
+
+  // #producer
+
+  // #consumer
+  public class FibonacciConsumer extends AbstractBehavior<FibonacciConsumer.Command> {
+
+    interface Command {}
+
+    public record FibonacciNumber(long n, BigInteger value) implements Command {}
+
+    private record WrappedDelivery(ConsumerController.Delivery<Command> delivery)
+        implements Command {}
+
+    public static Behavior<Command> create(
+        ActorRef<ConsumerController.Command<FibonacciConsumer.Command>> consumerController) {
+      return Behaviors.setup(
+          context -> {
+            ActorRef<ConsumerController.Delivery<FibonacciConsumer.Command>> deliveryAdapter =
+                context.messageAdapter(ConsumerController.deliveryClass(), WrappedDelivery::new);
+            consumerController.tell(new ConsumerController.Start<>(deliveryAdapter));
+
+            return new FibonacciConsumer(context);
+          });
+    }
+
+    private FibonacciConsumer(ActorContext<Command> context) {
+      super(context);
+    }
+
+    @Override
+    public Receive<Command> createReceive() {
+      return newReceiveBuilder().onMessage(WrappedDelivery.class, this::onDelivery).build();
+    }
+
+    private Behavior<Command> onDelivery(WrappedDelivery w) {
+      FibonacciNumber number = (FibonacciNumber) w.delivery().message();
+      getContext().getLog().info("Processed fibonacci {}: {}", number.n(), number.value());
+      w.delivery().confirmTo().tell(ConsumerController.confirmed());
+      return this;
+    }
+  }
+
+  // #consumer
+
+  public class Guardian {
+    public static Behavior<Void> create() {
+      return Behaviors.setup(
+          context -> {
+            // #connect
+            ActorRef<ConsumerController.Command<FibonacciConsumer.Command>> consumerController =
+                context.spawn(ConsumerController.create(), "consumerController");
+            context.spawn(FibonacciConsumer.create(consumerController), "consumer");
+
+            String producerId = "fibonacci-" + UUID.randomUUID();
+            ActorRef<ProducerController.Command<FibonacciConsumer.Command>> producerController =
+                context.spawn(
+                    ProducerController.create(
+                        FibonacciConsumer.Command.class, producerId, Optional.empty()),
+                    "producerController");
+            context.spawn(FibonacciProducer.create(producerController), "producer");
+
+            consumerController.tell(
+                new ConsumerController.RegisterToProducerController<>(producerController));
+            // #connect
+
+            return Behaviors.empty();
+          });
+    }
+  }
+
+  public static void main(String[] args) {
+    ActorSystem.create(Guardian.create(), "FibonacciExample");
+  }
+}

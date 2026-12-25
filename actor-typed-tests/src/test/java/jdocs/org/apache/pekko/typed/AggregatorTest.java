@@ -1,0 +1,202 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package jdocs.org.apache.pekko.typed;
+
+import static jdocs.org.apache.pekko.typed.AggregatorTest.IllustrateUsage.Hotel1;
+import static jdocs.org.apache.pekko.typed.AggregatorTest.IllustrateUsage.Hotel2;
+import static jdocs.org.apache.pekko.typed.AggregatorTest.IllustrateUsage.HotelCustomer;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import org.apache.pekko.actor.testkit.typed.annotations.JUnitJupiterTestKit;
+import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
+import org.apache.pekko.actor.testkit.typed.javadsl.JUnitJupiterTestKitBuilder;
+import org.apache.pekko.actor.testkit.typed.javadsl.LogCapturingExtension;
+import org.apache.pekko.actor.testkit.typed.javadsl.TestKitJUnitJupiterExtension;
+import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
+import org.apache.pekko.actor.typed.ActorRef;
+import org.apache.pekko.actor.typed.Behavior;
+import org.apache.pekko.actor.typed.javadsl.AbstractBehavior;
+import org.apache.pekko.actor.typed.javadsl.ActorContext;
+import org.apache.pekko.actor.typed.javadsl.Behaviors;
+import org.apache.pekko.actor.typed.javadsl.Receive;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+
+@ExtendWith(TestKitJUnitJupiterExtension.class)
+@ExtendWith(LogCapturingExtension.class)
+public class AggregatorTest {
+  @JUnitJupiterTestKit public ActorTestKit testKit = new JUnitJupiterTestKitBuilder().build();
+
+  @Test
+  public void testCollectReplies() {
+    TestProbe<List<String>> aggregateProbe = testKit.createTestProbe();
+    Consumer<ActorRef<String>> sendRequests =
+        replyTo -> {
+          replyTo.tell("a");
+          replyTo.tell("b");
+          replyTo.tell("c");
+        };
+    Function<List<String>, List<String>> aggregateReplies = ArrayList::new;
+
+    testKit.spawn(
+        Aggregator.create(
+            String.class,
+            sendRequests,
+            3,
+            aggregateProbe.getRef(),
+            aggregateReplies,
+            Duration.ofSeconds(3)));
+
+    aggregateProbe.expectMessage(List.of("a", "b", "c"));
+  }
+
+  @Test
+  public void testTimeout() {
+    TestProbe<List<String>> aggregateProbe = testKit.createTestProbe();
+    Consumer<ActorRef<String>> sendRequests =
+        replyTo -> {
+          replyTo.tell("a");
+          replyTo.tell("c");
+        };
+    Function<List<String>, List<String>> aggregateReplies = ArrayList::new;
+
+    testKit.spawn(
+        Aggregator.create(
+            String.class,
+            sendRequests,
+            3,
+            aggregateProbe.getRef(),
+            aggregateReplies,
+            Duration.ofSeconds(1)));
+
+    aggregateProbe.expectNoMessage(Duration.ofMillis(100));
+    aggregateProbe.expectMessage(List.of("a", "c"));
+  }
+
+  interface IllustrateUsage {
+    // #usage
+    public class Hotel1 {
+      public record RequestQuote(ActorRef<Quote> replyTo) {}
+
+      public record Quote(String hotel, BigDecimal price) {}
+    }
+
+    public class Hotel2 {
+      public record RequestPrice(ActorRef<Price> replyTo) {}
+
+      public record Price(String hotel, BigDecimal price) {}
+    }
+
+    public class HotelCustomer extends AbstractBehavior<HotelCustomer.Command> {
+
+      interface Command {}
+
+      public record Quote(String hotel, BigDecimal price) {}
+
+      public record AggregatedQuotes(List<Quote> quotes) implements Command {}
+
+      public static Behavior<Command> create(
+          ActorRef<Hotel1.RequestQuote> hotel1, ActorRef<Hotel2.RequestPrice> hotel2) {
+        return Behaviors.setup(context -> new HotelCustomer(context, hotel1, hotel2));
+      }
+
+      public HotelCustomer(
+          ActorContext<Command> context,
+          ActorRef<Hotel1.RequestQuote> hotel1,
+          ActorRef<Hotel2.RequestPrice> hotel2) {
+        super(context);
+
+        Consumer<ActorRef<Object>> sendRequests =
+            replyTo -> {
+              hotel1.tell(new Hotel1.RequestQuote(replyTo.narrow()));
+              hotel2.tell(new Hotel2.RequestPrice(replyTo.narrow()));
+            };
+
+        int expectedReplies = 2;
+        // Object since no common type between Hotel1 and Hotel2
+        context.spawnAnonymous(
+            Aggregator.create(
+                Object.class,
+                sendRequests,
+                expectedReplies,
+                context.getSelf(),
+                this::aggregateReplies,
+                Duration.ofSeconds(5)));
+      }
+
+      private AggregatedQuotes aggregateReplies(List<Object> replies) {
+        List<Quote> quotes =
+            replies.stream()
+                .map(
+                    r -> {
+                      // The hotels have different protocols with different replies,
+                      // convert them to `HotelCustomer.Quote` that this actor understands.
+                      if (r instanceof Hotel1.Quote q) {
+                        return new Quote(q.hotel(), q.price());
+                      } else if (r instanceof Hotel2.Price p) {
+                        return new Quote(p.hotel(), p.price());
+                      } else {
+                        throw new IllegalArgumentException("Unknown reply " + r);
+                      }
+                    })
+                .sorted((a, b) -> a.price().compareTo(b.price()))
+                .toList();
+
+        return new AggregatedQuotes(quotes);
+      }
+
+      @Override
+      public Receive<Command> createReceive() {
+        return newReceiveBuilder()
+            .onMessage(AggregatedQuotes.class, this::onAggregatedQuotes)
+            .build();
+      }
+
+      private Behavior<Command> onAggregatedQuotes(AggregatedQuotes aggregated) {
+        if (aggregated.quotes().isEmpty()) getContext().getLog().info("Best Quote N/A");
+        else getContext().getLog().info("Best {}", aggregated.quotes().get(0));
+        return this;
+      }
+    }
+    // #usage
+  }
+
+  @Test
+  public void testUsageExample() {
+    TestProbe<Hotel1.RequestQuote> hotel1 = testKit.createTestProbe();
+    TestProbe<Hotel2.RequestPrice> hotel2 = testKit.createTestProbe();
+
+    TestProbe<HotelCustomer.Command> spy = testKit.createTestProbe();
+
+    testKit.spawn(
+        Behaviors.monitor(
+            HotelCustomer.Command.class,
+            spy.getRef(),
+            HotelCustomer.create(hotel1.getRef(), hotel2.getRef())));
+
+    hotel1.receiveMessage().replyTo().tell(new Hotel1.Quote("#1", new BigDecimal(100)));
+    hotel2.receiveMessage().replyTo().tell(new Hotel2.Price("#2", new BigDecimal(95)));
+    List<HotelCustomer.Quote> quotes =
+        spy.expectMessageClass(HotelCustomer.AggregatedQuotes.class).quotes();
+    assertEquals("#2", quotes.get(0).hotel());
+    assertEquals("#1", quotes.get(1).hotel());
+    assertEquals(2, quotes.size());
+  }
+}

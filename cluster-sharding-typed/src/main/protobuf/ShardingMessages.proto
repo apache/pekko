@@ -1,0 +1,48 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2014-2023 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+syntax = "proto2";
+
+package org.apache.pekko.cluster.sharding.typed;
+
+option java_package = "org.apache.pekko.cluster.sharding.typed.internal.protobuf";
+option optimize_for = SPEED;
+import "ContainerFormats.proto";
+
+message ShardingEnvelope {
+  required string entityId = 1;
+  required Payload message = 2;
+}
+
+message DaemonProcessScaleState {
+  required int64 revision = 1;
+  required int32 numberOfProcesses = 2;
+  required bool completed = 3;
+  required int64 startedTimestampMillis = 4;
+}
+
+message ChangeNumberOfProcesses {
+  required int32 newNumberOfProcesses = 1;
+  required string replyTo = 2;
+}
+
+message GetNumberOfProcesses {
+  required string replyTo = 1;
+}
+
+message GetNumberOfProcessesReply {
+  required int64 revision = 1;
+  required int32 numberOfProcesses = 2;
+  required bool rescaleInProgress = 3;
+  required int64 startedTimestampMillis = 4;
+}

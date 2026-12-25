@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+<configuration>
+  <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <pattern>%date{ISO8601} %-5level %logger %X{pekkoSource} %X{sourceThread} - %msg%n</pattern>
+    </encoder>
+  </appender>
+  <appender name="TEST" class="org.apache.pekko.event.slf4j.Slf4jLoggerSpec$TestAppender">
+    <encoder>
+      <pattern>%date{ISO8601} level=[%level] marker=[%marker] logger=[%logger] mdc=[%mdc] - msg=[%msg]%n----%n</pattern>
+    </encoder>
+  </appender>
+  <logger name="org.apache.pekko.event.slf4j.Slf4jLoggingFilterSpec$DebugLevelProducer"
+    level="debug" additivity="false">
+    <appender-ref ref="STDOUT" />
+  </logger>
+  <logger name="org.apache.pekko.event.slf4j.Slf4jLoggingFilterSpec$WarningLevelProducer"
+    level="warn" additivity="false">
+    <appender-ref ref="STDOUT" />
+  </logger>
+  <logger name="org.apache.pekko.event.slf4j.Slf4jLoggerSpec" level="info"
+    additivity="false">
+    <appender-ref ref="TEST" />
+  </logger>
+  <root level="info">
+    <appender-ref ref="STDOUT" />
+  </root>
+</configuration>

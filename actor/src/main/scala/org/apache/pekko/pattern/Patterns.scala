@@ -1,0 +1,851 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package org.apache.pekko.pattern
+
+import java.util.Optional
+import java.util.concurrent.{ Callable, CompletionStage, TimeUnit }
+import java.util.function.IntFunction
+
+import scala.annotation.nowarn
+import scala.concurrent.ExecutionContext
+import scala.jdk.DurationConverters._
+import scala.jdk.FutureConverters._
+
+import org.apache.pekko
+import pekko.actor.{ ActorSelection, ClassicActorSystemProvider, Scheduler }
+
+/**
+ * Java API: for Pekko patterns such as `ask`, `pipe` and others which work with [[java.util.concurrent.CompletionStage]].
+ */
+object Patterns {
+  import scala.concurrent.Future
+  import scala.concurrent.duration._
+
+  import pekko.actor.ActorRef
+  import pekko.japi
+  import pekko.pattern.{
+    after => scalaAfter,
+    ask => scalaAsk,
+    askWithStatus => scalaAskWithStatus,
+    gracefulStop => scalaGracefulStop,
+    pipe => scalaPipe,
+    retry => scalaRetry
+  }
+  import pekko.util.Timeout
+
+  /**
+   * <i>Java API for `org.apache.pekko.pattern.ask`:</i>
+   * Sends a message asynchronously and returns a [[scala.concurrent.Future]]
+   * holding the eventual reply message; this means that the target actor
+   * needs to send the result to the `sender` reference provided.
+   *
+   * The Future will be completed with a [[pekko.pattern.AskTimeoutException]] after the
+   * given timeout has expired; this is independent from any timeout applied
+   * while awaiting a result for this future (i.e. in
+   * `Await.result(..., timeout)`). A typical reason for `AskTimeoutException` is that the
+   * recipient actor didn't send a reply.
+   *
+   * <b>Warning:</b>
+   * When using future callbacks, inside actors you need to carefully avoid closing over
+   * the containing actor’s object, i.e. do not call methods or access mutable state
+   * on the enclosing actor from within the callback. This would break the actor
+   * encapsulation and may introduce synchronization bugs and race conditions because
+   * the callback will be scheduled concurrently to the enclosing actor. Unfortunately
+   * there is not yet a way to detect these illegal accesses at compile time.
+   *
+   * <b>Recommended usage:</b>
+   *
+   * {{{
+   *   final Future<Object> f = Patterns.ask(worker, request, timeout);
+   *   f.onSuccess(new Procedure<Object>() {
+   *     public void apply(Object o) {
+   *       nextActor.tell(new EnrichedResult(request, o));
+   *     }
+   *   });
+   * }}}
+   */
+  def ask(actor: ActorRef, message: Any, timeout: Timeout): Future[AnyRef] =
+    scalaAsk(actor, message)(timeout).asInstanceOf[Future[AnyRef]]
+
+  /**
+   * <i>Java API for `org.apache.pekko.pattern.ask`:</i>
+   * Sends a message asynchronously and returns a [[java.util.concurrent.CompletionStage]]
+   * holding the eventual reply message; this means that the target actor
+   * needs to send the result to the `sender` reference provided.
+   *
+   * The CompletionStage will be completed with a [[pekko.pattern.AskTimeoutException]] after the
+   * given timeout has expired; this is independent from any timeout applied
+   * while awaiting a result for this future (i.e. in
+   * `Await.result(..., timeout)`). A typical reason for `AskTimeoutException` is that the
+   * recipient actor didn't send a reply.
+   *
+   * <b>Warning:</b>
+   * When using future callbacks, inside actors you need to carefully avoid closing over
+   * the containing actor’s object, i.e. do not call methods or access mutable state
+   * on the enclosing actor from within the callback. This would break the actor
+   * encapsulation and may introduce synchronization bugs and race conditions because
+   * the callback will be scheduled concurrently to the enclosing actor. Unfortunately
+   * there is not yet a way to detect these illegal accesses at compile time.
+   *
+   * <b>Recommended usage:</b>
+   *
+   * {{{
+   *   final CompletionStage<Object> f = Patterns.ask(worker, request, duration);
+   *   f.thenRun(result -> nextActor.tell(new EnrichedResult(request, result)));
+   * }}}
+   */
+  def ask(actor: ActorRef, message: Any, timeout: java.time.Duration): CompletionStage[AnyRef] =
+    scalaAsk(actor, message)(timeout.toScala).asJava.asInstanceOf[CompletionStage[AnyRef]]
+
+  /**
+   * Use for messages whose response is known to be a [[pekko.pattern.StatusReply]]. When a [[pekko.pattern.StatusReply#success]] response
+   * arrives the future is completed with the wrapped value, if a `StatusReply.error` arrives the future is instead
+   * failed.
+   */
+  def askWithStatus(actor: ActorRef, message: Any, timeout: java.time.Duration): CompletionStage[AnyRef] =
+    scalaAskWithStatus(actor, message)(timeout.toScala).asJava.asInstanceOf[CompletionStage[AnyRef]]
+
+  /**
+   * A variation of ask which allows to implement "replyTo" pattern by including
+   * sender reference in message.
+   *
+   * {{{
+   * final Future<Object> f = Patterns.askWithReplyTo(
+   *   worker,
+   *   replyTo -> new Request(replyTo),
+   *   timeout);
+   * }}}
+   */
+  def askWithReplyTo(actor: ActorRef, messageFactory: japi.function.Function[ActorRef, Any], timeout: Timeout)
+      : Future[AnyRef] =
+    extended.ask(actor, ref => messageFactory.apply(ref))(timeout).asInstanceOf[Future[AnyRef]]
+
+  /**
+   * A variation of ask which allows to implement "replyTo" pattern by including
+   * sender reference in message.
+   *
+   * {{{
+   * final CompletionStage<Object> f = Patterns.askWithReplyTo(
+   *   worker,
+   *   askSender -> new Request(askSender),
+   *   timeout);
+   * }}}
+   *
+   * @param actor          the actor to be asked
+   * @param messageFactory function taking an actor ref and returning the message to be sent
+   * @param timeout        the timeout for the response before failing the returned completion stage
+   */
+  def askWithReplyTo(
+      actor: ActorRef,
+      messageFactory: japi.function.Function[ActorRef, Any],
+      timeout: java.time.Duration): CompletionStage[AnyRef] =
+    extended.ask(actor, ref => messageFactory.apply(ref))(Timeout.create(timeout)).asJava.asInstanceOf[CompletionStage[
+      AnyRef]]
+
+  /**
+   * <i>Java API for `org.apache.pekko.pattern.ask`:</i>
+   * Sends a message asynchronously and returns a [[scala.concurrent.Future]]
+   * holding the eventual reply message; this means that the target actor
+   * needs to send the result to the `sender` reference provided.
+   *
+   * The Future will be completed with a [[pekko.pattern.AskTimeoutException]] after the
+   * given timeout has expired; this is independent from any timeout applied
+   * while awaiting a result for this future (i.e. in
+   * `Await.result(..., timeout)`). A typical reason for `AskTimeoutException` is that the
+   * recipient actor didn't send a reply.
+   *
+   * <b>Warning:</b>
+   * When using future callbacks, inside actors you need to carefully avoid closing over
+   * the containing actor’s object, i.e. do not call methods or access mutable state
+   * on the enclosing actor from within the callback. This would break the actor
+   * encapsulation and may introduce synchronization bugs and race conditions because
+   * the callback will be scheduled concurrently to the enclosing actor. Unfortunately
+   * there is not yet a way to detect these illegal accesses at compile time.
+   *
+   * <b>Recommended usage:</b>
+   *
+   * {{{
+   *   final Future<Object> f = Patterns.ask(worker, request, timeout);
+   *   f.onSuccess(new Procedure<Object>() {
+   *     public void apply(Object o) {
+   *       nextActor.tell(new EnrichedResult(request, o));
+   *     }
+   *   });
+   * }}}
+   */
+  def ask(actor: ActorRef, message: Any, timeoutMillis: Long): Future[AnyRef] =
+    scalaAsk(actor, message)(new Timeout(timeoutMillis, TimeUnit.MILLISECONDS)).asInstanceOf[Future[AnyRef]]
+
+  /**
+   * A variation of ask which allows to implement "replyTo" pattern by including
+   * sender reference in message.
+   *
+   * {{{
+   * final Future<Object> f = Patterns.askWithReplyTo(
+   *   worker,
+   *   replyTo -> new Request(replyTo),
+   *   timeout);
+   * }}}
+   */
+  def askWithReplyTo(
+      actor: ActorRef,
+      messageFactory: japi.function.Function[ActorRef, Any],
+      timeoutMillis: Long): Future[AnyRef] =
+    extended.ask(actor, ref => messageFactory.apply(ref))(Timeout(timeoutMillis.millis)).asInstanceOf[Future[AnyRef]]
+
+  /**
+   * <i>Java API for `org.apache.pekko.pattern.ask`:</i>
+   * Sends a message asynchronously and returns a [[scala.concurrent.Future]]
+   * holding the eventual reply message; this means that the target [[pekko.actor.ActorSelection]]
+   * needs to send the result to the `sender` reference provided.
+   *
+   * The Future will be completed with a [[pekko.pattern.AskTimeoutException]] after the
+   * given timeout has expired; this is independent from any timeout applied
+   * while awaiting a result for this future (i.e. in
+   * `Await.result(..., timeout)`). A typical reason for `AskTimeoutException` is that the
+   * recipient actor didn't send a reply.
+   *
+   * <b>Warning:</b>
+   * When using future callbacks, inside actors you need to carefully avoid closing over
+   * the containing actor’s object, i.e. do not call methods or access mutable state
+   * on the enclosing actor from within the callback. This would break the actor
+   * encapsulation and may introduce synchronization bugs and race conditions because
+   * the callback will be scheduled concurrently to the enclosing actor. Unfortunately
+   * there is not yet a way to detect these illegal accesses at compile time.
+   *
+   * <b>Recommended usage:</b>
+   *
+   * {{{
+   *   final Future<Object> f = Patterns.ask(selection, request, timeout);
+   *   f.onSuccess(new Procedure<Object>() {
+   *     public void apply(Object o) {
+   *       nextActor.tell(new EnrichedResult(request, o));
+   *     }
+   *   });
+   * }}}
+   */
+  def ask(selection: ActorSelection, message: Any, timeout: Timeout): Future[AnyRef] =
+    scalaAsk(selection, message)(timeout).asInstanceOf[Future[AnyRef]]
+
+  /**
+   * <i>Java API for `org.apache.pekko.pattern.ask`:</i>
+   * Sends a message asynchronously and returns a [[java.util.concurrent.CompletionStage]]
+   * holding the eventual reply message; this means that the target [[pekko.actor.ActorSelection]]
+   * needs to send the result to the `sender` reference provided.
+   *
+   * The CompletionStage will be completed with a [[pekko.pattern.AskTimeoutException]] after the
+   * given timeout has expired; this is independent from any timeout applied
+   * while awaiting a result for this future (i.e. in
+   * `Await.result(..., timeout)`). A typical reason for `AskTimeoutException` is that the
+   * recipient actor didn't send a reply.
+   *
+   * <b>Warning:</b>
+   * When using future callbacks, inside actors you need to carefully avoid closing over
+   * the containing actor’s object, i.e. do not call methods or access mutable state
+   * on the enclosing actor from within the callback. This would break the actor
+   * encapsulation and may introduce synchronization bugs and race conditions because
+   * the callback will be scheduled concurrently to the enclosing actor. Unfortunately
+   * there is not yet a way to detect these illegal accesses at compile time.
+   *
+   * <b>Recommended usage:</b>
+   *
+   * {{{
+   *   final CompletionStage<Object> f = Patterns.ask(selection, request, duration);
+   *   f.thenRun(result -> nextActor.tell(new EnrichedResult(request, result)));
+   * }}}
+   */
+  def ask(selection: ActorSelection, message: Any, timeout: java.time.Duration): CompletionStage[AnyRef] =
+    scalaAsk(selection, message)(timeout.toScala).asJava.asInstanceOf[CompletionStage[AnyRef]]
+
+  /**
+   * <i>Java API for `org.apache.pekko.pattern.ask`:</i>
+   * Sends a message asynchronously and returns a [[scala.concurrent.Future]]
+   * holding the eventual reply message; this means that the target [[pekko.actor.ActorSelection]]
+   * needs to send the result to the `sender` reference provided.
+   *
+   * The Future will be completed with a [[pekko.pattern.AskTimeoutException]] after the
+   * given timeout has expired; this is independent from any timeout applied
+   * while awaiting a result for this future (i.e. in
+   * `Await.result(..., timeout)`). A typical reason for `AskTimeoutException` is that the
+   * recipient actor didn't send a reply.
+   *
+   * <b>Warning:</b>
+   * When using future callbacks, inside actors you need to carefully avoid closing over
+   * the containing actor’s object, i.e. do not call methods or access mutable state
+   * on the enclosing actor from within the callback. This would break the actor
+   * encapsulation and may introduce synchronization bugs and race conditions because
+   * the callback will be scheduled concurrently to the enclosing actor. Unfortunately
+   * there is not yet a way to detect these illegal accesses at compile time.
+   *
+   * <b>Recommended usage:</b>
+   *
+   * {{{
+   *   final Future<Object> f = Patterns.ask(selection, request, timeout);
+   *   f.onSuccess(new Procedure<Object>() {
+   *     public void apply(Object o) {
+   *       nextActor.tell(new EnrichedResult(request, o));
+   *     }
+   *   });
+   * }}}
+   */
+  def ask(selection: ActorSelection, message: Any, timeoutMillis: Long): Future[AnyRef] =
+    scalaAsk(selection, message)(new Timeout(timeoutMillis, TimeUnit.MILLISECONDS)).asInstanceOf[Future[AnyRef]]
+
+  /**
+   * A variation of ask which allows to implement "replyTo" pattern by including
+   * sender reference in message.
+   *
+   * {{{
+   * final Future<Object> f = Patterns.askWithReplyTo(
+   *   selection,
+   *   replyTo -> new Request(replyTo),
+   *   timeout);
+   * }}}
+   */
+  def askWithReplyTo(
+      selection: ActorSelection,
+      messageFactory: japi.function.Function[ActorRef, Any],
+      timeoutMillis: Long): Future[AnyRef] =
+    extended.ask(selection, ref => messageFactory.apply(ref))(Timeout(timeoutMillis.millis)).asInstanceOf[Future[
+      AnyRef]]
+
+  /**
+   * A variation of ask which allows to implement "replyTo" pattern by including
+   * sender reference in message.
+   *
+   * {{{
+   * final CompletionStage<Object> f = Patterns.askWithReplyTo(
+   *   selection,
+   *   replyTo -> new Request(replyTo),
+   *   timeout);
+   * }}}
+   */
+  def askWithReplyTo(
+      selection: ActorSelection,
+      messageFactory: japi.function.Function[ActorRef, Any],
+      timeout: java.time.Duration): CompletionStage[AnyRef] =
+    extended.ask(selection, ref => messageFactory.apply(ref))(timeout.toScala).asJava.asInstanceOf[CompletionStage[
+      AnyRef]]
+
+  /**
+   * Register an onComplete callback on this [[scala.concurrent.Future]] to send
+   * the result to the given [[pekko.actor.ActorRef]] or [[pekko.actor.ActorSelection]].
+   * Returns the original Future to allow method chaining.
+   * If the future was completed with failure it is sent as a [[pekko.actor.Status.Failure]]
+   * to the recipient.
+   *
+   * <b>Recommended usage example:</b>
+   *
+   * {{{
+   *   final Future<Object> f = Patterns.ask(worker, request, timeout);
+   *   // apply some transformation (i.e. enrich with request info)
+   *   final Future<Object> transformed = f.map(new org.apache.pekko.japi.function.Function<Object, Object>() { ... });
+   *   // send it on to the next operator
+   *   Patterns.pipe(transformed, context).to(nextActor);
+   * }}}
+   */
+  def pipe[T](future: Future[T], context: ExecutionContext): PipeableFuture[T] = scalaPipe(future)(context)
+
+  /**
+   * When this [[java.util.concurrent.CompletionStage]] finishes, send its result to the given
+   * [[pekko.actor.ActorRef]] or [[pekko.actor.ActorSelection]].
+   * Returns the original CompletionStage to allow method chaining.
+   * If the future was completed with failure it is sent as a [[pekko.actor.Status.Failure]]
+   * to the recipient.
+   *
+   * <b>Recommended usage example:</b>
+   *
+   * {{{
+   *   final CompletionStage<Object> f = Patterns.ask(worker, request, timeout);
+   *   // apply some transformation (i.e. enrich with request info)
+   *   final CompletionStage<Object> transformed = f.thenApply(result -> { ... });
+   *   // send it on to the next operator
+   *   Patterns.pipe(transformed, context).to(nextActor);
+   * }}}
+   */
+  def pipe[T](future: CompletionStage[T], context: ExecutionContext): PipeableCompletionStage[T] =
+    pipeCompletionStage(future)(context)
+
+  /**
+   * Returns a [[scala.concurrent.Future]] that will be completed with success (value `true`) when
+   * existing messages of the target actor has been processed and the actor has been
+   * terminated.
+   *
+   * Useful when you need to wait for termination or compose ordered termination of several actors.
+   *
+   * If the target actor isn't terminated within the timeout the [[scala.concurrent.Future]]
+   * is completed with failure [[pekko.pattern.AskTimeoutException]].
+   */
+  def gracefulStop(target: ActorRef, timeout: FiniteDuration): Future[java.lang.Boolean] =
+    scalaGracefulStop(target, timeout).asInstanceOf[Future[java.lang.Boolean]]
+
+  /**
+   * Returns a [[java.util.concurrent.CompletionStage]] that will be completed with success (value `true`) when
+   * existing messages of the target actor has been processed and the actor has been
+   * terminated.
+   *
+   * Useful when you need to wait for termination or compose ordered termination of several actors.
+   *
+   * If the target actor isn't terminated within the timeout the [[java.util.concurrent.CompletionStage]]
+   * is completed with failure [[pekko.pattern.AskTimeoutException]].
+   */
+  def gracefulStop(target: ActorRef, timeout: java.time.Duration): CompletionStage[java.lang.Boolean] =
+    scalaGracefulStop(target, timeout.toScala).asJava.asInstanceOf[CompletionStage[java.lang.Boolean]]
+
+  /**
+   * Returns a [[scala.concurrent.Future]] that will be completed with success (value `true`) when
+   * existing messages of the target actor has been processed and the actor has been
+   * terminated.
+   *
+   * Useful when you need to wait for termination or compose ordered termination of several actors.
+   *
+   * If you want to invoke specialized stopping logic on your target actor instead of PoisonPill, you can pass your
+   * stop command as `stopMessage` parameter
+   *
+   * If the target actor isn't terminated within the timeout the [[scala.concurrent.Future]]
+   * is completed with failure [[pekko.pattern.AskTimeoutException]].
+   */
+  def gracefulStop(target: ActorRef, timeout: FiniteDuration, stopMessage: Any): Future[java.lang.Boolean] =
+    scalaGracefulStop(target, timeout, stopMessage).asInstanceOf[Future[java.lang.Boolean]]
+
+  /**
+   * Returns a [[java.util.concurrent.CompletionStage]] that will be completed with success (value `true`) when
+   * existing messages of the target actor has been processed and the actor has been
+   * terminated.
+   *
+   * Useful when you need to wait for termination or compose ordered termination of several actors.
+   *
+   * If you want to invoke specialized stopping logic on your target actor instead of PoisonPill, you can pass your
+   * stop command as `stopMessage` parameter
+   *
+   * If the target actor isn't terminated within the timeout the [[java.util.concurrent.CompletionStage]]
+   * is completed with failure [[pekko.pattern.AskTimeoutException]].
+   */
+  def gracefulStop(
+      target: ActorRef,
+      timeout: java.time.Duration,
+      stopMessage: Any): CompletionStage[java.lang.Boolean] =
+    scalaGracefulStop(target, timeout.toScala, stopMessage).asJava.asInstanceOf[CompletionStage[java.lang.Boolean]]
+
+  /**
+   * Returns a [[scala.concurrent.Future]] that will be completed with the success or failure of the provided Callable
+   * after the specified duration.
+   */
+  def after[T](
+      duration: FiniteDuration,
+      scheduler: Scheduler,
+      context: ExecutionContext,
+      value: Callable[Future[T]]): Future[T] =
+    scalaAfter(duration, scheduler)(value.call())(context)
+
+  /**
+   * Returns a [[java.util.concurrent.CompletionStage]] that will be completed with the success or failure of the provided Callable
+   * after the specified duration.
+   */
+  def after[T](
+      duration: java.time.Duration,
+      system: ClassicActorSystemProvider,
+      value: Callable[CompletionStage[T]]): CompletionStage[T] =
+    after(duration, system.classicSystem.scheduler, system.classicSystem.dispatcher, value)
+
+  /**
+   * Returns a [[java.util.concurrent.CompletionStage]] that will be completed with the success or failure of the provided Callable
+   * after the specified duration.
+   */
+  def after[T](
+      duration: java.time.Duration,
+      scheduler: Scheduler,
+      context: ExecutionContext,
+      value: Callable[CompletionStage[T]]): CompletionStage[T] =
+    afterCompletionStage(duration, scheduler)(value.call())(context)
+
+  /**
+   * Returns a [[java.util.concurrent.CompletionStage]] that will be completed with a [[java.util.concurrent.TimeoutException]]
+   * if the provided value is not completed within the specified duration.
+   * @since 1.2.0
+   */
+  @deprecated("Use `CompletableFuture#orTimeout instead.", "Pekko 2.0.0")
+  @nowarn("msg=deprecated")
+  def timeout[T](
+      duration: java.time.Duration,
+      scheduler: Scheduler,
+      context: ExecutionContext,
+      value: Callable[CompletionStage[T]]): CompletionStage[T] =
+    timeoutCompletionStage(duration, scheduler)(value.call())(context)
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]]
+   * The first attempt will be made immediately, each subsequent attempt will be made immediately
+   * if the previous attempt failed.
+   *
+   * If all additional attempts are exhausted the returned completion operator is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries
+   * and therefore must be thread safe (i.e. not touch unsafe mutable state).
+   */
+  def retry[T](attempt: Callable[CompletionStage[T]], attempts: Int, ec: ExecutionContext): CompletionStage[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(() => attempt.call().asScala, attempts)(ec).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   *
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries without a delay.
+   *
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries
+   * and therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param attempt       the function to be attempted
+   * @param shouldRetry   the predicate to determine if the attempt should be retried
+   * @param attempts      the maximum number of retry attempts after the initial attempt
+   * @param ec       the execution context
+   * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried
+   *
+   * @since 1.1.0
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      shouldRetry: japi.function.Predicate2[T, Throwable],
+      attempts: Int,
+      ec: ExecutionContext): CompletionStage[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(() => attempt.call().asScala, (t, e) => shouldRetry.test(t, e), attempts)(ec).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]]
+   * The first attempt will be made immediately, each subsequent attempt will be made with a backoff time,
+   * if the previous attempt failed.
+   *
+   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
+   * @param maxBackoff   the exponential back-off is capped to this duration
+   * @param randomFactor after calculation of the exponential back-off an additional
+   *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
+   *                     In order to skip this additional delay pass in `0`.
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      attempts: Int,
+      minBackoff: java.time.Duration,
+      maxBackoff: java.time.Duration,
+      randomFactor: Double,
+      system: ClassicActorSystemProvider): CompletionStage[T] =
+    retry(
+      attempt,
+      attempts,
+      minBackoff,
+      maxBackoff,
+      randomFactor,
+      system.classicSystem.scheduler,
+      system.classicSystem.dispatcher)
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   *
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the configured backoff.
+   *
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param attempt       the function to be attempted
+   * @param shouldRetry   the predicate to determine if the attempt should be retried
+   * @param attempts      the maximum number of retry attempts after the initial attempt
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
+   * @param maxBackoff   the exponential back-off is capped to this duration
+   * @param randomFactor after calculation of the exponential back-off an additional
+   *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
+   *                     In order to skip this additional delay pass in `0`.
+   * @param system      the actor system
+   * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried
+   *
+   * @since 1.1.0
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      shouldRetry: japi.function.Predicate2[T, Throwable],
+      attempts: Int,
+      minBackoff: java.time.Duration,
+      maxBackoff: java.time.Duration,
+      randomFactor: Double,
+      system: ClassicActorSystemProvider): CompletionStage[T] =
+    retry(
+      attempt,
+      shouldRetry,
+      attempts,
+      minBackoff,
+      maxBackoff,
+      randomFactor,
+      system.classicSystem.scheduler,
+      system.classicSystem.dispatcher)
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]]
+   * The first attempt will be made immediately, each subsequent attempt will be made with a backoff time,
+   * if the previous attempt failed.
+   *
+   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
+   * @param maxBackoff   the exponential back-off is capped to this duration
+   * @param randomFactor after calculation of the exponential back-off an additional
+   *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
+   *                     In order to skip this additional delay pass in `0`.
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      attempts: Int,
+      minBackoff: java.time.Duration,
+      maxBackoff: java.time.Duration,
+      randomFactor: Double,
+      scheduler: Scheduler,
+      ec: ExecutionContext): CompletionStage[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    require(minBackoff != null, "Parameter minBackoff should not be null.")
+    require(maxBackoff != null, "Parameter minBackoff should not be null.")
+    scalaRetry(() => attempt.call().asScala, attempts, minBackoff.toScala, maxBackoff.toScala, randomFactor)(
+      ec,
+      scheduler).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   *
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the configured backoff.
+   *
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param attempt       the function to be attempted
+   * @param shouldRetry   the predicate to determine if the attempt should be retried
+   * @param attempts      the maximum number of retry attempts after the initial attempt
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
+   * @param maxBackoff   the exponential back-off is capped to this duration
+   * @param randomFactor after calculation of the exponential back-off an additional
+   *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
+   *                     In order to skip this additional delay pass in `0`.
+   * @param scheduler     the scheduler for scheduling a delay
+   * @param ec       the execution context
+   * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried
+   *
+   * @since 1.1.0
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      shouldRetry: japi.function.Predicate2[T, Throwable],
+      attempts: Int,
+      minBackoff: java.time.Duration,
+      maxBackoff: java.time.Duration,
+      randomFactor: Double,
+      scheduler: Scheduler,
+      ec: ExecutionContext): CompletionStage[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    require(minBackoff != null, "Parameter minBackoff should not be null.")
+    require(maxBackoff != null, "Parameter minBackoff should not be null.")
+    scalaRetry(
+      () => attempt.call().asScala,
+      (t, e) => shouldRetry.test(t, e),
+      attempts, minBackoff.toScala, maxBackoff.toScala, randomFactor)(
+      ec,
+      scheduler).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[scala.concurrent.Future]]
+   * The first attempt will be made immediately, and each subsequent attempt will be made after 'delay'.
+   * A scheduler (eg context.system.scheduler) must be provided to delay each retry
+   *
+   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   */
+  def retry[T](
+      attempt: Callable[Future[T]],
+      attempts: Int,
+      delay: FiniteDuration,
+      scheduler: Scheduler,
+      context: ExecutionContext): Future[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(() => attempt.call, attempts, delay)(context, scheduler)
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]]
+   * The first attempt will be made immediately, and each subsequent attempt will be made after 'delay'.
+   * A scheduler (eg context.system.scheduler) must be provided to delay each retry
+   *
+   * If all additional attempts are exhausted the returned completion operator is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries
+   * and therefore must be thread safe (i.e. not touch unsafe mutable state).
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      attempts: Int,
+      delay: java.time.Duration,
+      system: ClassicActorSystemProvider): CompletionStage[T] =
+    retry(attempt, attempts, delay, system.classicSystem.scheduler, system.classicSystem.dispatcher)
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   *
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the specified `delay`.
+   *
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries
+   * and therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param attempt       the function to be attempted
+   * @param shouldRetry   the predicate to determine if the attempt should be retried
+   * @param attempts      the maximum number of retry attempts after the initial attempt
+   * @param delay         the delay between each attempt
+   * @param system        the actor system
+   * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried
+   *
+   * @since 1.1.0
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      shouldRetry: japi.function.Predicate2[T, Throwable],
+      attempts: Int,
+      delay: java.time.Duration,
+      system: ClassicActorSystemProvider): CompletionStage[T] =
+    retry(attempt, shouldRetry, attempts, delay, system.classicSystem.scheduler, system.classicSystem.dispatcher)
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]]
+   * The first attempt will be made immediately, and each subsequent attempt will be made after 'delay'.
+   * A scheduler (eg context.system.scheduler) must be provided to delay each retry
+   *
+   * If all additional attempts are exhausted the returned completion operator is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries
+   * and therefore must be thread safe (i.e. not touch unsafe mutable state).
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      attempts: Int,
+      delay: java.time.Duration,
+      scheduler: Scheduler,
+      ec: ExecutionContext): CompletionStage[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(() => attempt.call().asScala, attempts, delay.toScala)(ec, scheduler).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   *
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the specified `delay`.
+   *
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries
+   * and therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param attempt       the function to be attempted
+   * @param shouldRetry   the predicate to determine if the attempt should be retried
+   * @param attempts      the maximum number of retry attempts after the initial attempt
+   * @param delay         the delay between each attempt
+   * @param scheduler     the scheduler for scheduling a delay
+   * @param ec            the execution context
+   * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried   *
+   *
+   * @since 1.1.0
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      shouldRetry: japi.function.Predicate2[T, Throwable],
+      attempts: Int,
+      delay: java.time.Duration,
+      scheduler: Scheduler,
+      ec: ExecutionContext): CompletionStage[T] = {
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(() => attempt.call().asScala, (t, e) => shouldRetry.test(t, e), attempts, delay.toScala)(ec,
+      scheduler).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   * The first attempt is made immediately. Before each retry, `delayFunction` receives the retry number
+   * (starting at 1). It must return a non-null `Optional` containing the delay, or `Optional.empty()` for no delay.
+   * A scheduler (eg context.system.scheduler) must be provided to delay each retry.
+   *
+   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      attempts: Int,
+      delayFunction: IntFunction[Optional[java.time.Duration]],
+      scheduler: Scheduler,
+      context: ExecutionContext): CompletionStage[T] = {
+    import scala.jdk.OptionConverters._
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(
+      () => attempt.call().asScala,
+      attempts,
+      attempted => delayFunction.apply(attempted).toScala.map(_.toScala))(context, scheduler).asJava
+  }
+
+  /**
+   * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
+   *
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome. If `shouldRetry` returns `true`, `delayFunction` receives the
+   * retry number (starting at 1). It must return a non-null `Optional` containing the delay, or `Optional.empty()`
+   * for no delay.
+   *
+   * A scheduler (eg context.system.scheduler) must be provided to delay each retry.
+   *
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
+   * Note that the attempt function will be invoked on the given execution context for subsequent tries and
+   * therefore must be thread safe (i.e. not touch unsafe mutable state).
+   *
+   * @param attempt       the function to be attempted
+   * @param shouldRetry   the predicate to determine if the attempt should be retried
+   * @param attempts      the maximum number of retry attempts after the initial attempt
+   * @param delayFunction the function to generate the next delay duration, `Optional.empty()` for no delay
+   * @param scheduler     the scheduler for scheduling a delay
+   * @param context       the execution context
+   * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried
+   *
+   * @since 1.1.0
+   */
+  def retry[T](
+      attempt: Callable[CompletionStage[T]],
+      shouldRetry: japi.function.Predicate2[T, Throwable],
+      attempts: Int,
+      delayFunction: IntFunction[Optional[java.time.Duration]],
+      scheduler: Scheduler,
+      context: ExecutionContext): CompletionStage[T] = {
+    import scala.jdk.OptionConverters._
+    require(attempt != null, "Parameter attempt should not be null.")
+    scalaRetry(
+      () => attempt.call().asScala,
+      (t, e) => shouldRetry.test(t, e),
+      attempts,
+      attempted => delayFunction.apply(attempted).toScala.map(_.toScala))(context, scheduler).asJava
+  }
+}

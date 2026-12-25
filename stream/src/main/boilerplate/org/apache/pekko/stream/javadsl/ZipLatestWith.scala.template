@@ -1,0 +1,60 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * license agreements; and to You under the Apache License, version 2.0:
+ *
+ *   https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * This file is part of the Apache Pekko project, which was derived from Akka.
+ */
+
+/*
+ * Copyright (C) 2014-2022 Lightbend Inc. <https://www.lightbend.com>
+ */
+
+package org.apache.pekko.stream.javadsl
+
+import org.apache.pekko.stream._
+import org.apache.pekko.stream.scaladsl
+import org.apache.pekko.japi.function
+import org.apache.pekko.NotUsed
+
+/**
+  * Combine the elements of multiple streams into a stream of combined elements using a combiner function,
+  * picking always the latest of the elements of each source.
+  *
+  * No element is emitted until at least one element from each Source becomes available. Whenever a new
+  * element appears, the zipping function is invoked with a tuple containing the new element
+  * and the other last seen elements.
+  *
+  *   '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
+  *   available on either of the inputs
+  *
+  *   '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+  *   an input that has supplied a value while it waits for another input's first value.
+  *
+  *   '''Completes when''' any of the upstreams completes
+  *
+  *   '''Cancels when''' downstream cancels
+  */
+object ZipLatestWith {
+
+   /**
+   * Create a new `ZipLatestWith` vertex with the specified input types and zipping-function `f`.
+   *
+   * @param f zipping-function from the input values to the output value
+   * @param attributes optional attributes for this vertex
+   */
+  def create[A, B, Out](f: function.Function2[A, B, Out]): Graph[FanInShape2[A, B, Out], NotUsed] =
+    scaladsl.ZipLatestWith(f.apply _)
+
+  [3..22#/** Create a new `ZipLatestWith` specialized for 1 inputs.
+   *
+   * @param f zipping-function from the input values to the output value
+   * @param attributes optional attributes for this vertex
+   */
+  def create1[[#T1#], Out](f: function.Function1[[#T1#], Out]): Graph[FanInShape1[[#T1#], Out], NotUsed] =
+    scaladsl.ZipLatestWith(f.apply _)#
+
+  ]
+
+}
