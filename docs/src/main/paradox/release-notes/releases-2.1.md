@@ -229,6 +229,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * `delay` and `delayWith`: reschedule the timer when a buffer overflow drops the element at the head of the buffer ([PR4282](https://github.com/apache/pekko/pull/4282))
 * `scan`: keep the last accepted accumulator when resuming after the function returns `null` ([PR3938](https://github.com/apache/pekko/pull/3938))
 * `recoverWith` and `recoverWithRetries`: close a Java stream source that was selected for the recovery ([PR3994](https://github.com/apache/pekko/pull/3994))
+* `flatMapConcat`, `flatMapMerge`, `recoverWith` and `recoverWithRetries`: apply the supervision strategy of the inner source or of the enclosing stream when an iterator or iterable source throws. Recovery sources now also inherit the attributes of the enclosing stream ([#4392](https://github.com/apache/pekko/issues/4392), [PR4469](https://github.com/apache/pekko/pull/4469))
 * `monitor`: record a downstream cancellation with a failure as `Failed` with that cause, not as `Finished` ([PR3951](https://github.com/apache/pekko/pull/3951))
 * `Partition`: complete the remaining outlets normally when an outlet cancels with a failure after the upstream has completed ([PR3970](https://github.com/apache/pekko/pull/3970))
 * `RetryFlow`: wait for demand from the wrapped flow before sending a retry, and do not lose the last response when the input closes ([PR3926](https://github.com/apache/pekko/pull/3926))

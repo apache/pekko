@@ -794,5 +794,108 @@ class FlowRecoverWithSpec
         .expectComplete()
       counter.get() shouldBe 3
     }
+
+    "honor supervision strategy on recovery IteratorSource and IterableSource" in {
+      def flakyOnceIterator(value: Int): Iterator[Int] = new Iterator[Int] {
+        private var thrown = false
+        private var emitted = false
+        override def hasNext: Boolean = {
+          if (!thrown) {
+            thrown = true
+            throw ex
+          }
+          !emitted
+        }
+        override def next(): Int = {
+          emitted = true
+          value
+        }
+      }
+
+      val recoveryIterator = Source
+        .fromIterator(() => flakyOnceIterator(42))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => recoveryIterator }
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(42))
+
+      val attempts = new AtomicInteger(0)
+      val recoveryIterable = Source(new scala.collection.immutable.Iterable[Int] {
+        override def iterator: Iterator[Int] =
+          if (attempts.incrementAndGet() == 1) Iterator(1, 2).map(v => if (v == 2) throw ex else v)
+          else Iterator(3, 4)
+      }).withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => recoveryIterable }
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(1, 3, 4))
+
+      // Outer enclosing supervision strategy on recoverWith / recoverWithRetries must propagate to recovery sources
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => Source.fromIterator(() => flakyOnceIterator(7)) }
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(7))
+
+      Source
+        .failed[Int](ex)
+        .recoverWithRetries(1, { case _: Throwable => Source.fromIterator(() => flakyOnceIterator(8)) })
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(8))
+
+      // LinearTraversalBuilder wrapping a pending AtomicTraversalBuilder (ModuleGraph from GraphStage.withAttributes)
+      val wrappedAtomicStage = Source.fromGraph(
+        new pekko.stream.impl.fusing.IteratorSource(
+          () => flakyOnceIterator(55),
+          pekko.stream.impl.Stages.DefaultAttributes.iterableSource)
+          .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider)))
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => wrappedAtomicStage }
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(55))
+
+      // Inner stoppingDecider on recovery source must override outer enclosing resumingDecider
+      val innerStopping = Source
+        .fromIterator(() => flakyOnceIterator(1))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.stoppingDecider))
+      Source
+        .failed[Int](ex)
+        .recoverWithRetries(1, { case _: Throwable => innerStopping })
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .failed
+        .futureValue should ===(ex)
+    }
+
+    "fail without recovering again when a custom decider stops a recovery iterator" in {
+      val recoveries = new AtomicInteger(0)
+      val stop: Supervision.Decider = _ => Supervision.Stop
+      val probe = Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable =>
+          recoveries.incrementAndGet()
+          Source.fromIterator(() => Iterator(1, 2).map(v => if (v == 2) throw ex else v))
+        }
+        .withAttributes(ActorAttributes.supervisionStrategy(stop))
+        .runWith(TestSink[Int]())
+      probe.requestNext(1)
+      probe.request(1).expectError(ex)
+      recoveries.get() should ===(1)
+    }
+
+    "complete without demand when the recovery iterator is empty" in {
+      Source
+        .failed[Int](ex)
+        .recoverWith { case _: Throwable => Source.fromIterator(() => Iterator.empty) }
+        .runWith(TestSink[Int]())
+        .ensureSubscription()
+        .expectComplete()
+    }
   }
 }
