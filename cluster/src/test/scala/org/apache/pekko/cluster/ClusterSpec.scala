@@ -14,6 +14,14 @@
 package org.apache.pekko.cluster
 
 import java.lang.management.ManagementFactory
+import java.util.concurrent.AbstractExecutorService
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.management.ObjectName
 
@@ -33,6 +41,9 @@ import pekko.actor.Props
 import pekko.cluster.ClusterEvent.MemberEvent
 import pekko.cluster.ClusterEvent._
 import pekko.cluster.InternalClusterAction._
+import pekko.dispatch.DispatcherPrerequisites
+import pekko.dispatch.ExecutorServiceConfigurator
+import pekko.dispatch.ExecutorServiceFactory
 import pekko.stream.Materializer
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
@@ -62,6 +73,52 @@ object ClusterSpec {
     """
 
   final case class GossipTo(address: Address)
+
+  private val startupGate = new AtomicBoolean(false)
+  private val deferredStartupTasks = new ConcurrentLinkedQueue[(Runnable, ExecutorService)]()
+
+  private def releaseStartupGate(): Unit = {
+    startupGate.set(false)
+    var next = deferredStartupTasks.poll()
+    while (next ne null) {
+      val (task, delegate) = next
+      if (!delegate.isShutdown) {
+        try delegate.execute(task)
+        catch { case _: RejectedExecutionException => }
+      }
+      next = deferredStartupTasks.poll()
+    }
+  }
+
+  final class GatedExecutorServiceConfigurator(
+      config: com.typesafe.config.Config,
+      prerequisites: DispatcherPrerequisites)
+      extends ExecutorServiceConfigurator(config, prerequisites) {
+    override def createExecutorServiceFactory(
+        id: String,
+        threadFactory: ThreadFactory): ExecutorServiceFactory =
+      new ExecutorServiceFactory {
+        override def createExecutorService: ExecutorService = {
+          val delegate = Executors.newSingleThreadExecutor(threadFactory)
+          new AbstractExecutorService {
+            override def shutdown(): Unit = delegate.shutdown()
+            override def shutdownNow(): java.util.List[Runnable] = delegate.shutdownNow()
+            override def isShutdown: Boolean = delegate.isShutdown
+            override def isTerminated: Boolean = delegate.isTerminated
+            override def awaitTermination(timeout: Long, unit: TimeUnit): Boolean =
+              delegate.awaitTermination(timeout, unit)
+            override def execute(command: Runnable): Unit = {
+              if (startupGate.get()) {
+                deferredStartupTasks.add((command, delegate))
+                if (!startupGate.get()) releaseStartupGate()
+              } else {
+                delegate.execute(command)
+              }
+            }
+          }
+        }
+      }
+  }
 }
 
 class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
@@ -624,6 +681,77 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         probe.expectTerminated(listener)
         calls.get() should ===(1)
       } finally shutdown(sys2)
+    }
+
+    "not leak ClusterJmx MBean or ClusterReadView actor when Cluster startup fails" in {
+      var sysFail: ActorSystem = null
+      var mbeanName: ObjectName = null
+      try {
+        ClusterSpec.startupGate.set(true)
+        sysFail = ActorSystem(
+          "ClusterStartupFail",
+          ConfigFactory.parseString(s"""
+          pekko.actor.provider = cluster
+          pekko.actor.creation-timeout = 150ms
+          pekko.cluster.jmx.enabled = on
+          pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
+          pekko.cluster.use-dispatcher = "blocked-cluster-dispatcher"
+          pekko.remote.classic.netty.tcp.port = 0
+          pekko.remote.artery.canonical.port = 0
+          pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+          pekko.coordinated-shutdown.terminate-actor-system = off
+          blocked-cluster-dispatcher {
+            type = Dispatcher
+            executor = "${classOf[ClusterSpec.GatedExecutorServiceConfigurator].getName}"
+          }
+          """))
+        val failedCluster = Cluster(sysFail)
+        failedCluster.isTerminated should ===(true)
+        mbeanName = new ObjectName(s"pekko:type=Cluster,port=${failedCluster.selfAddress.port.get}")
+        ManagementFactory.getPlatformMBeanServer.isRegistered(mbeanName) should ===(false)
+
+        val probe = TestProbe()(sysFail)
+        sysFail.actorSelection("/system/clusterEventBusListener").tell(Identify("rv"), probe.ref)
+        probe.expectMsg(ActorIdentity("rv", None))
+      } finally {
+        ClusterSpec.releaseStartupGate()
+        if (sysFail ne null) shutdown(sysFail)
+        if ((mbeanName ne null) && ManagementFactory.getPlatformMBeanServer.isRegistered(mbeanName))
+          ManagementFactory.getPlatformMBeanServer.unregisterMBean(mbeanName)
+      }
+    }
+
+    "not unregister another same-JVM Cluster JMX MBean when multi-mbeans-in-same-jvm is off" in {
+      val mBeanServer = ManagementFactory.getPlatformMBeanServer
+      val defaultMBeanName = new ObjectName("pekko:type=Cluster")
+      val singleMBeanConfig = ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = on
+        pekko.cluster.jmx.multi-mbeans-in-same-jvm = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """)
+      val ownerSysOpt =
+        if (mBeanServer.isRegistered(defaultMBeanName)) None
+        else {
+          val s = ActorSystem("ClusterJmxOwner", singleMBeanConfig)
+          Cluster(s)
+          Some(s)
+        }
+      var secondSys: ActorSystem = null
+      try {
+        mBeanServer.isRegistered(defaultMBeanName) should ===(true)
+        secondSys = ActorSystem("ClusterJmxSecond", singleMBeanConfig)
+        Cluster(secondSys)
+        shutdown(secondSys)
+        secondSys = null
+        mBeanServer.isRegistered(defaultMBeanName) should ===(true)
+      } finally {
+        if (secondSys ne null) shutdown(secondSys)
+        ownerSysOpt.foreach(shutdown(_))
+      }
     }
 
     "leave via CoordinatedShutdown.run when member status is Joining" in {
