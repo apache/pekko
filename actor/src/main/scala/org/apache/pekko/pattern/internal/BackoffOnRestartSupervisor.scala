@@ -53,6 +53,17 @@ import pekko.pattern.{
   import BackoffSupervisor._
   import context._
 
+  private val withinTimeRangeNanos: Long =
+    if (strategy.withinTimeRange.isFinite && strategy.withinTimeRange >= Duration.Zero)
+      strategy.withinTimeRange.toNanos
+    else -1L
+
+  private var restartWindowStartNanos: Long = 0L
+
+  private def isWithinTimeRangeElapsed: Boolean =
+    withinTimeRangeNanos >= 0L && restartCount > 0 &&
+    (System.nanoTime() - restartWindowStartNanos) > withinTimeRangeNanos
+
   override val supervisorStrategy: OneForOneStrategy = {
     val decider = super.supervisorStrategy.decider
     OneForOneStrategy(strategy.maxNrOfRetries, strategy.withinTimeRange, strategy.loggingEnabled) {
@@ -64,15 +75,16 @@ import pekko.pattern.{
           // Whatever the final Directive is, we will translate all Restarts
           // to our own Restarts, which involves stopping the child.
           case Restart =>
-            val nextRestartCount = restartCount + 1
-
-            if (strategy.withinTimeRange.isFinite && restartCount == 0) {
-              // If the user has defined a time range for the maxNrOfRetries, we'll schedule a message
-              // to ourselves every time that range elapses, to reset the restart counter. We hide it
-              // behind this conditional to avoid queuing the message unnecessarily
-              val finiteWithinTimeRange = strategy.withinTimeRange.asInstanceOf[FiniteDuration]
-              system.scheduler.scheduleOnce(finiteWithinTimeRange, self, ResetRestartCount(nextRestartCount))
+            if (withinTimeRangeNanos >= 0L) {
+              val now = System.nanoTime()
+              if (restartCount == 0) {
+                restartWindowStartNanos = now
+              } else if ((now - restartWindowStartNanos) > withinTimeRangeNanos) {
+                restartCount = 0
+                restartWindowStartNanos = now
+              }
             }
+            val nextRestartCount = restartCount + 1
             val childRef = sender()
             if (strategy.maxNrOfRetries >= 0 && nextRestartCount > strategy.maxNrOfRetries) {
               // If we've exceeded the maximum # of retries allowed by the Strategy, die.
@@ -83,7 +95,7 @@ import pekko.pattern.{
               become(receive)
               stop(self)
             } else {
-              become(waitChildTerminatedBeforeBackoff(childRef).orElse(handleBackoff))
+              become(waitChildTerminatedBeforeBackoff(childRef).orElse(handleWithinTimeRange).orElse(handleBackoff))
             }
             Stop
 
@@ -100,7 +112,8 @@ import pekko.pattern.{
       context.system.scheduler.scheduleOnce(restartDelay, self, BackoffSupervisor.StartChild)
       restartCount += 1
 
-    case StartChild => // Ignore it, we will schedule a new one once current child terminated.
+    case StartChild               => // Ignore it, we will schedule a new one once current child terminated.
+    case _: AutoResetRestartCount => // Ignore it, current child is already terminating.
   }
 
   def onTerminated: Receive = {
@@ -109,7 +122,15 @@ import pekko.pattern.{
       stop(self)
   }
 
-  def receive: Receive = onTerminated.orElse(handleBackoff)
+  private def handleWithinTimeRange: Receive = {
+    case StartChild =>
+      if (isWithinTimeRangeElapsed) restartCount = 0
+      handleBackoff(StartChild)
+    case GetRestartCount =>
+      sender() ! RestartCount(if (isWithinTimeRangeElapsed) 0 else restartCount)
+  }
+
+  def receive: Receive = onTerminated.orElse(handleWithinTimeRange).orElse(handleBackoff)
 
   protected def handleMessageToChild(msg: Any): Unit = child match {
     case Some(c) =>
