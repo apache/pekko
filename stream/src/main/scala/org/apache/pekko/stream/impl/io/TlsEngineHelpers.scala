@@ -53,11 +53,13 @@ import pekko.annotation.InternalApi
     if (buffer.hasRemaining) buffer.compact()
     else buffer.clear()
 
-  @inline
-  def runDelegatedTasks(engine: SSLEngine): Int = {
+  /** Runs the pending tasks of the engine and returns their number, which is at most `limit`. */
+  def runDelegatedTasks(engine: SSLEngine, limit: Int): Int = {
     var count = 0
     var task = engine.getDelegatedTask
     while (task ne null) {
+      if (count == limit)
+        throw new IllegalStateException("SSLEngine returned too many delegated tasks in one pump")
       count += 1
       task.run()
       task = engine.getDelegatedTask
