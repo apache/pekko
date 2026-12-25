@@ -21,8 +21,9 @@ Apache Pekko 2.1.x releases support Java 17 and above.
 
 ## 2.1.0
 
-Apache Pekko 2.1.0 has not been released yet. These notes list the changes that have been merged since the 2.0.0
-release. Changes that only affect tests, documentation or the build are not listed.
+Apache Pekko 2.1.0 has many bug fixes, some behavior changes and a few additions. These notes list the changes
+since the 2.0.0 release. Changes that only affect tests, documentation or the build are not listed. See the
+[GitHub Milestone for 2.1.0](https://github.com/apache/pekko/milestone/36?closed=1) for a fuller list of changes.
 
 ### Behavior Changes
 
