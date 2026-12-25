@@ -697,6 +697,44 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   }
 
   /**
+   * INTERNAL API
+   *
+   * Assigns one handler to a dynamic inlet and a dynamic outlet, in that order.
+   * Both ports must belong to this logic. Install the handler before the first
+   * substream callback. This does not connect the ports or request an element.
+   * In Java, use an `AbstractInOutHandler`. For two regular ports, use `setHandlers`.
+   *
+   * @since 2.1.0
+   */
+  @InternalApi
+  protected def setSubHandlers[H <: InHandler with OutHandler](
+      in: SubSinkInlet[?],
+      out: SubSourceOutlet[?],
+      handler: H): Unit = {
+    in.setHandler(handler)
+    out.setHandler(handler)
+  }
+
+  /**
+   * INTERNAL API
+   *
+   * Assigns one handler to a dynamic inlet and a regular outlet, in that order.
+   * Both ports must belong to this logic. Install the handler before the first
+   * substream callback. This does not connect the ports or request an element.
+   * In Java, use an `AbstractInOutHandler`. For two regular ports, use `setHandlers`.
+   *
+   * @since 2.1.0
+   */
+  @InternalApi
+  protected def setSubHandlers[H <: InHandler with OutHandler](
+      in: SubSinkInlet[?],
+      out: Outlet[?],
+      handler: H): Unit = {
+    in.setHandler(handler)
+    setHandler(out, handler)
+  }
+
+  /**
    * Retrieves the current callback for the events on the given [[Inlet]]
    */
   final protected def getHandler(in: Inlet[?]): InHandler = {
@@ -1748,6 +1786,13 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
 
     def setHandler(handler: InHandler): Unit = this.handler = handler
 
+    /**
+     * Returns the current handler for this dynamic input port, or `null` if none has been set.
+     *
+     * @since 2.1.0
+     */
+    def currentHandler: InHandler = handler
+
     def isAvailable: Boolean = elem != null
 
     def isClosed: Boolean = closed
@@ -1776,6 +1821,14 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
       pulled = true
       _sink.pullSubstream()
     }
+
+    /**
+     * Requests an element unless this inlet is closed. Like `pull()`, this throws an
+     * `IllegalArgumentException` if the inlet is open and a pull is already pending.
+     *
+     * @since 2.1.0
+     */
+    def pullIfOpen(): Unit = if (!isClosed) pull()
 
     def cancel(): Unit = {
       cancel(SubscriptionWithCancelException.NoMoreElementsNeeded)
@@ -1845,6 +1898,13 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
      * the first substream callback can arrive.
      */
     def setHandler(handler: OutHandler): Unit = this.handler = handler
+
+    /**
+     * Returns the current handler for this dynamic output port, or `null` if none has been set.
+     *
+     * @since 2.1.0
+     */
+    def currentHandler: OutHandler = handler
 
     /**
      * Returns `true` if this output port can be pushed.
