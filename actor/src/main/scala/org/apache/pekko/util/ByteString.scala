@@ -313,6 +313,14 @@ object ByteString {
       -1
     }
 
+    private[pekko] override def indexOfFirstAndLastUnchecked(
+        firstByte: Byte,
+        lastByte: Byte,
+        lastOffset: Int,
+        from: Int,
+        to: Int): Int =
+      SWARUtil.indexOfFirstAndLast(bytes, firstByte, lastByte, lastOffset, from, to)
+
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
       elem match {
         case byte: Byte => lastIndexOf(byte, end)
@@ -755,6 +763,17 @@ object ByteString {
       }
       -1
 
+    }
+
+    private[pekko] override def indexOfFirstAndLastUnchecked(
+        firstByte: Byte,
+        lastByte: Byte,
+        lastOffset: Int,
+        from: Int,
+        to: Int): Int = {
+      val index =
+        SWARUtil.indexOfFirstAndLast(bytes, firstByte, lastByte, lastOffset, startIndex + from, startIndex + to)
+      if (index == -1) -1 else index - startIndex
     }
 
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
@@ -1330,6 +1349,37 @@ object ByteString {
           if (secondIndex >= 0) firstLength + secondIndex else -1
         }
       }
+    }
+
+    private[pekko] override def indexOfFirstAndLastUnchecked(
+        firstByte: Byte,
+        lastByte: Byte,
+        lastOffset: Int,
+        from: Int,
+        to: Int): Int = {
+      val firstLength = first.length
+      // 1. Both bytes lie within `first`
+      val interiorEnd = math.min(to, firstLength - lastOffset)
+      if (from < interiorEnd) {
+        val index = first.indexOfFirstAndLastUnchecked(firstByte, lastByte, lastOffset, from, interiorEnd)
+        if (index != -1) return index
+      }
+      // 2. The first byte lies in `first` and the last byte in `second`: at most `lastOffset` positions
+      var i = math.max(from, firstLength - lastOffset)
+      val boundaryEnd = math.min(to, firstLength)
+      while (i < boundaryEnd) {
+        if (first.byteAtUnchecked(i) == firstByte &&
+          second.byteAtUnchecked(i + lastOffset - firstLength) == lastByte) return i
+        i += 1
+      }
+      // 3. Both bytes lie within `second`
+      val secondFrom = math.max(from - firstLength, 0)
+      val secondTo = to - firstLength
+      if (secondFrom < secondTo) {
+        val index = second.indexOfFirstAndLastUnchecked(firstByte, lastByte, lastOffset, secondFrom, secondTo)
+        if (index != -1) return firstLength + index
+      }
+      -1
     }
 
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int =
@@ -2037,6 +2087,54 @@ object ByteString {
       -1
     }
 
+    private[pekko] override def indexOfFirstAndLastUnchecked(
+        firstByte: Byte,
+        lastByte: Byte,
+        lastOffset: Int,
+        from: Int,
+        to: Int): Int = {
+      var fragIdx = 0
+      var fragStart = 0
+      if (from >= bytestrings(0).length) {
+        val located = locateFragment(from)
+        fragIdx = (located >>> 32).toInt
+        fragStart = located.toInt
+      }
+      // Fragment holding the last byte of a pair that crosses fragments. It only moves forward, so the whole search
+      // visits each fragment at most twice, however many fragments `lastOffset` spans.
+      var lastIdx = fragIdx
+      var lastStart = fragStart
+      while (fragStart < to) {
+        val frag = bytestrings(fragIdx)
+        val fragEnd = fragStart + frag.length
+        // 1. Both bytes lie within `frag`
+        val interiorFrom = math.max(from, fragStart)
+        val interiorEnd = math.min(to, fragEnd - lastOffset)
+        if (interiorFrom < interiorEnd) {
+          val index = frag.indexOfFirstAndLastUnchecked(
+            firstByte, lastByte, lastOffset, interiorFrom - fragStart, interiorEnd - fragStart)
+          if (index != -1) return fragStart + index
+        }
+        // 2. The first byte lies in `frag` and the last byte in a later fragment: at most `lastOffset` positions
+        var i = math.max(interiorFrom, fragEnd - lastOffset)
+        val boundaryEnd = math.min(to, fragEnd)
+        while (i < boundaryEnd) {
+          if (frag.byteAtUnchecked(i - fragStart) == firstByte) {
+            val lastPos = i + lastOffset
+            while (lastPos >= lastStart + bytestrings(lastIdx).length) {
+              lastStart += bytestrings(lastIdx).length
+              lastIdx += 1
+            }
+            if (bytestrings(lastIdx).byteAtUnchecked(lastPos - lastStart) == lastByte) return i
+          }
+          i += 1
+        }
+        fragStart = fragEnd
+        fragIdx += 1
+      }
+      -1
+    }
+
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
       if (end < 0) -1
       else {
@@ -2439,6 +2537,43 @@ object ByteString {
    *  @since 2.0.0
    */
   def lastIndexOf(elem: Byte): Int = lastIndexOf(elem, length - 1)
+
+  /**
+   * INTERNAL API: Finds the smallest index `p` in `[max(from, 0), min(to, length - lastOffset))`
+   * such that `this(p) == firstByte && this(p + lastOffset) == lastByte`, or `-1` if none exists.
+   * Requires `lastOffset >= 1` (returns `-1` when `lastOffset <= 0`).
+   *
+   * This checks both bytes of 8 positions at a time, so occurrences of `firstByte` alone do not stop the search.
+   * Prefer it to `indexOf(firstByte)` for multi-byte delimiters whose first byte is frequent in the data
+   * (e.g. `\r\n\r\n`, or a multipart boundary). It reads twice as much memory, so `indexOf` stays faster when
+   * the first byte is rare, which is why `indexOfSlice` does not use it.
+   */
+  @InternalApi
+  private[pekko] final def indexOfFirstAndLast(
+      firstByte: Byte,
+      lastByte: Byte,
+      lastOffset: Int,
+      from: Int,
+      to: Int): Int =
+    if (lastOffset <= 0) -1
+    else {
+      val start = math.max(from, 0)
+      val end = math.min(to, length - lastOffset)
+      if (start >= end) -1
+      else indexOfFirstAndLastUnchecked(firstByte, lastByte, lastOffset, start, end)
+    }
+
+  /**
+   * INTERNAL API: [[indexOfFirstAndLast]] without range checks.
+   * Requires `lastOffset >= 1` and `0 <= from < to <= length - lastOffset`.
+   */
+  @InternalApi
+  private[pekko] def indexOfFirstAndLastUnchecked(
+      firstByte: Byte,
+      lastByte: Byte,
+      lastOffset: Int,
+      from: Int,
+      to: Int): Int
 
   override def indexOfSlice[B >: Byte](slice: scala.collection.Seq[B], from: Int): Int =
     slice match {
