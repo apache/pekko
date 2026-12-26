@@ -63,8 +63,11 @@ dump_threads() {
   for pid in $(command_pids); do
     if [ "$(ps -p "$pid" -o comm=)" = java ]; then
       echo "::group::Threads of JVM $pid: $(ps -p "$pid" -o args= | cut -c 1-200)"
-      timeout 60 jcmd "$pid" Thread.print -l || echo "JVM $pid did not answer"
-      print_virtual_threads "$pid"
+      if timeout 60 jcmd "$pid" Thread.print -l; then
+        print_virtual_threads "$pid"
+      else
+        echo "JVM $pid did not answer"
+      fi
       echo "::endgroup::"
     fi
   done
@@ -73,22 +76,26 @@ dump_threads() {
 watchdog() {
   local pids
   watchdog_pid="$BASHPID"
-  trap 'kill $(jobs -p); exit 0' TERM
+  trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM
   sleep "${minutes}m" &
   wait "$!"
 
   # From here on, finish even though the command goes away.
   trap '' TERM
-  echo "::error::Still running after $minutes minutes, see the thread dumps in the log: $*"
-  dump_threads
+  echo "::warning::Still running after $minutes minutes, see the thread dumps in the log: $*"
+  # Whatever goes wrong with a dump, the command must still be stopped.
+  dump_threads || true
   sleep "$dump_interval"
-  dump_threads
+  dump_threads || true
 
   mapfile -t pids < <(command_pids)
   # The command was only slow and has finished in the meantime, so its status counts.
   [ "${#pids[@]}" -gt 0 ] || exit 0
+  echo "::error::Stopping the command, because it did not finish within $minutes minutes: $*"
   kill "${pids[@]}" || true
   sleep 10
+  # The command can have started more processes since.
+  mapfile -t -O "${#pids[@]}" pids < <(command_pids)
   kill -KILL "${pids[@]}" 2>/dev/null || true
   exit 124
 }
