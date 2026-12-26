@@ -27,6 +27,7 @@ class SourceInlineSpec extends AnyWordSpec with Matchers {
   private val LambdaSignatures = List(
     "$anonfun$cycle$1(scala.Function0): scala.collection.Iterator",
     "$anonfun$cycle$2(scala.collection.Iterator): scala.collection.Iterator",
+    "$anonfun$cycle$3(scala.Function0, scala.Function1): scala.collection.Iterator",
     "$anonfun$futureSource$1(java.lang.NullPointerException, org.apache.pekko.NotUsed): scala.concurrent.Future",
     "$anonfun$futureSource$2(java.lang.Object): scala.concurrent.Future",
     "$anonfun$futureSource$3(java.lang.Throwable, org.apache.pekko.NotUsed): scala.concurrent.Future")
@@ -53,7 +54,7 @@ class SourceInlineSpec extends AnyWordSpec with Matchers {
       annotations.exists(_ =:= ru.typeOf[noinline]) shouldBe true
     }
 
-    "keep the lambdas that inlined callers built against 2.0.0 link to" in {
+    "keep the lambdas that inlined callers built against 2.0.0 or 2.1.0 link to" in {
       val lambdas = Source.getClass.getMethods.filter(_.getName.startsWith("$anonfun$")).map { method =>
         s"${method.getName}(${method.getParameterTypes.map(_.getName).mkString(", ")}): ${method.getReturnType.getName}"
       }

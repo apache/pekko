@@ -322,8 +322,9 @@ object Source {
   @noinline
   def cycle[T](f: () => Iterator[T]): Source[T, NotUsed] = {
     // The Scala 2.13 inliner copies methods that take a function literal into the caller unless told not to.
-    // Scala 2.13 clients that inlined this method from 2.0.x link to the first two generated lambdas in this order:
-    // Function0 => Iterator and Iterator => Iterator. Keep the explicit identity below.
+    // Scala 2.13 clients that inlined this method link to the generated lambdas in this order: the ones from 2.0.x to
+    // the first two, Function0 => Iterator and Iterator => Iterator, and the ones from 2.1.0 to all three.
+    // Keep the explicit identity below.
     val nextIterator = () => {
       val i = f()
       if (i.isEmpty) throw new IllegalArgumentException("empty iterator") else i
