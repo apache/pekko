@@ -319,9 +319,12 @@ object Source {
    * start the next cycle before another request arrives. With default supervision, an
    * empty iterator fails the stream with `IllegalArgumentException`.
    */
-  @inline def cycle[T](f: () => Iterator[T]): Source[T, NotUsed] = {
-    // Inlined Scala 2.13 clients link to the first two generated lambdas in this order:
-    // Function0 => Iterator and Iterator => Iterator. Keep the explicit identity below.
+  @noinline
+  def cycle[T](f: () => Iterator[T]): Source[T, NotUsed] = {
+    // The Scala 2.13 inliner copies methods that take a function literal into the caller unless told not to.
+    // Scala 2.13 clients that inlined this method link to the generated lambdas in this order: the ones from 2.0.x to
+    // the first two, Function0 => Iterator and Iterator => Iterator, and the ones from 2.1.0 to all three.
+    // Keep the explicit identity below.
     val nextIterator = () => {
       val i = f()
       if (i.isEmpty) throw new IllegalArgumentException("empty iterator") else i
@@ -417,7 +420,7 @@ object Source {
    * beginning) regardless of when they subscribed.
    * @see [[apply(Seq)]]
    */
-  @inline def apply[T](iterable: immutable.Iterable[T]): Source[T, NotUsed] = {
+  def apply[T](iterable: immutable.Iterable[T]): Source[T, NotUsed] = {
     // unknown size is -1
     (iterable.knownSize: @switch) match {
       case 0 => empty
@@ -441,7 +444,7 @@ object Source {
    * @see [[apply(immutable.Iterable)]]
    * @since 2.0.0
    */
-  @inline def apply[T](seq: Seq[T]): Source[T, NotUsed] = {
+  def apply[T](seq: Seq[T]): Source[T, NotUsed] = {
     // unknown size is -1
     (seq.knownSize: @switch) match {
       case 0 => empty[T]
@@ -460,7 +463,7 @@ object Source {
    *
    * @since 1.3.0
    */
-  @inline def apply[T](array: Array[T]): Source[T, NotUsed] = {
+  def apply[T](array: Array[T]): Source[T, NotUsed] = {
     if (array.length == 0)
       empty
     else if (array.length == 1)
@@ -601,7 +604,6 @@ object Source {
    * Emits a single value when the given `Future` is successfully completed and then completes the stream.
    * The stream fails if the `Future` is completed with a failure.
    */
-  @inline
   def future[T](futureElement: Future[T]): Source[T, NotUsed] = futureElement.value match {
     case None                           => fromGraphStage(new FutureSource[T](futureElement))
     case Some(scala.util.Success(null)) => empty[T]
@@ -629,7 +631,6 @@ object Source {
    * Turn a `Future[Source]` into a source that will emit the values of the source when the future completes successfully.
    * If the `Future` is completed with a failure the stream is failed.
    */
-  @inline
   def futureSource[T, M](futureSource: Future[Source[T, M]]): Source[T, Future[M]] = futureSource.value match {
     case None                           => fromGraphStage(new FutureFlattenSource(futureSource))
     case Some(scala.util.Success(null)) =>
