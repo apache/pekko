@@ -352,6 +352,14 @@ import pekko.stream.stage._
    */
   def isCompleted: Boolean = runningStages == 0 && !isSuspended
 
+  private var _isInitializing = false
+
+  /**
+   * True while `init` starts the operators. Async callbacks that were invoked before the start are dispatched during
+   * that time and must stay in order with those that other threads invoke afterwards.
+   */
+  private[fusing] def isInitializing: Boolean = _isInitializing
+
   /**
    * Initializes the states of all the operator logics by calling preStart().
    * The passed-in materializer is intended to be a SubFusingActorMaterializer
@@ -361,21 +369,31 @@ import pekko.stream.stage._
    */
   def init(subMat: Materializer): Unit = {
     _subFusingMaterializer = if (subMat eq null) materializer else subMat
-    var i = 0
-    while (i < logics.length) {
-      val logic = logics(i)
-      logic.interpreter = this
-      try {
-        logic.beforePreStart()
-        logic.preStart()
-      } catch {
-        case NonFatal(e) =>
-          log.error(e, "Error during preStart in [{}]: {}", logic.toString, e.getMessage)
-          logic.failStage(e)
+    val currentInterpreterHolder = _currentInterpreter.get()
+    val previousInterpreter = currentInterpreterHolder(0)
+    currentInterpreterHolder(0) = this
+    _isInitializing = true
+    try {
+      var i = 0
+      while (i < logics.length) {
+        val logic = logics(i)
+        logic.interpreter = this
+        activeStage = logic
+        try {
+          logic.beforePreStart()
+          logic.preStart()
+        } catch {
+          case NonFatal(e) =>
+            log.error(e, "Error during preStart in [{}]: {}", logic.toString, e.getMessage)
+            logic.failStage(e)
+        }
+        initializedStages = i + 1
+        afterStageHasRun(logic)
+        i += 1
       }
-      initializedStages = i + 1
-      afterStageHasRun(logic)
-      i += 1
+    } finally {
+      _isInitializing = false
+      currentInterpreterHolder(0) = previousInterpreter
     }
   }
 

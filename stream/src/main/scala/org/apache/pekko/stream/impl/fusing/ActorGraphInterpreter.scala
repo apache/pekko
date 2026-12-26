@@ -697,7 +697,7 @@ import org.reactivestreams.Subscription
       (logic, event, promise, handler) => {
         val asyncInput = new AsyncInput(this, logic, event, promise, handler)
         val currentInterpreter = GraphInterpreter.currentInterpreterOrNull
-        if ((currentInterpreter eq null) || (currentInterpreter.context ne self))
+        if ((currentInterpreter eq null) || (currentInterpreter.context ne self) || currentInterpreter.isInitializing)
           self ! asyncInput
         else enqueueToShortCircuit(asyncInput)
       }, attributes.mandatoryAttribute[ActorAttributes.FuzzingMode].enabled, self)
