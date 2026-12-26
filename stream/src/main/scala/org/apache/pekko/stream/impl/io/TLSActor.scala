@@ -390,7 +390,9 @@ import pekko.util.ByteString
       if (tracing) log.debug("shutting down because TransportOut is cancelled")
       nextPhase(completedPhase)
     } else if (outbound.isReady) {
-      if (userHasData.isReady) userInChoppingBlock.chopInto(userInBuffer)
+      // The engine can still have to write a message of its own after the plaintext input is depleted.
+      val userInDepleted = inputBunch.isDepleted(UserIn) && userInChoppingBlock.isEmpty
+      if (userHasData.isReady && !userInDepleted) userInChoppingBlock.chopInto(userInBuffer)
       try doWrap()
       catch {
         case ex: SSLException =>

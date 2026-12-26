@@ -1589,6 +1589,25 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"answer a TLS 1.3 KeyUpdate when plaintext input completes before ciphertext demand ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(closing = EagerClose, sessionProtocol = "TLSv1.3", wrapHandshakeOnNeedWrap = true,
+            useLegacyActor = useLegacyActor)
+          finishInitialHandshake(harness)
+          harness.cipherIn.sendNext(TlsRecord)
+          awaitAssert(harness.engine.unwrapCount shouldBe 2)
+          harness.plainIn.sendComplete()
+
+          harness.cipherOut.requestNext(HandshakeCiphertext)
+          harness.cipherIn.sendComplete()
+          harness.plainOut.expectComplete()
+          harness.cipherOut.expectComplete()
+        }
+      }
+    }
+
     "stop draining when a TLS 1.2 engine needs to wrap during output cancellation" in {
       val harness = newHarness(sessionProtocol = "TLSv1.2", wrapHandshakeOnNeedWrap = true)
       finishInitialHandshake(harness)
