@@ -188,6 +188,36 @@ class AsyncCallbackSpec extends PekkoSpec("""
       out.cancel()
     }
 
+    "keep the order of events invoked before and while another stream starts on the same actor" in {
+      val probe = TestProbe()
+      val stage = new GraphStage[SourceShape[Int]] {
+        private val out = Outlet[Int]("out")
+        override val shape: SourceShape[Int] = SourceShape(out)
+
+        override def createLogic(attributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with OutHandler {
+            private val callback = getAsyncCallback[Int](probe.ref ! _)
+
+            override def onPull(): Unit = {
+              Await.result(Future(callback.invoke(1))(system.dispatcher), 3.seconds.dilated)
+              Source
+                .fromMaterializer { (_, _) =>
+                  callback.invoke(2)
+                  Source.empty[Int]
+                }
+                .runWith(Sink.ignore)(subFusingMaterializer)
+            }
+            setHandler(out, this)
+          }
+      }
+
+      val out = Source.fromGraph(stage).runWith(TestSink[Int]())
+      out.request(1)
+      probe.expectMsg(1)
+      probe.expectMsg(2)
+      out.cancel()
+    }
+
     "fail the feedback future if stage is stopped" in {
       val probe = TestProbe()
       val callback = Source.empty.viaMat(new AsyncCallbackGraphStage(probe.ref))(Keep.right).to(Sink.ignore).run()
