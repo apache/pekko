@@ -272,10 +272,20 @@ import pekko.util.ByteString
     }
   }
 
-  val flushingOutbound = TransferPhase(outboundHalfClosed) { () =>
+  val flushingOutbound = TransferPhase(new TransferState {
+    def isReady = outboundHalfClosed.isReady
+    // The engine reports what it still has to write as NEED_WRAP, and in this phase only a wrap changes that.
+    def isCompleted = outboundHalfClosed.isCompleted || !engineNeedsWrap.isReady
+  }) { () =>
     if (tracing) log.debug("flushingOutbound")
     try doWrap()
-    catch { case ex: SSLException => closingFailed(ex, closeTransport = true) }
+    catch {
+      case ex: SSLException => closingFailed(ex, closeTransport = true)
+      // The engine can also stop making progress, because a renegotiation needs the peer that is gone.
+      case ex: IllegalStateException if inboundEofWithoutClose =>
+        if (tracing) log.debug("could not flush after the transport EOF: {}", ex)
+        nextPhase(completedPhase)
+    }
   }
 
   val awaitingClose = TransferPhase(inputBunch.inputsAvailableFor(TransportIn) && engineInboundOpen) { () =>
@@ -339,9 +349,9 @@ import pekko.util.ByteString
 
   private def closingFailed(ex: SSLException, closeTransport: Boolean): Unit = {
     if (tracing) log.debug("SSLException while closing: {}", ex)
-    // An earlier failure has already been signalled. After a transport EOF without close_notify the
-    // session is truncated anyway, and writing to the peer is best effort.
-    if (stopped || inboundEofWithoutClose) nextPhase(completedPhase)
+    // After a transport EOF without close_notify the session is truncated anyway, and writing to the
+    // peer is best effort.
+    if (inboundEofWithoutClose) nextPhase(completedPhase)
     else sessionFailed(ex, closeTransport && outboundCloseStarted)
   }
 
@@ -363,9 +373,9 @@ import pekko.util.ByteString
         while (progress) {
           runDelegatedTasks()
           progress = outboundHalfClosed.isExecutable && {
-            val produced = engine.wrap(ByteBuffer.allocate(0), transportOutBuffer).bytesProduced
+            val result = engine.wrap(ByteBuffer.allocate(0), transportOutBuffer)
             flushToTransport()
-            produced > 0
+            result.bytesProduced > 0 || result.getHandshakeStatus == NEED_TASK
           }
         }
       } catch { case NonFatal(ex) => if (tracing) log.debug("could not write the alert: {}", ex) }
@@ -411,8 +421,6 @@ import pekko.util.ByteString
         case ex: SSLException =>
           if (tracing) log.debug("SSLException during doUnwrap: {}", ex)
           sessionFailed(ex, closeTransport = false)
-          try engine.closeInbound()
-          catch { case _: SSLException => () }
           false
       }
     } else true

@@ -400,6 +400,8 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var unwrapFailure: SSLException = _
     @volatile var wrapOnLocalFailure = false
     @volatile var handshakeRecordsBeforeAlert = 0
+    // Like the JDK engine when a renegotiation starts after the inbound side has been closed.
+    @volatile var needWrapWithoutProgress = false
     @volatile var taskBeforeTerminalWrap = false
     @volatile var terminalTasksRun = 0
     @volatile var pendingDelegatedTasks = 0
@@ -465,6 +467,10 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         val failure = nextWrapFailure
         nextWrapFailure = null
         throwLocalFailure(failure)
+      }
+      if (needWrapWithoutProgress) {
+        handshakeStatus = NEED_WRAP
+        return new SSLEngineResult(OK, NEED_WRAP, 0, 0)
       }
       if (outboundClosePending && (closeWrapFailure ne null)) throw closeWrapFailure
       if (outboundClosePending && handshakeRecordsBeforeAlert > 0) {
@@ -1311,6 +1317,7 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         finishInitialHandshake(harness)
         harness.engine.wrapOnLocalFailure = true
         harness.engine.handshakeRecordsBeforeAlert = 2
+        harness.engine.taskBeforeTerminalWrap = true
         val failure = new SSLException("local read failed")
         harness.engine.unwrapFailure = failure
 
@@ -1320,6 +1327,26 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
         harness.cipherOut.expectNext(HandshakeCiphertext, HandshakeCiphertext, CloseCiphertext)
         harness.cipherOut.expectComplete()
+        harness.engine.terminalTasksRun shouldBe 1
+      }
+    }
+
+    "send the alert when the initial handshake fails in the legacy actor" in {
+      assertAllStagesStopped {
+        val harness = newHarness(closing = EagerClose, useLegacyActor = true)
+        harness.engine.wrapOnLocalFailure = true
+        val failure = new SSLException("local handshake failed")
+        harness.engine.unwrapFailure = failure
+
+        harness.plainOut.request(1)
+        harness.cipherOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectNext(CloseCiphertext)
+        harness.cipherOut.expectComplete()
+        harness.plainIn.expectCancellation()
+        harness.cipherIn.expectCancellation()
       }
     }
 
@@ -1346,22 +1373,69 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
       }
     }
 
-    "complete the legacy actor when the closing write fails after transport EOF" in {
+    for (stuck <- List(true, false)) {
+      val problem = if (stuck) "makes no progress" else "fails"
+      s"complete the legacy actor when the closing write $problem after transport EOF" in {
+        assertAllStagesStopped {
+          val harness = newHarness(wrapOnCloseInbound = true, useLegacyActor = true)
+          finishInitialHandshake(harness)
+          // Leave accepted plaintext behind, which makes the actor write again after the EOF.
+          harness.plainIn.sendNext(SendBytes(ByteString("a" * 65536)))
+          harness.cipherOut.requestNext(ApplicationCiphertext)
+          if (stuck) harness.engine.needWrapWithoutProgress = true
+          else harness.engine.nextWrapFailure = new SSLException("local close wrap failed")
+
+          harness.cipherIn.sendComplete()
+          harness.cipherOut.request(1)
+
+          harness.plainOut.expectComplete()
+          harness.cipherOut.expectComplete()
+          harness.plainIn.expectCancellation()
+          harness.engine.wrapCalls shouldBe 2
+        }
+      }
+    }
+
+    for (cleanClose <- List(true, false)) {
+      val end = if (cleanClose) "an orderly peer close" else "transport EOF"
+      s"complete the legacy actor on $end when the engine has nothing to write but plaintext is left" in {
+        assertAllStagesStopped {
+          val harness = newHarness(useLegacyActor = true)
+          finishInitialHandshake(harness)
+          harness.plainIn.sendNext(SendBytes(ByteString("a" * 65536)))
+          harness.cipherOut.requestNext(ApplicationCiphertext)
+
+          if (cleanClose) {
+            harness.engine.closeInboundOnNextUnwrap = true
+            harness.cipherIn.sendNext(TlsRecord)
+          } else harness.cipherIn.sendComplete()
+
+          harness.plainOut.expectComplete()
+          harness.cipherOut.expectComplete()
+          harness.plainIn.expectCancellation()
+          harness.engine.wrapCalls shouldBe 1
+        }
+      }
+    }
+
+    "fail plaintext output of the legacy actor when the reply to an orderly peer close fails" in {
       assertAllStagesStopped {
-        val harness = newHarness(wrapOnCloseInbound = true, useLegacyActor = true)
+        val harness = newHarness(useLegacyActor = true)
         finishInitialHandshake(harness)
-        // Leave accepted plaintext behind, which makes the actor write again after the EOF.
+        // Leave accepted plaintext behind, so that the actor does not complete before it can write the reply.
         harness.plainIn.sendNext(SendBytes(ByteString("a" * 65536)))
         harness.cipherOut.requestNext(ApplicationCiphertext)
-        harness.engine.nextWrapFailure = new SSLException("local close wrap failed")
+        val failure = new SSLException("local reply failed")
+        harness.engine.nextWrapFailure = failure
 
-        harness.cipherIn.sendComplete()
+        harness.engine.closeInboundOnNextUnwrap = true
+        harness.engine.needWrapOnCloseInbound = true
+        harness.cipherIn.sendNext(TlsRecord)
         harness.cipherOut.request(1)
 
-        harness.plainOut.expectComplete()
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
         harness.cipherOut.expectComplete()
         harness.plainIn.expectCancellation()
-        harness.engine.wrapCalls shouldBe 2
       }
     }
 
