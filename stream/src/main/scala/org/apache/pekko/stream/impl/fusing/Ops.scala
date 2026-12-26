@@ -154,6 +154,83 @@ import pekko.util.{ ConstantFun, OptionVal }
 /**
  * INTERNAL API
  */
+@InternalApi private[pekko] final class MapOption[In, Out](f: In => Option[Out])
+    extends GraphStage[FlowShape[In, Out]] {
+  val in = Inlet[In]("MapOption.in")
+  val out = Outlet[Out]("MapOption.out")
+  override val shape = FlowShape(in, out)
+
+  override protected val initialAttributes: Attributes = DefaultAttributes.mapOption and SourceLocation.forLambda(f)
+
+  override def toString: String = "MapOption"
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      private def decider =
+        inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+
+      override def onPush(): Unit = {
+        try {
+          val result = f(grab(in))
+          if (result.isDefined) push(out, result.get)
+          else pull(in)
+        } catch {
+          case NonFatal(ex) =>
+            decider(ex) match {
+              case Supervision.Stop => failStage(ex)
+              case _                => pull(in)
+            }
+        }
+      }
+
+      override def onPull(): Unit = pull(in)
+
+      setHandlers(in, out, this)
+    }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] final class MapOptionJava[In, Out](
+    f: pekko.japi.function.Function[? >: In, ? <: java.util.Optional[? <: Out]])
+    extends GraphStage[FlowShape[In, Out]] {
+  val in = Inlet[In]("MapOption.in")
+  val out = Outlet[Out]("MapOption.out")
+  override val shape = FlowShape(in, out)
+
+  override protected val initialAttributes: Attributes = DefaultAttributes.mapOption and SourceLocation.forLambda(f)
+
+  override def toString: String = "MapOption"
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      private def decider =
+        inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+
+      override def onPush(): Unit = {
+        try {
+          val result = f.apply(grab(in))
+          if (result.isPresent) push(out, result.get())
+          else pull(in)
+        } catch {
+          case NonFatal(ex) =>
+            decider(ex) match {
+              case Supervision.Stop => failStage(ex)
+              case _                => pull(in)
+            }
+        }
+      }
+
+      override def onPull(): Unit = pull(in)
+
+      setHandlers(in, out, this)
+    }
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi private[pekko] final case class Filter[T](p: T => Boolean) extends SimpleLinearGraphStage[T] {
   override def initialAttributes: Attributes = DefaultAttributes.filter and SourceLocation.forLambda(p)
 

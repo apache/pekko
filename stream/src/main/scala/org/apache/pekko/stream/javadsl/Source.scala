@@ -39,7 +39,14 @@ import pekko.japi.function.Creator
 import pekko.japi.{ JavaPartialFunction, Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ RangeSource, ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{
+  MapOptionJava,
+  RangeSource,
+  ResourceMapper,
+  StatefulMapConcat,
+  WireTapFunction,
+  ZipWithIndexJava
+}
 import pekko.stream.impl.{ LinearTraversalBuilder, UnfoldAsyncJava, UnfoldJava }
 import pekko.util._
 import pekko.{ Done, NotUsed }
@@ -2216,7 +2223,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns `Optional`
+   * '''Emits when''' the mapping function returns a non-empty `Optional`
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -2227,9 +2234,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): javadsl.Source[T, Mat] =
-    new Source(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new Source(delegate.via(new MapOptionJava[Out, T](f)))
 
   /**
    * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
