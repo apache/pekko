@@ -16,7 +16,6 @@ package org.apache.pekko.stream.scaladsl
 import scala.annotation.tailrec
 import scala.annotation.unchecked.uncheckedVariance
 import scala.collection.immutable
-import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.util.{ Failure, Success, Try }
 
@@ -193,11 +192,7 @@ object Sink {
    * See also [[headOption]].
    */
   def head[T]: Sink[T, Future[T]] =
-    Sink
-      .fromGraph(new HeadOptionStage[T])
-      .withAttributes(DefaultAttributes.headSink)
-      .mapMaterializedValue(e =>
-        e.map(_.getOrElse(throw new NoSuchElementException("head of empty stream")))(ExecutionContext.parasitic))
+    Sink.fromGraph(new HeadStage[T]).withAttributes(DefaultAttributes.headSink)
 
   /**
    * A `Sink` that materializes into a `Future` of the optional first value received.
@@ -216,12 +211,8 @@ object Sink {
    *
    * See also [[lastOption]], [[takeLast]].
    */
-  def last[T]: Sink[T, Future[T]] = {
-    Sink.fromGraph(new TakeLastStage[T](1)).withAttributes(DefaultAttributes.lastSink).mapMaterializedValue { e =>
-      e.map(_.headOption.getOrElse(throw new NoSuchElementException("last of empty stream")))(
-        ExecutionContext.parasitic)
-    }
-  }
+  def last[T]: Sink[T, Future[T]] =
+    Sink.fromGraph(new LastStage[T]).withAttributes(DefaultAttributes.lastSink)
 
   /**
    * A `Sink` that materializes into a `Future` of the optional last value received.
@@ -230,11 +221,8 @@ object Sink {
    *
    * See also [[last]], [[takeLast]].
    */
-  def lastOption[T]: Sink[T, Future[Option[T]]] = {
-    Sink.fromGraph(new TakeLastStage[T](1)).withAttributes(DefaultAttributes.lastOptionSink).mapMaterializedValue { e =>
-      e.map(_.headOption)(ExecutionContext.parasitic)
-    }
-  }
+  def lastOption[T]: Sink[T, Future[Option[T]]] =
+    Sink.fromGraph(new LastOptionStage[T]).withAttributes(DefaultAttributes.lastOptionSink)
 
   /**
    * A `Sink` that collects the last `n` elements in stream order, or all elements if fewer than `n` arrive.
