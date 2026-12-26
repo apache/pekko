@@ -15,6 +15,7 @@ package org.apache.pekko.util
 
 import java.util
 import java.util.concurrent._
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.{ Condition, LockSupport, ReentrantLock }
 
 import scala.annotation.nowarn
@@ -45,6 +46,14 @@ class BoundedBlockingQueueSpec
     with BlockingHelpers {
 
   import QueueTestEvents._
+
+  private def waitForAwaiters(condition: TestCondition, expected: Int): Unit = {
+    val deadline = System.nanoTime() + 3.seconds.toNanos
+    while (condition.awaitingCount < expected && System.nanoTime() < deadline) {
+      Thread.onSpinWait()
+    }
+    condition.awaitingCount shouldBe expected
+  }
 
   "Constructor" must {
     "not accept a null backing Queue" in {
@@ -617,6 +626,29 @@ class BoundedBlockingQueueSpec
       queue.removeAll(elems.asJava) should equal(false)
       queue.poll() should equal("Pekko")
     }
+
+    "wake all blocked producers when multiple slots are freed" in {
+      val TestContext(queue, _, _, notFull, _, _) = newBoundedBlockingQueue(2)
+      queue.put("a")
+      queue.put("b")
+      val producersStarted = new CountDownLatch(2)
+      val first = Future {
+        producersStarted.countDown()
+        queue.put("c")
+      }
+      val second = Future {
+        producersStarted.countDown()
+        queue.put("d")
+      }
+      producersStarted.await(3, TimeUnit.SECONDS) shouldBe true
+      waitForAwaiters(notFull, 2)
+
+      queue.removeAll(util.List.of("a", "b")) shouldBe true
+
+      Await.result(first, 3.seconds)
+      Await.result(second, 3.seconds)
+      queue.toArray() should contain theSameElementsAs Seq("c", "d")
+    }
   }
 
   "retainAll" must {
@@ -640,6 +672,29 @@ class BoundedBlockingQueueSpec
 
       queue.retainAll(elems.asJava) should equal(false)
       (queue.toArray() should contain).allOf("Hello", "World")
+    }
+
+    "wake all blocked producers when multiple slots are freed" in {
+      val TestContext(queue, _, _, notFull, _, _) = newBoundedBlockingQueue(2)
+      queue.put("a")
+      queue.put("b")
+      val producersStarted = new CountDownLatch(2)
+      val first = Future {
+        producersStarted.countDown()
+        queue.put("c")
+      }
+      val second = Future {
+        producersStarted.countDown()
+        queue.put("d")
+      }
+      producersStarted.await(3, TimeUnit.SECONDS) shouldBe true
+      waitForAwaiters(notFull, 2)
+
+      queue.retainAll(util.List.of("c")) shouldBe true
+
+      Await.result(first, 3.seconds)
+      Await.result(second, 3.seconds)
+      queue.toArray() should contain theSameElementsAs Seq("c", "d")
     }
   }
 
@@ -819,6 +874,9 @@ trait QueueSetupHelper {
       awaitEvent: QueueEvent)
       extends Condition {
 
+    private val awaiters = new AtomicInteger(0)
+    def awaitingCount: Int = awaiters.get()
+
     case class Manual(waitTime: Long = 0, waitingThread: Option[Thread] = None)
 
     @volatile private var waiting: Option[Manual] = None
@@ -847,7 +905,8 @@ trait QueueSetupHelper {
     override def awaitNanos(nanosTimeout: Long): Long = {
       if (waiting.isEmpty) {
         events += awaitEvent
-        condition.awaitNanos(nanosTimeout)
+        awaiters.incrementAndGet()
+        try condition.awaitNanos(nanosTimeout) finally awaiters.decrementAndGet()
       } else {
         val waitTime = nanosTimeout
         val waitingThread = Some(Thread.currentThread())
@@ -866,7 +925,8 @@ trait QueueSetupHelper {
 
     override def await(): Unit = {
       events += awaitEvent
-      condition.await()
+      awaiters.incrementAndGet()
+      try condition.await() finally awaiters.decrementAndGet()
     }
 
     override def await(time: Long, unit: TimeUnit): Boolean = condition.await(time, unit)
