@@ -21,8 +21,9 @@ Apache Pekko 2.1.x releases support Java 17 and above.
 
 ## 2.1.0
 
-Apache Pekko 2.1.0 has not been released yet. These notes list the changes that have been merged since the 2.0.0
-release. Changes that only affect tests, documentation or the build are not listed.
+Apache Pekko 2.1.0 has many bug fixes, some behavior changes and a few additions. These notes list the changes
+since the 2.0.0 release. Changes that only affect tests, documentation or the build are not listed. See the
+[GitHub Milestone for 2.1.0](https://github.com/apache/pekko/milestone/36?closed=1) for a fuller list of changes.
 
 ### Behavior Changes
 
@@ -225,6 +226,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * `splitAfter`: apply `Resume` to a predicate failure that happens before a substream is opened, and only start a substream when there is an element for it ([PR3952](https://github.com/apache/pekko/pull/3952), [PR3972](https://github.com/apache/pekko/pull/3972))
 * Preserve the command and cancellation cause when a substream sink retries its dispatch ([PR4089](https://github.com/apache/pekko/pull/4089))
 * `groupedWithin` and `groupedWeightedWithin`: emit a group that is already full when a pending element starts it, without waiting for the timer ([PR3954](https://github.com/apache/pekko/pull/3954))
+* `groupedWeightedWithin` and `groupedAdjacentByWeighted`: do not let the weight of a group overflow when checking whether the next element fits. Before, a group could exceed `maxWeight` when the total weight was greater than `Long.MaxValue` ([#4547](https://github.com/apache/pekko/issues/4547), [PR4548](https://github.com/apache/pekko/pull/4548))
 * `delay` and `delayWith`: reschedule the timer when a buffer overflow drops the element at the head of the buffer ([PR4282](https://github.com/apache/pekko/pull/4282))
 * `scan`: keep the last accepted accumulator when resuming after the function returns `null` ([PR3938](https://github.com/apache/pekko/pull/3938))
 * `recoverWith` and `recoverWithRetries`: close a Java stream source that was selected for the recovery ([PR3994](https://github.com/apache/pekko/pull/3994))
@@ -254,7 +256,7 @@ release. Changes that only affect tests, documentation or the build are not list
 * `GraphDSL`: the error for wiring a port that is not available no longer always says that the port is already connected ([PR4103](https://github.com/apache/pekko/pull/4103))
 * `MaterializerState.streamSnapshots` now accepts the sub-fusing materializer of a stage ([PR4012](https://github.com/apache/pekko/pull/4012))
 * Show the user function, not an internal adapter, as the source location of `mapWithResource` in stream snapshots ([PR3860](https://github.com/apache/pekko/pull/3860))
-* TLS graph-stage engine: fix startup cancellation, the ordering of `close_notify`, the detection of truncated sessions, and the delivery of pending ciphertext when the engine fails, for TLS 1.2 and TLS 1.3 ([#3870](https://github.com/apache/pekko/issues/3870), [PR3871](https://github.com/apache/pekko/pull/3871))
+* TLS graph-stage engine: fix startup cancellation, the ordering of `close_notify`, the detection of truncated sessions, and the delivery of pending ciphertext when the engine fails, for TLS 1.2 and TLS 1.3. A handshake failure that the TLS provider only reports when it next writes, as Bouncy Castle JSSE does for a rejected certificate, still fails the plaintext output with the `SSLException` ([#3870](https://github.com/apache/pekko/issues/3870), [PR3871](https://github.com/apache/pekko/pull/3871), [#4545](https://github.com/apache/pekko/issues/4545), [PR4546](https://github.com/apache/pekko/pull/4546))
 * Do not call `onPull` or `onPush` on a closed port, or lose the terminal signal, when a completion, failure or cancellation interrupts a push or pull that the interpreter is processing ([#3895](https://github.com/apache/pekko/issues/3895), [PR3915](https://github.com/apache/pekko/pull/3915))
 * `groupBy`: keep the active substreams running after the stream of substreams has been cancelled, and do not drop elements that are still buffered for other substreams ([#3910](https://github.com/apache/pekko/issues/3910), [PR3930](https://github.com/apache/pekko/pull/3930))
 * Fan-out publishers: reject a duplicate subscription and end the existing subscription of that subscriber, for both Reactive Streams and Java Flow subscribers, without stalling the other subscribers ([PR3973](https://github.com/apache/pekko/pull/3973))
@@ -328,5 +330,5 @@ release. Changes that only affect tests, documentation or the build are not list
 * lightbend/config 1.4.10
 * lz4-java 1.16.0
 * zstd-jni 1.6.0-2
-* lmdbjava 0.9.4
+* lmdbjava 0.10.0
 * asn-one 0.8.0

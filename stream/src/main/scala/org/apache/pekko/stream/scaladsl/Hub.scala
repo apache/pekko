@@ -22,7 +22,7 @@ import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.collection.immutable.Queue
 import scala.collection.mutable.LongMap
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
@@ -1333,6 +1333,10 @@ object PartitionHub {
         }
     }
 
+    /** For consumers that did not receive the callback of this hub. */
+    def unregister(id: Long): Unit =
+      callbackPromise.future.foreach(_.invoke(UnRegister(id)))(ExecutionContext.parasitic)
+
     override def preStart(): Unit = {
       setKeepGoing(true)
       callbackPromise.success(getAsyncCallback[HubEvent](onEvent))
@@ -1428,10 +1432,13 @@ object PartitionHub {
 
           tryPull()
 
+        case UnRegister(id) if !consumerInfo.consumers.exists(_.id == id) => // It was never registered.
+
         case UnRegister(id) =>
           val newConsumers = consumerInfo.consumers.filterNot(_.id == id)
           consumerInfo = new ConsumerInfoImpl(newConsumers)
           queue.remove(id)
+          needWakeup -= id
           if (newConsumers.isEmpty) {
             if (isClosed(in)) completeStage()
           } else
@@ -1555,10 +1562,23 @@ object PartitionHub {
             }
           }
 
-          override def postStop(): Unit = {
+          override def postStop(): Unit =
             if (hubCallback ne null)
               hubCallback.invoke(UnRegister(id))
-          }
+            else
+              withdrawRegistration()
+
+          // Stopped before the hub callback arrived, so no `RegistrationPending` was sent for this consumer.
+          @tailrec private def withdrawRegistration(): Unit =
+            logic.state.get() match {
+              case previousState @ Open(callbackFuture, registrations) if registrations.exists(_ eq consumer) =>
+                val newRegistrations = registrations.filterNot(_ eq consumer)
+                if (!logic.state.compareAndSet(previousState, Open(callbackFuture, newRegistrations)))
+                  withdrawRegistration()
+              case _ =>
+                // The hub may have registered it while handling the `RegistrationPending` of another consumer.
+                logic.unregister(id)
+            }
 
           private def onCommand(cmd: ConsumerEvent): Unit = {
             callbackCount += 1

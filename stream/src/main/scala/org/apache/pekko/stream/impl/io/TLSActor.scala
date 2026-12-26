@@ -78,6 +78,9 @@ import pekko.util.ByteString
 
   private val maxTLSIterations = 1000
   private var unwrapPutBackCounter: Int = 0
+  // Bounds the provider work that runs while handling one message. Reset in aroundReceive.
+  private val maxDelegatedTasks = 1024
+  private var delegatedTasks = 0
   protected val outputBunch: OutputBunch = new OutputBunch(outputCount = 2, self, this) {
     override def onCancel(output: Int): Unit =
       if (output == TransportOut) {
@@ -528,6 +531,8 @@ import pekko.util.ByteString
                 s"remaining=${transportInBuffer.remaining}, out=${userOutBuffer.position()}, " +
                 "(https://github.com/apache/pekko/issues/442)")
             }
+            // The wrap can complete a renegotiation, so emit plaintext of the current session before it.
+            if (sessionEstablished && userOutBuffer.position() > 0) flushToUser()
             transportInChoppingBlock.putBack(transportInBuffer)
           case FINISHED =>
             flushToUser()
@@ -556,7 +561,8 @@ import pekko.util.ByteString
 
   private def runDelegatedTasks(): Unit = {
     val st = lastHandshakeStatus
-    val taskCount = TlsEngineHelpers.runDelegatedTasks(engine)
+    val taskCount = TlsEngineHelpers.runDelegatedTasks(engine, maxDelegatedTasks - delegatedTasks)
+    delegatedTasks += taskCount
     lastHandshakeStatus = engine.getHandshakeStatus
     if (tracing && taskCount > 0) log.debug("ran {} delegated TLS task(s)", taskCount)
     if (tracing && st != lastHandshakeStatus) log.debug("handshake status after tasks: {}", lastHandshakeStatus)
@@ -575,6 +581,11 @@ import pekko.util.ByteString
       case Failure(ex) =>
         fail(ex, closeTransport = true)
     }
+  }
+
+  override protected[pekko] def aroundReceive(receive: Actor.Receive, msg: Any): Unit = {
+    delegatedTasks = 0
+    super.aroundReceive(receive, msg)
   }
 
   override def receive = inputBunch.subreceive.orElse[Any, Unit](outputBunch.subreceive).orElse {
