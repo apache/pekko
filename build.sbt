@@ -156,6 +156,11 @@ lazy val benchJmh = pekkoModule("bench-jmh")
     _ % "compile->compile;compile->test"): _*)
   .settings(Dependencies.benchJmh)
   .settings(javacOptions += "-parameters") // for Jackson
+  .settings(
+    // By default sbt packages all modules before it runs something, and here that means creating
+    // their OSGi bundles. Run the benchmarks with the class directories of the modules instead, as for
+    // the tests. sbt copies them before the run, and that fails for directories that don't exist.
+    Jmh / dependencyClasspathAsJars := (Jmh / dependencyClasspath).value.filter(_.data.exists))
   .enablePlugins(JmhPlugin, ScaladocNoVerificationOfDiagrams, NoPublish)
   .disablePlugins(MimaPlugin, ValidatePullRequest)
 
