@@ -16,14 +16,19 @@ package org.apache.pekko.remote.transport
 import java.net.{ InetAddress, InetSocketAddress }
 import java.nio.channels.ServerSocketChannel
 
+import scala.annotation.nowarn
 import scala.concurrent.Await
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.{ ActorSystem, Address, ExtendedActorSystem }
 import pekko.remote.BoundAddressesExtension
+import pekko.remote.transport.AssociationHandle.{ ActorHandleEventListener, InboundPayload }
+import pekko.remote.transport.Transport.{ ActorAssociationEventListener, InboundAssociation }
+import pekko.remote.transport.netty.NettyTransport
 import pekko.remote.transport.netty.NettyTransport.deriveByteBufAllocator
-import pekko.testkit.SocketUtil
+import pekko.testkit.{ SocketUtil, TestKit, TestProbe }
+import pekko.util.ByteString
 
 import io.netty.buffer.{ AdaptiveByteBufAllocator, PooledByteBufAllocator, UnpooledByteBufAllocator }
 
@@ -54,8 +59,49 @@ object NettyTransportSpec {
   }
 }
 
+@nowarn("msg=deprecated")
 class NettyTransportSpec extends AnyWordSpec with Matchers with BindBehavior {
   import NettyTransportSpec._
+
+  // Associates two transports and hands over both ends before a listener is registered for the outbound one.
+  private def withAssociation(transportName: String)(
+      test: (AssociationHandle, AssociationHandle, TestProbe) => Unit): Unit = {
+    val config = ConfigFactory.parseString(s"""
+      pekko.remote.artery.enabled = false
+      pekko.remote.classic {
+        enabled-transports = ["pekko.remote.classic.netty.$transportName"]
+        netty.$transportName {
+          hostname = localhost
+          port = 0
+        }
+      }
+      pekko.remote.classic.netty.ssl.security {
+        key-store = "${getClass.getClassLoader.getResource("keystore").getPath}"
+        trust-store = "${getClass.getClassLoader.getResource("truststore").getPath}"
+      }
+      """)
+    val sys = ActorSystem("sys", config.withFallback(commonConfig)).asInstanceOf[ExtendedActorSystem]
+    def newTransport() =
+      new NettyTransport(sys, sys.settings.config.getConfig(s"pekko.remote.classic.netty.$transportName"))
+    val serverTransport = newTransport()
+    val clientTransport = newTransport()
+    try {
+      val probe = TestProbe()(sys)
+      val (serverAddress, serverListener) = Await.result(serverTransport.listen, 10.seconds)
+      serverListener.success(ActorAssociationEventListener(probe.ref))
+      Await.result(clientTransport.listen, 10.seconds)
+
+      val outboundFuture = clientTransport.associate(serverAddress)
+      val inbound = probe.expectMsgType[InboundAssociation](10.seconds).association
+      // the TLS handshake needs the inbound side to read
+      inbound.readHandlerPromise.success(ActorHandleEventListener(TestProbe()(sys).ref))
+      test(Await.result(outboundFuture, 10.seconds), inbound, probe)
+    } finally {
+      Await.ready(clientTransport.shutdown(), 10.seconds)
+      Await.ready(serverTransport.shutdown(), 10.seconds)
+      TestKit.shutdownActorSystem(sys)
+    }
+  }
 
   "NettyTransport" should {
     behave.like(theOneWhoKnowsTheDifferenceBetweenBoundAndRemotingAddress())
@@ -135,6 +181,24 @@ class NettyTransportSpec extends AnyWordSpec with Matchers with BindBehavior {
       getInternal().map(x => (x.host.get should include).regex("0.0.0.0".r)) // regexp dot is intentional to match IPv4 and 6 addresses
 
       Await.result(sys.terminate(), Duration.Inf)
+    }
+
+    Seq("tcp", "ssl").foreach { transportName =>
+      s"deliver what arrives before the listener is registered with $transportName" in {
+        withAssociation(transportName) { (outbound, inbound, probe) =>
+          inbound.write(ByteString("first")) should ===(true)
+          inbound.write(ByteString("second")) should ===(true)
+          // give the messages time to arrive
+          probe.expectNoMessage(500.millis)
+
+          outbound.readHandlerPromise.success(ActorHandleEventListener(probe.ref))
+          probe.expectMsg(InboundPayload(ByteString("first")))
+          probe.expectMsg(InboundPayload(ByteString("second")))
+
+          inbound.write(ByteString("third")) should ===(true)
+          probe.expectMsg(InboundPayload(ByteString("third")))
+        }
+      }
     }
 
     "be able to specify byte buffer allocator" in {
