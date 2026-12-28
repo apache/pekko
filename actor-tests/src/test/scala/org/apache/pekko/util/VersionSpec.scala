@@ -92,6 +92,25 @@ class VersionSpec extends AnyWordSpec with Matchers {
 
     }
 
+    "compare 2 digit dynver format" in {
+      Version("1.2+3-1234abcd") should ===(Version("1.2.0+3-1234abcd"))
+      Version("1.2+3-1234abcd").hashCode should ===(Version("1.2.0+3-1234abcd").hashCode)
+      Version("1.2+3-1234abcd") should !==(Version("1.2.3-1234abcd"))
+      Version("1.2+3-1234abcd") should be < Version("1.2.1")
+      Version("1.2+3-1234abcd") should be > Version("1.2")
+      Version("1.2+3-1234abcd").compareTo(Version("1.2.1")) should be < 0
+      Version("1.2+3-1234abcd").compareTo(Version("1.2.0+3-1234abcd")) should ===(0)
+
+      Version("1.2-3-1234abcd") should ===(Version("1.2.0-3-1234abcd"))
+      Version("1.2-3-1234abcd").hashCode should ===(Version("1.2.0-3-1234abcd").hashCode)
+      Version("1.2-3-1234abcd") should !==(Version("1.2.3-1234abcd"))
+      Version("1.2-3-1234abcd") should be < Version("1.2-10-1234abcd")
+      Version("1.2-3-1234abcd") should be < Version("1.2.1")
+      Version("1.2-3-1234abcd") should be > Version("1.2")
+      Version("1.2-3-1234abcd").compareTo(Version("1.2.1")) should be < 0
+      Version("1.2-3-1234abcd").compareTo(Version("1.2.0-3-1234abcd")) should ===(0)
+    }
+
     "compare extra without digits" in {
       Version("foo") should ===(Version("foo"))
       Version("foo") should !==(Version("bar"))
