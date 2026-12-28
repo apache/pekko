@@ -13,6 +13,7 @@
 
 package org.apache.pekko.remote.artery
 
+import java.lang.invoke.VarHandle
 import java.net.ConnectException
 import java.util.Queue
 import java.util.concurrent.CountDownLatch
@@ -125,6 +126,12 @@ private[remote] object Association {
         if (s ne null) s.offer(message)
         else {
           val result = queue.offer(message)
+          // The hand over is published before the stage polls the queue, and here the message is added
+          // to the queue before the hand over is read, so that at least one side sees what the other
+          // did. That requires that the store of the message is not reordered with the reads that
+          // follow, which the queue doesn't guarantee, see `SendQueue.offer`. The same applies to the
+          // check of the stopped stage in `wakeup`.
+          if (result) VarHandle.fullFence()
           // The message was offered directly to the queue. This wrapper may have been handed over or
           // replaced meanwhile, so follow the wrappers that replaced it. If one has been handed over,
           // its stage may already have found the queue empty and must be woken up. Otherwise the hand

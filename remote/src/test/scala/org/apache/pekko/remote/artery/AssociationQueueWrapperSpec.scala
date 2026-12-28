@@ -20,6 +20,7 @@ package org.apache.pekko.remote.artery
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.concurrent.duration._
 
@@ -36,6 +37,7 @@ import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.PekkoSpec
+import pekko.testkit.TestDuration
 import pekko.testkit.TestException
 import pekko.util.OptionVal
 
@@ -123,6 +125,87 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
           downstream.expectNext("a")
           downstream.cancel()
         }
+      }
+    }
+  }
+
+  "A queue wrapper that is handed over while a sender offers directly to its queue" must {
+
+    "not strand the message in the queue" in {
+      // The sender adds the message to the queue and then checks for the hand over. The hand over is
+      // published and then the stage polls the queue. The message must be seen by one of them, it is
+      // stranded in the queue when the sender finds no hand over and the poll finds no message.
+      val queue = new ManyToOneConcurrentArrayQueue[OutboundEnvelope](16)
+      val message = envelope("a")
+
+      // polls the queue when it is woken up, as the stage does, but synchronously
+      final class PollingQueueValue extends SendQueue.QueueValue[OutboundEnvelope] {
+        private var polled = 0
+
+        def delivered: Int = synchronized(polled)
+
+        override def inject(q: java.util.Queue[OutboundEnvelope]): Unit = ()
+
+        override def offer(m: OutboundEnvelope): Boolean = {
+          val result = queue.offer(m)
+          wakeup()
+          result
+        }
+
+        // the queue is single consumer
+        override def wakeup(): Unit = synchronized {
+          while (queue.poll() ne null) polled += 1
+        }
+
+        override def isEnabled: Boolean = true
+      }
+
+      final class Round(val number: Int) {
+        val wrapper: PendingQueueWrapper = QueueWrapperImpl(queue)
+        val queueValue = new PollingQueueValue
+      }
+
+      val rounds = 3000000
+      val toHandOver = new AtomicReference[Round]
+      val handedOver = new AtomicInteger
+      val handOverThread = new Thread(() => {
+        var last = 0
+        while (last < rounds) {
+          val round = toHandOver.getAndSet(null)
+          if (round eq null) Thread.onSpinWait()
+          else {
+            round.wrapper.handOver(round.queueValue)
+            last = round.number
+            handedOver.set(last)
+          }
+        }
+      })
+      handOverThread.setDaemon(true)
+      handOverThread.start()
+
+      val timeout = 10.seconds.dilated
+      var number = 1
+      while (number <= rounds) {
+        val round = new Round(number)
+        toHandOver.set(round)
+        // vary when the message is offered, relative to the hand over
+        var spin = number & 63
+        while (spin > 0) {
+          Thread.onSpinWait()
+          spin -= 1
+        }
+        round.wrapper.offer(message) shouldBe true
+
+        val deadline = System.nanoTime() + timeout.toNanos
+        while (handedOver.get != number) {
+          if (System.nanoTime() - deadline > 0)
+            fail(s"round $number was not handed over within $timeout")
+          Thread.onSpinWait()
+        }
+        // both the offer and the hand over have completed, nothing else would poll the queue
+        if (round.queueValue.delivered != 1)
+          fail(s"message of round $number was stranded in the queue")
+        number += 1
       }
     }
   }
