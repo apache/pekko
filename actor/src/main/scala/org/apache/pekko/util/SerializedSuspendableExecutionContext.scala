@@ -16,7 +16,7 @@ package org.apache.pekko.util
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.{ switch, tailrec }
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor }
 import scala.util.control.NonFatal
 
 import org.apache.pekko.dispatch.AbstractNodeQueue
@@ -34,10 +34,10 @@ private[pekko] object SerializedSuspendableExecutionContext {
 }
 
 /**
- * This `ExecutionContext` allows to wrap an underlying `ExecutionContext` and provide guaranteed serial execution
- * of tasks submitted to it. On top of that it also allows for *suspending* and *resuming* processing of tasks.
+ * This `ExecutionContextExecutor` wraps an underlying `ExecutionContext` and guarantees serial execution
+ * of tasks submitted to it. It also supports *suspending* and *resuming* task processing.
  *
- * WARNING: This type must never leak into User code as anything but `ExecutionContext`
+ * Never expose the concrete implementation type to user code.
  *
  * @param throughput maximum number of tasks to be executed in serial before relinquishing the executing thread.
  * @param context the underlying context which will be used to actually execute the submitted tasks
@@ -45,7 +45,7 @@ private[pekko] object SerializedSuspendableExecutionContext {
 private[pekko] final class SerializedSuspendableExecutionContext(throughput: Int)(val context: ExecutionContext)
     extends AbstractNodeQueue[Runnable]
     with Runnable
-    with ExecutionContext {
+    with ExecutionContextExecutor {
   import SerializedSuspendableExecutionContext._
   require(
     throughput > 0,
