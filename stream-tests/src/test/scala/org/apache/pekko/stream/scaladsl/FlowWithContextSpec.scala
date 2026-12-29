@@ -81,6 +81,21 @@ class FlowWithContextSpec extends StreamSpec {
         .expectError(boom)
     }
 
+    "evaluate partial function guards once when collecting with context" in {
+      def firstOccurrence: PartialFunction[Int, Int] = {
+        val seen = scala.collection.mutable.Set.empty[Int]
+
+        { case n if seen.add(n) => n * 10 }
+      }
+
+      val source = Source(Vector(1, 2, 1, 3)).asSourceWithContext(_.toString)
+      val flow = FlowWithContext[Int, String]
+      val collected = source.via(flow.collect(firstOccurrence)).runWith(Sink.seq).futureValue
+      collected shouldBe Seq((10, "1"), (20, "2"), (30, "3"))
+      source.via(flow.collectFirst(firstOccurrence)).runWith(Sink.seq).futureValue shouldBe Seq((10, "1"))
+      source.via(flow.collectWhile(firstOccurrence)).runWith(Sink.seq).futureValue shouldBe Seq((10, "1"), (20, "2"))
+    }
+
     "pass through contexts using additional filtering operators" in {
       val flow = FlowWithContext[Any, String]
         .collectType[Int]
