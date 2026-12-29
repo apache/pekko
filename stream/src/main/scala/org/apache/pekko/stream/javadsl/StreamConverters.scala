@@ -22,10 +22,10 @@ import scala.jdk.DurationConverters._
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.japi.function
-import pekko.stream.{ javadsl, scaladsl }
 import pekko.stream.IOResult
 import pekko.stream.scaladsl.SinkToCompletionStage
 import pekko.stream.scaladsl.SourceToCompletionStage
+import pekko.stream.{ javadsl, scaladsl }
 import pekko.util.ByteString
 
 /**
@@ -36,11 +36,11 @@ object StreamConverters {
   /**
    * Sink which writes incoming [[pekko.util.ByteString]]s to an [[OutputStream]] created by the given function.
    *
-   * Materializes a [[CompletionStage]] of [[IOResult]] that will be completed with the size of the file (in bytes) at the streams completion,
+   * Materializes a [[CompletionStage]] of [[IOResult]] that reports the number of bytes written to the [[OutputStream]] at stream completion,
    * and a possible exception if IO operation was not completed successfully.
    *
-   * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
-   * set it for a given Source by using [[pekko.stream.ActorAttributes]].
+   * You can configure the default dispatcher for this [[Sink]] by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
+   * set it for a given [[Sink]] by using [[pekko.stream.ActorAttributes]].
    *
    * This method uses no auto flush for the [[java.io.OutputStream]] @see [[#fromOutputStream(function.Creator, Boolean)]] if you want to override it.
    *
@@ -49,17 +49,17 @@ object StreamConverters {
    *
    * @param f A Creator which creates an OutputStream to write to
    */
-  def fromOutputStream(f: function.Creator[OutputStream]): javadsl.Sink[ByteString, CompletionStage[IOResult]] =
+  def fromOutputStream(f: function.Creator[? <: OutputStream]): javadsl.Sink[ByteString, CompletionStage[IOResult]] =
     fromOutputStream(f, autoFlush = false)
 
   /**
    * Sink which writes incoming [[pekko.util.ByteString]]s to an [[OutputStream]] created by the given function.
    *
-   * Materializes a [[CompletionStage]] of [[IOResult]] that will be completed with the size of the file (in bytes) at the streams completion,
+   * Materializes a [[CompletionStage]] of [[IOResult]] that reports the number of bytes written to the [[OutputStream]] at stream completion,
    * and a possible exception if IO operation was not completed successfully.
    *
-   * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
-   * set it for a given Source by using [[pekko.stream.ActorAttributes]].
+   * You can configure the default dispatcher for this [[Sink]] by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
+   * set it for a given [[Sink]] by using [[pekko.stream.ActorAttributes]].
    *
    * The [[OutputStream]] will be closed when the stream flowing into this [[Sink]] is completed. The [[Sink]]
    * will cancel the stream when the [[OutputStream]] is no longer writable.
@@ -68,38 +68,37 @@ object StreamConverters {
    * @param autoFlush If true the OutputStream will be flushed whenever a byte array is written
    */
   def fromOutputStream(
-      f: function.Creator[OutputStream],
+      f: function.Creator[? <: OutputStream],
       autoFlush: Boolean): javadsl.Sink[ByteString, CompletionStage[IOResult]] =
     new Sink(scaladsl.StreamConverters.fromOutputStream(() => f.create(), autoFlush).toCompletionStage())
 
   /**
-   * Creates a Sink which when materialized will return a [[java.io.InputStream]] which it is possible
-   * to read the values produced by the stream this Sink is attached to.
+   * Creates a sink that materializes a blocking [[java.io.InputStream]]. It can pull and buffer data
+   * before the first read. Use `Attributes.inputBuffer` to configure buffering.
    *
-   * This method uses a default read timeout, use [[#inputStream(java.time.Duration)]] to explicitly
-   * configure the timeout.
+   * A read can block the calling thread until initialization or data arrives. The sink inherits the stream
+   * dispatcher by default; changing it does not move the read. After materialization, use a separate
+   * executor suited to blocking work, not a callback needed for stream progress.
    *
-   * This Sink is intended for inter-operation with legacy APIs since it is inherently blocking.
+   * After normal completion, reads reach end of input once buffered data is drained.
+   * Closing the input cancels a running sink.
    *
-   * You can configure the internal buffer size by using [[pekko.stream.ActorAttributes]].
-   *
-   * The [[InputStream]] will be closed when the stream flowing into this [[Sink]] completes, and
-   * closing the [[InputStream]] will cancel this [[Sink]].
+   * The default read timeout is 5 seconds. Use `asInputStream(Duration)` to change it.
    */
   def asInputStream(): Sink[ByteString, InputStream] = new Sink(scaladsl.StreamConverters.asInputStream())
 
   /**
-   * Creates a Sink which when materialized will return a [[java.io.InputStream]] which it is possible
-   * to read the values produced by the stream this Sink is attached to.
+   * Creates a sink that materializes a blocking [[java.io.InputStream]]. It can pull and buffer data
+   * before the first read. Use `Attributes.inputBuffer` to configure buffering.
    *
-   * This Sink is intended for inter-operation with legacy APIs since it is inherently blocking.
+   * A read can block the calling thread until initialization or data arrives. The sink inherits the stream
+   * dispatcher by default; changing it does not move the read. After materialization, use a separate
+   * executor suited to blocking work, not a callback needed for stream progress.
    *
-   * You can configure the internal buffer size by using [[pekko.stream.ActorAttributes]].
+   * After normal completion, reads reach end of input once buffered data is drained.
+   * Closing the input cancels a running sink.
    *
-   * The [[InputStream]] will be closed when the stream flowing into this [[Sink]] completes, and
-   * closing the [[InputStream]] will cancel this [[Sink]].
-   *
-   * @param readTimeout the max time the read operation on the materialized InputStream should block
+   * @param readTimeout timeout for each wait for initialization or data
    */
   def asInputStream(readTimeout: java.time.Duration): Sink[ByteString, InputStream] =
     new Sink(scaladsl.StreamConverters.asInputStream(readTimeout.toScala))
@@ -121,7 +120,7 @@ object StreamConverters {
    * The created [[InputStream]] will be closed when the [[Source]] is cancelled.
    */
   def fromInputStream(
-      in: function.Creator[InputStream],
+      in: function.Creator[? <: InputStream],
       chunkSize: Int): javadsl.Source[ByteString, CompletionStage[IOResult]] =
     new Source(scaladsl.StreamConverters.fromInputStream(() => in.create(), chunkSize).toCompletionStage())
 
@@ -140,37 +139,39 @@ object StreamConverters {
    *
    * The created [[InputStream]] will be closed when the [[Source]] is cancelled.
    */
-  def fromInputStream(in: function.Creator[InputStream]): javadsl.Source[ByteString, CompletionStage[IOResult]] =
+  def fromInputStream(in: function.Creator[? <: InputStream]): javadsl.Source[ByteString, CompletionStage[IOResult]] =
     fromInputStream(in, 8192)
 
   /**
-   * Creates a Source which when materialized will return a [[java.io.OutputStream]] which it is possible
-   * to write the ByteStrings to the stream this Source is attached to.
+   * Creates a source that materializes a blocking [[java.io.OutputStream]]. Use `Attributes.inputBuffer`
+   * to configure buffering.
    *
-   * This Source is intended for inter-operation with legacy APIs since it is inherently blocking.
+   * A write can block the calling thread waiting for buffer space and stage feedback. Closing the output
+   * can also wait for the stage. The source inherits the stream dispatcher by default; changing it does not
+   * move either call. After materialization, use a separate executor suited to blocking work, not a callback
+   * needed for stream progress.
    *
-   * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
-   * set it for a given Source by using [[pekko.stream.ActorAttributes]].
+   * A successful write does not confirm downstream processing. Closing the output completes the source
+   * after buffered data is emitted. Downstream cancellation stops further writes.
    *
-   * The created [[OutputStream]] will be closed when the [[Source]] is cancelled, and closing the [[OutputStream]]
-   * will complete this [[Source]].
-   *
-   * @param writeTimeout the max time the write operation on the materialized OutputStream should block
+   * @param writeTimeout timeout for each wait for buffer space or stage feedback
    */
   def asOutputStream(writeTimeout: java.time.Duration): javadsl.Source[ByteString, OutputStream] =
     new Source(scaladsl.StreamConverters.asOutputStream(writeTimeout.toScala))
 
   /**
-   * Creates a Source which when materialized will return a [[java.io.OutputStream]] which it is possible
-   * to write the ByteStrings to the stream this Source is attached to. The write timeout for OutputStreams
-   * materialized will default to 5 seconds, @see [[#outputStream(java.time.Duration)]] if you want to override it.
+   * Creates a source that materializes a blocking [[java.io.OutputStream]]. Use `Attributes.inputBuffer`
+   * to configure buffering.
    *
-   * This Source is intended for inter-operation with legacy APIs since it is inherently blocking.
+   * A write can block the calling thread waiting for buffer space and stage feedback. Closing the output
+   * can also wait for the stage. The source inherits the stream dispatcher by default; changing it does not
+   * move either call. After materialization, use a separate executor suited to blocking work, not a callback
+   * needed for stream progress.
    *
-   * You can configure the internal buffer size by using [[pekko.stream.ActorAttributes]].
+   * A successful write does not confirm downstream processing. Closing the output completes the source
+   * after buffered data is emitted. Downstream cancellation stops further writes.
    *
-   * The created [[OutputStream]] will be closed when the [[Source]] is cancelled, and closing the [[OutputStream]]
-   * will complete this [[Source]].
+   * The default write timeout is 5 seconds. Use `asOutputStream(Duration)` to change it.
    */
   def asOutputStream(): javadsl.Source[ByteString, OutputStream] =
     new Source(scaladsl.StreamConverters.asOutputStream())
@@ -191,8 +192,9 @@ object StreamConverters {
   def asJavaStream[T](): Sink[T, java.util.stream.Stream[T]] = new Sink(scaladsl.StreamConverters.asJavaStream())
 
   /**
-   * Creates a source that wraps a Java 8 ``Stream``. ``Source`` uses a stream iterator to get all its
-   * elements and send them downstream on demand.
+   * Creates a source that wraps a Java stream. Pass a supplier that returns a fresh stream when called.
+   * When this source runs as its own stage, it advances the Java stream on demand at that stage.
+   * Other operators or asynchronous boundaries may prefetch.
    *
    * Example usage: `Source.fromJavaStream(() -> IntStream.rangeClosed(1, 10))`
    *
@@ -200,7 +202,7 @@ object StreamConverters {
    * and the rest of flow.
    */
   def fromJavaStream[O, S <: java.util.stream.BaseStream[O, S]](
-      stream: function.Creator[java.util.stream.BaseStream[O, S]]): javadsl.Source[O, NotUsed] =
+      stream: function.Creator[? <: java.util.stream.BaseStream[O, S]]): javadsl.Source[O, NotUsed] =
     new Source(scaladsl.StreamConverters.fromJavaStream(stream.create _))
 
   /**
@@ -213,7 +215,7 @@ object StreamConverters {
    * Note that a flow can be materialized multiple times, so the function producing the ``Collector`` must be able
    * to handle multiple invocations.
    */
-  def javaCollector[T, R](collector: function.Creator[Collector[T, ? <: Any, R]]): Sink[T, CompletionStage[R]] =
+  def javaCollector[T, R](collector: function.Creator[? <: Collector[T, ? <: Any, R]]): Sink[T, CompletionStage[R]] =
     new Sink(scaladsl.StreamConverters.javaCollector[T, R](() => collector.create()).toCompletionStage())
 
   /**
@@ -227,7 +229,7 @@ object StreamConverters {
    * to handle multiple invocations.
    */
   def javaCollectorParallelUnordered[T, R](parallelism: Int,
-      collector: function.Creator[Collector[T, ? <: Any, R]]): Sink[T, CompletionStage[R]] =
+      collector: function.Creator[? <: Collector[T, ? <: Any, R]]): Sink[T, CompletionStage[R]] =
     new Sink(
       scaladsl.StreamConverters
         .javaCollectorParallelUnordered[T, R](parallelism)(() => collector.create())

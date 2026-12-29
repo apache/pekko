@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # ask
 
 Use the "Ask Pattern" to send a request-reply message to the target `ref` actor (of the classic actors API).
@@ -13,6 +22,8 @@ Use the "Ask Pattern" to send a request-reply message to the target `ref` actor 
 
 Use the @ref[Ask Pattern](../../../actors.md#ask-send-and-receive-future) to send a request-reply message to the target `ref` actor.
 If any of the asks times out it will fail the stream with a @apidoc[AskTimeoutException].
+
+![ask marble diagram](../../../images/operators/ask.svg)
 
 The @java[`mapTo` class]@scala[`S` generic] parameter is used to cast the responses from the actor to the expected outgoing flow type.
 

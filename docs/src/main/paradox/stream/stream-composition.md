@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Modularity, Composition and Hierarchy
 
 ## Dependency
@@ -16,7 +25,7 @@ To use Pekko Streams, add the module to your project:
 ## Introduction
 
 Pekko Streams provide a uniform model of stream processing graphs, which allows flexible composition of reusable
-components. In this chapter we show how these look like from the conceptual and API perspective, demonstrating
+components. In this chapter we show what these look like from the conceptual and API perspective, demonstrating
 the modularity aspects of the library.
 
 ## Basics of composition and modularity
@@ -102,7 +111,7 @@ Java
 :   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #nested-flow }
 
 Once we have hidden the internals of our components, they act like any other built-in component of similar shape. If
-we hide some of the internals of our composites, the result looks just like if any other predefine component has been
+we hide some of the internals of our composites, the result looks just like if any other predefined component has been
 used:
 
 ![compose_nested_flow_opaque.png](../images/compose_nested_flow_opaque.png)
@@ -115,6 +124,27 @@ Scala
 
 Java
 :   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #reuse }
+
+### Transforming a flow before running it
+
+Use `via` to append a reusable flow. To transform the whole blueprint, pass the `Flow` to a method
+that returns another `Flow`. Here `nonEmptyLengths` uses `via` to change the output from strings to
+lengths while keeping the original flow’s materialized value of type `M`.
+
+Scala
+:   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #flow-helper }
+
+Java
+:   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #flow-helper }
+
+You call `nonEmptyLengths` when building the graph, not once per element. When the stream runs,
+it trims each string before filtering out empty strings. The result is `[3, 4]`.
+
+Scala
+:   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #flow-helper-use }
+
+Java
+:   @@snip [CompositionDocTest.java](/docs/src/test/java/jdocs/stream/CompositionDocTest.java) { #flow-helper-use }
 
 ## Composing complex systems
 
@@ -129,10 +159,21 @@ As a first example, let's look at a more complex layout:
 
 ![compose_graph.png](../images/compose_graph.png)
 
-The diagram shows a `RunnableGraph` (remember, if there are no unwired ports, the graph is closed, and therefore
-can be materialized) that encapsulates a non-trivial stream processing network. It contains fan-in, fan-out operators,
-directed and non-directed cycles. The `runnable()` method of the `GraphDSL` object allows the creation of a
-general, closed, and runnable graph. For example the network on the diagram can be realized like this:
+The diagram shows a `RunnableGraph` with fan-in and fan-out operators and a feedback loop.
+
+<a id="composition-feedback"></a>
+
+@@@ note
+
+`ClosedShape` means that no ports are left open. The graph is runnable, but not all stages are guaranteed
+to finish. Here `C` and `F` each have a single outlet that feeds the other, so an element that enters
+this loop can circulate indefinitely. By default, a `Merge` waits for all its inputs to complete,
+so even after `A` completes, each merge still waits for the other.
+See @ref:[Graph cycles, liveness and deadlocks](stream-graphs.md#graph-cycles).
+
+@@@
+
+To build the graph in the diagram, pass the closed graph created with `GraphDSL.create()` to `RunnableGraph.fromGraph()`:
 
 Scala
 :   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #complex-graph }
@@ -176,7 +217,8 @@ it is a good practice to give names to modules to help debugging.
 
 ![compose_graph_shape.png](../images/compose_graph_shape.png)
 
-Since our partial graph has the right shape, it can be already used in the simpler, linear DSL:
+Since `partial` has a `FlowShape`, we can use it in the linear DSL. Its outlet comes from `E`, so connecting
+a sink to it does not drain the @ref:[feedback loop](#composition-feedback) between `C` and `F`:
 
 Scala
 :   @@snip [CompositionDocSpec.scala](/docs/src/test/scala/docs/stream/CompositionDocSpec.scala) { #partial-use }
@@ -186,7 +228,7 @@ Java
 
 It is not possible to use it as a `Flow` yet, though (i.e. we cannot call `.filter()` on it), but `Flow`
 has a `fromGraph()` method that adds the DSL to a `FlowShape`. There are similar methods on `Source`,
-`Sink` and `BidiShape`, so it is easy to get back to the simpler DSL if an operator has the right shape.
+`Sink` and `BidiFlow`, so it is easy to get back to the simpler DSL if an operator has the right shape.
 For convenience, it is also possible to skip the partial graph creation, and use one of the convenience creator methods.
 To demonstrate this, we will create the following graph:
 
@@ -257,7 +299,7 @@ The propagation of the individual materialized values from the enclosed modules 
 ![compose_mat.png](../images/compose_mat.png)
 
 To implement the above, first, we create a composite `Source`, where the enclosed `Source` have a
-materialized type of @scala[`Promise[[Option[Int]]`] @java[`CompletableFuture<Optional<Integer>>>`]. By using the combiner function `Keep.left`, the resulting materialized
+materialized type of @scala[`Promise[Option[Int]]`] @java[`CompletableFuture<Optional<Integer>>`]. By using the combiner function `Keep.left`, the resulting materialized
 type is of the nested module (indicated by the color *red* on the diagram):
 
 Scala

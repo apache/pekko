@@ -15,6 +15,7 @@ package org.apache.pekko.persistence.typed.javadsl;
 
 import static org.apache.pekko.Done.done;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
@@ -24,6 +25,7 @@ import com.typesafe.config.ConfigFactory;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.*;
+import java.util.function.BiFunction;
 import org.apache.pekko.Done;
 import org.apache.pekko.actor.testkit.typed.annotations.JUnitJupiterTestKit;
 import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
@@ -41,6 +43,7 @@ import org.apache.pekko.persistence.query.EventEnvelope;
 import org.apache.pekko.persistence.query.NoOffset;
 import org.apache.pekko.persistence.query.PersistenceQuery;
 import org.apache.pekko.persistence.query.Sequence;
+import org.apache.pekko.persistence.query.TimestampOffset;
 import org.apache.pekko.persistence.testkit.PersistenceTestKitPlugin;
 import org.apache.pekko.persistence.testkit.PersistenceTestKitSnapshotPlugin;
 import org.apache.pekko.persistence.testkit.query.javadsl.PersistenceTestKitReadJournal;
@@ -277,7 +280,10 @@ public class EventSourcedBehaviorJavaDslTest {
     }
 
     private Effect<Event, State> incrementTwiceAndLog(State state, IncrementTwiceAndLog command) {
-      return Effect().persist(List.of(new Incremented(1), new Incremented(1))).thenRun(s -> log());
+      // any Iterable of an Event subtype must be accepted, not only List<Event>
+      final Deque<Incremented> events =
+          new ArrayDeque<>(List.of(new Incremented(1), new Incremented(1)));
+      return Effect().persist(events).thenRun(s -> log());
     }
 
     @Override
@@ -552,7 +558,8 @@ public class EventSourcedBehaviorJavaDslTest {
             .get();
     assertEquals(1, events.size());
     EventEnvelope eventEnvelope = events.get(0);
-    assertEquals(new Sequence(1), eventEnvelope.offset());
+    TimestampOffset offset = assertInstanceOf(TimestampOffset.class, eventEnvelope.offset());
+    assertEquals(Map.of("tagging", 1L), offset.getSeen());
     assertEquals("tagging", eventEnvelope.persistenceId());
     assertEquals(new Incremented(1), eventEnvelope.event());
   }
@@ -790,5 +797,49 @@ public class EventSourcedBehaviorJavaDslTest {
     probe.expectMessage("0 onCommand");
     probe.expectMessage("1 applyEvent");
     probe.expectMessage("1 thenRun");
+  }
+
+  // handlers typed over supertypes of the command, event and state types, e.g. shared between
+  // behaviors, can be passed as is
+  class SharedHandlersBehavior extends EventSourcedBehavior<String, String, String> {
+    private final ActorRef<String> probe;
+
+    public SharedHandlersBehavior(PersistenceId persistenceId, ActorRef<String> probe) {
+      super(persistenceId);
+      this.probe = probe;
+    }
+
+    @Override
+    public String emptyState() {
+      return "";
+    }
+
+    @Override
+    public CommandHandler<String, String, String> commandHandler() {
+      final org.apache.pekko.japi.function.Procedure<Object> report =
+          state -> probe.tell("state " + state);
+      final BiFunction<Object, CharSequence, EffectBuilder<String, String>> persistCommand =
+          (state, cmd) -> Effect().persist(cmd.toString()).thenRun(report);
+      return newCommandHandlerBuilder().forAnyState().onAnyCommand(persistCommand);
+    }
+
+    @Override
+    public EventHandler<String, String> eventHandler() {
+      final BiFunction<CharSequence, Object, String> append = (state, event) -> state + "" + event;
+      return newEventHandlerBuilder().forAnyState().onAnyEvent(append);
+    }
+  }
+
+  @Test
+  public void acceptHandlersTypedOverSupertypes() {
+    TestProbe<String> probe = testKit.createTestProbe(String.class);
+    ActorRef<String> ref =
+        testKit.spawn(
+            new SharedHandlersBehavior(PersistenceId.ofUniqueId("shared1"), probe.getRef()));
+
+    ref.tell("a");
+    probe.expectMessage("state a");
+    ref.tell("b");
+    probe.expectMessage("state ab");
   }
 }

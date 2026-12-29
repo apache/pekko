@@ -13,7 +13,8 @@
 
 package doc.org.apache.pekko.discovery
 
-import org.apache.pekko.actor.ActorSystem
+import org.apache.pekko
+import pekko.actor.ActorSystem
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
@@ -44,6 +45,10 @@ object CompileOnlySpec {
   val lookup: Future[Resolved] =
     serviceDiscovery.lookup(Lookup("pekko.io").withPortName("remoting").withProtocol("tcp"), 1.second)
   // #full
+
+  // #discard-cache
+  serviceDiscovery.lookup(Lookup("pekko.io").withDiscardCache, 1.second)
+  // #discard-cache
 
   // compiler
   lookup.foreach(println)

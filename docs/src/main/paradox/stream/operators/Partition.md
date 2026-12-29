@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Partition
 
 Fan-out the stream to several streams.
@@ -12,6 +21,8 @@ Fan-out the stream to several streams.
 
 Fan-out the stream to several streams. Each upstream element is emitted to one downstream consumer according to the
 partitioner function applied to the element.
+
+![Partition marble diagram](../../images/operators/Partition.svg)
 
 ## Example
 
@@ -32,7 +43,8 @@ Java
 
 **backpressures** when the chosen output backpressures
 
-**completes** when upstream completes and no output is pending
+**completes** when upstream completes and no output is pending. With `eagerCancel = false`, if upstream completes
+normally while the last element is waiting for its outlet, cancelling that outlet lets the other outlets complete normally.
 
 **cancels** depends on the `eagerCancel` flag. If it is true, when any downstream cancels, if false, when all downstreams cancel.
 

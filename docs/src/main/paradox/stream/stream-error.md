@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Error Handling in Streams
 
 ## Dependency
@@ -83,8 +92,9 @@ Java
 @apidoc[recoverWithRetries](stream.*.Source) {scala="#recoverWithRetries[T&gt;:Out](attempts:Int,pf:PartialFunction[Throwable,org.apache.pekko.stream.Graph[org.apache.pekko.stream.SourceShape[T],org.apache.pekko.NotUsed]]):FlowOps.this.Repr[T]" java="#recoverWithRetries(int,java.lang.Class,org.apache.pekko.japi.function.Creator)"} allows you to put a new upstream in place of the failed one, recovering 
 stream failures up to a specified maximum number of times. 
 
-Deciding which exceptions should be recovered is done through a @scaladoc[PartialFunction](scala.PartialFunction). If an exception
-does not have a @scala[matching case] @java[match defined] the stream is failed.
+Use a @scaladoc[PartialFunction](scala.PartialFunction) to select a replacement source based on the
+exception. A failure that does not match propagates downstream. Here a single switch is allowed:
+if the replacement also fails, the stream fails.
 
 Scala
 :   @@snip [FlowErrorDocSpec.scala](/docs/src/test/scala/docs/stream/FlowErrorDocSpec.scala) { #recoverWithRetries }
@@ -92,8 +102,20 @@ Scala
 Java
 :   @@snip [FlowErrorDocTest.java](/docs/src/test/java/jdocs/stream/FlowErrorDocTest.java) { #recoverWithRetries }
 
-This will output:
+@@@div { .group-java }
 
+If you only need to match an exception type, you can reuse the same `input` with a class and a
+`Creator` instead of a `PFBuilder`. `RuntimeException.class` also matches subclasses. The creator
+takes no arguments and builds a fresh source for each recovery. Use the partial function above if
+you need the exception itself and want to keep the same attempt limit. The class-based
+`onErrorResume` passes the matching non-fatal exception to its callback but does not limit replacements.
+
+Java
+:   @@snip [FlowErrorDocTest.java](/docs/src/test/java/jdocs/stream/FlowErrorDocTest.java) { #recoverWithRetries-creator }
+
+@@@
+
+@scala[This example prints:]@java[Both completion stages yield a list containing these elements:]
 
 Scala
 :   @@snip [FlowErrorDocSpec.scala](/docs/src/test/scala/docs/stream/FlowErrorDocSpec.scala) { #recoverWithRetries-output }
@@ -118,17 +140,14 @@ to recover, and it avoids using needless resources on the client side.
 The various restart shapes mentioned all expect an @apidoc[stream.RestartSettings] which configures the restart behavior.
 Configurable parameters are:
 
-* `minBackoff` is the initial duration until the underlying stream is restarted
-* `maxBackoff` caps the exponential backoff
-* `randomFactor` allows addition of a random delay following backoff calculation
-* `maxRestarts` caps the total number of restarts
-* `maxRestartsWithin` sets a timeframe during which restarts are counted towards the same total for `maxRestarts`
+* `minBackoff` is the initial base delay before a restart.
+* `maxBackoff` caps the base delay as it doubles with each successive restart.
+* `randomFactor` adds jitter to the base delay after the cap is applied.
+* `maxRestarts` limits the number of restarts between counter resets. The initial run does not count as a restart.
+* `maxRestartsWithin` sets how long a run must last for the counter to reset at the next restart decision.
 
-The following snippet shows how to create a backoff supervisor using @apidoc[stream.*.RestartSource$] 
-which will supervise the given @apidoc[stream.*.Source]. The `Source` in this case is a 
-stream of Server Sent Events, produced by pekko-http. If the stream fails or completes at any point, the request will
-be made again, in increasing intervals of 3, 6, 12, 24 and finally 30 seconds (at which point it will remain capped due
-to the `maxBackoff` parameter):
+In this example, @apidoc[stream.*.RestartSource$] wraps a stream of server-sent events from Pekko HTTP.
+`RestartSource.withBackoff` makes a new request when the wrapped source completes or fails, subject to the restart limit:
 
 Scala
 :   @@snip [RestartDocSpec.scala](/docs/src/test/scala/docs/stream/RestartDocSpec.scala) { #restart-with-backoff-source }
@@ -136,21 +155,28 @@ Scala
 Java
 :   @@snip [RestartDocTest.java](/docs/src/test/java/jdocs/stream/RestartDocTest.java) { #restart-with-backoff-source }
 
-Using a `randomFactor` to add a little bit of additional variance to the backoff intervals
-is highly recommended, in order to avoid multiple streams re-start at the exact same point in time,
-for example because they were stopped due to a shared resource such as the same server going down
-and re-starting after the same configured interval. By adding additional randomness to the
-re-start intervals the streams will start in slightly different points in time, thus avoiding
-large spikes of traffic hitting the recovering server or other resource that they all need to contact.
+The example allows 20 restarts in addition to the initial run. After 20 restarts, if the wrapped source
+completes or fails again without a reset, `RestartSource` passes that completion or failure downstream.
+If a run lasts more than five minutes, the counter resets when that run ends and the next restart
+uses the initial base delay again.
+The limit is not a sliding count of restarts in the last five minutes.
 
-The above `RestartSource` will never terminate unless the @apidoc[stream.*.Sink] it's fed into cancels. It will often be handy to use
-it in combination with a @ref:[`KillSwitch`](stream-dynamic.md#kill-switch), so that you can terminate it when needed:
+The base delays are 3, 6, 12, 24 and then 30 seconds until the counter resets. With `randomFactor = 0.2`,
+jitter adds up to 20% to each base delay. The requested delay can therefore approach 36 seconds even though
+`maxBackoff` is 30 seconds. This is not a deadline for the next request. Jitter helps spread out requests
+when many streams reconnect to the same server.
+
+Downstream cancellation also stops restarts. To stop the stream explicitly, use a @ref:[`KillSwitch`](stream-dynamic.md#kill-switch):
 
 Scala
 :   @@snip [RestartDocSpec.scala](/docs/src/test/scala/docs/stream/RestartDocSpec.scala) { #with-kill-switch }
 
 Java
 :   @@snip [RestartDocTest.java](/docs/src/test/java/jdocs/stream/RestartDocTest.java) { #with-kill-switch }
+
+A @apidoc[SourceWithContext] can be supervised in the same way with @apidoc[stream.*.RestartSourceWithContext$], which
+keeps the context of each element, see @ref[RestartSourceWithContext.withBackoff](operators/RestartSourceWithContext/withBackoff.md)
+and @ref[RestartSourceWithContext.onFailuresWithBackoff](operators/RestartSourceWithContext/onFailuresWithBackoff.md).
 
 Sinks and flows can also be supervised, using @apidoc[stream.*.RestartSink$] and @apidoc[stream.*.RestartFlow$]. The `RestartSink` is restarted when
 it cancels, while the `RestartFlow` is restarted when either the in port cancels, the out port completes, or the out
@@ -271,7 +297,7 @@ Scala
 Java
 :   @@snip [IntegrationDocTest.java](/docs/src/test/java/jdocs/stream/IntegrationDocTest.java) { #email-address-lookup2 }
 
-The @scala[@scaladoc[Future](scala.concurrent.Future)] @java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)] is completed @scala[with `Failure`] @java[normally] if the email is not found.
+The @scala[@scaladoc[Future](scala.concurrent.Future)] @java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)] is completed @scala[with `Failure`] @java[exceptionally] if the email is not found.
 
 Transforming the stream of authors to a stream of email addresses by using the `lookupEmail`
 service can be done with @apidoc[mapAsync](stream.*.Source) {scala="#mapAsync[T](parallelism:Int)(f:Out=%3Escala.concurrent.Future[T]):FlowOps.this.Repr[T]" java="#mapAsync(int,org.apache.pekko.japi.function.Function)"} and we use @scala[@scaladoc[Supervision.resumingDecider](pekko.stream.Supervision$#resumingDecider:org.apache.pekko.stream.Supervision.Deciderwithorg.apache.pekko.japi.function.Function[Throwable,org.apache.pekko.stream.Supervision.Directive])] @java[@javadoc[Supervision.getResumingDecider()](pekko.stream.Supervision#getResumingDecider())] to drop

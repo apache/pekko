@@ -13,19 +13,17 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import scala.collection.immutable
-import scala.concurrent.{ Await, Future }
+import java.util.concurrent.CountDownLatch
+
 import scala.concurrent.Promise
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Future }
 import scala.util.Try
 import scala.util.control.NoStackTrace
 
-import java.util.concurrent.CountDownLatch
-
 import org.apache.pekko
-import pekko.{ Done, NotUsed }
-import pekko.actor.{ Actor, ActorIdentity, ActorLogging, ActorRef, ActorSystem, ActorSystemImpl, Identify, Props }
 import pekko.actor.Status.Failure
+import pekko.actor.{ Actor, ActorIdentity, ActorLogging, ActorRef, ActorSystem, ActorSystemImpl, Identify, Props }
 import pekko.pattern._
 import pekko.stream._
 import pekko.stream.impl.streamref.{ SinkRefImpl, SourceRefImpl }
@@ -33,6 +31,7 @@ import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl._
 import pekko.testkit.{ PekkoSpec, TestKit, TestProbe }
 import pekko.util.ByteString
+import pekko.{ Done, NotUsed }
 
 import com.typesafe.config._
 
@@ -319,7 +318,7 @@ class StreamRefsSpec extends PekkoSpec(StreamRefsSpec.config()) {
       remoteActor.tell("give-subscribe-timeout", remoteProbe.ref)
       val remoteSource: SourceRef[String] = remoteProbe.expectMsgType[SourceRef[String]]
       // materialize directly and start consuming, timeout is 500ms
-      val eventualStrings: Future[immutable.Seq[String]] = remoteSource
+      val eventualStrings: Future[Seq[String]] = remoteSource
         .throttle(1, 100.millis, 1, ThrottleMode.Shaping)
         .take(60) // 60 * 100 millis - data flowing for 6 seconds - both 500ms and 5s timeouts should have passed
         .runWith(Sink.seq)
@@ -479,6 +478,56 @@ class StreamRefsSpec extends PekkoSpec(StreamRefsSpec.config()) {
       system.stop(sourceRefStageProbe.ref)
 
       // THEN: SinkRefStage should terminate
+      expectTerminated(sinkRefStageActorRef)
+    }
+
+    "reject CumulativeDemand, RemoteStreamCompleted, and RemoteStreamFailure from a non-partner sender" in {
+      import pekko.stream.impl.streamref.StreamRefsProtocol._
+
+      val sourceRefImpl =
+        Source(List("a", "b", "c", "d")).runWith(StreamRefs.sourceRef()).asInstanceOf[SourceRefImpl[String]]
+
+      val legitProbe = TestProbe("legitPartner")
+      val strangerProbe = TestProbe("stranger")
+
+      // Legitimate partner subscribes and requests 2 elements
+      legitProbe.send(sourceRefImpl.initialPartnerRef, CumulativeDemand(2))
+      val handshake = legitProbe.expectMsgType[OnSubscribeHandshake]
+      val sinkRefStageActorRef = watch(handshake.targetRef)
+
+      legitProbe.expectMsg(SequencedOnNext(0, "a"))
+      legitProbe.expectMsg(SequencedOnNext(1, "b"))
+
+      // A second sender attempts to push demand
+      strangerProbe.send(sinkRefStageActorRef, CumulativeDemand(100))
+      val demandFailure = strangerProbe.expectMsgType[RemoteStreamFailure]
+      demandFailure.msg should include("Illegal sender for CumulativeDemand")
+      demandFailure.msg should include(s"expected: ${legitProbe.ref}")
+      demandFailure.msg should include(s"got: ${strangerProbe.ref}")
+
+      // Legitimate partner must not receive elements beyond its demand of 2
+      legitProbe.expectNoMessage(200.millis)
+
+      // Stranger sending RemoteStreamCompleted or RemoteStreamFailure must be rejected without cancelling the stage
+      strangerProbe.send(sinkRefStageActorRef, RemoteStreamCompleted(2))
+      val completedFailure = strangerProbe.expectMsgType[RemoteStreamFailure]
+      completedFailure.msg should include("Illegal sender for RemoteStreamCompleted")
+      completedFailure.msg should include(s"expected: ${legitProbe.ref}")
+      completedFailure.msg should include(s"got: ${strangerProbe.ref}")
+
+      strangerProbe.send(sinkRefStageActorRef, RemoteStreamFailure("stranger boom"))
+      val failedFailure = strangerProbe.expectMsgType[RemoteStreamFailure]
+      failedFailure.msg should include("Illegal sender for RemoteStreamFailure")
+      failedFailure.msg should include(s"expected: ${legitProbe.ref}")
+      failedFailure.msg should include(s"got: ${strangerProbe.ref}")
+
+      // Legitimate partner can still demand the remaining elements and complete normally
+      legitProbe.send(sinkRefStageActorRef, CumulativeDemand(4))
+      legitProbe.expectMsg(SequencedOnNext(2, "c"))
+      legitProbe.expectMsg(SequencedOnNext(3, "d"))
+      legitProbe.expectMsg(RemoteStreamCompleted(4))
+
+      system.stop(legitProbe.ref)
       expectTerminated(sinkRefStageActorRef)
     }
 

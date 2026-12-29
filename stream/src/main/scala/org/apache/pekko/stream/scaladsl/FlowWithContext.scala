@@ -116,7 +116,11 @@ object FlowWithContext {
  * use [[FlowWithContextOps.via]] to manually provide the context propagation for otherwise unsupported
  * operations.
  *
- * An "empty" flow can be created by calling `FlowWithContext[Ctx, T]`.
+ * To create a pass-through flow, specify the element type first and the context type second:
+ *
+ * {{{
+ * FlowWithContext[String, Int]
+ * }}}
  */
 final class FlowWithContext[-In, -CtxIn, +Out, +CtxOut, +Mat](delegate: Flow[(In, CtxIn), (Out, CtxOut), Mat])
     extends GraphDelegate(delegate)

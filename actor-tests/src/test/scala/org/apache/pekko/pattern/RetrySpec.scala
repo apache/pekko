@@ -15,8 +15,8 @@ package org.apache.pekko.pattern
 
 import java.util.concurrent.atomic.AtomicInteger
 
-import scala.concurrent.{ Await, ExecutionContextExecutor, Future }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, ExecutionContextExecutor, Future }
 
 import org.apache.pekko
 import pekko.actor.Scheduler
@@ -184,6 +184,43 @@ class RetrySpec extends PekkoSpec with RetrySupport {
       within(3.seconds) {
         Await.result(retried, remaining) should ===(5)
       }
+    }
+
+    "return a failed Future when attempt returns null and retries remain" in {
+      val counter = new AtomicInteger(0)
+
+      val retried = retry[Int](
+        () => {
+          counter.incrementAndGet()
+          null.asInstanceOf[Future[Int]]
+        },
+        2,
+        100.milliseconds)
+
+      within(3.seconds) {
+        intercept[NullPointerException] { Await.result(retried, remaining) }.getMessage should ===(
+          "attempt returned null")
+      }
+      counter.get() should ===(3)
+    }
+
+    "return a failed Future when attempt returns null and no retries remain" in {
+      val counter = new AtomicInteger(0)
+
+      val retried = retry[Int](
+        () => {
+          counter.incrementAndGet()
+          null.asInstanceOf[Future[Int]]
+        },
+        0,
+        100.milliseconds)
+
+      retried should not be null
+      within(3.seconds) {
+        intercept[NullPointerException] { Await.result(retried, remaining) }.getMessage should ===(
+          "attempt returned null")
+      }
+      counter.get() should ===(1)
     }
 
     "be able to retry with predicate for value" in {

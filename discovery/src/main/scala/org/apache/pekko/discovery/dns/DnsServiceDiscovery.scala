@@ -17,8 +17,8 @@ import java.net.InetAddress
 
 import scala.collection.{ immutable => im }
 import scala.concurrent.Future
-import scala.concurrent.duration._
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration._
 import scala.util.Failure
 import scala.util.Success
 
@@ -26,15 +26,15 @@ import org.apache.pekko
 import pekko.actor.ActorRef
 import pekko.actor.ExtendedActorSystem
 import pekko.annotation.InternalApi
-import pekko.discovery._
 import pekko.discovery.ServiceDiscovery.{ Resolved, ResolvedTarget }
+import pekko.discovery._
 import pekko.dispatch.MessageDispatcher
 import pekko.event.Logging
-import pekko.io.{ Dns, IO }
 import pekko.io.SimpleDnsCache
-import pekko.io.dns.{ AAAARecord, ARecord, DnsProtocol, SRVRecord }
 import pekko.io.dns.DnsProtocol.{ Ip, Srv }
 import pekko.io.dns.internal.AsyncDnsManager
+import pekko.io.dns.{ AAAARecord, ARecord, DnsProtocol, SRVRecord }
+import pekko.io.{ Dns, IO }
 import pekko.pattern.AskTimeoutException
 import pekko.pattern.ask
 import pekko.util.OptionVal
@@ -95,20 +95,29 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
     }
   }
 
-  // updated from ask AsyncDnsManager.GetCache, but doesn't have to volatile since will still work when unset
-  // (eventually visible)
-  private var asyncDnsCache: OptionVal[SimpleDnsCache] = OptionVal.None
+  @volatile private var asyncDnsCache: OptionVal[SimpleDnsCache] = OptionVal.None
 
   private implicit val ec: MessageDispatcher = system.dispatchers.internalDispatcher
 
-  dns.ask(AsyncDnsManager.GetCache)(Timeout(30.seconds)).onComplete {
-    case Success(cache: SimpleDnsCache) =>
-      asyncDnsCache = OptionVal.Some(cache)
-    case Success(other) =>
-      log.error("Expected AsyncDnsCache but got [{}]", other.getClass.getName)
-    case Failure(e) =>
-      log.error(e, "Couldn't retrieve DNS cache: {}")
-  }
+  private val asyncDnsCacheFuture: Future[Option[SimpleDnsCache]] =
+    dns.ask(AsyncDnsManager.GetCache)(Timeout(30.seconds)).transform {
+      case Success(cache: SimpleDnsCache) =>
+        asyncDnsCache = OptionVal.Some(cache)
+        Success(Some(cache))
+      case Success(other) =>
+        log.error("Expected AsyncDnsCache but got [{}]", other.getClass.getName)
+        Success(None)
+      case Failure(e) =>
+        log.error(e, "Couldn't retrieve DNS cache")
+        Success(None)
+    }
+
+  // AsyncDnsResolver pre-populates "localhost" IP records once in its constructor (Ttl.effectivelyForever),
+  // whereas SRV records are never pre-populated and must still honor withDiscardCache.
+  private def shouldDiscardIpCache(lookup: Lookup): Boolean =
+    lookup.discardCache &&
+    !lookup.serviceName.equalsIgnoreCase("localhost") &&
+    !lookup.serviceName.equalsIgnoreCase("localhost.")
 
   private def cleanIpString(ipString: String): String =
     if (ipString.startsWith("/")) ipString.tail else ipString
@@ -139,12 +148,26 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
         .recoverWith(convertToTimeout(resolveTimeout))
     }
 
+    val requestAndMode = (srvRequest, mode)
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        cache.get((srvRequest, mode)) match {
+        if (lookup.discardCache) {
+          log.debug("Dropping cache for {} ({})", srvRequest, mode)
+          cache.drop(requestAndMode)
+        }
+        cache.get(requestAndMode) match {
           case Some(resolved) =>
             log.debug("{} lookup cached: {}", mode, resolved)
             Future.successful(srvRecordsToResolved(srvRequest, resolved))
+          case None =>
+            askResolve()
+        }
+      case OptionVal.None if lookup.discardCache =>
+        asyncDnsCacheFuture.flatMap {
+          case Some(cache) =>
+            log.debug("Dropping cache for {} ({})", srvRequest, mode)
+            cache.drop(requestAndMode)
+            askResolve()
           case None =>
             askResolve()
         }
@@ -186,12 +209,26 @@ private[pekko] class DnsServiceDiscovery(system: ExtendedActorSystem) extends Se
         .recoverWith(convertToTimeout(resolveTimeout))
     }
 
+    val requestAndMode = (lookup.serviceName, mode)
     asyncDnsCache match {
       case OptionVal.Some(cache) =>
-        cache.get((lookup.serviceName, mode)) match {
+        if (shouldDiscardIpCache(lookup)) {
+          log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
+          cache.drop(requestAndMode)
+        }
+        cache.get(requestAndMode) match {
           case Some(resolved) =>
             log.debug("{} lookup cached: {}", mode, resolved)
             Future.successful(ipRecordsToResolved(resolved))
+          case None =>
+            askResolve()
+        }
+      case OptionVal.None if shouldDiscardIpCache(lookup) =>
+        asyncDnsCacheFuture.flatMap {
+          case Some(cache) =>
+            log.debug("Dropping cache for {} ({})", lookup.serviceName, mode)
+            cache.drop(requestAndMode)
+            askResolve()
           case None =>
             askResolve()
         }

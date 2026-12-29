@@ -15,11 +15,12 @@ package org.apache.pekko.testkit
 
 import java.util.concurrent.{ CountDownLatch, TimeUnit, TimeoutException }
 
-import scala.concurrent.{ Awaitable, CanAwait }
 import scala.concurrent.duration.Duration
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.{ Awaitable, CanAwait }
 
-import org.apache.pekko.actor.ActorSystem
+import org.apache.pekko
+import pekko.actor.ActorSystem
 
 /**
  * A count down latch wrapper for use in testing.

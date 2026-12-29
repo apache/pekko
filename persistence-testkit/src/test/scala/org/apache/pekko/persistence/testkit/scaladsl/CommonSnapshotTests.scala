@@ -422,6 +422,27 @@ trait CommonSnapshotTests extends ScalaDslUtils {
 
     }
 
+    "fail a criteria-based snapshot delete for the selected persistence id" in {
+      val pid = randomPid()
+      val snapshots = List((SnapshotMeta(1), 11), (SnapshotMeta(2), 22))
+      persistForRecovery(pid, snapshots)
+
+      val a = system.actorOf(Props(classOf[A], pid, Some(testActor)))
+      expectMsg((List.empty, 22))
+
+      val criteria = SnapshotSelectionCriteria(maxSequenceNr = 1L)
+      val cause = new IllegalStateException("criteria delete failed")
+      failNextDelete(pid, cause)
+
+      a ! DeleteSomeSnapshotByCriteria(criteria)
+      expectMsg(DeleteSnapshotsFailure(criteria, cause))
+      persistedInStorage(pid) shouldBe snapshots
+
+      a ! DeleteSomeSnapshotByCriteria(criteria)
+      expectMsg(DeleteSnapshotsSuccess(criteria))
+      persistedInStorage(pid) shouldBe snapshots.tail
+    }
+
     "not fail next delete for other persistence id" in {
 
       val pid = randomPid()

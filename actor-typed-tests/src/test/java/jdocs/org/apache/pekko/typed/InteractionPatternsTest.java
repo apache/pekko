@@ -23,10 +23,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import org.apache.pekko.Done;
+import org.apache.pekko.actor.NotInfluenceReceiveTimeout;
 import org.apache.pekko.actor.testkit.typed.annotations.JUnitJupiterTestKit;
 import org.apache.pekko.actor.testkit.typed.javadsl.ActorTestKit;
 import org.apache.pekko.actor.testkit.typed.javadsl.JUnitJupiterTestKitBuilder;
 import org.apache.pekko.actor.testkit.typed.javadsl.LogCapturingExtension;
+import org.apache.pekko.actor.testkit.typed.javadsl.ManualTime;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestKitJUnitJupiterExtension;
 import org.apache.pekko.actor.testkit.typed.javadsl.TestProbe;
 import org.apache.pekko.actor.typed.ActorRef;
@@ -176,6 +178,62 @@ public class InteractionPatternsTest {
     }
 
     // #adapted-response
+
+    // #receive-timeout-adapter
+    public class Session {
+      public interface Command {}
+
+      public record UserAction() implements Command {}
+
+      public record CheckHealth() implements Command, NotInfluenceReceiveTimeout {}
+
+      private record HealthSeen(String status) implements Command, NotInfluenceReceiveTimeout {}
+
+      private record Idle() implements Command {}
+
+      public record Check(ActorRef<HealthReply> replyTo) {}
+
+      public record HealthReply(String status) {}
+
+      public static Behavior<Command> create(ActorRef<Check> service, ActorRef<String> events) {
+        return Behaviors.setup(
+            context -> {
+              ActorRef<HealthReply> adapter =
+                  context.messageAdapter(
+                      HealthReply.class, reply -> new HealthSeen(reply.status()));
+              context.setReceiveTimeout(Duration.ofSeconds(10), new Idle());
+
+              return Behaviors.receive(Command.class)
+                  .onMessage(
+                      CheckHealth.class,
+                      check -> {
+                        service.tell(new Check(adapter));
+                        return Behaviors.same();
+                      })
+                  .onMessage(
+                      HealthSeen.class,
+                      seen -> {
+                        events.tell(seen.status());
+                        return Behaviors.same();
+                      })
+                  .onMessage(
+                      UserAction.class,
+                      action -> {
+                        events.tell("active");
+                        return Behaviors.same();
+                      })
+                  .onMessage(
+                      Idle.class,
+                      idle -> {
+                        events.tell("idle");
+                        return Behaviors.stopped();
+                      })
+                  .build();
+            });
+      }
+    }
+
+    // #receive-timeout-adapter
 
     // #timer
     public class Buncher {
@@ -756,6 +814,44 @@ public class InteractionPatternsTest {
 
     system.terminate();
     system.getWhenTerminated().toCompletableFuture().get(5, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void receiveTimeoutThroughAdapter() {
+    ActorTestKit kit = ActorTestKit.create("IdleSessionJavaExample", ManualTime.config());
+    ManualTime clock = ManualTime.get(kit.system());
+    try {
+      TestProbe<Session.Check> service = kit.createTestProbe();
+      TestProbe<String> events = kit.createTestProbe();
+      for (boolean active : List.of(false, true)) {
+        ActorRef<Session.Command> session = kit.spawn(Session.create(service.ref(), events.ref()));
+        session.tell(new Session.CheckHealth());
+        Session.Check check = service.receiveMessage();
+        clock.timePasses(Duration.ofSeconds(6));
+        check.replyTo().tell(new Session.HealthReply("healthy"));
+        events.expectMessage("healthy");
+        if (active) {
+          session.tell(new Session.UserAction());
+          events.expectMessage("active");
+        }
+
+        // Wait for the previous turn to finish without moving its deadline.
+        session.tell(new Session.CheckHealth());
+        service.receiveMessage();
+        clock.timePasses(Duration.ofSeconds(4));
+        if (active) {
+          session.tell(new Session.CheckHealth());
+          service.receiveMessage();
+          clock.timePasses(Duration.ofSeconds(6));
+        }
+        events.expectMessage("idle");
+        events.expectTerminated(session);
+      }
+    } finally {
+      kit.shutdownTestKit();
+      // Drain the default one-second dispatcher shutdown and a possible reschedule.
+      clock.timePasses(Duration.ofSeconds(2));
+    }
   }
 
   @Test

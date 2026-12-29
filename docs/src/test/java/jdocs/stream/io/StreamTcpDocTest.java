@@ -13,10 +13,17 @@
 
 package jdocs.stream.io;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import jdocs.AbstractJavaTest;
 import jdocs.stream.SilenceSystemOut;
 import org.apache.pekko.NotUsed;
@@ -62,38 +69,71 @@ public class StreamTcpDocTest extends AbstractJavaTest {
   }
 
   @Test
-  public void demonstrateSimpleServerConnection() {
-    {
-      // #echo-server-simple-bind
-      // IncomingConnection and ServerBinding imported from Tcp
-      final Source<IncomingConnection, CompletionStage<ServerBinding>> connections =
-          Tcp.get(system).bind("127.0.0.1", 8888);
-      // #echo-server-simple-bind
+  public void demonstrateSimpleServerConnection() throws Exception {
+    final int port = 0;
+    // #echo-server-simple-bind
+    // IncomingConnection and ServerBinding imported from Tcp
+    final Source<IncomingConnection, CompletionStage<ServerBinding>> connections =
+        Tcp.get(system).bind("127.0.0.1", port);
+    // #echo-server-simple-bind
+
+    // #echo-server-simple-handle
+    final Flow<ByteString, ByteString, NotUsed> echo =
+        Flow.of(ByteString.class)
+            .via(Framing.delimiter(ByteString.fromString("\n"), 256, FramingTruncation.DISALLOW))
+            .map(ByteString::utf8String)
+            .map(s -> s + "!!!\n")
+            .map(ByteString::fromString);
+
+    final Flow<ByteString, ByteString, NotUsed> closeWithoutReply =
+        Flow.fromSinkAndSource(Sink.cancelled(), Source.empty());
+    final AtomicBoolean atCapacity = new AtomicBoolean(false);
+
+    final CompletionStage<ServerBinding> binding =
+        connections
+            .to(
+                Sink.<IncomingConnection>foreach(
+                    connection -> {
+                      System.out.println("New connection from: " + connection.remoteAddress());
+                      connection.handleWith(atCapacity.get() ? closeWithoutReply : echo, system);
+                    }))
+            .run(system);
+    // #echo-server-simple-handle
+
+    final ServerBinding server = binding.toCompletableFuture().get(5, TimeUnit.SECONDS);
+    try {
+      atCapacity.set(true);
+      try (Socket client = new Socket()) {
+        client.connect(server.localAddress(), 5000);
+        client.setSoTimeout(5000);
+        assertEquals(-1, client.getInputStream().read());
+      }
+
+      atCapacity.set(false);
+      try (Socket client = new Socket()) {
+        client.connect(server.localAddress(), 5000);
+        client.setSoTimeout(5000);
+        exchange(client, "first\n", "first!!!\n");
+
+        // #echo-server-unbind
+        final CompletionStage<?> unbound = binding.thenCompose(ServerBinding::unbind);
+        // #echo-server-unbind
+        unbound.toCompletableFuture().get(5, TimeUnit.SECONDS);
+        server.whenUnbound().toCompletableFuture().get(5, TimeUnit.SECONDS);
+
+        exchange(client, "second\n", "second!!!\n");
+      }
+    } finally {
+      if (!server.whenUnbound().toCompletableFuture().isDone()) {
+        server.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      }
     }
-    {
-      final InetSocketAddress localhost = SocketUtil.temporaryServerAddress("127.0.0.1", false);
-      final Source<IncomingConnection, CompletionStage<ServerBinding>> connections =
-          Tcp.get(system).bind(localhost.getHostString(), localhost.getPort());
+  }
 
-      // #echo-server-simple-handle
-      connections.runForeach(
-          connection -> {
-            System.out.println("New connection from: " + connection.remoteAddress());
-
-            final Flow<ByteString, ByteString, NotUsed> echo =
-                Flow.of(ByteString.class)
-                    .via(
-                        Framing.delimiter(
-                            ByteString.fromString("\n"), 256, FramingTruncation.DISALLOW))
-                    .map(ByteString::utf8String)
-                    .map(s -> s + "!!!\n")
-                    .map(ByteString::fromString);
-
-            connection.handleWith(echo, system);
-          },
-          system);
-      // #echo-server-simple-handle
-    }
+  private static void exchange(Socket client, String request, String expected) throws IOException {
+    client.getOutputStream().write(request.getBytes(UTF_8));
+    byte[] reply = expected.getBytes(UTF_8);
+    assertArrayEquals(reply, client.getInputStream().readNBytes(reply.length));
   }
 
   @Test

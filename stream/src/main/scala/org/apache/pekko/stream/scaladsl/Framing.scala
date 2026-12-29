@@ -20,10 +20,10 @@ import scala.reflect.ClassTag
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
 import pekko.stream.stage._
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
 import pekko.util.{ ByteIterator, ByteString, OptionVal }
 
 object Framing {
@@ -222,6 +222,9 @@ object Framing {
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new GraphStageLogic(shape) with InHandler with OutHandler {
         private val firstSeparatorByte = separatorBytes.head
+        private val separatorLength = separatorBytes.length
+        // Must not be modified: may be the backing array of separatorBytes
+        private val separatorArray = separatorBytes.compact.toArrayUnsafe()
         private var buffer = ByteString.empty
         private var nextPossibleMatch = 0
 
@@ -257,6 +260,10 @@ object Framing {
           } else pull(in)
         }
 
+        // Byte 0 (firstSeparatorByte) was already matched by buffer.indexOf.
+        private def matchesSeparator(possibleMatchPos: Int): Boolean =
+          buffer.matchesAt(possibleMatchPos + 1, separatorArray, 1, separatorLength - 1)
+
         @tailrec
         private def searchIndices(): Unit = {
           // Next possible position for the delimiter
@@ -264,7 +271,7 @@ object Framing {
 
           // Retrieve previous position
           val previous = indices.lastOption match {
-            case OptionVal.Some((_, i)) => i + separatorBytes.size
+            case OptionVal.Some((_, i)) => i + separatorLength
             case _                      => 0
           }
 
@@ -284,16 +291,16 @@ object Framing {
               nextPossibleMatch = buffer.length
               doParse()
             }
-          } else if (possibleMatchPos + separatorBytes.length > buffer.length) {
+          } else if (buffer.length - possibleMatchPos < separatorLength) {
             // We have found a possible match (we found the first character of the terminator
             // sequence) but we don't have yet enough bytes. We remember the position to
             // retry from next time.
             nextPossibleMatch = possibleMatchPos
             doParse()
-          } else if (buffer.slice(possibleMatchPos, possibleMatchPos + separatorBytes.length) == separatorBytes) {
+          } else if (separatorLength == 1 || matchesSeparator(possibleMatchPos)) {
             // Found a match, mark start and end position and iterate if possible
             indices += (previous -> possibleMatchPos)
-            nextPossibleMatch = possibleMatchPos + separatorBytes.length
+            nextPossibleMatch = possibleMatchPos + separatorLength
             if (nextPossibleMatch == buffer.length || indices.isFull) {
               doParse()
             } else {
@@ -301,7 +308,7 @@ object Framing {
             }
           } else {
             // possibleMatchPos was not actually a match
-            nextPossibleMatch += 1
+            nextPossibleMatch = possibleMatchPos + 1
             searchIndices()
           }
         }
@@ -325,13 +332,13 @@ object Framing {
 
         private def reset(): Unit = {
           val previous = indices.lastOption match {
-            case OptionVal.Some((_, i)) => i + separatorBytes.size
+            case OptionVal.Some((_, i)) => i + separatorLength
             case _                      => 0
           }
 
           buffer = buffer.drop(previous).compact
           indices.setLength(0)
-          nextPossibleMatch = 0
+          nextPossibleMatch -= previous
         }
 
         // Iterator able to iterate over precompute frame based on start and end position

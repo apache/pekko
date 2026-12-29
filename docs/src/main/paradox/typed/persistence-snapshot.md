@@ -1,6 +1,15 @@
 ---
 project.description: Append only event logs, snapshots and recovery with Apache Pekko event sourced actors.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Snapshotting
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Pekko Persistence](../persistence.md).
@@ -27,6 +36,27 @@ Scala
 
 Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #snapshottingPredicate }
+
+In Pekko 2.1, `snapshotWhen` (Scala) and `shouldSnapshot` (Java) see the state **after** applying
+the event, whether it is persisted alone or in a batch. In Pekko 2.0.x and earlier (1.x and 2.0.x),
+a batch passed the state **before** the event. When upgrading from 1.x or 2.0.x to 2.1, remove any
+workaround that applies the event again inside a batch predicate. For example, if a counter should snapshot when the updated total is 5,
+check `total == 5` rather than `total + delta == 5`. Single-event writes already use the updated state.
+
+For example, adding 2, 3 and 4 to a total of zero in one batch gives the predicate totals of 2 and 5
+if it requests a snapshot at 5. No further checks are needed for that batch. Once all three events
+have been persisted, the actor takes one snapshot of the final total, 9, at sequence number 3.
+
+If you also use count-based retention, the first matching event still selects the snapshot rule.
+The count rule wins a tie on the same event. A predicate that matches earlier in the batch prevents
+that batch from triggering retention, even if it ends on a count boundary.
+
+Consider a fresh actor starting at zero with `total == 5` and `snapshotEvery(3, 1)`. In a store that
+supports multiple snapshots, three batches of `[2, 3, -5]` can now leave snapshots 3, 6 and 9 instead
+of just 9. The reverse can happen too: with `[1, 1, 3]` followed by two batches of `[1, 1, -2]`,
+only 9 may remain instead of 3, 6 and 9. When the predicate never matches, as for `[1, 1, -2]` followed by
+`[1, 1, 1]`, only 6 remains in both cases after cleanup. Review cleanup timing before upgrading,
+especially if you also delete events.
 
 When a snapshot is triggered, incoming commands are stashed until the snapshot has been saved. This means that
 the state can safely be mutable although the serialization and storage of the state is performed asynchronously.
@@ -56,7 +86,7 @@ or you can pick a snapshot store for a specific `EventSourcedBehavior` by
 @scala[defining it with `withSnapshotPluginId` of the `EventSourcedBehavior`]@java[overriding `snapshotPluginId` in
 the `EventSourcedBehavior`].
 
-Because some use cases may not benefit from or need snapshots, it is perfectly valid not to not configure a snapshot store.
+Because some use cases may not benefit from or need snapshots, it is perfectly valid not to configure a snapshot store.
 However, Pekko will log a warning message when this situation is detected and then continue to operate until
 an actor tries to store a snapshot, at which point the operation will fail.
 
@@ -65,6 +95,10 @@ an actor tries to store a snapshot, at which point the operation will fail.
 Saving snapshots can either succeed or fail – this information is reported back to the persistent actor via
 the `SnapshotCompleted` or `SnapshotFailed` signal. Snapshot failures are logged by default but do not cause
 the actor to stop or restart.
+
+If retention triggers a snapshot immediately after replay, `lastSequenceNumber` in the
+`SnapshotCompleted` handler reports the recovered sequence number. For the sequence number of a specific
+snapshot, use its metadata.
 
 If there is a problem with recovering the state of the actor from the journal when the actor is
 started, `RecoveryFailed` signal is emitted (logging the error by default), and the actor will be stopped.
@@ -95,11 +129,12 @@ Scala
 Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #retentionCriteria #snapshottingPredicate }
 
-Snapshot deletion is triggered after successfully saving a new snapshot.
+The example saves a snapshot every 100 events. For a store that keeps multiple snapshots, the deletion
+cutoff is the saved snapshot's sequence number minus `keepNSnapshots * numberOfEvents`. A cutoff of
+zero or less does not trigger deletion.
 
-The above example will save snapshots automatically every `numberOfEvents = 100`. Snapshots that have sequence
-number less than the sequence number of the saved snapshot minus `keepNSnapshots * numberOfEvents` (`100 * 2`) are automatically
-deleted.
+By default, Pekko keeps all events. After saving a retention snapshot at sequence number 300, Pekko
+requests deletion of snapshots **up to and including 100** (`300 - 2 * 100`).
 
 In addition, it will also save a snapshot when the persisted event is `BookingCompleted`. Automatic snapshotting
 based on `numberOfEvents` can be used without specifying @scala[`snapshotWhen`]@java[`shouldSnapshot`]. Snapshots
@@ -121,10 +156,7 @@ Deleting events in Event Sourcing based applications is typically either not use
 By deleting events you will lose the history of how the system changed before it reached current state, which is
 one of the main reasons for using Event Sourcing in the first place.
 
-If snapshot-based retention is enabled, after a snapshot has been successfully stored, a delete of the events
-(journaled by a single event sourced actor) up until the sequence number of the data held by that snapshot can be issued.
-
-To elect to use this, enable `withDeleteEventsOnSnapshot` of the `RetentionCriteria` which is disabled by default.
+Event deletion is disabled by default. Enable it with `withDeleteEventsOnSnapshot`:
 
 Scala
 :  @@snip [BasicPersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorCompileOnly.scala) { #snapshotAndEventDeletes }
@@ -132,7 +164,14 @@ Scala
 Java
 :  @@snip [BasicPersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/BasicPersistentBehaviorTest.java) { #snapshotAndEventDeletes }
 
-Event deletion is triggered after saving a new snapshot. Old events would be deleted prior to old snapshots being deleted.
+With the same settings and a retention snapshot at 300, Pekko now asks the journal to delete events
+**up to and including 100**. Only after the journal confirms deletion does Pekko request deletion of
+snapshots **strictly before 100**. A snapshot at 100, if present, can still be used to replay events
+starting at 101.
+
+If the store is configured with `only-one-snapshot = true`, Pekko ignores `keepNSnapshots` and sends no
+snapshot deletion request. With event deletion enabled, the journal is asked to delete events through
+the saved snapshot's sequence number.
 
 On async deletion, either a `DeleteEventsCompleted` or `DeleteEventsFailed` signal is emitted.
 You can react to signal outcomes by using @scala[with `receiveSignal` handler] @java[by overriding `receiveSignal`].

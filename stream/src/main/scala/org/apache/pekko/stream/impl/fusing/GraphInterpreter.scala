@@ -24,8 +24,8 @@ import pekko.actor.ActorRef
 import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
 import pekko.event.LoggingAdapter
-import pekko.stream._
 import pekko.stream.Attributes.LogLevels
+import pekko.stream._
 import pekko.stream.snapshot._
 import pekko.stream.stage._
 
@@ -51,6 +51,7 @@ import pekko.stream.stage._
   final val InClosed = 16
   final val OutClosed = 32
   final val InFailed = 64
+  final val InCancelScheduled = 128
 
   final val PullStartFlip = 3 // 0011
   final val PullEndFlip = 10 // 1010
@@ -59,6 +60,19 @@ import pekko.stream.stage._
 
   final val KeepGoingFlag = 0x4000000
   final val KeepGoingMask = 0x3FFFFFF
+
+  /**
+   * INTERNAL API
+   *
+   * An async input handler that shares the interpreter event budget of the enclosing shell. The handler returns the
+   * unused part of `eventLimit`. If it has to stop while interpreter events are still pending, the shell invokes
+   * `onInterpreterIdle` after those events have been processed.
+   */
+  @InternalApi private[stream] trait EventLimitHandler extends (Any => Unit) {
+    def apply(event: Any, eventLimit: Int): Int
+    def isWaitingForInterpreter: Boolean
+    def onInterpreterIdle(): Unit
+  }
 
   /**
    * Marker object that indicates that a port holds no element since it was already grabbed. The port is still pullable,
@@ -199,6 +213,9 @@ import pekko.stream.stage._
  *   +------------------------- InFailed:  Always set in conjunction with InClosed. Indicates that the close event
  *                                         is a failure
  *
+ * InCancelScheduled (128) records that a delayed cancellation has already been requested for this inlet.
+ * It is independent of the port state machine: the upstream may still finish or fail during the delay.
+ *
  * Sending an event is usually the following sequence:
  *  - An action is requested by an operator logic (push, pull, complete, etc.)
  *  - the state machine in portStates is transitioned from a ready state to a pending event
@@ -244,6 +261,28 @@ import pekko.stream.stage._
   // Marks whether a stage has been finalized (finalizeStage been called) or not
   private val finalizedMark = Array.fill(logics.length)(false)
 
+  // Number of stages whose preStart has been invoked. Zero-port stages are completed from construction, so
+  // finalization scans during init must not include later stages that have not been started yet.
+  private var initializedStages = 0
+
+  // Connection owners are released when their stages complete, but snapshots still need stable endpoint identities.
+  private val connectionInStageIds = connectionStageIds(isInput = true)
+  private val connectionOutStageIds = connectionStageIds(isInput = false)
+
+  private def connectionStageIds(isInput: Boolean): Array[Int] = {
+    val stageIds = new Array[Int](connections.length)
+    var i = 0
+    while (i < connections.length) {
+      val connection = connections(i)
+      if (connection ne null) {
+        val owner = if (isInput) connection.inOwner else connection.outOwner
+        stageIds(i) = if (owner ne null) owner.stageId else -1
+      } else stageIds(i) = -1
+      i += 1
+    }
+    stageIds
+  }
+
   private var _subFusingMaterializer: Materializer = _
   private lazy val defaultErrorReportingLogLevel = LogLevels.defaultErrorLevel(materializer.system)
 
@@ -259,10 +298,14 @@ import pekko.stream.stage._
   private var chaseCounter = 0 // the first events in preStart blocks should be not chased
   private var chasedPush: Connection = NoEvent
   private var chasedPull: Connection = NoEvent
-  // Set whenever a stage's shutdownCounter transitions to 0 (i.e. the stage just became completed and
-  // needs finalization). Lets the chase / dispatch loops skip the per-iteration shutdownCounter array
-  // load in afterStageHasRun when no stage has completed since the last finalization pass.
-  private var pendingFinalization: Boolean = false
+  // Counts stages whose shutdownCounter just transitioned to 0 (completed, awaiting finalization).
+  // Incremented by completeConnection/setKeepGoing; decremented by the O(1) fast path in
+  // afterStageHasRun. When > 0 after the fast path, the scan loop finalizes remaining stages.
+  // A counter (not Boolean) is required: multiple stages may complete during one event dispatch
+  // (e.g. cascading completion), and the fast path must not erase signals for other pending stages.
+  // PERFORMANCE: the scan loop is O(initializedStages) — with 1M+ stages this causes O(n^2) if it
+  // runs on every dispatch. The counter ensures it only runs when stages are genuinely pending.
+  private var pendingFinalizations: Int = 0
 
   private def queueStatus: String = {
     val contents = (queueHead until queueTail).map(idx => {
@@ -330,6 +373,7 @@ import pekko.stream.stage._
           log.error(e, "Error during preStart in [{}]: {}", logic.toString, e.getMessage)
           logic.failStage(e)
       }
+      initializedStages = i + 1
       afterStageHasRun(logic)
       i += 1
     }
@@ -342,25 +386,61 @@ import pekko.stream.stage._
     var i = 0
     while (i < logics.length) {
       val logic = logics(i)
-      if (!isStageCompleted(logic) && !isStageFinalized(logic)) {
-        markStageFinalized(logic)
-        finalizeStage(logic)
+      if (logic ne null) {
+        if (!isStageFinalized(logic)) {
+          markStageFinalized(logic)
+          finalizeStage(logic)
+        }
+        releaseStage(logic)
       }
       i += 1
+    }
+    activeStage = null
+    pendingFinalizations = 0
+
+    // Release connection references and any in-flight payloads retained by the stopped interpreter
+    var j = 0
+    while (j < connections.length) {
+      val conn = connections(j)
+      if (conn ne null) {
+        conn.inHandler = null
+        conn.outHandler = null
+        conn.inOwner = null
+        conn.outOwner = null
+        conn.slot = Empty
+      }
+      j += 1
     }
   }
 
   // Debug name for a connections input part
-  private def inOwnerName(connection: Connection): String = connection.inOwner.toString
+  private def inOwnerName(connection: Connection): String =
+    if (connection.inOwner ne null) connection.inOwner.toString else "<completed>"
 
   // Debug name for a connections output part
-  private def outOwnerName(connection: Connection): String = connection.outOwner.toString
+  private def outOwnerName(connection: Connection): String =
+    if (connection.outOwner ne null) connection.outOwner.toString else "<completed>"
+
+  private def stageIdFor(stageIds: Array[Int], connection: Connection): Int = {
+    val connectionId = connection.id
+    if (connectionId >= 0 && connectionId < stageIds.length) stageIds(connectionId) else -1
+  }
+
+  private def connectionInStageId(connection: Connection): Int = stageIdFor(connectionInStageIds, connection)
+
+  private def connectionOutStageId(connection: Connection): Int = stageIdFor(connectionOutStageIds, connection)
+
+  private def logicName(stageId: Int): String =
+    if (stageId >= 0 && stageId < logics.length) {
+      val logic = logics(stageId)
+      if (logic ne null) logic.toString else "<completed>"
+    } else "<completed>"
 
   // Debug name for a connections input part
-  private def inLogicName(connection: Connection): String = logics(connection.inOwner.stageId).toString
+  private def inLogicName(connection: Connection): String = logicName(connectionInStageId(connection))
 
   // Debug name for a connections output part
-  private def outLogicName(connection: Connection): String = logics(connection.outOwner.stageId).toString
+  private def outLogicName(connection: Connection): String = logicName(connectionOutStageId(connection))
 
   private def shutdownCounters: String =
     shutdownCounter.map(x => if (x >= KeepGoingFlag) s"${x & KeepGoingMask}(KeepGoing)" else x.toString).mkString(",")
@@ -434,8 +514,7 @@ import pekko.stream.stage._
         catch {
           case NonFatal(e) => reportStageError(e)
         }
-        if (pendingFinalization) {
-          pendingFinalization = false
+        if (pendingFinalizations > 0) {
           afterStageHasRun(activeStage)
         }
 
@@ -457,9 +536,8 @@ import pekko.stream.stage._
          *    pressure on array load-store
          *  - no need to dequeue the Connection from the queue, similar to above
          *  - no need to decode the event, we know it is a Push already
-         *  - no need to check for validity of the event because we already checked at the push() call, and there
-         *    can be no concurrent events interleaved unlike with the normal dispatch (think about a cancel() that is
-         *    called in the target stage just before the onPush() arrives). This avoids unnecessary branching.
+         *  - no need to check the port state again: if a terminal operation changes a chased event,
+         *    it moves the connection back to the queue for normal decoding.
          */
 
         // Chasing PUSH events
@@ -470,8 +548,7 @@ import pekko.stream.stage._
           catch {
             case NonFatal(e) => reportStageError(e)
           }
-          if (pendingFinalization) {
-            pendingFinalization = false
+          if (pendingFinalizations > 0) {
             afterStageHasRun(activeStage)
           }
         }
@@ -484,8 +561,7 @@ import pekko.stream.stage._
           catch {
             case NonFatal(e) => reportStageError(e)
           }
-          if (pendingFinalization) {
-            pendingFinalization = false
+          if (pendingFinalizations > 0) {
             afterStageHasRun(activeStage)
           }
         }
@@ -532,6 +608,41 @@ import pekko.stream.stage._
         afterStageHasRun(logic)
       } finally currentInterpreterHolder(0) = previousInterpreter
     }
+
+  /** INTERNAL API */
+  @InternalApi private[stream] def runAsyncInput(
+      logic: GraphStageLogic,
+      evt: Any,
+      promise: Promise[Done],
+      handler: EventLimitHandler,
+      eventLimit: Int): Int = {
+    var eventsRemaining = eventLimit
+    if (!isStageCompleted(logic)) {
+      if (GraphInterpreter.Debug) println(s"$Name ASYNC $evt ($handler) [$logic]")
+      val currentInterpreterHolder = _currentInterpreter.get()
+      val previousInterpreter = currentInterpreterHolder(0)
+      currentInterpreterHolder(0) = this
+      try {
+        activeStage = logic
+        try {
+          eventsRemaining = handler(evt, eventLimit)
+          if (promise ne GraphStageLogic.NoPromise) {
+            promise.success(Done)
+            logic.onFeedbackDispatched(promise)
+          }
+        } catch {
+          case NonFatal(ex) =>
+            if (promise ne GraphStageLogic.NoPromise) {
+              promise.failure(ex)
+              logic.onFeedbackDispatched(promise)
+            }
+            logic.failStage(ex)
+        }
+        afterStageHasRun(logic)
+      } finally currentInterpreterHolder(0) = previousInterpreter
+    }
+    eventsRemaining
+  }
 
   // Decodes and processes a single event for the given connection
   @InternalStableApi
@@ -586,7 +697,18 @@ import pekko.stream.stage._
     }
   }
 
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this method so avoid changing it. The agent makes the
+   *   context of the in-flight element current here, which is how server context reaches user code running
+   *   inside a stream stage. It is matched by name only, and the method is private, so a rename or an
+   *   inlining silently disables context propagation.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/blob/6f9ca5672ce84edbbe36ce0e14386c31d68f479f/instrumentation/pekko/pekko-http-1.0/javaagent/src/main/java/io/opentelemetry/javaagent/instrumentation/pekkohttp/v1_0/server/GraphInterpreterInstrumentation.java
   @InternalStableApi
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   private def processPush(connection: Connection): Unit = {
     if (Debug)
       println(
@@ -630,12 +752,78 @@ import pekko.stream.stage._
     queueTail += 1
   }
 
-  def afterStageHasRun(logic: GraphStageLogic): Unit =
-    if (isStageCompleted(logic) && !isStageFinalized(logic)) {
+  def afterStageHasRun(logic: GraphStageLogic): Unit = {
+    // O(1) fast path: finalize the stage that just ran if it completed.
+    // Guard the decrement: zero-port stages are completed from construction (shutdownCounter == 0)
+    // without a corresponding completeConnection increment — must not underflow the counter.
+    if ((logic ne null) && isStageCompleted(logic) && !isStageFinalized(logic)) {
       markStageFinalized(logic)
       runningStages -= 1
+      if (pendingFinalizations > 0) pendingFinalizations -= 1
       finalizeStage(logic)
+      releaseStage(logic)
     }
+
+    // O(n) scan: only entered when other stages also completed (cascading completion).
+    // Uses while (not if) because finalizeStage → postStop → cancel can complete further stages
+    // mid-scan, incrementing the counter again.
+    while (pendingFinalizations > 0) {
+      pendingFinalizations = 0
+      var stageId = 0
+      while (stageId < initializedStages) {
+        val completedLogic = logics(stageId)
+        if ((completedLogic ne null) && isStageCompleted(completedLogic) && !isStageFinalized(completedLogic)) {
+          markStageFinalized(completedLogic)
+          runningStages -= 1
+          finalizeStage(completedLogic)
+          releaseStage(completedLogic)
+        }
+        stageId += 1
+      }
+    }
+  }
+
+  private def hasAvailableElement(connection: Connection): Boolean = {
+    val state = connection.portState
+    val normalArrived = (state & (InReady | InFailed | InClosed)) == InReady
+
+    if (normalArrived) connection.slot.asInstanceOf[AnyRef] ne Empty
+    else if ((state & (InReady | InClosed | InFailed)) == (InReady | InClosed))
+      connection.slot match {
+        case Empty | _: Cancelled => false
+        case _                    => true
+      }
+    else if ((state & (InReady | InFailed)) == (InReady | InFailed))
+      connection.slot match {
+        case Failed(_, elem) => elem.asInstanceOf[AnyRef] ne Empty
+        case _               => false
+      }
+    else false
+  }
+
+  private def releaseStage(logic: GraphStageLogic): Unit = {
+    var i = 0
+    while (i < logic.portToConn.length) {
+      val connection = logic.portToConn(i)
+      if (connection ne null) {
+        if (connection.inOwner eq logic) {
+          connection.inOwner = null
+          connection.inHandler = null
+        }
+        if (connection.outOwner eq logic) {
+          connection.outOwner = null
+          connection.outHandler = null
+        }
+        // Completion and failure may follow an onPush before the element is grabbed. Keep that element available
+        // even after both stages have stopped, while still dropping payloads that can no longer be observed.
+        if ((connection.inOwner eq null) && (connection.outOwner eq null) && !hasAvailableElement(connection))
+          connection.slot = Empty
+      }
+      i += 1
+    }
+    if (activeStage eq logic) activeStage = null
+    logics(logic.stageId) = null
+  }
 
   // Returns true if the given stage is already completed
   def isStageCompleted(stage: GraphStageLogic): Boolean = (stage ne null) && shutdownCounter(stage.stageId) == 0
@@ -653,26 +841,37 @@ import pekko.stream.stage._
     if (activeConnections > 0) {
       val next = activeConnections - 1
       shutdownCounter(stageId) = next
-      if (next == 0) pendingFinalization = true
+      if (next == 0) pendingFinalizations += 1
     }
   }
 
   private[stream] def setKeepGoing(logic: GraphStageLogic, enabled: Boolean): Unit =
     if (enabled) shutdownCounter(logic.stageId) |= KeepGoingFlag
     else {
-      val next = shutdownCounter(logic.stageId) & KeepGoingMask
-      shutdownCounter(logic.stageId) = next
-      if (next == 0) pendingFinalization = true
+      val current = shutdownCounter(logic.stageId)
+      // Only signal finalization if the KeepGoing flag was actually set. Without this guard,
+      // internalCompleteStage's trailing setKeepGoing(false) would spuriously increment the
+      // counter when shutdownCounter is already 0 (no KeepGoing was ever enabled).
+      if ((current & KeepGoingFlag) != 0) {
+        val next = current & KeepGoingMask
+        shutdownCounter(logic.stageId) = next
+        if (next == 0) pendingFinalizations += 1
+      }
     }
 
   @InternalStableApi
   private[stream] def finalizeStage(logic: GraphStageLogic): Unit = {
-    try {
-      logic.postStop()
-      logic.afterPostStop()
-    } catch {
+    try logic.postStop()
+    catch {
       case NonFatal(e) =>
         log.error(e, s"Error during postStop in [{}]: {}", logic.toString, e.getMessage)
+    }
+
+    // A non-fatal failure in the stage's postStop must not skip the internal cleanup.
+    try logic.afterPostStop()
+    catch {
+      case NonFatal(e) =>
+        log.error(e, "Error during cleanup after postStop in [{}]: {}", logic.toString, e.getMessage)
     }
   }
 
@@ -690,18 +889,28 @@ import pekko.stream.stage._
     } else enqueue(connection)
   }
 
+  // A terminal operation can change either kind of chased event, for example when closing a feedback loop.
+  // An event already in the ordinary queue will be decoded there and must not be enqueued a second time.
+  private def enqueueIfChased(connection: Connection): Unit = {
+    if (chasedPush eq connection) {
+      chasedPush = NoEvent
+      enqueue(connection)
+    } else if (chasedPull eq connection) {
+      chasedPull = NoEvent
+      enqueue(connection)
+    }
+  }
+
   private[stream] def complete(connection: Connection): Unit = {
     val currentState = connection.portState
     if (Debug) println(s"$Name   complete($connection) [$currentState]")
     connection.portState = currentState | OutClosed
 
-    // Push-Close needs special treatment, cannot be chased, convert back to ordinary event
-    if (chasedPush == connection) {
-      chasedPush = NoEvent
-      enqueue(connection)
-    } else if ((currentState & (InClosed | Pushing | Pulling | OutClosed)) == 0) enqueue(connection)
+    if ((currentState & (InClosed | Pushing | Pulling | OutClosed)) == 0) enqueue(connection)
+    else enqueueIfChased(connection)
 
-    if ((currentState & OutClosed) == 0) completeConnection(connection.outOwner.stageId)
+    if ((currentState & OutClosed) == 0 && (connection.outOwner ne null))
+      completeConnection(connection.outOwner.stageId)
   }
 
   @InternalStableApi
@@ -713,14 +922,10 @@ import pekko.stream.stage._
       connection.portState = currentState | (OutClosed | InFailed)
       connection.slot = Failed(ex, connection.slot)
       if ((currentState & (Pulling | Pushing)) == 0) enqueue(connection)
-      else if (chasedPush eq connection) {
-        // Abort chasing so Failure is not lost (chasing does NOT decode the event but assumes it to be a PUSH
-        // but we just changed the event!)
-        chasedPush = NoEvent
-        enqueue(connection)
-      }
+      else enqueueIfChased(connection)
     }
-    if ((currentState & OutClosed) == 0) completeConnection(connection.outOwner.stageId)
+    if ((currentState & OutClosed) == 0 && (connection.outOwner ne null))
+      completeConnection(connection.outOwner.stageId)
   }
 
   @InternalStableApi
@@ -728,17 +933,12 @@ import pekko.stream.stage._
     val currentState = connection.portState
     if (Debug) println(s"$Name   cancel($connection) [$currentState]")
     connection.portState = currentState | InClosed
-    if ((currentState & OutClosed) == 0) {
+    if ((currentState & (InClosed | OutClosed)) == 0) {
       connection.slot = Cancelled(cause)
-      if ((currentState & (Pulling | Pushing | InClosed)) == 0) enqueue(connection)
-      else if (chasedPull eq connection) {
-        // Abort chasing so Cancel is not lost (chasing does NOT decode the event but assumes it to be a PULL
-        // but we just changed the event!)
-        chasedPull = NoEvent
-        enqueue(connection)
-      }
+      if ((currentState & (Pulling | Pushing)) == 0) enqueue(connection)
+      else enqueueIfChased(connection)
     }
-    if ((currentState & InClosed) == 0) completeConnection(connection.inOwner.stageId)
+    if ((currentState & InClosed) == 0 && (connection.inOwner ne null)) completeConnection(connection.inOwner.stageId)
   }
 
   /**
@@ -751,19 +951,24 @@ import pekko.stream.stage._
   def toSnapshot: RunningInterpreter = {
 
     val logicSnapshots = logics.zipWithIndex.map {
-      case (logic, idx) =>
+      case (logic, idx) if logic ne null =>
         LogicSnapshotImpl(idx, logic.toString, logic.attributes)
+      case (_, idx) =>
+        LogicSnapshotImpl(idx, "<completed>", Attributes.none)
     }
-    val logicIndexes = logics.zipWithIndex.map { case (stage, idx) => stage -> idx }.toMap
+    def safeLogicSnapshot(stageId: Int): LogicSnapshotImpl =
+      if (stageId >= 0 && stageId < logicSnapshots.length) logicSnapshots(stageId)
+      else LogicSnapshotImpl(stageId, "<completed>", Attributes.none)
+
     val connectionSnapshots = connections.filter(_ ne null).map { connection =>
       ConnectionSnapshotImpl(
         connection.id,
-        logicSnapshots(logicIndexes(connection.inOwner)),
-        logicSnapshots(logicIndexes(connection.outOwner)),
-        connection.portState match {
-          case InReady | Pushing                                           => ConnectionSnapshot.ShouldPull
-          case OutReady | Pulling                                          => ConnectionSnapshot.ShouldPush
-          case x if (x & (InClosed | OutClosed)) == (InClosed | OutClosed) =>
+        safeLogicSnapshot(connectionInStageId(connection)),
+        safeLogicSnapshot(connectionOutStageId(connection)),
+        (connection.portState & ~InCancelScheduled) match {
+          case InReady | Pushing                      => ConnectionSnapshot.ShouldPull
+          case OutReady | Pulling                     => ConnectionSnapshot.ShouldPush
+          case x if (x & (InClosed | OutClosed)) != 0 =>
             // At least one side of the connection is closed: we show it as closed
             ConnectionSnapshot.Closed
           case _ =>

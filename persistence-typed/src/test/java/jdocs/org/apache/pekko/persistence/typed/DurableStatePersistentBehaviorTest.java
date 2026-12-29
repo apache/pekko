@@ -25,11 +25,18 @@ import org.apache.pekko.persistence.typed.PersistenceId;
 
 // #behavior
 
+// #changeHandler
+import org.apache.pekko.persistence.typed.state.javadsl.ChangeEventHandler;
+
+// #changeHandler
+
 // #effects
 import org.apache.pekko.Done;
 // #effects
 
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.Set;
 
 public class DurableStatePersistentBehaviorTest {
 
@@ -105,6 +112,10 @@ public class DurableStatePersistentBehaviorTest {
         }
       }
 
+      public enum Delete implements Command<Void> {
+        INSTANCE
+      }
+
       // #command
 
       // #state
@@ -150,6 +161,7 @@ public class DurableStatePersistentBehaviorTest {
                 (state, command) -> Effect().persist(new State(state.get() + command.value)))
             .onCommand(
                 GetValue.class, (state, command) -> Effect().reply(command.replyTo, state.get()))
+            .onCommand(Delete.class, (state, command) -> Effect().delete())
             .build();
       }
       // #command-handler
@@ -364,5 +376,75 @@ public class DurableStatePersistentBehaviorTest {
       }
       // #wrapPersistentBehavior
     }
+  }
+
+  interface WithChangeHandler {
+
+    // #changeHandler
+    public class MyPersistentBehavior
+        extends DurableStateBehavior<MyPersistentBehavior.Command, MyPersistentBehavior.State> {
+
+      // #changeHandler
+
+      interface Command {}
+
+      public static Behavior<Command> create(PersistenceId persistenceId) {
+        return new MyPersistentBehavior(persistenceId);
+      }
+
+      private MyPersistentBehavior(PersistenceId persistenceId) {
+        super(persistenceId);
+      }
+
+      @Override
+      public State emptyState() {
+        return new State(Set.of());
+      }
+
+      @Override
+      public CommandHandler<Command, State> commandHandler() {
+        return (state, command) -> {
+          throw new RuntimeException("TODO: process the command & return an Effect");
+        };
+      }
+
+      // #changeHandler
+      public record State(Set<String> items) {
+        public State {
+          items = Set.copyOf(items);
+        }
+      }
+
+      interface ChangeEvent {}
+
+      public record ItemsChanged(Set<String> addedItems, Set<String> removedItems)
+          implements ChangeEvent {
+        public ItemsChanged {
+          addedItems = Set.copyOf(addedItems);
+          removedItems = Set.copyOf(removedItems);
+        }
+      }
+
+      @Override
+      public ChangeEventHandler<Command, State, ChangeEvent> changeEventHandler() {
+        return new ChangeEventHandler<>() {
+          @Override
+          public ChangeEvent updateHandler(State previousState, State newState, Command command) {
+            Set<String> addedItems = new HashSet<>(newState.items());
+            addedItems.removeAll(previousState.items());
+            Set<String> removedItems = new HashSet<>(previousState.items());
+            removedItems.removeAll(newState.items());
+
+            return new ItemsChanged(addedItems, removedItems);
+          }
+
+          @Override
+          public ChangeEvent deleteHandler(State previousState, Command command) {
+            return new ItemsChanged(Set.of(), previousState.items());
+          }
+        };
+      }
+    }
+    // #changeHandler
   }
 }

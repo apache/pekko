@@ -18,7 +18,6 @@ import pekko.NotUsed
 import pekko.pattern.StatusReply
 
 //#imports
-import org.apache.pekko
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.typed.scaladsl.ActorFlow
 import pekko.actor.typed.ActorRef
@@ -27,10 +26,11 @@ import pekko.util.Timeout
 
 //#imports
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
+import pekko.stream.{ Attributes, WatchedActorTerminatedException }
+import pekko.stream.scaladsl.Keep
 import pekko.stream.testkit.TestSubscriber
 import org.scalatest.wordspec.AnyWordSpecLike
 
-import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future }
 
@@ -77,7 +77,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
     })
 
     "produce asked elements" in {
-      val in: Future[immutable.Seq[Reply]] =
+      val in: Future[Seq[Reply]] =
         Source
           .repeat("hello")
           .via(ActorFlow.ask(replier)((el, replyTo: ActorRef[Reply]) => Asking(el, replyTo)))
@@ -88,7 +88,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
     }
 
     "produce asked elements with context " in {
-      val in: Future[immutable.Seq[(Reply, Long)]] =
+      val in: Future[Seq[(Reply, Long)]] =
         Source
           .repeat("hello")
           .zipWithIndex
@@ -100,7 +100,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
     }
 
     "produced status success elements unwrap " in {
-      val in: Future[immutable.Seq[String]] =
+      val in: Future[Seq[String]] =
         Source
           .repeat("hello")
           .via(ActorFlow.askWithStatus(replierWithSuccess)((el, replyTo: ActorRef[StatusReply[String]]) =>
@@ -112,7 +112,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
     }
 
     "produced status success elements unwrap with context " in {
-      val in: Future[immutable.Seq[(String, Long)]] =
+      val in: Future[Seq[(String, Long)]] =
         Source
           .repeat("hello")
           .zipWithIndex
@@ -125,7 +125,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
     }
 
     "produce status error elements unwrap " in {
-      val in: Future[immutable.Seq[String]] =
+      val in: Future[Seq[String]] =
         Source
           .repeat("hello")
           .via(ActorFlow.askWithStatus(replierWithError)((el, replyTo: ActorRef[StatusReply[String]]) =>
@@ -139,7 +139,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
     }
 
     "produce status error elements unwrap with context" in {
-      val in: Future[immutable.Seq[(String, Long)]] =
+      val in: Future[Seq[(String, Long)]] =
         Source
           .repeat("hello")
           .zipWithIndex
@@ -172,7 +172,7 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
       val askFlowExplicit: Flow[String, Reply, NotUsed] =
         ActorFlow.ask(ref)(makeMessage = (el, replyTo: ActorRef[Reply]) => Asking(el, replyTo))
 
-      val in: Future[immutable.Seq[String]] =
+      val in: Future[Seq[String]] =
         Source(1 to 50).map(_.toString).via(askFlow).map(_.msg).runWith(Sink.seq)
       // #ask
       askFlowExplicit.map(identity)
@@ -197,16 +197,58 @@ class ActorFlowSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike {
       c.expectError().getMessage should startWith("Ask timed out on [Actor")
     }
 
-    "signal failure when target actor is terminated" in {
-      val done = Source
-        .maybe[String]
-        .via(ActorFlow.ask(replier)((el, replyTo: ActorRef[Reply]) => Asking(el, replyTo)))
-        .runWith(Sink.ignore)
+    for (async <- List(false, true)) {
+      s"preserve a Watch failure from an upstream actor (async = $async)" in {
+        import pekko.actor.typed.scaladsl.adapter._
+        val watched = spawn(Behaviors.receiveMessage[String](_ => Behaviors.stopped))
+        val replies = createTestProbe[Reply]()
+        val ask = ActorFlow.ask(replier)((el, replyTo: ActorRef[Reply]) => Asking(el, replyTo))
+        val flow = if (async) ask.async else ask
+        flow.shape.in.s shouldBe "Watch.in"
+        flow.getAttributes.get[Attributes.Name] shouldBe Some(Attributes.Name("ask"))
 
-      intercept[RuntimeException] {
-        replier ! Asking("TERMINATE", system.deadLetters)
-        Await.result(done, 3.seconds)
-      }.getMessage should startWith("Actor watched by [ask()] has terminated! Was: Actor[pekko://ActorFlowSpec")
+        val (upstream, downstream) = Source
+          .single("hello")
+          .concat(Source.maybe[String])
+          .watch(watched.toClassic)
+          .watchTermination(Keep.right)
+          .via(flow)
+          .toMat(Sink.foreach(replies.ref ! _))(Keep.both)
+          .run()
+
+        replies.expectMessage(Reply("hello!!!"))
+        watched ! "finish"
+
+        val original = intercept[WatchedActorTerminatedException](Await.result(upstream, 3.seconds))
+        original.watchingStageName shouldBe "Watch"
+        original.ref shouldBe watched.toClassic
+        val downstreamFailure = intercept[WatchedActorTerminatedException](Await.result(downstream, 3.seconds))
+        (downstreamFailure should be).theSameInstanceAs(original)
+      }
+    }
+
+    "signal failure when target actor is terminated" in {
+      import pekko.actor.typed.scaladsl.adapter._
+      val (upstream, downstream) = Source
+        .maybe[String]
+        .watchTermination(Keep.right)
+        .via(
+          ActorFlow
+            .ask(replier)((el, replyTo: ActorRef[Reply]) => Asking(el, replyTo))
+            .withAttributes(Attributes.name("typed-ask")))
+        .toMat(Sink.ignore)(Keep.both)
+        .run()
+
+      replier ! Asking("TERMINATE", system.deadLetters)
+      val cancellation = intercept[WatchedActorTerminatedException](Await.result(upstream, 3.seconds))
+      cancellation.watchingStageName shouldBe "Watch"
+      cancellation.ref shouldBe replier.toClassic
+      cancellation.getCause shouldBe null
+      val failure = intercept[WatchedActorTerminatedException](Await.result(downstream, 3.seconds))
+      failure.watchingStageName shouldBe "ask()"
+      failure.ref shouldBe replier.toClassic
+      failure.getCause shouldBe null
+      failure.getMessage shouldBe s"Actor watched by [ask()] has terminated! Was: ${replier.toClassic}"
     }
 
   }

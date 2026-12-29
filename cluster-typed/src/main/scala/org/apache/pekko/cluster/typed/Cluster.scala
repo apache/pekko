@@ -15,16 +15,15 @@ package org.apache.pekko.cluster.typed
 
 import java.util.concurrent.CompletionStage
 
-import scala.collection.immutable
 import scala.concurrent.Future
 
 import org.apache.pekko
 import pekko.actor.Address
-import pekko.actor.typed.{ ActorRef, ActorSystem, Extension, ExtensionId }
 import pekko.actor.typed.ExtensionSetup
+import pekko.actor.typed.{ ActorRef, ActorSystem, Extension, ExtensionId }
 import pekko.annotation.DoNotInherit
-import pekko.cluster._
 import pekko.cluster.ClusterEvent.{ ClusterDomainEvent, CurrentClusterState }
+import pekko.cluster._
 import pekko.cluster.typed.internal.AdapterClusterImpl
 import pekko.japi.Util
 import pekko.util.Version
@@ -115,7 +114,7 @@ object Join {
  * When it has successfully joined it must be restarted to be able to join another
  * cluster or to join the same cluster again.
  */
-final case class JoinSeedNodes(seedNodes: immutable.Seq[Address]) extends ClusterCommand {
+final case class JoinSeedNodes(seedNodes: Seq[Address]) extends ClusterCommand {
   seedNodes.foreach(_.checkHostCharacters())
 
   /**

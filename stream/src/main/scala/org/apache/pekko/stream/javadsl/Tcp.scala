@@ -28,7 +28,6 @@ import scala.util.Failure
 import scala.util.Success
 
 import org.apache.pekko
-import pekko.{ Done, NotUsed }
 import pekko.actor.ActorSystem
 import pekko.actor.ClassicActorSystemProvider
 import pekko.actor.ExtendedActorSystem
@@ -43,6 +42,7 @@ import pekko.stream.SystemMaterializer
 import pekko.stream.TLSClosing
 import pekko.stream.scaladsl
 import pekko.util.ByteString
+import pekko.{ Done, NotUsed }
 
 object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
 
@@ -122,7 +122,8 @@ object Tcp extends ExtensionId[Tcp] with ExtensionIdProvider {
   class OutgoingConnection private[pekko] (delegate: scaladsl.Tcp.OutgoingConnection) {
 
     /**
-     * The remote address this connection is or will be bound to.
+     * The requested remote address. If the connection was requested with an unresolved address, this can still
+     * be unresolved after the connection is established.
      */
     def remoteAddress: InetSocketAddress = delegate.remoteAddress
 
@@ -204,6 +205,9 @@ class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
    * to achieve application level chunks you have to introduce explicit framing in your streams,
    * for example using the [[Framing]] operators.
    *
+   * If the requested remote address is unresolved, Pekko uses its configured DNS resolver when establishing
+   * the connection, not when creating the flow.
+   *
    * @param remoteAddress The remote address to connect to
    * @param localAddress  Optional local address for the connection
    * @param options   TCP options for the connections, see [[pekko.io.Tcp]] for details
@@ -242,6 +246,10 @@ class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
    * Note that the ByteString chunk boundaries are not retained across the network,
    * to achieve application level chunks you have to introduce explicit framing in your streams,
    * for example using the [[Framing]] operators.
+   *
+   * This overload attempts to resolve the host on the calling thread when the flow is created. If the lookup
+   * succeeds, each materialization uses the resolved address. To defer resolution until connection setup, use
+   * the overload accepting an `InetSocketAddress` and pass `InetSocketAddress.createUnresolved(host, port)`.
    */
   def outgoingConnection(host: String, port: Int): Flow[ByteString, ByteString, CompletionStage[OutgoingConnection]] =
     Flow.fromGraph(
@@ -261,7 +269,8 @@ class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
    */
   def outgoingConnectionWithTls(
       remoteAddress: InetSocketAddress,
-      createSSLEngine: function.Creator[SSLEngine]): Flow[ByteString, ByteString, CompletionStage[OutgoingConnection]] =
+      createSSLEngine: function.Creator[? <: SSLEngine])
+      : Flow[ByteString, ByteString, CompletionStage[OutgoingConnection]] =
     Flow.fromGraph(
       delegate
         .outgoingConnectionWithTls(remoteAddress, createSSLEngine = () => createSSLEngine.create())
@@ -279,12 +288,12 @@ class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
    */
   def outgoingConnectionWithTls(
       remoteAddress: InetSocketAddress,
-      createSSLEngine: function.Creator[SSLEngine],
+      createSSLEngine: function.Creator[? <: SSLEngine],
       localAddress: Optional[InetSocketAddress],
       options: JIterable[SocketOption],
       connectTimeout: Optional[java.time.Duration],
       idleTimeout: Optional[java.time.Duration],
-      verifySession: function.Function[SSLSession, Optional[Throwable]],
+      verifySession: function.Function[? >: SSLSession, ? <: Optional[Throwable]],
       closing: TLSClosing): Flow[ByteString, ByteString, CompletionStage[OutgoingConnection]] = {
     Flow.fromGraph(
       delegate
@@ -313,7 +322,7 @@ class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
   def bindWithTls(
       interface: String,
       port: Int,
-      createSSLEngine: function.Creator[SSLEngine]): Source[IncomingConnection, CompletionStage[ServerBinding]] = {
+      createSSLEngine: function.Creator[? <: SSLEngine]): Source[IncomingConnection, CompletionStage[ServerBinding]] = {
     Source.fromGraph(
       delegate
         .bindWithTls(interface, port, createSSLEngine = () => createSSLEngine.create())
@@ -330,11 +339,11 @@ class Tcp(system: ExtendedActorSystem) extends pekko.actor.Extension {
   def bindWithTls(
       interface: String,
       port: Int,
-      createSSLEngine: function.Creator[SSLEngine],
+      createSSLEngine: function.Creator[? <: SSLEngine],
       backlog: Int,
       options: JIterable[SocketOption],
       idleTimeout: Optional[java.time.Duration],
-      verifySession: function.Function[SSLSession, Optional[Throwable]],
+      verifySession: function.Function[? >: SSLSession, ? <: Optional[Throwable]],
       closing: TLSClosing): Source[IncomingConnection, CompletionStage[ServerBinding]] = {
     Source.fromGraph(
       delegate

@@ -15,12 +15,17 @@ package org.apache.pekko.cluster.sharding.typed
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.time.Instant
 
 import org.apache.pekko
+import pekko.Done
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.typed.internal.adapter.ActorSystemAdapter
+import pekko.cluster.sharding.typed.internal.ShardedDaemonProcessCoordinator.GetNumberOfProcessesReply
+import pekko.cluster.sharding.typed.internal.ShardedDaemonProcessState
 import pekko.cluster.sharding.typed.internal.ShardingSerializer
+import pekko.pattern.StatusReply
 import pekko.serialization.SerializationExtension
 
 import org.scalatest.wordspec.AnyWordSpecLike
@@ -58,6 +63,20 @@ class ShardingSerializerSpec extends ScalaTestWithActorTestKit with AnyWordSpecL
     "must serialize and deserialize StartEntity" in {
       checkSerialization(scaladsl.StartEntity[Int]("abc"))
       checkSerialization(javadsl.StartEntity.create(classOf[java.lang.Integer], "def"))
+    }
+
+    "serialize and deserialize sharded daemon process rescale messages" in {
+      // These messages store timestamps at millisecond precision.
+      val started = Instant.ofEpochMilli(1_700_000_000_123L)
+      val revision = Int.MaxValue.toLong + 7L
+      val ack = createTestProbe[StatusReply[Done]]("rescale-ack")
+      val status = createTestProbe[NumberOfProcesses]("rescale-status")
+
+      checkSerialization(ChangeNumberOfProcesses(5, ack.ref))
+      checkSerialization(GetNumberOfProcesses(status.ref))
+      checkSerialization(ShardedDaemonProcessState(revision, 3, completed = true, started = started))
+      checkSerialization(
+        GetNumberOfProcessesReply(5, started.plusMillis(17L), rescaleInProgress = true, revision = revision + 1L))
     }
   }
 }

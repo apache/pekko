@@ -17,9 +17,9 @@ import scala.collection.immutable
 import scala.concurrent.duration.FiniteDuration
 
 import org.apache.pekko
-import pekko.actor.{ ActorPath, ActorSelection, NotInfluenceReceiveTimeout }
 import pekko.actor.Cancellable
 import pekko.actor.DeadLetterSuppression
+import pekko.actor.{ ActorPath, ActorSelection, NotInfluenceReceiveTimeout }
 import pekko.annotation.InternalApi
 import pekko.persistence.serialization.Message
 
@@ -34,7 +34,7 @@ object AtLeastOnceDelivery {
   @SerialVersionUID(1L)
   case class AtLeastOnceDeliverySnapshot(
       currentDeliveryId: Long,
-      unconfirmedDeliveries: immutable.Seq[UnconfirmedDelivery])
+      unconfirmedDeliveries: Seq[UnconfirmedDelivery])
       extends Message {
 
     /**
@@ -51,7 +51,7 @@ object AtLeastOnceDelivery {
    * @see [[AtLeastOnceDeliveryLike#warnAfterNumberOfUnconfirmedAttempts]]
    */
   @SerialVersionUID(1L)
-  case class UnconfirmedWarning(unconfirmedDeliveries: immutable.Seq[UnconfirmedDelivery]) {
+  case class UnconfirmedWarning(unconfirmedDeliveries: Seq[UnconfirmedDelivery]) {
 
     /**
      * Java API

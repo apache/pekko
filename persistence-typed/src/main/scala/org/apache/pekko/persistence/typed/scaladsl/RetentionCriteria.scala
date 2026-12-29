@@ -36,12 +36,13 @@ object RetentionCriteria {
   val disabled: RetentionCriteria = DisabledRetentionCriteria
 
   /**
-   * Save snapshots automatically every `numberOfEvents`. Snapshots that have sequence number
-   * less than sequence number of the saved snapshot minus `keepNSnapshots * numberOfEvents` are
-   * automatically deleted.
+   * Save snapshots automatically every `numberOfEvents`. For a store that keeps multiple snapshots,
+   * the cutoff is the saved snapshot's sequence number minus `keepNSnapshots * numberOfEvents`.
+   * By default, Pekko keeps all events. If the cutoff is positive, Pekko requests deletion of
+   * snapshots up to and including the cutoff.
    *
-   * Use [[SnapshotCountRetentionCriteria.withDeleteEventsOnSnapshot]] to
-   * delete old events. Events are not deleted by default.
+   * See [[SnapshotCountRetentionCriteria.withDeleteEventsOnSnapshot]] for how deleting events changes
+   * the snapshot deletion boundary. Stores configured with `only-one-snapshot = true` ignore `keepNSnapshots`.
    *
    * If multiple events are persisted with a single Effect the snapshot will happen after
    * all of the events are persisted rather than precisely every `numberOfEvents`.
@@ -66,9 +67,14 @@ object RetentionCriteria {
 @DoNotInherit trait SnapshotCountRetentionCriteria extends RetentionCriteria {
 
   /**
-   * Delete events after saving snapshot via `RetentionCriteria.snapshotEvery`.
-   * Events that have sequence number less than the snapshot sequence number minus
-   * `keepNSnapshots * numberOfEvents` are deleted.
+   * For a store that keeps multiple snapshots, the cutoff is the saved snapshot's sequence number
+   * minus `keepNSnapshots * numberOfEvents`. After a successful retention snapshot, if the cutoff
+   * is positive, Pekko requests deletion of events up to and including it. After the journal confirms
+   * deletion, Pekko requests snapshot deletion through `cutoff - 1` only if that limit is positive.
+   * A snapshot at the cutoff, if present, can still be used for recovery.
+   *
+   * With `only-one-snapshot = true`, Pekko requests event deletion through the saved snapshot's
+   * sequence number and does not request snapshot deletion.
    */
   def withDeleteEventsOnSnapshot: SnapshotCountRetentionCriteria
 }

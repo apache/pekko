@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2009-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.cluster.sharding
@@ -18,7 +18,12 @@ import java.nio.charset.StandardCharsets
 import java.util
 
 import scala.annotation.nowarn
+import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.jdk.DurationConverters._
+import scala.util.Failure
+import scala.util.Success
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.actor.Actor
@@ -49,9 +54,12 @@ import pekko.coordination.lease.scaladsl.LeaseProvider
 import pekko.event.LoggingAdapter
 import pekko.pattern.pipe
 import pekko.util.Clock
+import pekko.util.Helpers.toRootLowerCase
 import pekko.util.MessageBufferMap
 import pekko.util.OptionVal
 import pekko.util.PrettyDuration._
+
+import com.typesafe.config.Config
 
 /**
  * INTERNAL API
@@ -93,6 +101,9 @@ private[pekko] object Shard {
       extends ClusterShardingSerializable
 
   final case class LeaseAcquireResult(acquired: Boolean, reason: Option[Throwable]) extends DeadLetterSuppression
+  private case object LeaseReleaseCompleted extends DeadLetterSuppression
+  private case object LeaseCleanupTimeout extends DeadLetterSuppression
+  private val LeaseCleanupTimeoutKey = "lease-cleanup-timeout"
   final case class LeaseLost(reason: Option[Throwable]) extends DeadLetterSuppression
 
   case object LeaseRetry extends DeadLetterSuppression
@@ -123,6 +134,23 @@ private[pekko] object Shard {
   case object PassivateIntervalTick extends NoSerializationVerificationNeeded
 
   private final case class EntityTerminated(ref: ActorRef)
+
+  private final case class PassivationStopTimeout(entityId: EntityId) extends NoSerializationVerificationNeeded
+
+  private[sharding] final case class PassivationStopTimeoutForEntity(entityId: EntityId, ref: ActorRef)
+      extends NoSerializationVerificationNeeded
+
+  private[sharding] def parsePassivationStopTimeout(config: Config, path: String): Option[FiniteDuration] = {
+    toRootLowerCase(config.getString(path)) match {
+      case "off" | "none" => None
+      case _              =>
+        val timeout = config.getDuration(path).toScala
+        require(
+          timeout > Duration.Zero,
+          s"'$path' must be greater than zero, or 'off'/'none' to disable (was [${timeout.pretty}])")
+        Some(timeout)
+    }
+  }
 
   @nowarn("msg=never used")
   private final case class RememberedEntityIds(ids: Set[EntityId])
@@ -467,6 +495,9 @@ private[pekko] class Shard(
     new Entities(log, settings.rememberEntities, verboseDebug, failOnInvalidStateTransition)
   }
 
+  private val passivationStopTimeout: Option[FiniteDuration] =
+    parsePassivationStopTimeout(context.system.settings.config, "pekko.cluster.sharding.passivation.stop-timeout")
+
   // Messages are buffered while an entity is passivating or waiting for a response
   // for that entity from the remember store
   private val messageBuffers = new MessageBufferMap[EntityId]
@@ -481,11 +512,17 @@ private[pekko] class Shard(
     context.system.scheduler.scheduleWithFixedDelay(interval, interval, self, PassivateIntervalTick)
   }
 
-  private val lease = settings.leaseSettings.map(ls =>
-    LeaseProvider(context.system).getLease(
-      s"${context.system.name}-shard-$typeName-$shardId",
-      ls.leaseImplementation,
-      Cluster(context.system).selfAddress.hostPort))
+  private val lease = settings.leaseSettings.map { ls =>
+    val leaseName =
+      if (ls.leaseName.isEmpty) s"${context.system.name}-shard-$typeName-$shardId"
+      else s"${ls.leaseName}-$shardId"
+    LeaseProvider(context.system).getLease(leaseName, ls.leaseImplementation,
+      Cluster(context.system).selfAddress.hostPort)
+  }
+
+  private var leaseAcquire: Future[Boolean] = Future.successful(false)
+  // true once this incarnation has started releasing the lease, or decided there is nothing to release
+  private var leaseReleaseHandled = false
 
   private val leaseRetryInterval = settings.leaseSettings match {
     case Some(l) => l.leaseRetryInterval
@@ -534,6 +571,10 @@ private[pekko] class Shard(
       receiveLeaseLost(ll)
     case me: MemberEvent =>
       receiveMemberEvent(me)
+    case HandOff(`shardId`) =>
+      handOffWhileInitializing(sender())
+    case msg: CoordinatorMessage =>
+      receiveCoordinatorMessage(msg)
     case msg =>
       if (verboseDebug)
         log.debug(
@@ -555,7 +596,8 @@ private[pekko] class Shard(
 
   private def tryGetLease(l: Lease): Unit = {
     log.info("{}: Acquiring lease {}", typeName, l.settings)
-    pipe(l.acquire(reason => self ! LeaseLost(reason)).map(r => LeaseAcquireResult(r, None)).recover {
+    leaseAcquire = l.acquire(reason => self ! LeaseLost(reason))
+    pipe(leaseAcquire.map(r => LeaseAcquireResult(r, None)).recover {
       case t => LeaseAcquireResult(acquired = false, Some(t))
     }).to(self)
   }
@@ -582,6 +624,12 @@ private[pekko] class Shard(
       onEntitiesRemembered(entityIds)
     case RememberEntityTimeout(GetEntities) =>
       loadingEntityIdsFailed()
+    case ll: LeaseLost =>
+      receiveLeaseLost(ll)
+    case HandOff(`shardId`) =>
+      handOffWhileInitializing(sender())
+    case msg: CoordinatorMessage =>
+      receiveCoordinatorMessage(msg)
     case me: MemberEvent =>
       receiveMemberEvent(me)
     case msg =>
@@ -623,20 +671,22 @@ private[pekko] class Shard(
 
   // when not remembering entities, we stay in this state all the time
   def idle: Receive = {
-    case Terminated(ref)                         => receiveTerminated(ref)
-    case me: MemberEvent                         => receiveMemberEvent(me)
-    case EntityTerminated(ref)                   => entityTerminated(ref)
-    case msg: CoordinatorMessage                 => receiveCoordinatorMessage(msg)
-    case msg: RememberEntityCommand              => receiveRememberEntityCommand(msg)
-    case msg: ShardRegion.StartEntity            => startEntity(msg.entityId, Some(sender()))
-    case msg: ShardRegion.SetActiveEntityLimit   => activeEntityLimitUpdated(msg)
-    case msg: ShardRegion.ShardsUpdated          => shardsUpdated(msg)
-    case Passivate(stopMessage)                  => passivate(sender(), stopMessage)
-    case PassivateIntervalTick                   => passivateEntitiesAfterInterval()
-    case msg: ShardQuery                         => receiveShardQuery(msg)
-    case msg: LeaseLost                          => receiveLeaseLost(msg)
-    case msg: RememberEntityStoreCrashed         => rememberEntityStoreCrashed(msg)
-    case msg if extractEntityId.isDefinedAt(msg) => deliverMessage(msg, sender())
+    case Terminated(ref)                                      => receiveTerminated(ref)
+    case me: MemberEvent                                      => receiveMemberEvent(me)
+    case EntityTerminated(ref)                                => entityTerminated(ref)
+    case msg: CoordinatorMessage                              => receiveCoordinatorMessage(msg)
+    case msg: RememberEntityCommand                           => receiveRememberEntityCommand(msg)
+    case msg: ShardRegion.StartEntity                         => startEntity(msg.entityId, Some(sender()))
+    case msg: ShardRegion.SetActiveEntityLimit                => activeEntityLimitUpdated(msg)
+    case msg: ShardRegion.ShardsUpdated                       => shardsUpdated(msg)
+    case Passivate(stopMessage)                               => passivate(sender(), stopMessage)
+    case PassivateIntervalTick                                => passivateEntitiesAfterInterval()
+    case PassivationStopTimeoutForEntity(entityId, targetRef) => passivationStopTimedOut(entityId, targetRef)
+    case PassivationStopTimeout(entityId)                     => passivationStopTimedOut(entityId)
+    case msg: ShardQuery                                      => receiveShardQuery(msg)
+    case msg: LeaseLost                                       => receiveLeaseLost(msg)
+    case msg: RememberEntityStoreCrashed                      => rememberEntityStoreCrashed(msg)
+    case msg if extractEntityId.isDefinedAt(msg)              => deliverMessage(msg, sender())
   }
 
   def rememberUpdate(add: Set[EntityId] = Set.empty, remove: Set[EntityId] = Set.empty): Unit = {
@@ -710,11 +760,13 @@ private[pekko] class Shard(
           typeName,
           entities.entityId(sender()).getOrElse(s"Unknown actor ${sender()}"))
       passivate(sender(), stopMessage)
-    case msg: ShardQuery                         => receiveShardQuery(msg)
-    case PassivateIntervalTick                   => stash()
-    case msg: RememberEntityStoreCrashed         => rememberEntityStoreCrashed(msg)
-    case msg: ShardsUpdated                      => shardsUpdated(msg)
-    case msg if extractEntityId.isDefinedAt(msg) =>
+    case PassivationStopTimeoutForEntity(entityId, targetRef) => passivationStopTimedOut(entityId, targetRef)
+    case PassivationStopTimeout(entityId)                     => passivationStopTimedOut(entityId)
+    case msg: ShardQuery                                      => receiveShardQuery(msg)
+    case PassivateIntervalTick                                => stash()
+    case msg: RememberEntityStoreCrashed                      => rememberEntityStoreCrashed(msg)
+    case msg: ShardsUpdated                                   => shardsUpdated(msg)
+    case msg if extractEntityId.isDefinedAt(msg)              =>
       deliverMessage(msg, sender())
     case msg =>
       // shouldn't be any other message types, but just in case
@@ -733,9 +785,14 @@ private[pekko] class Shard(
     // to mark the completed ones as complete to get the set of pending ones
     starts.foreach { entityId =>
       val stateBeforeStart = entities.entityState(entityId)
+      val hadBufferedMessages = messageBuffers.getOrEmpty(entityId).nonEmpty
       // this will start the entity and transition the entity state in sessions to active
       getOrCreateEntity(entityId)
       sendMsgBuffer(entityId)
+      if (!rememberEntities && !hadBufferedMessages) {
+        val entitiesToPassivate = passivationStrategy.entityTouched(entityId)
+        passivateEntities(entitiesToPassivate)
+      }
       stateBeforeStart match {
         case RememberingStart(ackTo) => ackTo.foreach(_ ! ShardRegion.StartEntityAck(entityId, shardId))
         case _                       =>
@@ -816,6 +873,10 @@ private[pekko] class Shard(
       rememberUpdate(remove = movedEntityIds)
   }
 
+  // An earlier activation supersedes the backoff timer, even if a new stop follows immediately.
+  private def cancelPendingRestart(entityId: EntityId, previous: EntityState): Unit =
+    if (previous == WaitingForRestart) timers.cancel(RestartTerminatedEntity(entityId))
+
   // this could be because of a start message or due to a new message for the entity
   // if it is a start entity then start entity ack is sent after it is created
   private def startEntity(entityId: EntityId, ackTo: Option[ActorRef]): Unit = {
@@ -823,6 +884,10 @@ private[pekko] class Shard(
       case Active(_) =>
         if (verboseDebug)
           log.debug("{}: Request to start entity [{}] (Already started)", typeName, entityId)
+        if (!rememberEntities) {
+          val entitiesToPassivate = passivationStrategy.entityTouched(entityId)
+          passivateEntities(entitiesToPassivate)
+        }
         ackTo.foreach(_ ! ShardRegion.StartEntityAck(entityId, shardId))
       case _: RememberingStart =>
         entities.rememberingStart(entityId, ackTo)
@@ -831,6 +896,7 @@ private[pekko] class Shard(
         // this is the normal path for initially remembered entities getting started
         log.debug("{}: Request to start entity [{}] (in state [{}])", typeName, entityId, state)
         getOrCreateEntity(entityId)
+        cancelPendingRestart(entityId, state)
         ackTo.foreach(_ ! ShardRegion.StartEntityAck(entityId, shardId))
       case Passivating(_) =>
         // since StartEntity is handled in deliverMsg we can buffer a StartEntity to handle when
@@ -883,7 +949,6 @@ private[pekko] class Shard(
         replyTo ! ShardStopped(shardId)
         context.stop(self)
       } else if (activeEntities.nonEmpty && !preparingForShutdown) {
-        val entityHandOffTimeout = (settings.tuningParameters.handOffTimeout - 5.seconds).max(1.seconds)
         log.debug(
           "{}: Starting HandOffStopper for shard [{}] to terminate [{}] entities.",
           typeName,
@@ -891,18 +956,119 @@ private[pekko] class Shard(
           activeEntities.size)
         activeEntities.foreach(context.unwatch)
         handOffStopper = Some(
-          context.watch(context.actorOf(
-            HandOffStopper.props(typeName, shardId, replyTo, activeEntities, handOffStopMessage, entityHandOffTimeout),
-            "HandOffStopper")))
+          context.watch(
+            context.actorOf(
+              HandOffStopper.props(
+                typeName,
+                shardId,
+                replyTo,
+                activeEntities,
+                handOffStopMessage,
+                settings.tuningParameters.handOffTimeout),
+              "HandOffStopper")))
 
-        // During hand off we only care about watching for termination of the hand off stopper
-        context.become {
-          case Terminated(ref) => receiveTerminated(ref)
-        }
+        // HandOffStopper now owns stopping all active/passivating entities within handOffTimeout.
+        timers.cancelAll()
+
+        // During hand off we wait for the hand off stopper, while still tracking
+        // retried HandOff requests, lease loss, and cluster shutdown events.
+        context.become(awaitingHandOffStopper(replyTo, Set.empty))
       } else {
         replyTo ! ShardStopped(shardId)
         context.stop(self)
       }
+  }
+
+  private def replyShardStopped(primaryReplyTo: ActorRef, additionalReplyTo: Set[ActorRef]): Unit = {
+    primaryReplyTo ! ShardStopped(shardId)
+    additionalReplyTo.foreach(_ ! ShardStopped(shardId))
+  }
+
+  private def awaitingHandOffStopper(primaryReplyTo: ActorRef, additionalReplyTo: Set[ActorRef]): Receive = {
+    case Terminated(ref) =>
+      if (handOffStopper.contains(ref)) {
+        additionalReplyTo.foreach(_ ! ShardStopped(shardId))
+        context.stop(self)
+      }
+    case HandOff(`shardId`) =>
+      val replyTo = sender()
+      if (replyTo != primaryReplyTo && !additionalReplyTo.contains(replyTo)) {
+        log.debug("{}: HandOff shard [{}] received during existing handOff from [{}]", typeName, shardId, replyTo)
+        context.become(awaitingHandOffStopper(primaryReplyTo, additionalReplyTo + replyTo))
+      }
+    case HandOff(shard) =>
+      log.warning("{}: Shard [{}] can not hand off for another Shard [{}]", typeName, shardId, shard)
+    case ll: LeaseLost =>
+      replyShardStopped(primaryReplyTo, additionalReplyTo)
+      receiveLeaseLost(ll)
+    case me: MemberEvent =>
+      receiveMemberEvent(me)
+      if (preparingForShutdown) {
+        log.info("{}: Shard [{}] preparing for shutdown while handing off. Stopping right away.", typeName, shardId)
+        replyShardStopped(primaryReplyTo, additionalReplyTo)
+        context.stop(self)
+      }
+    case _: PassivationStopTimeoutForEntity | _: PassivationStopTimeout | PassivateIntervalTick =>
+    // HandOffStopper is now responsible for stopping entities
+  }
+
+  private def handOffWhileInitializing(replyTo: ActorRef): Unit = {
+    replyTo ! ShardStopped(shardId)
+    timers.cancel(LeaseRetryTimer)
+    timers.cancel(RememberEntityTimeoutKey)
+    if (preparingForShutdown) {
+      log.info("{}: HandOff shard [{}] while preparing for shutdown. Stopping right away.", typeName, shardId)
+      // postStop starts the lease release without waiting for it
+      context.stop(self)
+    } else {
+      context.become(awaitingLeaseCleanup)
+      unstashAll()
+      if (lease.isDefined) {
+        // Keep this incarnation until both operations complete. LeaseProvider reuses the same
+        // Lease instance, so merely invoking release before termination is not sufficient.
+        // The wait is bounded by the hand-off timeout, as for stopping entities in a normal hand-off.
+        log.debug("{}: HandOff shard [{}] waiting for outstanding lease operations", typeName, shardId)
+        timers.startSingleTimer(LeaseCleanupTimeoutKey, LeaseCleanupTimeout, settings.tuningParameters.handOffTimeout)
+        leaseAcquire.value.foreach(acquired => onLeaseAcquireCompletedDuringHandOff(acquired.toOption.contains(false)))
+      } else self ! LeaseReleaseCompleted
+    }
+  }
+
+  private def awaitingLeaseCleanup: Receive = {
+    case LeaseAcquireResult(acquired, reason) =>
+      if (!leaseReleaseHandled) onLeaseAcquireCompletedDuringHandOff(declined = !acquired && reason.isEmpty)
+    case LeaseReleaseCompleted =>
+      context.stop(self)
+    case LeaseCleanupTimeout =>
+      log.warning(
+        "{}: HandOff shard [{}] stopping after outstanding lease operations did not complete within [{}]",
+        typeName,
+        shardId,
+        settings.tuningParameters.handOffTimeout.pretty)
+      context.stop(self)
+    case msg: ShardQuery    => receiveShardQuery(msg)
+    case HandOff(`shardId`) => sender() ! ShardStopped(shardId)
+    case me: MemberEvent    =>
+      receiveMemberEvent(me)
+      if (preparingForShutdown) {
+        log.info("{}: Shard [{}] preparing for shutdown while awaiting lease cleanup. Stopping right away.", typeName,
+          shardId)
+        context.stop(self)
+      }
+    case _: LeaseLost | LeaseRetry => // no longer serving or trying to acquire
+    case msg                       =>
+      context.system.deadLetters ! Dropped(msg, "Shard is handing off while awaiting lease cleanup", sender(), self)
+  }
+
+  private def onLeaseAcquireCompletedDuringHandOff(declined: Boolean): Unit = {
+    leaseReleaseHandled = true
+    if (declined) {
+      // the lease was never granted to this owner, so there is nothing to release
+      self ! LeaseReleaseCompleted
+    } else {
+      // a failed acquire may still have taken the lease in the backend, so release defensively
+      releaseLease().onComplete(_ => self ! LeaseReleaseCompleted)
+    }
   }
 
   private def receiveTerminated(ref: ActorRef): Unit = {
@@ -932,6 +1098,7 @@ private[pekko] class Shard(
             }
 
           case Passivating(_) =>
+            timers.cancel(PassivationStopTimeout(entityId))
             if (rememberEntitiesStore.isDefined) {
               if (entities.pendingRememberedEntitiesExist()) {
                 // will go in next batch update
@@ -989,11 +1156,36 @@ private[pekko] class Shard(
           if (verboseDebug)
             log.debug("{}: Passivation started for [{}]", typeName, id)
           entities.entityPassivating(id)
+          passivationStrategy.entityTerminated(id)
           entity ! stopMessage
           flightRecorder.entityPassivate(id)
+          passivationStopTimeout.foreach { timeout =>
+            timers.startSingleTimer(PassivationStopTimeout(id), PassivationStopTimeoutForEntity(id, entity), timeout)
+          }
         }
       case _ =>
         log.debug("{}: Unknown entity passivating [{}]. Not sending stopMessage back to entity", typeName, entity)
+    }
+  }
+
+  private def passivationStopTimedOut(entityId: EntityId): Unit = {
+    entities.entityState(entityId) match {
+      case Passivating(ref) => passivationStopTimedOut(entityId, ref)
+      case _                =>
+    }
+  }
+
+  private def passivationStopTimedOut(entityId: EntityId, targetRef: ActorRef): Unit = {
+    entities.entityState(entityId) match {
+      case Passivating(ref) if ref == targetRef =>
+        log.warning(
+          "{}: Entity [{}] did not stop within [{}] after being sent its stop message for passivation, stopping it",
+          typeName,
+          entityId,
+          passivationStopTimeout.map(_.pretty).getOrElse(""))
+        context.stop(ref)
+      case _ =>
+      // entity already stopped, or has been restarted since passivation started
     }
   }
 
@@ -1014,8 +1206,11 @@ private[pekko] class Shard(
 
   private def passivateEntities(entitiesToPassivate: EntityPassivationStrategy.PassivateEntities): Unit = {
     if (entitiesToPassivate.nonEmpty) {
-      val refsToPassivate = entitiesToPassivate.collect {
-        case entityId if entities.entity(entityId).isDefined => entities.entity(entityId).get
+      val refsToPassivate = entitiesToPassivate.flatMap { entityId =>
+        entities.entityState(entityId) match {
+          case Active(ref) => Some(ref)
+          case _           => None
+        }
       }
       if (refsToPassivate.nonEmpty) {
         log.debug("{}: Passivating [{}] entities", typeName, refsToPassivate.size)
@@ -1062,7 +1257,9 @@ private[pekko] class Shard(
           if (entities.pendingRememberedEntitiesExist()) {
             if (verboseDebug)
               log.debug("{}: StartEntity({}) from [{}], adding to batch", typeName, start.entityId, snd)
+            val previous = entities.entityState(entityId)
             entities.rememberingStart(entityId, ackTo = Some(snd))
+            cancelPendingRestart(entityId, previous)
           } else {
             if (verboseDebug)
               log.debug("{}: StartEntity({}) from [{}], starting", typeName, start.entityId, snd)
@@ -1086,7 +1283,9 @@ private[pekko] class Shard(
                   payload.getClass.getName,
                   entityId,
                   state)
-              getOrCreateEntity(entityId).tell(payload, snd)
+              val ref = getOrCreateEntity(entityId)
+              cancelPendingRestart(entityId, state)
+              ref.tell(payload, snd)
             case NoState =>
               if (!rememberEntities) {
                 // don't buffer if remember entities not enabled
@@ -1194,8 +1393,32 @@ private[pekko] class Shard(
 
   override def postStop(): Unit = {
     passivateIntervalTask.foreach(_.cancel())
-    lease.foreach(_.release())
+    if (!leaseReleaseHandled) releaseLease()
     log.debug("{}: Shard [{}] shutting down", typeName, shardId)
   }
+
+  private def releaseLease(): Future[Unit] =
+    lease.fold(Future.successful(())) { l =>
+      // The shard is stopping, so log from the callback; the adapter is thread-safe.
+      val releaseLog = log
+      val tn = typeName
+      val id = shardId
+      val released = Future.fromTry(Try(l.release())).flatten
+      released.onComplete {
+        case Success(true)  =>
+        case Success(false) =>
+          releaseLog.error(
+            "{}: Failed to release lease for shard id [{}]. Shard may not be able to start elsewhere until lease timeout",
+            tn,
+            id)
+        case Failure(t) =>
+          releaseLog.error(
+            t,
+            "{}: Failed to release lease for shard id [{}]. Shard may not be able to start elsewhere until lease timeout",
+            tn,
+            id)
+      }
+      released.map(_ => ()).recover { case _ => () }
+    }
 
 }

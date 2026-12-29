@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # interleave
 
 Emits a specifiable number of elements from the original source, then from the provided source and repeats.
@@ -12,8 +21,15 @@ Emits a specifiable number of elements from the original source, then from the p
 
 ## Description
 
-Emits a specifiable number of elements from the original source, then from the provided source and repeats. If one
-source completes the rest of the other stream will be emitted.
+Emits a specifiable number of elements from the original source, then from the provided source and repeats.
+
+![interleave marble diagram](../../../images/operators/interleave.svg)
+
+If one upstream completes and `eagerClose` is `false` (the default), the other upstream continues. If `eagerClose`
+is `true`, the operator completes and cancels the other upstream.
+
+@java[On a `SubFlow` or `SubSource`, `interleave(other, segmentSize)` uses the default. To set `eagerClose` explicitly
+for each substream, call `interleaveAll(List.of(other), segmentSize, eagerClose)` with a single companion source.]
 
 ## Example
 Scala
@@ -28,8 +44,9 @@ Java
 
 **emits** when element is available from the currently consumed upstream
 
-**backpressures** when upstream backpressures
+**backpressures** when downstream backpressures
 
-**completes** when both upstreams have completed
+**completes** when both upstreams complete if `eagerClose` is `false`, or when either upstream completes if
+`eagerClose` is `true`
 
 @@@

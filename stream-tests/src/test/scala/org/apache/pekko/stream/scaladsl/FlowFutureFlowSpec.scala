@@ -17,10 +17,10 @@ import scala.concurrent.{ Future, Promise }
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.stream.{ AbruptStageTerminationException, Attributes, Materializer, NeverMaterializedException }
 import pekko.stream.SubscriptionWithCancelException.NonFailureCancellation
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.{ AbruptStageTerminationException, Attributes, Materializer, NeverMaterializedException }
 
 class FlowFutureFlowSpec extends StreamSpec {
   def src10(i: Int = 0) = Source(i until (i + 10))
@@ -266,7 +266,7 @@ class FlowFutureFlowSpec extends StreamSpec {
       }
 
       "handle closed downstream when flow future is completed after downstream cancel" in {
-        val prFlow = Promise[Flow[Int, Int, Future[collection.immutable.Seq[Int]]]]()
+        val prFlow = Promise[Flow[Int, Int, Future[Seq[Int]]]]()
         val (fNestedFlowMatVal, fSinkCompletion) = src10()
           .viaMat {
             Flow.futureFlow(prFlow.future)
@@ -314,7 +314,7 @@ class FlowFutureFlowSpec extends StreamSpec {
       }
 
       "handle early downstream failure when flow future is late completed" in {
-        val prFlow = Promise[Flow[Int, Int, Future[collection.immutable.Seq[Int]]]]()
+        val prFlow = Promise[Flow[Int, Int, Future[Seq[Int]]]]()
         val (fSeq1, fSeq2) = src10()
           .viaMat {
             Flow.futureFlow(prFlow.future)
@@ -503,7 +503,7 @@ class FlowFutureFlowSpec extends StreamSpec {
 
       "abrupt termination before future completion" in {
         val mat = Materializer(system)
-        val prFlow = Promise[Flow[Int, Int, Future[collection.immutable.Seq[Int]]]]()
+        val prFlow = Promise[Flow[Int, Int, Future[Seq[Int]]]]()
         val (fSeq1, fSeq2) = src10()
           .viaMat {
             Flow.futureFlow(prFlow.future)

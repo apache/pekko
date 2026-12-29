@@ -71,8 +71,8 @@ class ArteryTlsTcpSendConsistencyWithOneLaneSpec
 class ArteryTlsTcpSendConsistencyWithThreeLanesSpec
     extends AbstractRemoteSendConsistencySpec(ConfigFactory.parseString("""
       pekko.remote.artery.transport = tls-tcp
-      pekko.remote.artery.advanced.outbound-lanes = 1
-      pekko.remote.artery.advanced.inbound-lanes = 1
+      pekko.remote.artery.advanced.outbound-lanes = 3
+      pekko.remote.artery.advanced.inbound-lanes = 3
     """).withFallback(ArterySpecSupport.defaultConfig))
 
 abstract class AbstractRemoteSendConsistencySpec(config: Config)

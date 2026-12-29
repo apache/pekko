@@ -53,19 +53,20 @@ object SupervisorStrategy {
    * Scala API: It supports exponential back-off between the given `minBackoff` and
    * `maxBackoff` durations. For example, if `minBackoff` is 3 seconds and
    * `maxBackoff` 30 seconds the start attempts will be delayed with
-   * 3, 6, 12, 24, 30, 30 seconds. The exponential back-off counter is reset
-   * if the actor is not terminated within the `minBackoff` duration.
+   * 3, 6, 12, 24, 30, 30 seconds.
    *
    * In addition to the calculated exponential back-off an additional
    * random delay based the given `randomFactor` is added, e.g. 0.2 adds up to 20%
    * delay. The reason for adding a random delay is to avoid that all failing
    * actors hit the backend resource at the same time.
    *
-   * During the back-off incoming messages are dropped.
+   * During back-off, the supervisor stashes messages and signals for the supervised
+   * behavior up to the configured capacity (see `withStashCapacity`). While the stash
+   * is full, it drops additional arrivals. Once the new behavior starts successfully,
+   * the supervisor begins delivering the stashed messages and signals to it.
    *
-   * If no new exception occurs within `(minBackoff + maxBackoff) / 2` the exponentially
-   * increased back-off timeout is reset. This can be overridden by explicitly setting
-   * `resetBackoffAfter` using `withResetBackoffAfter` on the returned strategy.
+   * After a restart, the back-off counter resets if no new failure occurs within
+   * `(minBackoff + maxBackoff) / 2`. Use `withResetBackoffAfter` to change this interval.
    *
    * The strategy is applied also if the actor behavior is deferred and throws an exception during
    * startup.
@@ -89,19 +90,20 @@ object SupervisorStrategy {
    * Java API: It supports exponential back-off between the given `minBackoff` and
    * `maxBackoff` durations. For example, if `minBackoff` is 3 seconds and
    * `maxBackoff` 30 seconds the start attempts will be delayed with
-   * 3, 6, 12, 24, 30, 30 seconds. The exponential back-off counter is reset
-   * if the actor is not terminated within the `minBackoff` duration.
+   * 3, 6, 12, 24, 30, 30 seconds.
    *
    * In addition to the calculated exponential back-off an additional
    * random delay based the given `randomFactor` is added, e.g. 0.2 adds up to 20%
    * delay. The reason for adding a random delay is to avoid that all failing
    * actors hit the backend resource at the same time.
    *
-   * During the back-off incoming messages are dropped.
+   * During back-off, the supervisor stashes messages and signals for the supervised
+   * behavior up to the configured capacity (see `withStashCapacity`). While the stash
+   * is full, it drops additional arrivals. Once the new behavior starts successfully,
+   * the supervisor begins delivering the stashed messages and signals to it.
    *
-   * If no new exception occurs within `(minBackoff + maxBackoff) / 2` the exponentially
-   * increased back-off timeout is reset. This can be overridden by explicitly setting
-   * `resetBackoffAfter` using `withResetBackoffAfter` on the returned strategy.
+   * After a restart, the back-off counter resets if no new failure occurs within
+   * `(minBackoff + maxBackoff) / 2`. Use `withResetBackoffAfter` to change this interval.
    *
    * The strategy is applied also if the actor behavior is deferred and throws an exception during
    * startup.
@@ -322,7 +324,7 @@ sealed abstract class BackoffSupervisorStrategy extends SupervisorStrategy {
   /**
    * Java API: The back-off algorithm is reset if the actor does not crash within the
    * specified `resetBackoffAfter`. By default, the `resetBackoffAfter` has
-   * the same value as `minBackoff`.
+   * the value of `(minBackoff + maxBackoff) / 2`.
    */
   def withResetBackoffAfter(timeout: java.time.Duration): BackoffSupervisorStrategy
 

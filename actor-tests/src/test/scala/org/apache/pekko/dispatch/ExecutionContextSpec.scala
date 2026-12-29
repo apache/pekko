@@ -13,20 +13,20 @@
 
 package org.apache.pekko.dispatch
 
-import java.util.concurrent.{ Executor, ExecutorService, Executors }
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ Executor, ExecutorService, Executors }
 
-import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor, ExecutionContextExecutorService }
-import scala.concurrent.{ blocking, Await, Future, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Future, Promise, blocking }
+import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor, ExecutionContextExecutorService }
 
 import org.apache.pekko
 import pekko.actor.Actor
 import pekko.actor.Props
-import pekko.testkit.{ DefaultTimeout, PekkoSpec, TestLatch }
 import pekko.testkit.CallingThreadDispatcher
 import pekko.testkit.TestActorRef
 import pekko.testkit.TestProbe
+import pekko.testkit.{ DefaultTimeout, PekkoSpec, TestLatch }
 import pekko.util.SerializedSuspendableExecutionContext
 
 object ExecutionContextSpec {
@@ -96,6 +96,32 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
       Await.result(p.future, timeout.duration) should ===(())
     }
 
+    "continue the outer batch after reentrant batch execution" in {
+      Seq(true, false).foreach { resubmit =>
+        val submitted = new java.util.ArrayDeque[Runnable]()
+        val executor = new BatchingExecutor {
+          override protected def unbatchedExecute(runnable: Runnable): Unit = submitted.add(runnable)
+          override protected def resubmitOnBlock: Boolean = resubmit
+          override def batchable(runnable: Runnable): Boolean = true
+        }
+        val completed = new AtomicInteger(0)
+        var innerBatch: Runnable = null
+
+        executor.execute(() => {
+          executor.execute(() => completed.incrementAndGet())
+          // Model a pool worker executing another submitted batch while helping a join.
+          innerBatch.run()
+          completed.incrementAndGet()
+        })
+        val outerBatch = submitted.remove()
+        executor.execute(() => completed.incrementAndGet())
+        innerBatch = submitted.remove()
+
+        outerBatch.run()
+        completed.get should ===(3)
+      }
+    }
+
     "be able to avoid starvation when Batching is used and Await/blocking is called" in {
       implicit val dispatcher: ExecutionContextExecutor = batchingDispatcher
 
@@ -161,17 +187,28 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
       Await.result(f, 3.seconds) should be(42)
     }
 
+    "run parasitic future callbacks on the dispatcher thread completing the promise" in {
+      val callingThread = Thread.currentThread()
+      val promise = Promise[Thread]()
+      // Register the callback before completion so it cannot run on the registering thread.
+      val futureThreads = promise.future
+        .map(completingThread => completingThread -> Thread.currentThread())(ExecutionContext.parasitic)
+
+      system.dispatcher.execute(() => promise.success(Thread.currentThread()))
+
+      val (completingThread, callbackThread) = futureThreads.futureValue
+      completingThread should not be theSameInstanceAs(callingThread)
+      (callbackThread should be).theSameInstanceAs(completingThread)
+    }
+
     "work with same-thread executor plus blocking" in {
       val ec = scala.concurrent.ExecutionContext.parasitic
       var x = 0
-      ec.execute(new Runnable {
-        override def run = {
-          ec.execute(new Runnable {
-            override def run = blocking {
-              x = 1
-            }
+      ec.execute(() => {
+        ec.execute(() =>
+          blocking {
+            x = 1
           })
-        }
       })
       x should be(1)
     }
@@ -223,7 +260,7 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
     "be suspendable and resumable" in {
       val sec = SerializedSuspendableExecutionContext(1)(ExecutionContext.global)
       val counter = new AtomicInteger(0)
-      def perform(f: Int => Int) = sec.execute(new Runnable { def run = counter.set(f(counter.get)) })
+      def perform(f: Int => Int) = sec.execute(() => counter.set(f(counter.get)))
       perform(_ + 1)
       perform(x => { sec.suspend(); x * 2 })
       awaitCond(counter.get == 2)
@@ -250,7 +287,7 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
       val throughput = 25
       val sec = SerializedSuspendableExecutionContext(throughput)(underlying)
       sec.suspend()
-      def perform(f: Int => Int) = sec.execute(new Runnable { def run = counter.set(f(counter.get)) })
+      def perform(f: Int => Int) = sec.execute(() => counter.set(f(counter.get)))
 
       val total = 1000
       (1 to total).foreach { _ =>
@@ -267,7 +304,7 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
       val sec = SerializedSuspendableExecutionContext(1)(ExecutionContext.global)
       val total = 10000
       val counter = new AtomicInteger(0)
-      def perform(f: Int => Int) = sec.execute(new Runnable { def run = counter.set(f(counter.get)) })
+      def perform(f: Int => Int) = sec.execute(() => counter.set(f(counter.get)))
 
       (1 to total).foreach { i =>
         perform(c => if (c == (i - 1)) c + 1 else c)
@@ -286,7 +323,7 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
       val throughput = 25
       val sec = SerializedSuspendableExecutionContext(throughput)(underlying)
       sec.suspend()
-      def perform(f: Int => Int) = sec.execute(new Runnable { def run = counter.set(f(counter.get)) })
+      def perform(f: Int => Int) = sec.execute(() => counter.set(f(counter.get)))
       perform(_ + 1)
       (1 to 10).foreach { _ =>
         perform(identity)

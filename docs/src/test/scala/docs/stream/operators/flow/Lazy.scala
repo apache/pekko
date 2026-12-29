@@ -15,10 +15,11 @@ package docs.stream.operators.flow
 
 import java.util
 
-import org.apache.pekko.actor.ActorSystem
-import org.apache.pekko.stream.scaladsl.Flow
-import org.apache.pekko.stream.scaladsl.Sink
-import org.apache.pekko.stream.scaladsl.Source
+import org.apache.pekko
+import pekko.actor.ActorSystem
+import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.Sink
+import pekko.stream.scaladsl.Source
 
 object Lazy {
 
@@ -43,12 +44,14 @@ object Lazy {
     }
 
     numbers.via(flow).run()
-    // prints:
+    // One possible output:
     // Source producing 1
     // Creating the actual flow
     // Actual flow mapped 1
     // Source producing 2
     // Actual flow mapped 2
+    // Source producing 3
+    // Actual flow mapped 3
     // #simple-example
   }
 

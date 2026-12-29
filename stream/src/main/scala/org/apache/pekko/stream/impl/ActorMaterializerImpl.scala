@@ -16,7 +16,6 @@ package org.apache.pekko.stream.impl
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.annotation.nowarn
-import scala.collection.immutable
 import scala.concurrent.ExecutionContextExecutor
 import scala.concurrent.duration._
 
@@ -203,12 +202,8 @@ private[pekko] class SubFusingActorMaterializerImpl(
   private val actorName = SeqActorName(baseName)
   def nextName(): String = actorName.next()
 
-  final case class Materialize(props: Props, name: String)
-      extends DeadLetterSuppression
-      with NoSerializationVerificationNeeded
-
   final case class GetChildrenSnapshots(timeout: FiniteDuration)
-  final case class ChildrenSnapshots(seq: immutable.Seq[StreamSnapshot])
+  final case class ChildrenSnapshots(seq: Seq[StreamSnapshot])
       extends DeadLetterSuppression
       with NoSerializationVerificationNeeded
   private final case class CollectorCompleted(ref: ActorRef)
@@ -237,9 +232,6 @@ private[pekko] class SubFusingActorMaterializerImpl(
   private var snapshotCollectors: Set[ActorRef] = Set.empty
 
   def receive: Receive = {
-    case Materialize(props, name) =>
-      val impl = context.actorOf(props, name)
-      sender() ! impl
     case GetChildren =>
       sender() ! Children(context.children.toSet)
     case GetChildrenSnapshots(timeout) =>

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements.  See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License.  You may obtain a copy of the License at
+
+      https://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 126" width="640" height="126" role="img" aria-labelledby="title desc">
+<title id="title">Source.empty marble diagram</title>
+<desc id="desc">Source.empty completes right away without emitting any element.</desc>
+<rect x="0.5" y="0.5" width="639" height="125" rx="8" fill="#ffffff" stroke="#d5dce2"/>
+<rect x="28" y="20" width="578" height="36" rx="6" fill="#eef3f7" stroke="#1d2b36" stroke-width="1.5"/>
+<text x="320" y="43" text-anchor="middle" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-size="14" fill="#1d2b36">Source.empty</text>
+<line x1="28" y1="91" x2="60" y2="91" stroke="#1d2b36" stroke-width="2"/>
+<line x1="60" y1="77" x2="60" y2="105" stroke="#1d2b36" stroke-width="3" stroke-linecap="round"/>
+</svg>

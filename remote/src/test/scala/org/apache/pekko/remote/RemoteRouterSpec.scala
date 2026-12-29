@@ -13,14 +13,12 @@
 
 package org.apache.pekko.remote
 
-import scala.collection.immutable
-
 import org.apache.pekko
 import pekko.actor._
 import pekko.remote.routing._
 import pekko.routing._
-import pekko.testkit._
 import pekko.testkit.TestActors.echoActorProps
+import pekko.testkit._
 
 import com.typesafe.config._
 
@@ -107,7 +105,7 @@ class RemoteRouterSpec extends PekkoSpec(s"""
     shutdown(masterSystem)
   }
 
-  def collectRouteePaths(probe: TestProbe, router: ActorRef, n: Int): immutable.Seq[ActorPath] = {
+  def collectRouteePaths(probe: TestProbe, router: ActorRef, n: Int): Seq[ActorPath] = {
     for (i <- 1 to n) yield {
       val msg = i.toString
       router.tell(msg, probe.ref)

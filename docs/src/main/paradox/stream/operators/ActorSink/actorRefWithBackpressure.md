@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # ActorSink.actorRefWithBackpressure
 
 Sends the elements of the stream to the given @java[`ActorRef<T>`]@scala[`ActorRef[T]`] of the new actors API with backpressure, to be able to signal demand when the actor is ready to receive more elements.
@@ -26,11 +35,15 @@ This operator is included in:
 Sends the elements of the stream to the given @java[`ActorRef<T>`]@scala[`ActorRef[T]`] with backpressure, to be able to signal demand when the actor is ready to receive more elements.
 There is also a variant without a concrete acknowledge message accepting any message as such.
 
+When upstream completes successfully, the sink waits for acknowledgements of the initialization
+message and all elements before sending the completion message. The initialization message
+also needs to be acknowledged if the stream is empty. An upstream failure does not wait for an acknowledgement.
+
 See also:
 
-* @ref[`ActorSink.actorRef`](../ActorSink/actorRefWithBackpressure.md) Send elements to an actor of the new actors API, without considering backpressure
+* @ref[`ActorSink.actorRef`](../ActorSink/actorRef.md) Send elements to an actor of the new actors API, without considering backpressure
 * @ref[`Sink.actorRef`](../Sink/actorRef.md) Send elements to an actor of the classic actors API, without considering backpressure
-* @ref[`Sink.actorRefWithBackpressue`](../Sink/actorRefWithBackpressure.md) The corresponding operator for the classic actors API
+* @ref[`Sink.actorRefWithBackpressure`](../Sink/actorRefWithBackpressure.md) The corresponding operator for the classic actors API
 
 ## Examples
 
@@ -44,7 +57,7 @@ Java
 
 @@@div { .callout }
 
-**cancels** when the actor terminates
+**cancels** when the actor terminates, without invoking the failure message function
 
 **backpressures** when the actor acknowledgement has not arrived
 

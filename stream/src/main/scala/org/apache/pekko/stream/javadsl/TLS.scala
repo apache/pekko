@@ -20,8 +20,8 @@ import scala.util.Try
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.japi.function
-import pekko.stream._
 import pekko.stream.TLSProtocol._
+import pekko.stream._
 import pekko.util.ByteString
 
 /**
@@ -46,8 +46,23 @@ import pekko.util.ByteString
  * that it transports—to be precise a half-close will always promptly lead to a
  * full close. This means that canceling the plaintext output or completing the
  * plaintext input of the SslTls operator will lead to full termination of the
- * secure connection without regard to whether bytes are remaining to be sent or
- * received, respectively. Especially for a client the common idiom of attaching
+ * secure connection, subject to the closing policy described below. Bytes not yet
+ * accepted by the operator may be discarded. When cancellation closes the
+ * connection, the `legacy-actor` engine also discards accepted plaintext. The
+ * `graph-stage` engine stops accepting plaintext and attempts to send data already
+ * accepted for the established session, subject to transport availability. The
+ * effective `Attributes.InputBuffer` maximum limits how many messages can be queued;
+ * the drain also includes any plaintext already buffered for wrapping. Message sizes
+ * are unbounded, so cancellation can delay termination until that data is sent.
+ * Data queued after a renegotiation request is discarded, and draining stops if
+ * a new handshake is required. A TLS 1.3 post-handshake
+ * message such as a KeyUpdate is not a new handshake and does not stop the drain;
+ * in TLS 1.2 any further handshake stops it. The drain continues after a
+ * TLS 1.3 peer sends `close_notify`, but a TLS 1.2 `close_notify` ends it. The engine
+ * is selected with `pekko.stream.materializer.tls.engine`, which defaults to
+ * `legacy-actor`.
+ *
+ * Especially for a client the common idiom of attaching
  * a finite Source to the plaintext input and transforming the plaintext response
  * bytes coming out will not work out of the box due to early termination of the
  * connection. For this reason there is a parameter that determines whether the
@@ -73,7 +88,7 @@ object TLS {
    * For a description of the `closing` parameter please refer to [[TLSClosing]].
    */
   def create(
-      sslEngineCreator: function.Creator[SSLEngine],
+      sslEngineCreator: function.Creator[? <: SSLEngine],
       sessionVerifier: function.Procedure[SSLSession],
       closing: TLSClosing): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] =
     new javadsl.BidiFlow(
@@ -88,16 +103,18 @@ object TLS {
    * For a description of the `closing` parameter please refer to [[TLSClosing]].
    */
   def create(
-      sslEngineCreator: function.Creator[SSLEngine],
+      sslEngineCreator: function.Creator[? <: SSLEngine],
       closing: TLSClosing): BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] =
     new javadsl.BidiFlow(scaladsl.TLS.apply(() => sslEngineCreator.create(), closing))
 }
 
 /**
- * This object holds simple wrapping [[pekko.stream.scaladsl.BidiFlow]] implementations that can
- * be used instead of [[TLS]] when no encryption is desired. The flows will
- * just adapt the message protocol by wrapping into [[SessionBytes]] and
- * unwrapping [[SendBytes]].
+ * Provides a Java DSL `BidiFlow` message adapter.
+ * It does not provide TLS encryption.
+ *
+ * `getInstance()` returns a `BidiFlow` with `SessionBytes` as its inbound output type.
+ * The Java DSL's `BidiFlow` is invariant in that type parameter, so the result is not
+ * assignable to the `BidiFlow` with `SslTlsInbound` returned by `TLS.create(...)`.
  */
 object TLSPlacebo {
 

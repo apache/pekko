@@ -11,6 +11,8 @@
  * Copyright (C) 2016-2022 Lightbend Inc. <https://www.lightbend.com>
  */
 
+import com.github.sbt.junit.jupiter.sbt.JupiterPlugin.autoImport.jupiterTestFramework
+import org.junit.platform.engine.TestTag
 import sbt.Keys._
 import sbt._
 
@@ -46,16 +48,8 @@ object TestExtras {
         // add filters for tests excluded by name
         Test / testOptions ++= excludeTestNames.value.toSeq.map(exclude =>
           Tests.Filter(test => !test.contains(exclude))),
-        // add arguments for tests excluded by tag
-        Test / testOptions ++= {
-          val tags = excludeTestTags.value
-          if (tags.isEmpty) Seq.empty else Seq(Tests.Argument("-l", tags.mkString(" ")))
-        },
-        // add arguments for running only tests by tag
-        Test / testOptions ++= {
-          val tags = onlyTestTags.value
-          if (tags.isEmpty) Seq.empty else Seq(Tests.Argument("-n", tags.mkString(" ")))
-        },
+        Test / testOptions ++= tagOptions(excludeTestTags.value, include = false),
+        Test / testOptions ++= tagOptions(onlyTestTags.value, include = true),
         checkTestsHaveRun := {
           def shouldExist(description: String, filename: String): Unit =
             require(file(filename).exists, s"$description should be run as part of the build")
@@ -73,6 +67,25 @@ object TestExtras {
 
           testsToCheck.foreach((shouldExist _).tupled)
         })
+    }
+
+    private def tagOptions(tags: Set[String], include: Boolean): Seq[TestOption] = {
+      if (tags.isEmpty) Nil
+      else {
+        val scalaTest = Tests.Argument(TestFrameworks.ScalaTest, if (include) "-n" else "-l", tags.mkString(" "))
+        // The properties take literal names; Jupiter's CLI also accepts boolean expressions.
+        val literalTags = tags.iterator.filter(tag => tag == tag.strip() && TestTag.isValid(tag)).toVector.sorted
+        val jupiter =
+          if (literalTags.nonEmpty) {
+            val flag = if (include) "--include-tags=" else "--exclude-tags="
+            // Parentheses keep the CLI from stripping matching quotes from a valid tag name.
+            Some(Tests.Argument(jupiterTestFramework, flag + literalTags.mkString("(", "),(", ")")))
+          } else if (include) {
+            // No Jupiter tag can match. Omitting the filter would instead run every test.
+            Some(Tests.Argument(jupiterTestFramework, "--include-tags=any() & none()"))
+          } else None
+        scalaTest +: jupiter.toList
+      }
     }
 
     def containsOrNotExcludesTag(tag: String) = {

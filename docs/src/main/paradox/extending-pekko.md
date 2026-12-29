@@ -1,6 +1,15 @@
 ---
 project.description: How to extend Apache Pekko with Apache Pekko Extensions.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Classic Apache Pekko Extensions
 
 If you want to add features to Apache Pekko, there is a very elegant, but powerful mechanism for doing so.
@@ -113,7 +122,7 @@ Java
 
 ## Library extensions
 
-A third part library may register its extension for auto-loading on actor system startup by appending it to
+A third-party library may register its extension for auto-loading on actor system startup by appending it to
 `pekko.library-extensions` in its `reference.conf`.
 
 ```
@@ -126,7 +135,7 @@ this could be important is in tests.
 
 @@@ warning
 
-The``pekko.library-extensions`` must never be assigned (`= ["Extension"]`) instead of appending as this will break
+The `pekko.library-extensions` must never be assigned (`= ["Extension"]`) instead of appending as this will break
 the library-extension mechanism and make behavior depend on class path ordering.
 
 @@@

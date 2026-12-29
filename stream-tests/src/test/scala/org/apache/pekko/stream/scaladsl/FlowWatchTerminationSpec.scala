@@ -26,6 +26,17 @@ import pekko.stream.testkit.scaladsl.TestSource
 
 class FlowWatchTerminationSpec extends StreamSpec {
 
+  private def watchOpenFlow() = {
+    val ((upstream, termination), downstream) = TestSource[Int]()
+      .viaMat(Flow[Int].watchTermination(Keep.right))(Keep.both)
+      .toMat(TestSink[Int]())(Keep.both)
+      .run()
+    downstream.request(1)
+    upstream.sendNext(1)
+    downstream.expectNext(1)
+    (upstream, termination, downstream)
+  }
+
   "A WatchTermination" must {
 
     "complete future when stream is completed" in {
@@ -47,6 +58,29 @@ class FlowWatchTerminationSpec extends StreamSpec {
       p.sendNext(1)
       p.sendError(ex)
       whenReady(future.failed) { _ shouldBe ex }
+    }
+
+    "succeed on ordinary cancellation while the producer is still open" in {
+      val (upstream, termination, downstream) = watchOpenFlow()
+      downstream.cancel()
+      upstream.expectCancellation()
+      termination.futureValue shouldBe Done
+    }
+
+    "fail with the cause of downstream cancellation" in {
+      val (upstream, termination, downstream) = watchOpenFlow()
+      val cause = new RuntimeException("downstream") with NoStackTrace
+      downstream.cancel(cause)
+      upstream.expectCancellationWithCause(cause)
+      termination.failed.futureValue shouldBe theSameInstanceAs(cause)
+    }
+
+    "report the same upstream failure to the watch and the downstream" in {
+      val (upstream, termination, downstream) = watchOpenFlow()
+      val cause = new RuntimeException("upstream") with NoStackTrace
+      upstream.sendError(cause)
+      downstream.expectError() shouldBe theSameInstanceAs(cause)
+      termination.failed.futureValue shouldBe theSameInstanceAs(cause)
     }
 
     "complete the future for an empty stream" in {

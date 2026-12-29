@@ -17,25 +17,25 @@ import java.util.concurrent.TimeUnit.NANOSECONDS
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.collection.immutable.VectorBuilder
 import scala.concurrent.Future
 import scala.concurrent.duration.{ FiniteDuration, _ }
-import scala.util.{ Failure, Success, Try }
-import scala.util.control.{ NoStackTrace, NonFatal }
 import scala.util.control.Exception.Catcher
+import scala.util.control.{ NoStackTrace, NonFatal }
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.actor.{ ActorRef, Terminated }
 import pekko.annotation.InternalApi
-import pekko.event._
 import pekko.event.Logging.LogLevel
-import pekko.stream.{ Supervision, _ }
+import pekko.event._
 import pekko.stream.ActorAttributes.SupervisionStrategy
-import pekko.stream.Attributes.{ InputBuffer, LogLevels }
 import pekko.stream.Attributes.SourceLocation
+import pekko.stream.Attributes.{ InputBuffer, LogLevels }
 import pekko.stream.OverflowStrategies._
 import pekko.stream.Supervision.Decider
+import pekko.stream.impl.Stages.DefaultAttributes
+import pekko.stream.impl.fusing.GraphStages.{ FutureSource, RepeatSource, SimpleLinearGraphStage, SingleSource }
 import pekko.stream.impl.{
   Buffer => BufferImpl,
   ContextPropagation,
@@ -44,16 +44,79 @@ import pekko.stream.impl.{
   ReactiveStreamsCompliance,
   TraversalBuilder
 }
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.GraphStages.{ FutureSource, RepeatSource, SimpleLinearGraphStage, SingleSource }
 import pekko.stream.scaladsl.{
   DelayStrategy,
+  FlowOps,
   Source,
   StatefulMapConcatAccumulator,
   StatefulMapConcatAccumulatorFactory
 }
 import pekko.stream.stage._
+import pekko.stream.{ Supervision, _ }
 import pekko.util.{ ConstantFun, OptionVal }
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object WireTapFunction {
+  def apply[T](f: T => Unit): WireTapFunction[T] = new ScalaTap(f)
+
+  def apply[T](f: pekko.japi.function.Procedure[T]): WireTapFunction[T] = new JavaTap(f)
+
+  private final class ScalaTap[T](f: T => Unit) extends WireTapFunction[T](f) {
+    override protected def invoke(elem: T): Unit = f(elem)
+  }
+
+  private final class JavaTap[T](f: pekko.japi.function.Procedure[T]) extends WireTapFunction[T](f) {
+    override protected def invoke(elem: T): Unit = f(elem)
+  }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] sealed abstract class WireTapFunction[T](locationHint: AnyRef)
+    extends GraphStage[FlowShape[T, T]] {
+  val in = Inlet[T]("WireTapFunction.in")
+  val out = Outlet[T]("WireTapFunction.out")
+  override val shape = FlowShape(in, out)
+
+  protected def invoke(elem: T): Unit
+
+  override def initialAttributes: Attributes =
+    DefaultAttributes.wireTap and SourceLocation.forLambda(locationHint)
+
+  override def toString: String = "WireTapFunction"
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+
+      override def onPull(): Unit = pull(in)
+      override def onPush(): Unit = push(out, grab(in))
+
+      private def supervise(ex: Throwable): Unit = {
+        val directive = try decider(ex)
+        catch {
+          case NonFatal(_) => Supervision.Stop
+        }
+        if (directive == Supervision.Stop) setHandler(in, this)
+      }
+
+      setHandler(out, this)
+      setHandler(in,
+        new InHandler {
+          override def onPush(): Unit = {
+            val elem = grab(in)
+            try invoke(elem)
+            catch {
+              case NonFatal(ex) => supervise(ex)
+            }
+            push(out, elem)
+          }
+        })
+    }
+}
 
 /**
  * INTERNAL API
@@ -308,7 +371,7 @@ private[stream] object Collect {
                 recovered = OptionVal.Some(result)
               }
             }
-            case _ => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
+            case null => failStage(ReactiveStreamsCompliance.elementMustNotBeNullException)
           }
         catch {
           case NonFatal(ex) => failStage(ex)
@@ -447,8 +510,9 @@ private[stream] object Collect {
 
       override def onPush(): Unit = {
         try {
-          aggregator = f(aggregator, grab(in))
-          push(out, aggregator)
+          val next = f(aggregator, grab(in))
+          push(out, next)
+          aggregator = next
         } catch {
           case NonFatal(ex) =>
             decider(ex) match {
@@ -675,80 +739,70 @@ private[stream] object Collect {
     new GraphStageLogic(shape) with InHandler with OutHandler {
       lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 
+      private final val Empty = 0
+      private final val Folding = 1
+      private final val Ready = 2
+      private var state = Empty
       private var aggregator: Out = zero
-      private var aggregating: Future[Out] = Future.successful(aggregator)
 
-      private def onRestart(@nowarn("msg=never used") t: Throwable): Unit = {
-        aggregator = zero
-      }
-
-      private val futureCB = getAsyncCallback[Try[Out]] {
-        case Success(update) if update != null =>
-          aggregator = update
-
+      private def advance(): Unit = {
+        if (state != Folding) {
           if (isClosed(in)) {
-            push(out, update)
-            completeStage()
-          } else if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-
-        case other =>
-          val ex = other match {
-            case Failure(t)    => t
-            case Success(null) =>
-              ReactiveStreamsCompliance.elementMustNotBeNullException
-            case Success(_) =>
-              throw new IllegalArgumentException() // won't happen, compiler exhaustiveness check pleaser
-          }
-          val supervision = decider(ex)
-
-          if (supervision == Supervision.Stop) failStage(ex)
-          else {
-            if (supervision == Supervision.Restart) onRestart(ex)
-
-            if (isClosed(in)) {
+            if (aggregator == null) {
+              val ex = ReactiveStreamsCompliance.elementMustNotBeNullException
+              // A null seed can be used by the first fold step, but can never be emitted from an empty stream.
+              // Notify supervision just as for a null fold result; no directive can produce a non-null final value.
+              if (state == Empty) { val _ = decider(ex) }
+              failStage(ex)
+            } else if (isAvailable(out)) {
               push(out, aggregator)
               completeStage()
-            } else if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-          }
-      }.invoke _
+            }
+          } else if (isAvailable(out) && !hasBeenPulled(in)) pull(in)
+        }
+      }
+
+      private def onFailure(ex: Throwable): Unit = decider(ex) match {
+        case Supervision.Stop    => failStage(ex)
+        case Supervision.Resume  => advance()
+        case Supervision.Restart =>
+          aggregator = zero
+          advance()
+      }
+
+      private def onResult(result: Try[Out]): Unit = {
+        state = Ready
+        result match {
+          case Success(update) if update != null =>
+            aggregator = update
+            advance()
+          case Success(_)  => onFailure(ReactiveStreamsCompliance.elementMustNotBeNullException)
+          case Failure(ex) => onFailure(ex)
+        }
+      }
+
+      private val futureCB = getAsyncCallback[Try[Out]](onResult).invoke _
 
       def onPush(): Unit = {
+        state = Folding
         try {
-          aggregating = f(aggregator, grab(in))
-          handleAggregatingValue()
+          val next = f(aggregator, grab(in))
+          next.value match {
+            case Some(result) => futureCB(result)
+            case None         => next.onComplete(futureCB)(ExecutionContext.parasitic)
+          }
         } catch {
-          case NonFatal(ex) =>
-            decider(ex) match {
-              case Supervision.Stop => failStage(ex)
-              case supervision      => {
-                supervision match {
-                  case Supervision.Restart => onRestart(ex)
-                  case _                   => () // just ignore on Resume
-                }
-
-                tryPull(in)
-              }
-            }
+          case NonFatal(ex) => onResult(Failure(ex))
         }
       }
 
-      override def onUpstreamFinish(): Unit = {
-        handleAggregatingValue()
-      }
+      override def onUpstreamFinish(): Unit = advance()
 
-      def onPull(): Unit = if (!hasBeenPulled(in)) tryPull(in)
-
-      private def handleAggregatingValue(): Unit = {
-        aggregating.value match {
-          case Some(result) => futureCB(result) // already completed
-          case _            => aggregating.onComplete(futureCB)(ExecutionContext.parasitic)
-        }
-      }
+      def onPull(): Unit = advance()
 
       setHandlers(in, out, this)
 
-      override def toString =
-        s"FoldAsync.Logic(completed=${aggregating.isCompleted})"
+      override def toString = s"FoldAsync.Logic(inFlight=${state == Folding})"
     }
 }
 
@@ -797,12 +851,12 @@ private[stream] object Collect {
  * INTERNAL API
  */
 @InternalApi private[pekko] final case class GroupedWeighted[T](minWeight: Long, costFn: T => Long)
-    extends GraphStage[FlowShape[T, immutable.Seq[T]]] {
+    extends GraphStage[FlowShape[T, Seq[T]]] {
   require(minWeight > 0, "minWeight must be greater than 0")
 
   val in = Inlet[T]("GroupedWeighted.in")
-  val out = Outlet[immutable.Seq[T]]("GroupedWeighted.out")
-  override val shape: FlowShape[T, immutable.Seq[T]] = FlowShape(in, out)
+  val out = Outlet[Seq[T]]("GroupedWeighted.out")
+  override val shape: FlowShape[T, Seq[T]] = FlowShape(in, out)
 
   override def initialAttributes: Attributes = DefaultAttributes.groupedWeighted
 
@@ -890,13 +944,13 @@ private[stream] object Collect {
  * INTERNAL API
  */
 @InternalApi private[pekko] final case class Sliding[T](val n: Int, val step: Int)
-    extends GraphStage[FlowShape[T, immutable.Seq[T]]] {
+    extends GraphStage[FlowShape[T, Seq[T]]] {
   require(n > 0, "n must be greater than 0")
   require(step > 0, "step must be greater than 0")
 
   val in = Inlet[T]("Sliding.in")
-  val out = Outlet[immutable.Seq[T]]("Sliding.out")
-  override val shape: FlowShape[T, immutable.Seq[T]] = FlowShape(in, out)
+  val out = Outlet[Seq[T]]("Sliding.out")
+  override val shape: FlowShape[T, Seq[T]] = FlowShape(in, out)
 
   override protected val initialAttributes: Attributes = DefaultAttributes.sliding
 
@@ -1321,7 +1375,8 @@ private[stream] object Collect {
  */
 @InternalApi private[pekko] object MapAsync {
 
-  final class Holder[T](var elem: Try[T], val cb: AsyncCallback[Holder[T]]) extends (Try[T] => Unit) {
+  // The stage can read this result while draining a different completion, before processing this holder's callback.
+  final class Holder[T](@volatile var elem: Try[T], val cb: AsyncCallback[Holder[T]]) extends (Try[T] => Unit) {
 
     // To support both fail-fast when the supervision directive is Stop
     // and not calling the decider multiple times (#23888) we need to cache the decider result and reuse that
@@ -1578,10 +1633,14 @@ private[stream] object Collect {
       override def onPush(): Unit = {
         try {
           val future = f(grab(in))
-          inFlight += 1
           future.value match {
-            case None    => future.onComplete(invokeFutureCB)(scala.concurrent.ExecutionContext.parasitic)
-            case Some(v) => futureCompleted(v)
+            case None =>
+              // The async callback is processed after onPush returns, even if onComplete invokes it inline.
+              future.onComplete(invokeFutureCB)(scala.concurrent.ExecutionContext.parasitic)
+              inFlight += 1
+            case Some(v) =>
+              inFlight += 1
+              futureCompleted(v)
           }
         } catch {
           case NonFatal(ex) =>
@@ -1612,13 +1671,21 @@ private[stream] object Collect {
   override def initialAttributes = DefaultAttributes.watch
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    createWatchLogic(forAsk = false)
+
+  private def createWatchLogic(forAsk: Boolean): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
       override protected def logSource: Class[?] = classOf[Watch[?]]
 
       override def preStart(): Unit = {
         val self = getStageActor {
           case (_, Terminated(`targetRef`)) =>
-            failStage(new WatchedActorTerminatedException("Watch", targetRef))
+            val failure = new WatchedActorTerminatedException("Watch", targetRef)
+            if (forAsk) {
+              // Only the ask's own downstream diagnostic changes. Keep the upstream cancellation cause.
+              cancel(in, failure)
+              fail(out, new WatchedActorTerminatedException("ask()", targetRef))
+            } else failStage(failure)
           case (_, _) => // keep the compiler happy (stage actor receive is total)
         }
         self.watch(targetRef)
@@ -1632,6 +1699,25 @@ private[stream] object Collect {
 
       setHandlers(in, out, this)
     }
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object Watch {
+  def forAsk[T](targetRef: ActorRef): GraphStage[FlowShape[T, T]] =
+    new AskWatch(Watch[T](targetRef))
+
+  private final class AskWatch[T](watch: Watch[T]) extends GraphStage[FlowShape[T, T]] {
+    override val shape: FlowShape[T, T] = watch.shape
+
+    override protected def initialAttributes: Attributes = watch.initialAttributes
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      watch.createWatchLogic(forAsk = true)
+
+    override def toString: String = watch.toString
+  }
 }
 
 /**
@@ -1884,13 +1970,13 @@ private[stream] object Collect {
     val maxNumber: Int,
     val costFn: T => Long,
     val interval: FiniteDuration)
-    extends GraphStage[FlowShape[T, immutable.Seq[T]]] {
+    extends GraphStage[FlowShape[T, Seq[T]]] {
   require(maxWeight > 0, "maxWeight must be greater than 0")
   require(maxNumber > 0, "maxNumber must be greater than 0")
   require(interval > Duration.Zero)
 
   val in = Inlet[T]("in")
-  val out = Outlet[immutable.Seq[T]]("out")
+  val out = Outlet[Seq[T]]("out")
 
   override def initialAttributes = DefaultAttributes.groupedWeightedWithin and SourceLocation.forLambda(costFn)
 
@@ -1902,16 +1988,8 @@ private[stream] object Collect {
       private var builder: VectorBuilder[T] = new VectorBuilder
       private var pending: T = null.asInstanceOf[T]
       private var pendingWeight: Long = 0L
-      // True if:
-      // - buf is nonEmpty
-      //       AND
-      // - (timer fired
-      //        OR
-      //    totalWeight >= maxWeight
-      //        OR
-      //    pending != null
-      //        OR
-      //    upstream completed)
+      // A non-empty group is ready on the next pull if the timer fired, either limit was reached,
+      // the next element did not fit, or upstream completed.
       private var pushEagerly = false
       private var groupEmitted = true
       private var finished = false
@@ -1954,7 +2032,8 @@ private[stream] object Collect {
         else {
           hasElements = true
           // if there is place (both weight and number) for `elem` in the current group
-          if (totalWeight + cost <= maxWeight && totalNumber + 1 <= maxNumber) {
+          // weights are not negative, so compare by subtraction: totalWeight + cost can overflow
+          if (cost <= maxWeight - totalWeight && totalNumber + 1 <= maxNumber) {
             builder += elem
             totalWeight += cost
             totalNumber += 1;
@@ -2029,12 +2108,13 @@ private[stream] object Collect {
           builder += pending
           pending = null.asInstanceOf[T]
           groupEmitted = false
+          pushEagerly = totalWeight >= maxWeight || totalNumber >= maxNumber
         } else {
           totalWeight = 0L
           totalNumber = 0
           hasElements = false
+          pushEagerly = false
         }
-        pushEagerly = false
         if (isAvailable(in)) nextElement(grab(in))
         else if (!hasBeenPulled(in)) pull(in)
       }
@@ -2112,17 +2192,18 @@ private[stream] object Collect {
         case _: DropHead =>
           () => {
             buffer.dropHead()
-            grabAndPull()
+            grabAfterHeadDrop()
           }
         case _: DropTail =>
           () => {
             buffer.dropTail()
-            grabAndPull()
+            if (size == 1) grabAfterHeadDrop()
+            else grabAndPull()
           }
         case _: DropBuffer =>
           () => {
             buffer.clear()
-            grabAndPull()
+            grabAfterHeadDrop()
           }
         case _: Fail =>
           () => {
@@ -2185,14 +2266,27 @@ private[stream] object Collect {
       override def onUpstreamFinish(): Unit =
         completeIfReady()
 
-      def onPull(): Unit = {
-        if (!isTimerActive(TimerName) && !buffer.isEmpty) {
-          val waitTime = nextElementWaitTime()
-          if (waitTime <= DelayPrecisionMS)
-            push(out, buffer.dequeue()._2)
-          else
-            scheduleOnce(TimerName, waitTime.millis)
+      private def grabAfterHeadDrop(): Unit = {
+        // The next head may already be buffered. Use its stored deadline, not the dropped element's timer.
+        cancelTimer(TimerName)
+        grabAndPull()
+        if (isAvailable(out) && !buffer.isEmpty) {
+          pushOrScheduleHead()
+          completeIfReady()
         }
+      }
+
+      private def pushOrScheduleHead(): Unit = {
+        val waitTime = nextElementWaitTime()
+        if (waitTime <= DelayPrecisionMS)
+          push(out, buffer.dequeue()._2)
+        else
+          scheduleOnce(TimerName, waitTime.millis)
+      }
+
+      def onPull(): Unit = {
+        if (!isTimerActive(TimerName) && !buffer.isEmpty)
+          pushOrScheduleHead()
 
         if (!isClosed(in) && !hasBeenPulled(in) && shouldPull)
           pull(in)
@@ -2363,6 +2457,15 @@ private[pekko] object TakeWithin {
   override def createLogic(attr: Attributes) =
     new GraphStageLogic(shape) with InHandler with OutHandler {
       var attempt = 0
+      private var javaRecoveryStream: java.util.stream.BaseStream[T, ?] = _
+
+      override def postStop(): Unit = {
+        val stream = javaRecoveryStream
+        if (stream ne null) {
+          javaRecoveryStream = null
+          stream.close()
+        }
+      }
 
       override def onPush(): Unit = push(out, grab(in))
       override def onUpstreamFailure(ex: Throwable): Unit = onFailure(ex)
@@ -2403,7 +2506,9 @@ private[pekko] object TakeWithin {
                     case repeatSource: RepeatSource[T @unchecked] =>
                       emitMultiple(out, Iterator.continually(repeatSource.elem), () => completeStage())
                     case javaStreamSource: JavaStreamSource[T @unchecked, ?] =>
-                      emitMultiple(out, javaStreamSource.open().spliterator(), () => completeStage())
+                      // Without materializing JavaStreamSource, this stage owns its Java stream.
+                      javaRecoveryStream = javaStreamSource.open()
+                      emitMultiple(out, javaRecoveryStream.spliterator(), () => completeStage())
                     case _ =>
                       attempt += 1
                       switchTo(source)
@@ -2444,10 +2549,34 @@ private[pekko] object TakeWithin {
 /**
  * INTERNAL API
  */
+@InternalApi private[stream] object ResourceMapper {
+  def apply[In, Mat, R, T](flow: FlowOps[In, Mat])(
+      create: () => R,
+      f: (R, In) => T,
+      close: R => Option[T],
+      locationHint: AnyRef): flow.Repr[T] =
+    flow
+      .via(new StatefulMap[R, In, T](
+        create,
+        (resource, in) => (resource, f(resource, in)),
+        resource => close(resource),
+        locationHint))
+      .withAttributes(DefaultAttributes.mapWithResource)
+}
+
+/**
+ * INTERNAL API
+ */
 @InternalApi
-private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) => (S, Out),
-    onComplete: S => Option[Out])
+private[pekko] final class StatefulMap[S, In, Out](
+    create: () => S,
+    f: (S, In) => (S, Out),
+    onComplete: S => Option[Out],
+    locationHint: AnyRef)
     extends GraphStage[FlowShape[In, Out]] {
+  def this(create: () => S, f: (S, In) => (S, Out), onComplete: S => Option[Out]) =
+    this(create, f, onComplete, f)
+
   require(create != null, "create function should not be null")
   require(f != null, "f function should not be null")
   require(onComplete != null, "onComplete function should not be null")
@@ -2456,7 +2585,7 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
   private val out = Outlet[Out]("StatefulMap.out")
   override val shape: FlowShape[In, Out] = FlowShape(in, out)
 
-  override protected def initialAttributes: Attributes = Attributes(SourceLocation.forLambda(f))
+  override protected def initialAttributes: Attributes = Attributes(SourceLocation.forLambda(locationHint))
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler {
@@ -2490,32 +2619,28 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
       override def onUpstreamFailure(ex: Throwable): Unit = closeStateAndFail(ex)
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state)
+        closeState()
         super.onDownstreamFinish(cause)
       }
 
       private def resetStateAndPull(): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => push(out, elem)
           case None       => pull(in)
         }
         state = create()
-        needInvokeOnCompleteCallback = true;
+        needInvokeOnCompleteCallback = true
       }
 
       private def closeStateAndComplete(): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => emit(out, elem, () => completeStage())
           case None       => completeStage()
         }
       }
 
       private def closeStateAndFail(ex: Throwable): Unit = {
-        needInvokeOnCompleteCallback = false
-        onComplete(state) match {
+        closeState() match {
           case Some(elem) => emit(out, elem, () => failStage(ex))
           case None       => failStage(ex)
         }
@@ -2523,11 +2648,13 @@ private[pekko] final class StatefulMap[S, In, Out](create: () => S, f: (S, In) =
 
       override def onPull(): Unit = pull(in)
 
-      override def postStop(): Unit = {
+      private def closeState(): Option[Out] =
         if (needInvokeOnCompleteCallback) {
+          needInvokeOnCompleteCallback = false
           onComplete(state)
-        }
-      }
+        } else None
+
+      override def postStop(): Unit = { val _ = closeState() }
 
       setHandlers(in, out, this)
     }

@@ -18,8 +18,8 @@ import java.nio.ByteBuffer
 import java.util.zip.{ GZIPInputStream, GZIPOutputStream }
 
 import scala.annotation.tailrec
-import scala.util.{ Failure, Success }
 import scala.util.control.NonFatal
+import scala.util.{ Failure, Success }
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.jsontype.impl.SubTypeValidator
@@ -27,7 +27,7 @@ import com.fasterxml.jackson.dataformat.cbor.CBORFactory
 import net.jpountz.lz4.LZ4Factory
 
 import org.apache.pekko
-import pekko.actor.ExtendedActorSystem
+import pekko.actor.{ DynamicAccess, ExtendedActorSystem }
 import pekko.annotation.InternalApi
 import pekko.event.{ LogMarker, Logging }
 import pekko.io.UnsynchronizedByteArrayInputStream
@@ -39,6 +39,20 @@ import pekko.util.OptionVal
  * INTERNAL API
  */
 @InternalApi private[pekko] object JacksonSerializer {
+
+  private val OtherJacksonModuleSerializerClassName = "org.apache.pekko.serialization.jackson3.JacksonSerializer"
+
+  /**
+   * pekko-serialization-jackson and pekko-serialization-jackson3 register serializers with the same
+   * names and identifiers, so whichever `reference.conf` is merged last silently takes over all bindings
+   * of both modules. Fail fast instead.
+   */
+  def checkOtherJacksonModuleNotOnClasspath(dynamicAccess: DynamicAccess): Unit =
+    if (dynamicAccess.classIsOnClasspath(OtherJacksonModuleSerializerClassName))
+      throw new IllegalStateException(
+        "pekko-serialization-jackson and pekko-serialization-jackson3 must not both be on the classpath. " +
+        "They register serializers with the same names and identifiers, so only one of them can be used. " +
+        s"Found [$OtherJacksonModuleSerializerClassName]. Remove one of them from your dependencies.")
 
   /**
    * Using the deny list from Jackson databind of class names that shouldn't be allowed.
@@ -119,7 +133,8 @@ import pekko.util.OptionVal
     }
 
     def get(buffer: ByteBuffer): OptionVal[LZ4Meta] = {
-      if (buffer.remaining() < 4) {
+      // the header is the magic plus the declared length, so 8 bytes are read below
+      if (buffer.remaining() < 8) {
         OptionVal.None
       } else if (buffer.getInt() != LZ4_MAGIC) {
         OptionVal.None
@@ -136,6 +151,39 @@ import pekko.util.OptionVal
 
   def isLZ4(bytes: Array[Byte]): Boolean = {
     LZ4Meta.get(bytes).isDefined
+  }
+
+  private final val MinBufferSize = 4 * 1024
+  private final val MaxInitialDecompressBufferSize = 16 * 1024 * 1024
+
+  /**
+   * Initial size of the buffer that a compressed payload is decompressed into when its
+   * decompressed size is not known up front. JSON and CBOR typically compress 3-10x, so 4x the
+   * compressed size avoids most resizing without allocating much more than needed. It is never
+   * larger than the configured maximum decompressed size allows, and capped so that a large
+   * payload grows the buffer rather than allocating a huge one up front.
+   */
+  def initialDecompressBufferSize(compressedSize: Int, maxDecompressedSize: Long): Int = {
+    val estimate = compressedSize.toLong * 4
+    val bounded = if (maxDecompressedSize >= 0) math.min(estimate, maxDecompressedSize + 1) else estimate
+    math.max(MinBufferSize, math.min(bounded, MaxInitialDecompressBufferSize.toLong)).toInt
+  }
+
+  /**
+   * Initial size of the buffer that a payload is compressed into: a quarter of its size (JSON and
+   * CBOR typically compress at least that well), but at least 4 KiB.
+   */
+  def initialCompressBufferSize(uncompressedSize: Int): Int =
+    math.max(MinBufferSize, uncompressedSize / 4)
+
+  // a zstd frame starts with the magic number 0xFD2FB528, stored little-endian
+  def isZstd(bytes: Array[Byte]): Boolean = {
+    (bytes ne null) &&
+    (bytes.length >= 4) &&
+    (bytes(0) == 0x28.toByte) &&
+    (bytes(1) == 0xB5.toByte) &&
+    (bytes(2) == 0x2F.toByte) &&
+    (bytes(3) == 0xFD.toByte)
   }
 
 }
@@ -167,6 +215,7 @@ import pekko.util.OptionVal
   object Off extends Algorithm
   final case class GZip(largerThan: Long) extends Algorithm
   final case class LZ4(largerThan: Long) extends Algorithm
+  final case class Zstd(largerThan: Long, level: Int) extends Algorithm
 }
 
 /**
@@ -185,6 +234,8 @@ import pekko.util.OptionVal
     extends SerializerWithStringManifest {
   import JacksonSerializer._
 
+  checkOtherJacksonModuleNotOnClasspath(system.dynamicAccess)
+
   // TODO issue #27107: it should be possible to implement ByteBufferSerializer as well, using Jackson's
   //      ByteBufferBackedOutputStream/ByteBufferBackedInputStream
 
@@ -201,11 +252,26 @@ import pekko.util.OptionVal
       case "lz4" =>
         val compressLargerThan = conf.getBytes("compression.compress-larger-than")
         Compression.LZ4(compressLargerThan)
+      case "zstd" =>
+        val compressLargerThan = conf.getBytes("compression.compress-larger-than")
+        val level = conf.getInt("compression.zstd-level")
+        ZstdCompression.checkLevel(level)
+        Compression.Zstd(compressLargerThan, level)
       case other =>
         throw new IllegalArgumentException(
           s"Unknown compression algorithm [$other], possible values are " +
-          """"off" or "gzip"""")
+          """"off", "gzip", "lz4" or "zstd"""")
     }
+  }
+  // "unlimited" or a negative number means no limit; getBytes refuses both, so read them first
+  private val maxDecompressedSize: Long = {
+    val raw = conf.getString("compression.max-decompressed-size")
+    if (raw == "unlimited") -1L
+    else
+      raw.toLongOption match {
+        case Some(n) if n < 0 => n
+        case _                => conf.getBytes("compression.max-decompressed-size")
+      }
   }
   private val migrations: Map[String, JacksonMigration] = {
     import scala.jdk.CollectionConverters._
@@ -241,7 +307,10 @@ import pekko.util.OptionVal
     None
   } else {
     configuredDeserializationType.orElse {
-      val bindings = serialization.bindings.filter(_._2.identifier == identifier)
+      // Predefined markers are fallback bindings, not concrete deserialization types.
+      val bindings = serialization.bindings.filter { case (clazz, serializer) =>
+        serializer.identifier == identifier && clazz != classOf[JsonSerializable] && clazz != classOf[CborSerializable]
+      }
       bindings match {
         case Nil =>
           throw new IllegalArgumentException(
@@ -346,14 +415,23 @@ import pekko.util.OptionVal
       checkAllowedClassName(className)
 
     if (isCaseObject(className)) {
+      // `getObjectFor` reads the MODULE$ field, which initializes the class. Resolve the class
+      // with `getClassFor` first, which does not initialize, and run the allow list check on it,
+      // so a manifest naming a class this serializer would reject cannot run that class's
+      // initializer on the way to being rejected.
+      val clazz = system.dynamicAccess.getClassFor[AnyRef](className) match {
+        case Success(c) => c
+        case Failure(_) =>
+          throw new NotSerializableException(
+            s"Cannot find manifest case object [$className] for serializer [${getClass.getName}].")
+      }
+      checkAllowedClass(clazz)
       val result = system.dynamicAccess.getObjectFor[AnyRef](className) match {
         case Success(obj) => obj
         case Failure(_)   =>
           throw new NotSerializableException(
             s"Cannot find manifest case object [$className] for serializer [${getClass.getName}].")
       }
-      val clazz = result.getClass
-      checkAllowedClass(clazz)
       // no migrations for case objects, since no json tree
       logFromBinaryDuration(bytes, bytes, startTime, clazz)
       result
@@ -459,7 +537,10 @@ import pekko.util.OptionVal
    * and still bind with the same class (interface).
    */
   private def isInAllowList(clazz: Class[?]): Boolean = {
-    isBoundToJacksonSerializer(clazz) || hasAllowedClassPrefix(clazz.getName)
+    // The prefix check comes first because it cannot throw: `isBoundToJacksonSerializer` calls
+    // `serializerFor`, which raises (and fills in the stack trace of) a NotSerializableException
+    // for an unbound class, and this runs on every `fromBinary`.
+    hasAllowedClassPrefix(clazz.getName) || isBoundToJacksonSerializer(clazz)
   }
 
   private def isBoundToJacksonSerializer(clazz: Class[?]): Boolean = {
@@ -508,7 +589,14 @@ import pekko.util.OptionVal
 
   private def parseManifest(manifest: String) = {
     val i = manifest.lastIndexOf('#')
-    val fromVersion = if (i == -1) 1 else manifest.substring(i + 1).toInt
+    val fromVersion =
+      if (i == -1) 1
+      else
+        manifest
+          .substring(i + 1)
+          .toIntOption
+          .getOrElse(throw new NotSerializableException(
+            s"Manifest [$manifest] for serializer [${getClass.getName}] does not end with a numeric version."))
     val manifestClassName = if (i == -1) manifest else manifest.substring(0, i)
     (fromVersion, manifestClassName)
   }
@@ -518,35 +606,72 @@ import pekko.util.OptionVal
       case Compression.Off                                            => bytes
       case Compression.GZip(largerThan) if bytes.length <= largerThan => bytes
       case Compression.GZip(_)                                        =>
-        val bos = new ByteArrayOutputStream(BufferSize)
-        val zip = new GZIPOutputStream(bos)
+        val bos = new ByteArrayOutputStream(initialCompressBufferSize(bytes.length))
+        val zip = new GZIPOutputStream(bos, BufferSize)
         try zip.write(bytes)
         finally zip.close()
         bos.toByteArray
       case Compression.LZ4(largerThan) if bytes.length <= largerThan => bytes
       case Compression.LZ4(_)                                        => {
+        // compress directly after the header, so the output is only copied once, to trim it
         val meta = LZ4Meta(bytes)
-        val compressed = lz4Compressor.compress(bytes)
-        meta.prependTo(compressed)
+        val maxCompressedLength = lz4Compressor.maxCompressedLength(bytes.length)
+        val out = new Array[Byte](meta.offset + maxCompressedLength)
+        meta.putInto(ByteBuffer.wrap(out))
+        val compressedLength =
+          lz4Compressor.compress(bytes, 0, bytes.length, out, meta.offset, maxCompressedLength)
+        java.util.Arrays.copyOf(out, meta.offset + compressedLength)
       }
+      case Compression.Zstd(largerThan, _) if bytes.length <= largerThan => bytes
+      case Compression.Zstd(_, level)                                    => ZstdCompression.compress(bytes, level)
     }
   }
 
   def decompress(bytes: Array[Byte]): Array[Byte] = {
     if (isGZipped(bytes)) {
-      val in = new GZIPInputStream(new UnsynchronizedByteArrayInputStream(bytes))
-      val out = new ByteArrayOutputStream()
-      try in.transferTo(out)
+      val in = new GZIPInputStream(new UnsynchronizedByteArrayInputStream(bytes), BufferSize)
+      try gunzip(in, initialDecompressBufferSize(bytes.length, maxDecompressedSize))
       finally in.close()
-      out.toByteArray
+    } else if (isZstd(bytes)) {
+      ZstdCompression.decompress(bytes, maxDecompressedSize,
+        "pekko.serialization.jackson.compression.max-decompressed-size")
     } else {
       LZ4Meta.get(bytes) match {
         case OptionVal.Some(meta) =>
+          // meta.length is the decompressed size declared on the wire; a small
+          // message can declare a huge (or negative) size and drive a large
+          // allocation, so bound it before decompressing.
+          if (meta.length < 0)
+            throw new IllegalArgumentException(
+              s"Compressed message declares a negative decompressed size [${meta.length}] bytes")
+          if (maxDecompressedSize >= 0 && meta.length > maxDecompressedSize)
+            throw new IllegalArgumentException(
+              s"Compressed message declares decompressed size [${meta.length}] bytes, which exceeds the maximum " +
+              s"of [$maxDecompressedSize] bytes (pekko.serialization.jackson.compression.max-decompressed-size)")
           val srcLen = bytes.length - meta.offset
           lz4Decompressor.decompress(bytes, meta.offset, srcLen, meta.length)
         case _ => bytes
       }
     }
+  }
+
+  // gunzip with a bound on the decompressed size, so a small gzip payload cannot
+  // inflate without limit (a "zip bomb"). A negative maximum applies no bound.
+  private def gunzip(in: GZIPInputStream, initialBufferSize: Int): Array[Byte] = {
+    val out = new ByteArrayOutputStream(initialBufferSize)
+    val buffer = new Array[Byte](BufferSize)
+    var total = 0L
+    var n = in.read(buffer)
+    while (n != -1) {
+      total += n
+      if (maxDecompressedSize >= 0 && total > maxDecompressedSize)
+        throw new IllegalArgumentException(
+          s"Decompressed message exceeds the maximum of [$maxDecompressedSize] bytes " +
+          "(pekko.serialization.jackson.compression.max-decompressed-size)")
+      out.write(buffer, 0, n)
+      n = in.read(buffer)
+    }
+    out.toByteArray
   }
 
 }

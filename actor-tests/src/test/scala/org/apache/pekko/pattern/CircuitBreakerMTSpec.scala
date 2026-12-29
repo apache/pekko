@@ -14,11 +14,12 @@
 package org.apache.pekko.pattern
 
 import scala.collection.immutable
-import scala.concurrent.{ Await, Future }
 import scala.concurrent.ExecutionContextExecutor
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, Future }
 
-import org.apache.pekko.testkit._
+import org.apache.pekko
+import pekko.testkit._
 
 class CircuitBreakerMTSpec extends PekkoSpec {
   implicit val ec: ExecutionContextExecutor = system.dispatcher

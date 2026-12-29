@@ -14,20 +14,20 @@
 package org.apache.pekko.persistence.typed.internal
 
 import scala.annotation.nowarn
-import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 
 import org.apache.pekko
-import pekko.actor.typed.{ Behavior, Signal }
 import pekko.actor.typed.internal.PoisonPill
 import pekko.actor.typed.internal.UnstashException
 import pekko.actor.typed.scaladsl.{ AbstractBehavior, ActorContext, Behaviors, LoggerOps }
+import pekko.actor.typed.{ Behavior, PostStop, PreRestart, Signal }
 import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
-import pekko.persistence._
 import pekko.persistence.JournalProtocol._
+import pekko.persistence._
 import pekko.persistence.typed.EmptyEventSeq
+import pekko.persistence.typed.EventSeq
 import pekko.persistence.typed.EventsSeq
 import pekko.persistence.typed.RecoveryCompleted
 import pekko.persistence.typed.RecoveryFailed
@@ -93,6 +93,10 @@ private[pekko] final class ReplayingEvents[C, E, S](
   import InternalProtocol._
   import ReplayingEvents.ReplayingState
 
+  // The actor still exposes this behaviour during the initial unstash, including any
+  // read-only commands that lead to another command in the same turn.
+  private var unstashing: WithSeqNrAccessible = _
+
   replayEvents(state.seqNr + 1L, state.toSeqNr)
   onRecoveryStart(setup.context)
 
@@ -113,8 +117,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
       case evt: ReplicatedEventEnvelope[E @unchecked] => onInternalCommand(evt)
       case pe: PublishedEventImpl                     => onInternalCommand(pe)
       case cmd: IncomingCommand[C @unchecked]         => onInternalCommand(cmd)
-      case get: GetState[S @unchecked]                => stashInternal(get)
-      case get: GetSeenSequenceNr                     => stashInternal(get)
+      case get: GetState[S @unchecked]                => onInternalCommand(get)
+      case get: GetSeenSequenceNr                     => onInternalCommand(get)
       case RecoveryPermitGranted                      => Behaviors.unhandled // should not happen, we already have the permit
     }
   }
@@ -123,6 +127,16 @@ private[pekko] final class ReplayingEvents[C, E, S](
     case PoisonPill =>
       state = state.copy(receivedPoisonPill = true)
       this
+    case PostStop =>
+      setup.journal.tell(ReplayMessagesCancel, setup.selfClassic)
+      tryReturnRecoveryPermit("PostStop")
+      setup.onSignal(state.state, PostStop, catchAndLog = true)
+      Behaviors.stopped
+    case PreRestart =>
+      setup.journal.tell(ReplayMessagesCancel, setup.selfClassic)
+      tryReturnRecoveryPermit("PreRestart")
+      setup.onSignal(state.state, PreRestart, catchAndLog = true)
+      Behaviors.stopped
     case signal =>
       if (setup.onSignal(state.state, signal, catchAndLog = true)) this
       else Behaviors.unhandled
@@ -131,10 +145,16 @@ private[pekko] final class ReplayingEvents[C, E, S](
   private def onJournalResponse(response: JournalProtocol.Response): Behavior[InternalProtocol] = {
     try {
       response match {
+        case ReplayBatchResponse(actorInstanceId, currentResponse) =>
+          if (actorInstanceId == setup.writerIdentity.instanceId) onJournalResponse(currentResponse)
+          else this
+
         case ReplayedMessage(repr) =>
           var eventForErrorReporting: OptionVal[Any] = OptionVal.None
           try {
-            val eventSeq = setup.eventAdapter.fromJournal(repr.payload, repr.manifest)
+            val eventSeq =
+              if (repr.payload == FilteredPayload) EventSeq.empty // ignore FilteredPayload
+              else setup.eventAdapter.fromJournal(repr.payload, repr.manifest)
             def handleEvent(event: E): Unit = {
               eventForErrorReporting = OptionVal.Some(event)
               state = state.copy(seqNr = repr.sequenceNr, eventsReplayed = state.eventsReplayed + 1)
@@ -171,9 +191,9 @@ private[pekko] final class ReplayingEvents[C, E, S](
                     version = meta.version,
                     seenSeqNrPerReplica = state.seenSeqNrPerReplica + (meta.originReplica -> meta.originSequenceNr))
                   replication.clearContext()
-                case Some((_, _, replication)) =>
+                case Some((meta, _, replication)) =>
                   replication.clearContext()
-                  state = state.copy(state = newState, eventSeenInInterval = true)
+                  state = state.copy(state = newState, eventSeenInInterval = true, version = meta.version)
                 case _ =>
                   state = state.copy(state = newState, eventSeenInInterval = true)
               }
@@ -191,6 +211,11 @@ private[pekko] final class ReplayingEvents[C, E, S](
               state = state.copy(repr.sequenceNr)
               onRecoveryFailure(ex, eventForErrorReporting.toOption)
           }
+
+        case ReplayBatchReady(replayId) =>
+          state = state.copy(eventSeenInInterval = true)
+          setup.journal.tell(ReplayBatchAck(replayId), setup.selfClassic)
+          this
 
         case RecoverySuccess(highestJournalSeqNr) =>
           val highestSeqNr = Math.max(highestJournalSeqNr, state.seqNr)
@@ -255,6 +280,7 @@ private[pekko] final class ReplayingEvents[C, E, S](
    * @param event the event that was being processed when the exception was thrown
    */
   private def onRecoveryFailure(cause: Throwable, event: Option[Any]): Behavior[InternalProtocol] = {
+    setup.journal.tell(ReplayMessagesCancel, setup.selfClassic)
     onRecoveryFailed(setup.context, cause, event)
     setup.onSignal(state.state, RecoveryFailed(cause), catchAndLog = true)
     setup.cancelRecoveryTimer()
@@ -301,7 +327,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
           receivedPoisonPill = state.receivedPoisonPill,
           state.version,
           seenPerReplica = state.seenSeqNrPerReplica,
-          replicationControl = Map.empty)
+          replicationControl = Map.empty,
+          journalSeqNrPerReplica = state.seenSeqNrPerReplica)
         val running = new Running(setup.setMdcPhase(PersistenceMdc.RunningCmds))
         val initialRunningState = setup.replication match {
           case Some(replication)
@@ -312,9 +339,12 @@ private[pekko] final class ReplayingEvents[C, E, S](
         setup.retention match {
           case criteria: SnapshotCountRetentionCriteriaImpl if criteria.snapshotEveryNEvents <= state.eventsReplayed =>
             internalSaveSnapshot(initialRunningState)
-            new running.StoringSnapshot(initialRunningState, immutable.Seq.empty, SnapshotWithoutRetention)
+            new running.StoringSnapshot(initialRunningState, Seq.empty, SnapshotWithoutRetention)
           case _ =>
-            tryUnstashOne(new running.HandlingCommands(initialRunningState))
+            val commands = new running.HandlingCommands(initialRunningState)
+            unstashing = commands
+            try tryUnstashOne(commands)
+            finally unstashing = null
         }
       }
     } finally {
@@ -322,5 +352,5 @@ private[pekko] final class ReplayingEvents[C, E, S](
     }
 
   override def currentSequenceNumber: Long =
-    state.seqNr
+    if (unstashing eq null) state.seqNr else unstashing.currentSequenceNumber
 }

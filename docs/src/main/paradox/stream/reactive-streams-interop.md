@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Reactive Streams Interop
 
 ## Dependency
@@ -19,17 +28,15 @@ To use Pekko Streams, add the module to your project:
 Pekko Streams implements the [Reactive Streams](https://www.reactive-streams.org/) standard for asynchronous stream processing with non-blocking
 back pressure. 
 
-Since Java 9 the APIs of Reactive Streams has been included in the Java Standard library, under the  `java.util.concurrent.Flow` 
-namespace. For Java 8 there is instead a separate Reactive Streams artifact with the same APIs in the package `org.reactivestreams`.
+Since Java 9 the APIs of Reactive Streams have been included in the Java Standard library, under the `java.util.concurrent.Flow`
+namespace. There is also a separate Reactive Streams artifact with the same APIs in the package `org.reactivestreams`.
 
 Pekko streams provides interoperability for both these two API versions, the Reactive Streams interfaces directly through factories on the
-regular `Source` and `Sink` APIs. For the Java 9 and later built in interfaces there is a separate set of factories in 
+regular `Source` and `Sink` APIs. For the `java.util.concurrent.Flow` built in interfaces there is a separate set of factories in
 @scala[`org.apache.pekko.stream.scaladsl.JavaFlowSupport`]@java[`org.apache.pekko.stream.javadsl.JavaFlowSupport`].
 
-In the following samples the standalone Reactive Stream API factories has been used but each such call can be replaced with the
+In the following samples the standalone Reactive Stream API factories have been used but each such call can be replaced with the
 corresponding method from `JavaFlowSupport` and the JDK @scala[`java.util.concurrent.Flow._`]@java[`java.util.concurrent.Flow.*`] interfaces.
-
-Note that it is not possible to use `JavaFlowSupport` on Java 8 since the needed interfaces simply is not available in the Java standard library.
 
 The two most important interfaces in Reactive Streams are the `Publisher` and `Subscriber`.
 
@@ -68,7 +75,8 @@ The `Publisher` is used as an input `Source` to the flow and the
 
 A `Flow` can also be converted to a `RunnableGraph[Processor[In, Out]]` which
 materializes to a `Processor` when `run()` is called. `run()` itself can be called multiple
-times, resulting in a new `Processor` instance each time.
+times, resulting in a new `Processor` instance each time. Each instance supports
+only one downstream subscription.
 
 Scala
 :   @@snip [ReactiveStreamsDocSpec.scala](/docs/src/test/scala/docs/stream/ReactiveStreamsDocSpec.scala) { #flow-publisher-subscriber }
@@ -108,6 +116,10 @@ Java
 The input buffer size of the operator controls how far apart the slowest subscriber can be from the fastest subscriber
 before slowing down the stream.
 
+For fan-out publishers created with @scala[`Sink.asPublisher(fanout = true)` or `JavaFlowSupport.Sink.asPublisher(fanout = true)`]@java[`Sink.asPublisher(AsPublisher.WITH_FANOUT)` or `JavaFlowSupport.Sink.asPublisher(AsPublisher.WITH_FANOUT)`],
+subscribing an already active subscriber again (matched by `equals`, per Reactive Streams rule 2.12) retires its existing subscription and signals `onError`
+with an `IllegalStateException`. Other active subscribers keep their subscriptions.
+
 To make the picture complete, it is also possible to expose a `Sink` as a `Subscriber`
 by using the Subscriber-`Source`:
 
@@ -117,7 +129,7 @@ Scala
 Java
 :   @@snip [ReactiveStreamsDocTest.java](/docs/src/test/java/jdocs/stream/ReactiveStreamsDocTest.java) { #sink-subscriber }
 
-It is also possible to use re-wrap `Processor` instances as a `Flow` by
+It is also possible to re-wrap `Processor` instances as a `Flow` by
 passing a factory function that will create the `Processor` instances:
 
 Scala

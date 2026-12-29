@@ -8,16 +8,13 @@
  */
 
 /*
- * Copyright (C) 2021-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2021-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.persistence.query.typed.scaladsl
 
-import scala.collection.immutable
-
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.annotation.ApiMayChange
 import pekko.persistence.query.DurableStateChange
 import pekko.persistence.query.Offset
 import pekko.persistence.state.scaladsl.DurableStateStore
@@ -27,10 +24,7 @@ import pekko.stream.scaladsl.Source
  * Query API for reading durable state objects.
  *
  * For Java API see [[DurableStateStoreBySliceQuery]].
- *
- * API May Change
  */
-@ApiMayChange
 trait DurableStateStoreBySliceQuery[A] extends DurableStateStore[A] {
 
   /**
@@ -78,6 +72,6 @@ trait DurableStateStoreBySliceQuery[A] extends DurableStateStore[A] {
 
   def sliceForPersistenceId(persistenceId: String): Int
 
-  def sliceRanges(numberOfRanges: Int): immutable.Seq[Range]
+  def sliceRanges(numberOfRanges: Int): Seq[Range]
 
 }

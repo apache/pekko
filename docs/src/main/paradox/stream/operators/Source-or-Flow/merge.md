@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # merge
 
 Merge multiple sources.
@@ -12,7 +21,9 @@ Merge multiple sources.
 
 ## Description
 
-Merge multiple sources. Picks elements randomly if all sources has elements ready.
+Merge emits available elements from its inputs. The relative order of elements from different inputs is not guaranteed.
+
+![merge marble diagram](../../../images/operators/merge.svg)
 
 ## Example
 Scala

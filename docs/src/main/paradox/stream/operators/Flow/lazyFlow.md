@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Flow.lazyFlow
 
 Defers creation and materialization of a `Flow` until there is a first element.
@@ -15,6 +24,8 @@ Defers `Flow` creation and materialization until when the first element arrives 
 that the stream behaves as if the nested flow replaced the `lazyFlow`.
 The nested `Flow` will not be created if the outer flow completes or fails before any elements arrive.
 
+![Flow.lazyFlow marble diagram](../../../images/operators/Flow/lazyFlow.svg)
+
 Note that asynchronous boundaries and many other operators in the stream may do pre-fetching or trigger demand and thereby making an early element come through the stream leading to creation of the inner flow earlier than you would expect.
 
 The materialized value of the `Flow` is a @scala[`Future`]@java[`CompletionStage`] that is completed with the 
@@ -29,8 +40,8 @@ See also:
 
 ## Examples
 
-In this sample we produce a short sequence of numbers, mostly to side effect and write to standard out to see in which
-order things happen. Note how producing the first value in the `Source` happens before the creation of the flow:
+The first element triggers the factory and is also the first element the nested flow maps.
+The source and the map each log all three elements in order, but their messages can interleave.
 
 Scala
 :   @@snip [Lazy.scala](/docs/src/test/scala/docs/stream/operators/flow/Lazy.scala) { #simple-example }
@@ -38,9 +49,8 @@ Scala
 Java
 :   @@snip [Lazy.java](/docs/src/test/java/jdocs/stream/operators/flow/Lazy.java) { #simple-example }
 
-Since the factory is called once per stream materialization it can be used to safely construct a mutable object to 
-use with the actual deferred `Flow`. In this example we fold elements into an `ArrayList` created inside the lazy 
-flow factory:
+The factory runs at most once per materialization. It does not run for an empty input.
+Creating the `ArrayList` inside the factory gives each nonempty run its own accumulator:
 
 Scala
 :   @@snip [Lazy.scala](/docs/src/test/scala/docs/stream/operators/flow/Lazy.scala) { #mutable-example }
@@ -60,8 +70,6 @@ all materialization and what is even worse, unsafely across threads.
 **backpressures** when the internal flow is successfully created and it backpressures
 
 **completes** when upstream completes and all elements have been emitted from the internal flow
-
-**completes** when upstream completes and all futures have been completed and all elements have been emitted
 
 **cancels** when downstream cancels (keep reading)
     The operator's default behavior in case of downstream cancellation before nested flow materialization (future completion) is to cancel immediately.

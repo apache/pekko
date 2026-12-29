@@ -1,6 +1,15 @@
 ---
 project.description: The Apache Pekko Actor lifecycle.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Actor lifecycle
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Actors](../actors.md).
@@ -135,13 +144,15 @@ the outside by @apidoc[tell](typed.ActorRef) {scala="#tell(msg:T):Unit" java="#t
 similar to how `ActorSystem.actorOf` can be used in classic actors with the difference that a
 @scala[@scaladoc[Future](scala.concurrent.Future)]@java[@javadoc[CompletionStage](java.util.concurrent.CompletionStage)] of the @apidoc[ActorRef](typed.ActorRef) is returned.
 
+@java[The example wraps `ask` in an application helper, `spawnAsync`, that returns a `CompletionStage` without waiting for the reply. Pass an empty name to request an anonymous child.]
+
 The guardian behavior can be defined as:
 
 Scala
 :  @@snip [IntroSpec.scala](/actor-typed-tests/src/test/scala/docs/org/apache/pekko/typed/SpawnProtocolDocSpec.scala) { #imports1 #main }
 
 Java
-:  @@snip [IntroSpec.scala](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/SpawnProtocolDocTest.java) { #imports1 #main }
+:  @@snip [SpawnProtocolDocTest.java](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/SpawnProtocolDocTest.java) { #imports1 #imports2 #main }
 
 and the @apidoc[ActorSystem](typed.ActorSystem) can be created with that `main` behavior and asked to spawn other actors:
 
@@ -149,7 +160,7 @@ Scala
 :  @@snip [IntroSpec.scala](/actor-typed-tests/src/test/scala/docs/org/apache/pekko/typed/SpawnProtocolDocSpec.scala) { #imports2 #system-spawn }
 
 Java
-:  @@snip [IntroSpec.scala](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/SpawnProtocolDocTest.java) { #imports2 #system-spawn }
+:  @@snip [SpawnProtocolDocTest.java](/actor-typed-tests/src/test/java/jdocs/org/apache/pekko/typed/SpawnProtocolDocTest.java) { #system-spawn }
 
 The @apidoc[SpawnProtocol$] can also be used at other places in the actor hierarchy. It doesn't have to be the root
 guardian actor.

@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2015-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2015-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.persistence.query
@@ -17,7 +17,6 @@ import java.time.Instant
 import java.util.UUID
 
 import org.apache.pekko
-import pekko.annotation.ApiMayChange
 import pekko.util.UUIDComparator
 
 object Offset {
@@ -92,8 +91,6 @@ object TimestampOffset {
  * in the returned stream. This means that you can use the offset that is returned in `EventEnvelope`
  * as the `offset` parameter in a subsequent query.
  *
- * API May Change
- *
  * @param timestamp
  *   time when the event was stored, microsecond granularity database timestamp
  * @param readTimestamp
@@ -101,7 +98,6 @@ object TimestampOffset {
  * @param seen
  *   List of sequence nrs for every persistence id seen at this timestamp
  */
-@ApiMayChange
 final case class TimestampOffset(timestamp: Instant, readTimestamp: Instant, seen: Map[String, Long]) extends Offset {
 
   /** Java API */

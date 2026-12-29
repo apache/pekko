@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.failed
 
 Fail directly with a user specified exception.
@@ -12,6 +21,8 @@ Fail directly with a user specified exception.
 ## Description
 
 Fail directly with a user specified exception.
+
+![Source.failed marble diagram](../../../images/operators/Source/failed.svg)
 
 ## Reactive Streams semantics
 

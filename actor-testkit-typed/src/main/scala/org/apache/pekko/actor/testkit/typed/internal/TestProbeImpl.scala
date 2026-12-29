@@ -14,13 +14,12 @@
 package org.apache.pekko.actor.testkit.typed.internal
 
 import java.time.{ Duration => JDuration }
-import java.util.{ List => JList }
 import java.util.concurrent.BlockingDeque
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.function.Supplier
+import java.util.{ List => JList }
 
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.jdk.DurationConverters._
@@ -33,8 +32,8 @@ import pekko.actor.ExtendedActorSystem
 import pekko.actor.testkit.typed.FishingOutcome
 import pekko.actor.testkit.typed.TestKitSettings
 import pekko.actor.testkit.typed.javadsl.{ TestProbe => JavaTestProbe }
-import pekko.actor.testkit.typed.scaladsl.{ TestProbe => ScalaTestProbe }
 import pekko.actor.testkit.typed.scaladsl.TestDuration
+import pekko.actor.testkit.typed.scaladsl.{ TestProbe => ScalaTestProbe }
 import pekko.actor.typed.ActorRef
 import pekko.actor.typed.ActorSystem
 import pekko.actor.typed.Behavior
@@ -127,10 +126,10 @@ private[pekko] final class TestProbeImpl[M](name: String, system: ActorSystem[?]
   override def within[T](max: FiniteDuration)(f: => T): T =
     within_internal(Duration.Zero, max.dilated, f)
 
-  override def within[T](min: JDuration, max: JDuration)(f: Supplier[T]): T =
+  override def within[T](min: JDuration, max: JDuration)(f: Supplier[? <: T]): T =
     within_internal(min.toScala, max.toScala.dilated, f.get())
 
-  def within[T](max: JDuration)(f: Supplier[T]): T =
+  def within[T](max: JDuration)(f: Supplier[? <: T]): T =
     within_internal(Duration.Zero, max.toScala.dilated, f.get())
 
   private def within_internal[T](min: FiniteDuration, max: FiniteDuration, f: => T): T = {
@@ -251,10 +250,10 @@ private[pekko] final class TestProbeImpl[M](name: String, system: ActorSystem[?]
     }
   }
 
-  override def receiveMessages(n: Int): immutable.Seq[M] =
+  override def receiveMessages(n: Int): Seq[M] =
     receiveMessages_internal(n, remainingOrDefault)
 
-  override def receiveMessages(n: Int, max: FiniteDuration): immutable.Seq[M] =
+  override def receiveMessages(n: Int, max: FiniteDuration): Seq[M] =
     receiveMessages_internal(n, max.dilated)
 
   override def receiveSeveralMessages(n: Int): JList[M] =
@@ -263,7 +262,7 @@ private[pekko] final class TestProbeImpl[M](name: String, system: ActorSystem[?]
   override def receiveSeveralMessages(n: Int, max: JDuration): JList[M] =
     receiveMessages_internal(n, max.toScala.dilated).asJava
 
-  private def receiveMessages_internal(n: Int, max: FiniteDuration): immutable.Seq[M] = {
+  private def receiveMessages_internal(n: Int, max: FiniteDuration): Seq[M] = {
     val stop = max + now
     for (x <- 1 to n) yield {
       val timeout = stop - now
@@ -275,26 +274,27 @@ private[pekko] final class TestProbeImpl[M](name: String, system: ActorSystem[?]
     }
   }
 
-  override def fishForMessage(max: FiniteDuration, hint: String)(fisher: M => FishingOutcome): immutable.Seq[M] =
+  override def fishForMessage(max: FiniteDuration, hint: String)(fisher: M => FishingOutcome): Seq[M] =
     fishForMessage_internal(max.dilated, hint, fisher)
 
   override def fishForMessagePF(max: FiniteDuration, hint: String)(
-      fisher: PartialFunction[M, FishingOutcome]): immutable.Seq[M] =
+      fisher: PartialFunction[M, FishingOutcome]): Seq[M] =
     fishForMessage(max, hint)(fisher)
 
-  override def fishForMessage(max: FiniteDuration)(fisher: M => FishingOutcome): immutable.Seq[M] =
+  override def fishForMessage(max: FiniteDuration)(fisher: M => FishingOutcome): Seq[M] =
     fishForMessage(max, "")(fisher)
 
-  override def fishForMessagePF(max: FiniteDuration)(fisher: PartialFunction[M, FishingOutcome]): immutable.Seq[M] =
+  override def fishForMessagePF(max: FiniteDuration)(fisher: PartialFunction[M, FishingOutcome]): Seq[M] =
     fishForMessage(max)(fisher)
 
-  override def fishForMessage(max: JDuration, fisher: java.util.function.Function[M, FishingOutcome]): JList[M] =
+  override def fishForMessage(max: JDuration, fisher: java.util.function.Function[? >: M, ? <: FishingOutcome])
+      : JList[M] =
     fishForMessage(max, "", fisher)
 
   override def fishForMessage(
       max: JDuration,
       hint: String,
-      fisher: java.util.function.Function[M, FishingOutcome]): JList[M] =
+      fisher: java.util.function.Function[? >: M, ? <: FishingOutcome]): JList[M] =
     fishForMessage_internal(max.toScala.dilated, hint, fisher.apply).asJava
 
   private def fishForMessage_internal(max: FiniteDuration, hint: String, fisher: M => FishingOutcome): List[M] = {
@@ -363,13 +363,13 @@ private[pekko] final class TestProbeImpl[M](name: String, system: ActorSystem[?]
   override def awaitAssert[A](a: => A): A =
     awaitAssert_internal(a, remainingOrDefault, 100.millis)
 
-  override def awaitAssert[A](max: JDuration, interval: JDuration, creator: Creator[A]): A =
+  override def awaitAssert[A](max: JDuration, interval: JDuration, creator: Creator[? <: A]): A =
     awaitAssert_internal(creator.create(), max.toScala.dilated, interval.toScala)
 
-  def awaitAssert[A](max: JDuration, creator: Creator[A]): A =
+  def awaitAssert[A](max: JDuration, creator: Creator[? <: A]): A =
     awaitAssert(max, JDuration.ofMillis(100), creator)
 
-  def awaitAssert[A](creator: Creator[A]): A =
+  def awaitAssert[A](creator: Creator[? <: A]): A =
     awaitAssert(getRemainingOrDefault, creator)
 
   private def awaitAssert_internal[A](a: => A, max: FiniteDuration, interval: FiniteDuration): A = {

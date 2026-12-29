@@ -13,6 +13,8 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.Promise
 import scala.concurrent.duration._
 
@@ -21,7 +23,9 @@ import pekko.actor.{ Actor, ActorRef, Props }
 import pekko.stream.Attributes.inputBuffer
 import pekko.stream.Materializer
 import pekko.stream.testkit._
+import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl._
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.testkit.TestProbe
 
 object ActorRefBackpressureSinkSpec {
@@ -94,17 +98,25 @@ class ActorRefBackpressureSinkSpec extends StreamSpec {
       expectMsg(completeMessage)
     }
 
-    "cancel stream when actor terminates" in {
-      val fw = createActor(classOf[Fw])
-      val publisher =
-        TestSource[Int]()
-          .to(Sink.actorRefWithBackpressure(fw, initMessage, ackMessage, completeMessage, _ => failMessage))
+    "cancel stream without creating a failure message when the target actor terminates" in {
+      val target = TestProbe()
+      val failures = new AtomicInteger
+      assertAllStagesStopped {
+        val publisher = TestSource[Int]()
+          .to(Sink.actorRefWithBackpressure(target.ref, initMessage, ackMessage, completeMessage,
+            _ => {
+              failures.incrementAndGet()
+              failMessage
+            }))
           .run()
-          .sendNext(1)
-      expectMsg(initMessage)
-      expectMsg(1)
-      system.stop(fw)
-      publisher.expectCancellation()
+        target.expectMsg(initMessage)
+        target.reply(ackMessage)
+        publisher.sendNext(1)
+        target.expectMsg(1)
+        system.stop(target.ref)
+        publisher.expectCancellation()
+      }
+      failures.get() shouldBe 0
     }
 
     "send message only when backpressure received" in {
@@ -196,11 +208,11 @@ class ActorRefBackpressureSinkSpec extends StreamSpec {
       fw ! TriggerAckMessage
       expectNoMessage(200.millis) // Ack received but buffer empty
 
-      publisher.sendNext(2) // Buffer this value
-      fw ! TriggerAckMessage
+      publisher.sendNext(2)
       expectMsg(2)
 
       publisher.sendComplete()
+      fw ! TriggerAckMessage
       expectMsg(completeMessage)
     }
 
@@ -233,6 +245,47 @@ class ActorRefBackpressureSinkSpec extends StreamSpec {
       probe.expectMsg(initMessage)
       mat.shutdown()
       probe.expectMsg(failMessage)
+    }
+
+    for (element <- List(None, Some(42))) {
+      val outstanding = if (element.isEmpty) "initialization" else "the last element"
+      s"await acknowledgement of $outstanding after upstream completion" in {
+        val target = TestProbe()
+        assertAllStagesStopped {
+          val (publisher, upstreamDone) = TestSource[Int]()
+            .watchTermination(Keep.both)
+            .to(Sink.actorRefWithBackpressure(target.ref, initMessage, ackMessage, completeMessage, _ => failMessage))
+            .run()
+          target.expectMsg(initMessage)
+          val acknowledgements = target.lastSender
+          element.foreach { n =>
+            target.send(acknowledgements, ackMessage)
+            publisher.sendNext(n)
+            target.expectMsg(n)
+          }
+
+          publisher.sendComplete()
+          upstreamDone.futureValue shouldBe pekko.Done
+          target.expectNoMessage(200.millis)
+          target.send(acknowledgements, ackMessage)
+          target.expectMsg(completeMessage)
+        }
+      }
+    }
+
+    "signal upstream failure even when acknowledgement is outstanding" in {
+      val target = TestProbe()
+      val cause = TE("upstream failed")
+      val publisher = TestSource[Int]()
+        .to(Sink.actorRefWithBackpressure(target.ref, initMessage, ackMessage, completeMessage, identity[Throwable]))
+        .run()
+      target.expectMsg(initMessage)
+      target.reply(ackMessage)
+      publisher.sendNext(42)
+      target.expectMsg(42)
+
+      publisher.sendError(cause)
+      (target.expectMsg(cause) should be).theSameInstanceAs(cause)
     }
 
     "signal completion after last message has been acked" in {

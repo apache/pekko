@@ -15,8 +15,8 @@ package org.apache.pekko.stream.testkit.scaladsl
 
 import java.util.concurrent.TimeUnit.MILLISECONDS
 
-import scala.concurrent.{ Await, ExecutionContext }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, ExecutionContext }
 
 import org.apache.pekko
 import pekko.actor.{ ActorRef, ActorSystem }
@@ -126,24 +126,24 @@ object StreamTestKit {
   }
 
   private def appendShellSnapshot(builder: StringBuilder, shell: InterpreterSnapshot): Unit = {
-    builder.append("GraphInterpreterShell(\n  logics: [\n")
-    val logicsToPrint = shell.logics
-    logicsToPrint.foreach { logic =>
+    builder.append("GraphInterpreterShell(\n  logics: [")
+    val logics = shell.logics.iterator
+    while (logics.hasNext) {
+      val logic = logics.next()
       builder
-        .append("    ")
+        .append("\n    ")
         .append(logic.label)
         .append(" attrs: [")
         .append(logic.attributes.attributeList.mkString(", "))
-        .append("],\n")
+        .append("]")
+      if (logics.hasNext) builder.append(",")
     }
-    builder.setLength(builder.length - 2)
     shell match {
       case running: RunningInterpreter =>
-        builder.append("\n  ],\n  connections: [\n")
+        builder.append("\n  ],\n  connections: [")
         running.connections.foreach { connection =>
           builder
-            .append("    ")
-            .append("Connection(")
+            .append("\n    Connection(")
             .append(connection.asInstanceOf[ConnectionSnapshotImpl].id)
             .append(", ")
             .append(connection.in.label)
@@ -151,9 +151,8 @@ object StreamTestKit {
             .append(connection.out.label)
             .append(", ")
             .append(connection.state)
-            .append(")\n")
+            .append(")")
         }
-        builder.setLength(builder.length - 2)
 
       case _ =>
     }

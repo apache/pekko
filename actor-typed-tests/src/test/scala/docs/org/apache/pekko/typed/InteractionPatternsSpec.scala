@@ -22,6 +22,9 @@ import scala.util.Success
 import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
+import pekko.actor.NotInfluenceReceiveTimeout
+import pekko.actor.testkit.typed.scaladsl.ActorTestKit
+import pekko.actor.testkit.typed.scaladsl.ManualTime
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.typed.ActorRef
@@ -181,6 +184,77 @@ class InteractionPatternsSpec extends ScalaTestWithActorTestKit with AnyWordSpec
       probe.expectMessage(new URI("https://pekko.apache.org/docs/sv/"))
     }
 
+  }
+
+  "keep an idle session deadline through an adapted health check" in {
+    // #receive-timeout-adapter
+    object Session {
+      sealed trait Command
+      case object UserAction extends Command
+      case object CheckHealth extends Command with NotInfluenceReceiveTimeout
+      private final case class HealthSeen(status: String) extends Command with NotInfluenceReceiveTimeout
+      private case object Idle extends Command
+
+      final case class Check(replyTo: ActorRef[HealthReply])
+      final case class HealthReply(status: String)
+
+      def apply(service: ActorRef[Check], events: ActorRef[String]): Behavior[Command] =
+        Behaviors.setup { context =>
+          val adapter = context.messageAdapter[HealthReply](reply => HealthSeen(reply.status))
+          context.setReceiveTimeout(10.seconds, Idle)
+
+          Behaviors.receiveMessage {
+            case CheckHealth =>
+              service ! Check(adapter)
+              Behaviors.same
+            case HealthSeen(status) =>
+              events ! status
+              Behaviors.same
+            case UserAction =>
+              events ! "active"
+              Behaviors.same
+            case Idle =>
+              events ! "idle"
+              Behaviors.stopped
+          }
+        }
+    }
+    // #receive-timeout-adapter
+
+    val kit = ActorTestKit("IdleSessionExample", ManualTime.config)
+    val clock = ManualTime()(kit.system)
+    try {
+      val service = kit.createTestProbe[Session.Check]()
+      val events = kit.createTestProbe[String]()
+      for (active <- List(false, true)) {
+        val session = kit.spawn(Session(service.ref, events.ref))
+        session ! Session.CheckHealth
+        val check = service.receiveMessage()
+        clock.timePasses(6.seconds)
+        check.replyTo ! Session.HealthReply("healthy")
+        events.expectMessage("healthy")
+        if (active) {
+          session ! Session.UserAction
+          events.expectMessage("active")
+        }
+
+        // Wait for the previous turn to finish without moving its deadline.
+        session ! Session.CheckHealth
+        service.receiveMessage()
+        clock.timePasses(4.seconds)
+        if (active) {
+          session ! Session.CheckHealth
+          service.receiveMessage()
+          clock.timePasses(6.seconds)
+        }
+        events.expectMessage("idle")
+        events.expectTerminated(session)
+      }
+    } finally {
+      kit.shutdownTestKit()
+      // Drain the default one-second dispatcher shutdown and a possible reschedule.
+      clock.timePasses(2.seconds)
+    }
   }
 
   "contain a sample for scheduling messages to self" in {

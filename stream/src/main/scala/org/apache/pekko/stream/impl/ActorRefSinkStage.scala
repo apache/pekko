@@ -16,9 +16,9 @@ package org.apache.pekko.stream.impl
 import org.apache.pekko
 import pekko.actor.{ ActorRef, Terminated }
 import pekko.annotation.InternalApi
-import pekko.stream.{ AbruptStageTerminationException, Attributes, Inlet, SinkShape }
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, StageLogging }
+import pekko.stream.{ AbruptStageTerminationException, Attributes, Inlet, SinkShape }
 
 /**
  * INTERNAL API
@@ -46,6 +46,7 @@ final private[pekko] class ActorRefSinkStage[T](
       override def preStart(): Unit = {
         getStageActor {
           case (_, Terminated(`ref`)) =>
+            completionSignalled = true
             completeStage()
           case msg =>
             log.error("Unexpected message to stage actor {}", msg.getClass)

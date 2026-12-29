@@ -1,6 +1,15 @@
 ---
 project.description: Upgrade strategy for downstream libraries
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Downstream upgrade strategy
 
 When a new Pekko version is released, downstream projects (such as
@@ -14,7 +23,7 @@ wait for intermediate libraries to update.
 
 ## Patch versions
 
-When releasing a new patch version of Pekko (e.g. 1.1.0), we typically don't
+When releasing a new patch version of Pekko (e.g. 1.1.1), we typically don't
 immediately bump the Pekko version in satellite projects.
 
 The reason for this is this will make it more low-friction for users to update

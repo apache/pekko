@@ -15,6 +15,8 @@ package org.apache.pekko.persistence.typed.state.javadsl
 
 import java.util.Optional
 
+import scala.jdk.OptionConverters._
+
 import org.jspecify.annotations.Nullable
 
 import org.apache.pekko
@@ -30,8 +32,6 @@ import pekko.persistence.typed.SnapshotAdapter
 import pekko.persistence.typed.state.internal
 import pekko.persistence.typed.state.internal._
 import pekko.persistence.typed.state.scaladsl
-
-import scala.jdk.OptionConverters._
 
 import com.typesafe.config.Config
 
@@ -115,6 +115,19 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
   }
 
   /**
+   * API May Change: Override this and implement the [[ChangeEventHandler]] to store additional change event
+   * when the state is updated or deleted. The event can be used in Projections.
+   *
+   * The `DurableStateStore` plugin must implement
+   * [[pekko.persistence.state.javadsl.DurableStateUpdateWithChangeEventStore]].
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  protected def changeEventHandler(): ChangeEventHandler[? >: Command, ? >: State, ?] =
+    ChangeEventHandler.undefined[Command, State, Any]
+
+  /**
    * Override and define the `DurableStateStore` plugin id that this actor should use instead of the default.
    */
   def durableStateStorePluginId: String = ""
@@ -164,10 +177,21 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
       if (handler.isEmpty) behavior
       else behavior.receiveSignal(handler.handler)
 
+    val behaviorWithChangeEventHandler = changeEventHandler() match {
+      case h if (h eq null) || (h eq ChangeEventHandler.Undefined) => behaviorWithSignalHandler
+      case h                                                       =>
+        val changeHandler = h.asInstanceOf[ChangeEventHandler[Command, State, Any]]
+        behaviorWithSignalHandler.withChangeEventHandler(
+          scaladsl.ChangeEventHandler[Command, State, Any](
+            updateHandler = (previousState, newState, command) =>
+              changeHandler.updateHandler(previousState, newState, command),
+            deleteHandler = (previousState, command) => changeHandler.deleteHandler(previousState, command)))
+    }
+
     if (onPersistFailure.isPresent)
-      behaviorWithSignalHandler.onPersistFailure(onPersistFailure.get)
+      behaviorWithChangeEventHandler.onPersistFailure(onPersistFailure.get)
     else
-      behaviorWithSignalHandler
+      behaviorWithChangeEventHandler
   }
 
   /**

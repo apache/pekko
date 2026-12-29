@@ -15,7 +15,6 @@ package org.apache.pekko.stream.scaladsl
 
 import java.util.concurrent.ThreadLocalRandom.{ current => random }
 
-import scala.collection.immutable
 import scala.concurrent.Await
 import scala.concurrent.duration._
 
@@ -33,8 +32,8 @@ class FlowScanSpec extends StreamSpec("""
 
   "A Scan" must {
 
-    def scan(s: Source[Int, NotUsed], duration: Duration = remainingOrDefault): immutable.Seq[Int] =
-      Await.result(s.scan(0)(_ + _).runFold(immutable.Seq.empty[Int])(_ :+ _), duration)
+    def scan(s: Source[Int, NotUsed], duration: Duration = remainingOrDefault): Seq[Int] =
+      Await.result(s.scan(0)(_ + _).runFold(Seq.empty[Int])(_ :+ _), duration)
 
     "Scan" in {
       val v = Vector.fill(random.nextInt(100, 1000))(random.nextInt())
@@ -77,6 +76,16 @@ class FlowScanSpec extends StreamSpec("""
         .withAttributes(supervisionStrategy(Supervision.resumingDecider))
       Source(List(1, 3, -1, 5, 7)).via(scan).runWith(TestSink()).toStrict(3.seconds) should ===(
         Seq(0, 1, 4, 9, 16))
+    }
+
+    "retain the last accumulator when resuming after a null result" in {
+      val result = Source(List("a", "skip", "c"))
+        .scan("") { (acc, elem) =>
+          if (elem == "skip") null else acc + elem
+        }
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+      Await.result(result, remainingOrDefault) should ===(Seq("", "a", "ac"))
     }
 
     "scan normally for empty source" in {

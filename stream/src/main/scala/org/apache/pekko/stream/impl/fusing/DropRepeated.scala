@@ -20,10 +20,10 @@ package org.apache.pekko.stream.impl.fusing
 import scala.util.control.NonFatal
 
 import org.apache.pekko
-import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, Supervision }
 import pekko.stream.ActorAttributes.SupervisionStrategy
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, Supervision }
 import pekko.util.OptionVal
 
 private[pekko] final class DropRepeated[T](predicate: (T, T) => Boolean) extends GraphStage[FlowShape[T, T]] {
@@ -65,6 +65,7 @@ private[pekko] final class DropRepeated[T](predicate: (T, T) => Boolean) extends
           case OptionVal.None =>
             last = OptionVal.Some(elem)
             push(out, last.get)
+          case _ => // unreachable, OptionVal.Some and OptionVal.None cover all cases
         }
       }
 

@@ -16,9 +16,9 @@ package org.apache.pekko.stream.impl.fusing
 import java.util.concurrent.atomic.{ AtomicBoolean, AtomicReference }
 
 import scala.annotation.unchecked.uncheckedVariance
-import scala.concurrent.{ Future, Promise }
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.{ Future, Promise }
 import scala.util.Try
 
 import org.apache.pekko
@@ -26,13 +26,13 @@ import pekko.Done
 import pekko.actor.Cancellable
 import pekko.annotation.InternalApi
 import pekko.event.Logging
-import pekko.stream.{ Shape, _ }
 import pekko.stream.FlowMonitorState._
-import pekko.stream.impl.{ ContextPropagation, LinearTraversalBuilder, ReactiveStreamsCompliance }
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.StreamLayout._
+import pekko.stream.impl.{ ContextPropagation, LinearTraversalBuilder, ReactiveStreamsCompliance }
 import pekko.stream.scaladsl._
 import pekko.stream.stage._
+import pekko.stream.{ Shape, _ }
 
 /**
  * INTERNAL API
@@ -216,7 +216,10 @@ import pekko.stream.stage._
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
           super.onDownstreamFinish(cause)
-          monitor.set(Finished)
+          cause match {
+            case _: SubscriptionWithCancelException.NonFailureCancellation => monitor.set(Finished)
+            case ex                                                        => monitor.set(Failed(ex))
+          }
         }
 
         override def postStop(): Unit = {
@@ -451,7 +454,10 @@ import pekko.stream.stage._
       val logic = new GraphStageLogic(shape) with InHandler {
 
         override def preStart(): Unit = pull(in)
-        override def onPush(): Unit = pull(in)
+        override def onPush(): Unit = {
+          val _ = grab(in)
+          pull(in)
+        }
 
         override def onUpstreamFinish(): Unit = {
           super.onUpstreamFinish()

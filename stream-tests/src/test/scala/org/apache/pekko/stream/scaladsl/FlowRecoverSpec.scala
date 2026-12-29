@@ -42,6 +42,30 @@ class FlowRecoverSpec extends StreamSpec("""
         .expectComplete()
     }
 
+    "fail a null recovery result without waiting for demand" in {
+      val error = Source
+        .failed[String](ex)
+        .recover { case `ex` => null }
+        .runWith(TestSink[String]())
+        .expectSubscriptionAndError(signalDemand = false)
+
+      error shouldBe a[NullPointerException]
+      error.getMessage shouldBe "Element must not be null, rule 2.13"
+    }
+
+    "reject a null recovery result when downstream has requested an element" in {
+      val error = Source
+        .single("trigger")
+        .map[String](_ => throw ex)
+        .recover { case `ex` => null }
+        .runWith(TestSink[String]())
+        .request(1)
+        .expectError()
+
+      error shouldBe a[NullPointerException]
+      error.getMessage shouldBe "Element must not be null, rule 2.13"
+    }
+
     "failed stream if handler is not for such exception type" in {
       Source(1 to 3)
         .map { a =>

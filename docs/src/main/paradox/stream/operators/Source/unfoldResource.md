@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.unfoldResource
 
 Wrap any resource that can be opened, queried for next element (in a blocking way) and closed using three distinct functions into a source.
@@ -12,6 +21,8 @@ Wrap any resource that can be opened, queried for next element (in a blocking wa
 ## Description
 
 `Source.unfoldResource` allows us to safely extract stream elements from blocking resources by providing it with three functions: 
+
+![Source.unfoldResource marble diagram](../../../images/operators/Source/unfoldResource.svg)
 
 1. `create`: Open or create the resource
 1. `read`: Fetch the next element or signal that we reached the end of the stream by returning a @java[`Optional.empty`]@scala[`None`]
@@ -47,7 +58,20 @@ Java
 
 If the resource produces more than one element at a time, combining `unfoldResource` with 
 @scala[`mapConcat(identity)`]@java[`mapConcat(elems -> elems)`] will give you a stream of individual elements.
-See @ref:[mapConcat](../Source-or-Flow/mapConcat.md)) for details.
+See @ref:[mapConcat](../Source-or-Flow/mapConcat.md) for details.
+
+@@@div { .group-java }
+
+### Reading a finite blocking queue
+
+When a `BlockingQueue` is temporarily empty, `take()` waits for an entry. To signal the end of the
+stream, put `Optional.empty()` after the last value. Here each run gets a fresh, preloaded queue
+and collects `[A, B, A, C]`. The close function does nothing because `ArrayBlockingQueue` has no
+close method.
+
+@@snip [SourceTest.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/SourceTest.java) { #unfold-resource-queue }
+
+@@@
 
 ## Reactive Streams semantics
 

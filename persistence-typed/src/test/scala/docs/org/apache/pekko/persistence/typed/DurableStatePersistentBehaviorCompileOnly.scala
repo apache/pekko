@@ -22,7 +22,6 @@ import pekko.persistence.typed.state.scaladsl.Effect
 
 //#structure
 //#behavior
-import org.apache.pekko
 import pekko.persistence.typed.state.scaladsl.DurableStateBehavior
 import pekko.persistence.typed.PersistenceId
 
@@ -116,7 +115,6 @@ object DurableStatePersistentBehaviorCompileOnly {
 
   object BehaviorWithContext {
     // #actor-context
-    import org.apache.pekko
     import pekko.persistence.typed.state.scaladsl.Effect
     import pekko.persistence.typed.state.scaladsl.DurableStateBehavior.CommandHandler
 
@@ -142,6 +140,35 @@ object DurableStatePersistentBehaviorCompileOnly {
         commandHandler = (state, cmd) => throw new NotImplementedError("TODO: process the command & return an Effect"))
         .withTag("tag1")
     // #tagging
+  }
+
+  object WithChangeHandler {
+    // #changeHandler
+    import pekko.persistence.typed.state.scaladsl.ChangeEventHandler
+
+    sealed trait Command
+    final case class State(items: Set[String])
+
+    sealed trait ChangeEvent
+    final case class ItemsChanged(addedItems: Set[String], removedItems: Set[String]) extends ChangeEvent
+
+    val changeEventHandler = ChangeEventHandler[Command, State, ChangeEvent](
+      updateHandler = { (previousState, newState, command) =>
+        ItemsChanged(
+          addedItems = newState.items.diff(previousState.items),
+          removedItems = previousState.items.diff(newState.items))
+      },
+      deleteHandler = { (previousState, command) =>
+        ItemsChanged(addedItems = Set.empty, removedItems = previousState.items)
+      })
+
+    def apply(): Behavior[Command] =
+      DurableStateBehavior[Command, State](
+        persistenceId = PersistenceId.ofUniqueId("abc"),
+        emptyState = State(Set.empty),
+        commandHandler = (state, cmd) => throw new NotImplementedError("TODO: process the command & return an Effect"))
+        .withChangeEventHandler(changeEventHandler)
+    // #changeHandler
   }
 
   object WrapBehavior {

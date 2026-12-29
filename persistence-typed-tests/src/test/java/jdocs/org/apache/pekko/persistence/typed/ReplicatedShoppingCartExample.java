@@ -71,7 +71,7 @@ interface ReplicatedShoppingCartExample {
     public static Behavior<Command> create(
         String entityId, ReplicaId replicaId, Set<ReplicaId> allReplicas) {
       return ReplicatedEventSourcing.commonJournalConfig(
-          new ReplicationId("blog", entityId, replicaId),
+          new ReplicationId("cart", entityId, replicaId),
           allReplicas,
           PersistenceTestKitReadJournal.Identifier(),
           ShoppingCart::new);

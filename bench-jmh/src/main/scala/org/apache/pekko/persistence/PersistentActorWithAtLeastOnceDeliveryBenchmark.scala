@@ -18,8 +18,8 @@ import java.io.File
 import scala.concurrent.duration._
 
 import org.apache.commons.io.FileUtils
-import org.openjdk.jmh.annotations._
 import org.openjdk.jmh.annotations.Scope
+import org.openjdk.jmh.annotations._
 
 import org.apache.pekko
 import pekko.actor._
@@ -29,12 +29,11 @@ import pekko.testkit.TestProbe
 @BenchmarkMode(Array(Mode.Throughput))
 class PersistentActorWithAtLeastOnceDeliveryBenchmark {
 
-  val config = PersistenceSpec.config("leveldb", "benchmark")
+  val config = PersistenceSpec.config("rocksdb-test", "benchmark")
 
   lazy val storageLocations =
     List(
-      "pekko.persistence.journal.leveldb.dir",
-      "pekko.persistence.journal.leveldb-shared.store.dir",
+      "pekko.persistence.journal.rocksdb-test.dir",
       "pekko.persistence.snapshot-store.local.dir").map(s => new File(system.settings.config.getString(s)))
 
   var system: ActorSystem = _

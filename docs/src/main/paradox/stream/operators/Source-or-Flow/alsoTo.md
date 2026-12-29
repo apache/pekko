@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # alsoTo
 
 Attaches the given `Sink` to this `Flow`, meaning that elements that pass through this `Flow` will also be sent to the `Sink`.
@@ -13,6 +22,8 @@ Attaches the given `Sink` to this `Flow`, meaning that elements that pass throug
 ## Description
 
 Attaches the given `Sink` to this `Flow`, meaning that elements that pass through this `Flow` will also be sent to the `Sink`.
+
+![alsoTo marble diagram](../../../images/operators/alsoTo.svg)
 
 By default, cancellation or failure of the attached `Sink` cancels the main stream. The `alsoTo` overload with
 `propagateCancellation = false` can be used when the attached `Sink` is a best-effort side sink, such as logging or

@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.{ nowarn, tailrec }
 import scala.collection.mutable.ListBuffer
-import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ Await, Promise }
 import scala.util.Success
 import scala.util.control.NoStackTrace
 
@@ -33,16 +33,26 @@ import com.google.common.jimfs.{ Configuration, Jimfs }
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterializer, Attributes, SystemMaterializer }
 import pekko.stream.ActorAttributes.supervisionStrategy
 import pekko.stream.Supervision.{ restartingDecider, resumingDecider, stoppingDecider }
-import pekko.stream.impl.{ PhasedFusingActorMaterializer, StreamSupervisor }
-import pekko.stream.impl.StreamSupervisor.Children
-import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
-import pekko.stream.testkit.Utils.{ assertDispatcher, TE, UnboundedMailboxConfig }
+import pekko.stream.impl.fusing.GraphInterpreter
+import pekko.stream.testkit.Utils.{ TE, UnboundedMailboxConfig, assertDispatcher }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
+import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
+import pekko.stream.{ AbruptTerminationException, ActorAttributes, ActorMaterializer, Attributes }
 import pekko.testkit.{ EventFilter, TestDuration }
 import pekko.util.ByteString
+
+// Keep the named mappers separate from the creator and closer in MaterializerStateSpec.
+private[stream] object ResourceMapperFixtures {
+  object ScalaMapper extends Function2[Int, Int, Int] {
+    override def apply(resource: Int, element: Int): Int = resource + element
+  }
+
+  object JavaMapper extends pekko.japi.function.Function2[Int, Int, Int] {
+    override def apply(resource: Int, element: Int): Int = resource + element
+  }
+}
 
 class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
 
@@ -85,6 +95,33 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       }
     }
     loop(ListBuffer.empty, maxCount).result()
+  }
+
+  private def checkDispatcher(expected: String, attributes: Option[Attributes] = None) = {
+    val closed = Promise[Done]()
+    val source = TestSource[Int]()
+      .mapWithResource(() => newBufferedReader())(
+        // Capture the interpreter running this mapper instead of matching a stream actor by name.
+        (reader, count) => (readLines(reader, count), GraphInterpreter.currentInterpreter.context),
+        reader => {
+          reader.close()
+          closed.success(Done)
+          None
+        })
+    val (pub, sub) = attributes.fold(source)(source.withAttributes).toMat(TestSink())(Keep.both).run()
+    val subscription = sub.expectSubscription()
+    val ref = try {
+      subscription.request(1)
+      pub.sendNext(1)
+      val (lines, actor) = sub.expectNext()
+      lines shouldBe List(manyLinesArray.head)
+      assertDispatcher(actor, expected)
+      watch(actor)
+    } finally subscription.cancel()
+
+    pub.expectCancellation()
+    expectTerminated(ref)
+    closed.future.futureValue shouldBe Done
   }
 
   "MapWithResource" must {
@@ -213,47 +250,12 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
     }
 
     "use dedicated blocking-io-dispatcher by default" in {
-      val p = Source
-        .single(1)
-        .mapWithResource(() => newBufferedReader())((reader, _) => Option(reader.readLine()),
-          reader => {
-            reader.close()
-            None
-          })
-        .runWith(TestSink())
-
-      SystemMaterializer(system).materializer
-        .asInstanceOf[PhasedFusingActorMaterializer]
-        .supervisor
-        .tell(StreamSupervisor.GetChildren, testActor)
-      val ref = expectMsgType[Children].children.find(_.path.toString contains "mapWithResource").get
-      try assertDispatcher(ref, ActorAttributes.IODispatcher.dispatcher)
-      finally p.cancel()
+      checkDispatcher(ActorAttributes.IODispatcher.dispatcher)
     }
 
     "allow overriding the default dispatcher" in {
-      val p = Source
-        .single(1)
-        .mapWithResource(() => newBufferedReader())(
-          (reader, _) => Option(reader.readLine()),
-          reader => {
-            reader.close()
-            None
-          })
-        .withAttributes(
-          Attributes.name("mapWithResourceCustomDispatcher") and
-          ActorAttributes.dispatcher("pekko.actor.default-dispatcher")
-        )
-        .runWith(TestSink())
-
-      SystemMaterializer(system).materializer
-        .asInstanceOf[PhasedFusingActorMaterializer]
-        .supervisor
-        .tell(StreamSupervisor.GetChildren, testActor)
-      val ref = expectMsgType[Children].children
-        .find(_.path.toString contains "mapWithResourceCustomDispatcher").get
-      try assertDispatcher(ref, "pekko.actor.default-dispatcher")
-      finally p.cancel()
+      val dispatcher = "pekko.actor.default-dispatcher"
+      checkDispatcher(dispatcher, Some(ActorAttributes.dispatcher(dispatcher)))
     }
 
     "fail when create throws exception" in {
@@ -324,6 +326,45 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         probe.expectError(TE("boom"))
       }
       closedCounter.get() should ===(1)
+    }
+
+    "emit close results on restart and completion without retrying the failed input" in {
+      def check(supervision: Attributes, expectedLifecycle: List[String], expectedOutput: List[String]): Unit = {
+        val lifecycle = ListBuffer.empty[String]
+        val inputs = ListBuffer.empty[Int]
+        var nextId = 0
+        var failOnce = true
+        val result = Source(List(1, 2, 3))
+          .mapWithResource(() => {
+            nextId += 1
+            lifecycle += s"open $nextId"
+            nextId
+          })(
+            (id, input) => {
+              inputs += input
+              if (input == 2 && failOnce) {
+                failOnce = false
+                throw TE("mapper failed")
+              }
+              s"$id:$input"
+            },
+            id => {
+              lifecycle += s"close $id"
+              Some(s"close-$id")
+            })
+          .addAttributes(supervision)
+          .runWith(Sink.seq)
+
+        result.futureValue shouldBe expectedOutput
+        inputs.toList shouldBe List(1, 2, 3)
+        lifecycle.toList shouldBe expectedLifecycle
+      }
+
+      check(supervisionStrategy(resumingDecider), List("open 1", "close 1"), List("1:1", "1:3", "close-1"))
+      check(
+        supervisionStrategy(restartingDecider),
+        List("open 1", "close 1", "open 2", "close 2"),
+        List("1:1", "close-1", "2:3", "close-2"))
     }
 
     "will close the resource when upstream complete" in {
@@ -416,7 +457,7 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       val promise = Promise[Done]()
       val created = Promise[Done]()
       val matVal = Source
-        .single(1)
+        .maybe[Int]
         .mapWithResource(() => {
           created.trySuccess(Done)
           newBufferedReader()
@@ -429,6 +470,7 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         .mapConcat(identity)
         .runWith(Sink.never)(mat)
       Await.result(created.future, 3.seconds.dilated) shouldBe Done
+      promise.isCompleted shouldBe false
       mat.shutdown()
       matVal.failed.futureValue shouldBe an[AbruptTerminationException]
       Await.result(promise.future, 3.seconds.dilated) shouldBe Done
@@ -531,10 +573,11 @@ class FlowMapWithResourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         }
       }
       val matVal = Source
-        .single(1)
+        .maybe[Int]
         .mapWithResource(create, (_: AutoCloseable, count) => count)
         .runWith(Sink.never)(mat)
       Await.result(created.future, 3.seconds.dilated) shouldBe Done
+      closedCounter.get shouldBe 0
       mat.shutdown()
       matVal.failed.futureValue shouldBe an[AbruptTerminationException]
       Await.result(promise.future, 3.seconds.dilated) shouldBe Done

@@ -15,17 +15,13 @@ package org.apache.pekko.persistence.query.typed.scaladsl
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.annotation.ApiMayChange
 import pekko.persistence.query.scaladsl.ReadJournal
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.stream.scaladsl.Source
 
 /**
  * A plugin may optionally support this query by implementing this trait.
- *
- * API May Change
  */
-@ApiMayChange
 trait CurrentEventsByPersistenceIdTypedQuery extends ReadJournal {
 
   /**

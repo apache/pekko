@@ -1,7 +1,16 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Persistence - Building a storage backend 
 
 Storage backends for journals and snapshot stores are pluggable in the Pekko persistence extension.
-This documentation described how to build a new storage backend.
+This documentation describes how to build a new storage backend.
 
 Applications can provide their own plugins by implementing a plugin API and activating them by configuration.
 Plugin development requires the following imports:
@@ -98,15 +107,17 @@ Don't run snapshot store tasks/futures on the system default dispatcher, since t
 
 In order to help developers build correct and high quality storage plugins, we provide a Technology Compatibility Kit ([TCK](https://en.wikipedia.org/wiki/Technology_Compatibility_Kit) for short).
 
-The TCK is usable from Java as well as Scala projects. To test your implementation (independently of language) you need to include the pekko-persistence-tck dependency:
+For Java and Scala plugins, add `pekko-persistence-tck` as a test dependency.
+The Pekko BOM does not manage the TCK version, so specify the same version as `pekko-persistence`.
+Use the test classpath rather than the module path because these two artifacts share packages.
 
 @@dependency[sbt,Maven,Gradle] {
-  bomGroup=org.apache.pekko bomArtifact=pekko-bom_$scala.binary.version$ bomVersionSymbols=PekkoVersion
   symbol1=PekkoVersion
   value1="$pekko.version$"
   group="org.apache.pekko"
   artifact="pekko-persistence-tck_$scala.binary.version$"
   version=PekkoVersion
+  scope="test"
 }
 
 To include the Journal TCK tests in your test suite simply extend the provided @scala[`JournalSpec`]@java[`JavaJournalSpec`]:

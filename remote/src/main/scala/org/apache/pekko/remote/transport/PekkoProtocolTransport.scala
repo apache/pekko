@@ -14,17 +14,17 @@
 package org.apache.pekko.remote.transport
 
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.annotation.nowarn
 import scala.collection.immutable
-import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Future, Promise }
 import scala.util.control.NonFatal
 
 import org.apache.pekko
-import pekko.{ OnlyCauseStackTrace, PekkoException }
-import pekko.actor._
 import pekko.actor.SupervisorStrategy.Stop
+import pekko.actor._
 import pekko.dispatch.{ RequiresMessageQueue, UnboundedMessageQueueSemantics }
 import pekko.event.LoggingAdapter
 import pekko.pattern.pipe
@@ -37,6 +37,7 @@ import pekko.remote.transport.ProtocolStateActor._
 import pekko.remote.transport.Transport._
 import pekko.util.ByteString
 import pekko.util.Helpers.Requiring
+import pekko.{ OnlyCauseStackTrace, PekkoException }
 
 import com.typesafe.config.Config
 
@@ -232,10 +233,12 @@ private[remote] class PekkoProtocolHandle(
     val readHandlerPromise: Promise[HandleEventListener],
     _wrappedHandle: AssociationHandle,
     val handshakeInfo: HandshakeInfo,
-    private val stateActor: ActorRef,
+    private[remote] val stateActor: ActorRef,
     private val codec: PekkoPduCodec,
     override val addedSchemeIdentifier: String)
     extends AbstractTransportAdapterHandle(_localAddress, _remoteAddress, _wrappedHandle, addedSchemeIdentifier) {
+
+  private[remote] var inboundMessageDispatched = new AtomicBoolean(false)
 
   override def write(payload: ByteString): Boolean = wrappedHandle.write(codec.constructPayload(payload))
 
@@ -283,6 +286,8 @@ private[remote] object ProtocolStateActor {
 
   final case class HandleListenerRegistered(listener: HandleEventListener) extends NoSerializationVerificationNeeded
 
+  private case object RetryInboundAssociate extends NoSerializationVerificationNeeded
+
   sealed trait ProtocolStateData
   trait InitialProtocolStateData extends ProtocolStateData
 
@@ -302,6 +307,13 @@ private[remote] object ProtocolStateActor {
   // The underlying transport is associated, but the handshake of the Pekko protocol is not yet finished
   final case class InboundUnassociated(associationListener: AssociationEventListener, wrappedHandle: AssociationHandle)
       extends InitialProtocolStateData
+
+  // Inbound Associate received, retrying sending Associate reply while underlying channel is backpressured
+  private final case class InboundAssociateRetry(
+      associationListener: AssociationEventListener,
+      wrappedHandle: AssociationHandle,
+      handshakeInfo: HandshakeInfo)
+      extends ProtocolStateData
 
   // Both transports are associated, but the handler for the handle has not yet been provided
   final case class AssociatedWaitHandler(
@@ -406,15 +418,17 @@ private[remote] class ProtocolStateActor(
 
   val localAddress = localHandshakeInfo.origin
   val handshakeTimerKey = "handshake-timer"
+  private var outboundAssociateFuture: Option[Future[AssociationHandle]] = None
 
   initialData match {
     case d: OutboundUnassociated =>
-      d.transport.associate(d.remoteAddress).map(Handle(_)).pipeTo(self)
+      val assocFuture = d.transport.associate(d.remoteAddress)
+      outboundAssociateFuture = Some(assocFuture)
+      assocFuture.map(Handle(_)).pipeTo(self)
       startWith(Closed, d)
 
     case d: InboundUnassociated =>
       d.wrappedHandle.readHandlerPromise.success(ActorHandleEventListener(self))
-      initHandshakeTimer()
       startWith(WaitHandshake, d)
 
     case _ => throw new IllegalStateException() // won't happen, compiler exhaustiveness check pleaser
@@ -442,7 +456,30 @@ private[remote] class ProtocolStateActor(
           "associate-retry",
           Handle(wrappedHandle),
           RARP(context.system).provider.remoteSettings.BackoffPeriod)
+        stay().using(OutboundUnderlyingAssociated(statusPromise, wrappedHandle))
+      }
+
+    case Event(Handle(wrappedHandle), _: OutboundUnderlyingAssociated) =>
+      if (sendAssociate(wrappedHandle, localHandshakeInfo)) {
+        failureDetector.heartbeat()
+        initHeartbeatTimer()
+        goto(WaitHandshake)
+      } else {
+        // Underlying transport was busy -- Associate could not be sent
+        startSingleTimer(
+          "associate-retry",
+          Handle(wrappedHandle),
+          RARP(context.system).provider.remoteSettings.BackoffPeriod)
         stay()
+      }
+
+    case Event(Disassociated(info), _: OutboundUnderlyingAssociated) =>
+      stop(FSM.Failure(info))
+
+    case Event(InboundPayload(p), _: OutboundUnderlyingAssociated) =>
+      decodePdu(p) match {
+        case Disassociate(info) => stop(FSM.Failure(info))
+        case _                  => stay()
       }
 
     case Event(DisassociateUnderlying(_), _) =>
@@ -454,6 +491,12 @@ private[remote] class ProtocolStateActor(
       statusPromise.failure(new TimeoutException(errMsg))
       stop(FSM.Failure(TimeoutReason(errMsg)))
 
+    case Event(HandshakeTimer, OutboundUnderlyingAssociated(statusPromise, _)) =>
+      val errMsg = "No response from remote for outbound association. Associate timed out after " +
+        s"[${settings.HandshakeTimeout.toMillis} ms]."
+      statusPromise.tryFailure(new TimeoutException(errMsg))
+      stop(FSM.Failure(TimeoutReason(errMsg)))
+
     case _ => stay()
 
   }
@@ -462,6 +505,9 @@ private[remote] class ProtocolStateActor(
   when(WaitHandshake) {
     case Event(Disassociated(info), _) =>
       stop(FSM.Failure(info))
+
+    case Event(DisassociateUnderlying(_), _) =>
+      stop()
 
     case Event(InboundPayload(p), OutboundUnderlyingAssociated(statusPromise, wrappedHandle)) =>
       decodePdu(p) match {
@@ -502,17 +548,25 @@ private[remote] class ProtocolStateActor(
         // After receiving Disassociate we MUST NOT send back a Disassociate (loop)
         case Disassociate(info) => stop(FSM.Failure(info))
 
-        // Incoming association -- implicitly ACK by a heartbeat
+        // Incoming association -- reply with Associate before entering Open
         case Associate(info) =>
-          sendAssociate(wrappedHandle, localHandshakeInfo)
-          failureDetector.heartbeat()
-          initHeartbeatTimer()
-          cancelTimer(handshakeTimerKey)
-          goto(Open).using(
-            AssociatedWaitHandler(
-              notifyInboundHandler(wrappedHandle, info, associationHandler),
-              wrappedHandle,
-              immutable.Queue.empty))
+          if (sendAssociate(wrappedHandle, localHandshakeInfo)) {
+            failureDetector.heartbeat()
+            initHeartbeatTimer()
+            cancelTimer(handshakeTimerKey)
+            goto(Open).using(
+              AssociatedWaitHandler(
+                notifyInboundHandler(wrappedHandle, info, associationHandler),
+                wrappedHandle,
+                immutable.Queue.empty))
+          } else {
+            // Underlying transport was busy -- Associate reply could not be sent yet
+            startSingleTimer(
+              "associate-retry",
+              RetryInboundAssociate,
+              RARP(context.system).provider.remoteSettings.BackoffPeriod)
+            stay().using(InboundAssociateRetry(associationHandler, wrappedHandle, info))
+          }
 
         // Got a stray message -- explicitly reset the association (force remote endpoint to reassociate)
         case msg =>
@@ -524,6 +578,40 @@ private[remote] class ProtocolStateActor(
           sendDisassociate(wrappedHandle, Unknown)
           stop()
 
+      }
+
+    case Event(RetryInboundAssociate, InboundAssociateRetry(associationHandler, wrappedHandle, info)) =>
+      if (sendAssociate(wrappedHandle, localHandshakeInfo)) {
+        failureDetector.heartbeat()
+        initHeartbeatTimer()
+        cancelTimer(handshakeTimerKey)
+        goto(Open).using(
+          AssociatedWaitHandler(
+            notifyInboundHandler(wrappedHandle, info, associationHandler),
+            wrappedHandle,
+            immutable.Queue.empty))
+      } else {
+        startSingleTimer(
+          "associate-retry",
+          RetryInboundAssociate,
+          RARP(context.system).provider.remoteSettings.BackoffPeriod)
+        stay()
+      }
+
+    case Event(InboundPayload(p), InboundAssociateRetry(_, wrappedHandle, _)) =>
+      decodePdu(p) match {
+        case Disassociate(info) => stop(FSM.Failure(info))
+        case Heartbeat          =>
+          failureDetector.heartbeat()
+          stay()
+        case msg =>
+          if (log.isDebugEnabled)
+            log.debug(
+              "Sending disassociate to [{}] because unexpected message of type [{}] was received while retrying Associate reply",
+              wrappedHandle,
+              msg.getClass.getName)
+          sendDisassociate(wrappedHandle, Unknown)
+          stop()
       }
 
     case Event(HandshakeTimer, OutboundUnderlyingAssociated(_, wrappedHandle)) =>
@@ -539,6 +627,18 @@ private[remote] class ProtocolStateActor(
           s"[${settings.HandshakeTimeout.toMillis} ms].")))
 
     case Event(HandshakeTimer, InboundUnassociated(_, wrappedHandle)) =>
+      if (log.isDebugEnabled)
+        log.debug(
+          "Sending disassociate to [{}] because handshake timed out for inbound association after [{}] ms.",
+          wrappedHandle,
+          settings.HandshakeTimeout.toMillis)
+
+      sendDisassociate(wrappedHandle, Unknown)
+      stop(
+        FSM.Failure(TimeoutReason("No response from remote for inbound association. Handshake timed out after " +
+          s"[${settings.HandshakeTimeout.toMillis} ms].")))
+
+    case Event(HandshakeTimer, InboundAssociateRetry(_, wrappedHandle, _)) =>
       if (log.isDebugEnabled)
         log.debug(
           "Sending disassociate to [{}] because handshake timed out for inbound association after [{}] ms.",
@@ -650,6 +750,11 @@ private[remote] class ProtocolStateActor(
         case FSM.Failure(info: DisassociateInfo) => disassociateException(info)
         case _                                   => new PekkoProtocolException("Transport disassociated before handshake finished")
       })
+      val disassociateReason = disassociationReason(reason)
+      val actorLog = log
+      outboundAssociateFuture.foreach(_.foreach { handle =>
+        handle.disassociate(disassociateReason, actorLog)
+      })
 
     case StopEvent(reason, _, OutboundUnderlyingAssociated(statusPromise, wrappedHandle)) =>
       statusPromise.tryFailure(reason match {
@@ -683,6 +788,9 @@ private[remote] class ProtocolStateActor(
       wrappedHandle.disassociate(disassociationReason(reason), log)
 
     case StopEvent(reason, _, InboundUnassociated(_, wrappedHandle)) =>
+      wrappedHandle.disassociate(disassociationReason(reason), log)
+
+    case StopEvent(reason, _, InboundAssociateRetry(_, wrappedHandle, _)) =>
       wrappedHandle.disassociate(disassociationReason(reason), log)
 
   }

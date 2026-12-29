@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # intersperse
 
 Intersperse stream with provided element similar to `List.mkString`.
@@ -13,6 +22,8 @@ Intersperse stream with provided element similar to `List.mkString`.
 ## Description
 
 Intersperse stream with provided element similar to `List.mkString`. It can inject start and end marker elements to stream.
+
+![intersperse marble diagram](../../../images/operators/intersperse.svg)
 
 ## Example
 

@@ -16,19 +16,21 @@ package org.apache.pekko.stream.scaladsl
 import java.util.concurrent.{ CompletionStage, TimeUnit }
 
 import scala.annotation.nowarn
+import scala.jdk.CollectionConverters._
 
 import org.apache.pekko
-import pekko.{ Done, NotUsed }
 import pekko.actor.ActorSystem
 import pekko.dispatch.Dispatchers
-import pekko.stream._
 import pekko.stream.ActorAttributes.Dispatcher
 import pekko.stream.Attributes._
+import pekko.stream._
 import pekko.stream.javadsl
 import pekko.stream.snapshot.MaterializerState
 import pekko.stream.stage._
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.TestKit
+import pekko.{ Done, NotUsed }
 
 import com.typesafe.config.ConfigFactory
 
@@ -270,6 +272,23 @@ class AttributesSpec
       leastSpecificWhatever shouldBe None
     }
 
+    "apply each runnable graph attribute once" in {
+      val attributes =
+        Source
+          .fromMaterializer((_, inherited) => Source.single(inherited))
+          .withAttributes(Attributes.name("stage") and whateverAttribute("shared") and whateverAttribute("stage"))
+          .toMat(Sink.head)(Keep.right)
+          .withAttributes(Attributes.name("root") and whateverAttribute("shared") and whateverAttribute("root"))
+          .run()
+          .futureValue
+
+      val expected = List("stage", "shared", "root", "shared").map(WhateverAttribute.apply)
+      (attributes.nameLifted,
+        attributes.filtered[WhateverAttribute],
+        attributes.getAttributeList(classOf[WhateverAttribute]).asScala.toList) shouldBe
+      ((Some("root-stage"), expected, expected))
+    }
+
     "not replace stage specific attributes with attributes on surrounding composite source" in {
       val attributes = Source
         .fromGraph(new AttributesSource(Attributes.name("original-name")))
@@ -302,6 +321,27 @@ class AttributesSpec
 
       val leastSpecificName = attributes.getFirst[Name]
       leastSpecificName shouldBe Some(Name("whole-graph"))
+    }
+
+    "apply the attributes of an imported composite-backed source once" in {
+      val leaf = Source
+        .fromMaterializer((_, inherited) => Source.single(inherited))
+        .withAttributes(Attributes.name("leaf") and whateverAttribute("shared") and whateverAttribute("leaf"))
+      val composite = Source
+        .fromGraph(GraphDSL.create() { builder => builder.add(leaf) })
+        .withAttributes(Attributes.name("composite") and whateverAttribute("shared") and whateverAttribute("composite"))
+      val graph = RunnableGraph.fromGraph(GraphDSL.createGraph(Sink.head[Attributes]) { implicit builder => sink =>
+        import GraphDSL.Implicits._
+        builder.add(composite) ~> sink
+        ClosedShape
+      })
+      val attributes = graph.run().futureValue
+
+      val expected = List("leaf", "shared", "composite", "shared").map(WhateverAttribute.apply)
+      val javaValues =
+        attributes.getAttributeList(classOf[WhateverAttribute]).toArray(Array.empty[WhateverAttribute]).toList
+      (attributes.nameLifted, attributes.filtered[WhateverAttribute], javaValues) shouldBe
+      ((Some("composite-leaf"), expected, expected))
     }
 
     "use the initial attributes for dispatcher" in {
@@ -399,6 +439,7 @@ class AttributesSpec
   }
 
   "attributes on a Flow" must {
+    import scala.concurrent.Promise
 
     "make the attributes on fromGraph(flow-stage) Flow behave the same as the stage itself" in {
       val attributes =
@@ -481,79 +522,53 @@ class AttributesSpec
       }
     }
 
-    "get input buffer size from surrounding .addAttributes (wrapping)" in {
-      val materializer = Materializer(system) // for isolation
+    def checkIsolatedInputBuffer(source: Source[Int, Promise[Option[Int]]]): Unit = {
+      // Keep an unrelated stream running so a snapshot of the default materializer cannot pass.
+      val (finishControl, control) = Source.maybe[Int]
+        .prepend(Source.single(1))
+        .toMat(TestSink[Int]())(Keep.both)
+        .run()(SystemMaterializer(system).materializer)
+
       try {
-        val (sourcePromise, complete) = Source.maybe
-          .viaMat(Flow[Int]
-            .map { n =>
-              // something else than identity so it's not optimized away
-              n
+        control.request(2).expectNext(1)
+        val isolated = Materializer(system)
+        try {
+          val (sourcePromise, complete) = source.toMat(Sink.ignore)(Keep.both).run()(isolated)
+          try {
+            awaitAssert {
+              val islands = MaterializerState.streamSnapshots(isolated).futureValue
+              islands should have size 2
+              val byDispatcher =
+                islands.groupBy(_.activeInterpreters.head.logics.head.attributes.mandatoryAttribute[Dispatcher])
+              val blocking = Dispatcher(Dispatchers.DefaultBlockingDispatcherId)
+              byDispatcher.keySet shouldBe Set(Dispatcher(settings.dispatcher), blocking)
+
+              val logics = byDispatcher(blocking).head.activeInterpreters.head.logics
+              val boundary = logics.find(_.label.startsWith("BatchingActorInputBoundary")).get
+              boundary.label should include("fill=0/1,")
             }
-            .async(Dispatchers.DefaultBlockingDispatcherId))(Keep.left)
-          .addAttributes(Attributes.inputBuffer(1, 1))
-          .toMat(Sink.ignore)(Keep.both)
-          .run()(SystemMaterializer(system).materializer)
+          } finally sourcePromise.trySuccess(None)
+          complete.futureValue shouldBe Done
+        } finally isolated.shutdown()
 
-        val snapshot = awaitAssert {
-          val snapshot = MaterializerState.streamSnapshots(system).futureValue
-          snapshot should have size 2 // two stream "islands", one on blocking dispatcher and one on default
-          snapshot
-        }
+        finishControl.success(Some(2))
+        control.expectNext(2).expectComplete()
+      } finally finishControl.trySuccess(None)
+    }
 
-        val islandByDispatcher =
-          snapshot.groupBy(_.activeInterpreters.head.logics.head.attributes.mandatoryAttribute[Dispatcher])
+    "get input buffer size from surrounding .addAttributes (wrapping)" in {
+      val source = Source.maybe[Int]
+        .via(Flow[Int].map(n => n).async(Dispatchers.DefaultBlockingDispatcherId))
+        .addAttributes(Attributes.inputBuffer(1, 1))
 
-        val logicsOnBlocking =
-          islandByDispatcher(Dispatcher(Dispatchers.DefaultBlockingDispatcherId)).head.activeInterpreters.head.logics
-        val blockingInputBoundary = logicsOnBlocking.find(_.label.startsWith("BatchingActorInputBoundary")).get
-        blockingInputBoundary.label should include("fill=0/1,") // dodgy but see no other way to inspect from snapshot
-
-        sourcePromise.success(None)
-        complete.futureValue // block until stream completes
-      } finally {
-        materializer.shutdown()
-      }
+      checkIsolatedInputBuffer(source)
     }
 
     "get input buffer size from async(dispatcher, inputBufferSize)" in {
-      val materializer = Materializer(system) // for isolation
-      try {
-        val (sourcePromise, complete) = Source.maybe
-          .viaMat(Flow[Int]
-            .map { n =>
-              // something else than identity so it's not optimized away
-              n
-            }
-            .async(Dispatchers.DefaultBlockingDispatcherId, 1))(Keep.left)
-          .toMat(Sink.ignore)(Keep.both)
-          .run()(SystemMaterializer(system).materializer)
+      val source = Source.maybe[Int]
+        .via(Flow[Int].map(n => n).async(Dispatchers.DefaultBlockingDispatcherId, 1))
 
-        val snapshot = awaitAssert {
-          val snapshot = MaterializerState.streamSnapshots(system).futureValue
-          snapshot should have size 2 // two stream "islands", one on blocking dispatcher and one on default
-          snapshot
-        }
-
-        val islandByDispatcher =
-          snapshot.groupBy(_.activeInterpreters.head.logics.head.attributes.mandatoryAttribute[Dispatcher])
-
-        val logicsOnBlocking =
-          islandByDispatcher(Dispatcher(Dispatchers.DefaultBlockingDispatcherId)).head.activeInterpreters.head.logics
-        val blockingInputBoundary = logicsOnBlocking.find(_.label.startsWith("BatchingActorInputBoundary")).get
-        blockingInputBoundary.label should include("fill=0/1,") // dodgy but see no other way to inspect from snapshot
-
-        println(blockingInputBoundary)
-        /* snapshot.foreach(streamSnapshot =>
-          println("RUNNING:\n\t" +
-            streamSnapshot.activeInterpreters.head.logics.map(l => l.label -> l.attributes).mkString("\n\t"))
-        ) */
-
-        sourcePromise.success(None)
-        complete.futureValue // block until stream completes
-      } finally {
-        materializer.shutdown()
-      }
+      checkIsolatedInputBuffer(source)
     }
 
   }

@@ -13,7 +13,7 @@
 
 package docs.stream.cookbook
 
-import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
+import java.util.concurrent.atomic.AtomicInteger
 import org.apache.pekko
 import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.scaladsl.TestSink
@@ -39,17 +39,31 @@ class RecipeAdhocSource extends RecipeSpec {
   // #adhoc-source
 
   "Recipe for adhoc source" must {
-    "not start the source if there is no demand" taggedAs TimingTest in {
-      val isStarted = new AtomicBoolean()
-      adhocSource(Source.empty.mapMaterializedValue(_ => isStarted.set(true)), 200.milliseconds, 3)
-        .runWith(TestSink[Int]())
-      Thread.sleep(300)
-      isStarted.get() should be(false)
+    "materialize an empty source only on demand" in {
+      val starts = new AtomicInteger()
+      val source = Source.empty[String].mapMaterializedValue(_ => starts.incrementAndGet())
+      val sink = adhocSource(source, 200.milliseconds, 3).runWith(TestSink[String]())
+
+      sink.ensureSubscription()
+      starts.get() should be(0)
+      sink.request(1).expectComplete()
+      starts.get() should be(1)
     }
 
-    "start the source when there is a demand" taggedAs TimingTest in {
-      val sink = adhocSource(Source.repeat("a"), 200.milliseconds, 3).runWith(TestSink[String]())
-      sink.requestNext("a")
+    "materialize each run on its own demand" in {
+      val starts = new AtomicInteger()
+      val source = Source.single("a").mapMaterializedValue(_ => starts.incrementAndGet())
+      val recipe = adhocSource(source, 200.milliseconds, 3)
+      val first = recipe.runWith(TestSink[String]())
+      val second = recipe.runWith(TestSink[String]())
+
+      first.ensureSubscription()
+      second.ensureSubscription()
+      starts.get() should be(0)
+      first.requestNext("a").expectComplete()
+      starts.get() should be(1)
+      second.requestNext("a").expectComplete()
+      starts.get() should be(2)
     }
 
     "shut down the source when the next demand times out" taggedAs TimingTest in {

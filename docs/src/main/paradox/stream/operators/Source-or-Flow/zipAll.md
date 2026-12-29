@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # zipAll
 
 Combines elements from two sources into @scala[tuples] @java[*Pair*] handling early completion of either source.
@@ -15,11 +24,12 @@ Combines elements from two sources into @scala[tuples] @java[*Pair*] handling ea
 Combines elements from two sources into @scala[tuples] @java[*Pair*] and passes downstream.
 If either source completes, a default value is combined with each value from the other source until it completes.
 
+![zipAll marble diagram](../../../images/operators/zipAll.svg)
+
 See also:
 
  * @ref:[zip](zip.md)
  * @ref:[zipWith](zipWith.md)
- * @ref:[zipWith](zipWith.md)  
  * @ref:[zipWithIndex](zipWithIndex.md)
 
 ## Example
@@ -30,6 +40,14 @@ Scala
 Java
 :   @@snip [Zip.java](/docs/src/test/java/jdocs/stream/operators/source/Zip.java) { #zipAll-simple }
 
+### Keeping both materialized values in Java
+
+For `zipAllMat`, use `Pair::create` instead of `Keep.both()`: the method takes
+a Scala `Function2`, not the Java function type returned by `Keep.both()`.
+The materialized pair contains the left and right materialized values, in that order.
+
+@@snip [Zip.java](/docs/src/test/java/jdocs/stream/operators/source/Zip.java) { #zipAllMat-keep-both }
+
 
 ## Reactive Streams semantics
 
@@ -39,6 +57,6 @@ Java
 
 **backpressures** both upstreams when downstream backpressures but also on an upstream that has emitted an element until the other upstream has emitted an element
 
-**completes** when both upstream completes
+**completes** when both upstreams complete
 
 @@@

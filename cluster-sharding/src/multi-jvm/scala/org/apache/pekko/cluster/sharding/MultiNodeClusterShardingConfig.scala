@@ -13,45 +13,53 @@
 
 package org.apache.pekko.cluster.sharding
 
+import java.lang.StackWalker.StackFrame
 import java.lang.reflect.Modifier
+import java.util.stream.{ Stream => JStream }
 
 import org.apache.pekko
 import pekko.cluster.MultiNodeClusterSpec
 import pekko.persistence.journal.leveldb.SharedLeveldbJournal
+import pekko.persistence.journal.rocksdb.SharedRocksDbJournal
 import pekko.remote.testkit.MultiNodeConfig
 
 import com.typesafe.config.{ Config, ConfigFactory }
 
 object MultiNodeClusterShardingConfig {
 
+  private val stackWalker: java.util.function.Function[JStream[StackFrame], Array[Class[?]]] =
+    (frames: JStream[StackFrame]) =>
+      frames.map(_.getDeclaringClass).toArray[Class[?]]((size: Int) => new Array[Class[?]](size))
+
   private[sharding] def testNameFromCallStack(classToStartFrom: Class[?]): String = {
 
-    def isAbstractClass(className: String): Boolean = {
+    def isAbstractClass(clazz: Class[?]): Boolean = {
       try {
-        Modifier.isAbstract(Class.forName(className).getModifiers)
+        Modifier.isAbstract(clazz.getModifiers)
       } catch {
         case _: Throwable => false // yes catch everything, best effort check
       }
     }
 
     val startFrom = classToStartFrom.getName
-    val filteredStack = Thread.currentThread.getStackTrace.iterator
-      .map(_.getClassName)
+    val classes = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
+      .walk(stackWalker)
+    val filteredStack = classes.iterator
       // drop until we find the first occurrence of classToStartFrom
-      .dropWhile(!_.startsWith(startFrom))
+      .dropWhile(!_.getName.startsWith(startFrom))
       // then continue to the next entry after classToStartFrom that makes sense
       .dropWhile {
-        case `startFrom`                            => true
-        case str if str.startsWith(startFrom + "$") => true // lambdas inside startFrom etc
-        case str if isAbstractClass(str)            => true
-        case _                                      => false
+        case c if c.getName == startFrom                => true
+        case c if c.getName.startsWith(startFrom + "$") => true // lambdas inside startFrom etc
+        case c if isAbstractClass(c)                    => true
+        case _                                          => false
       }
 
     if (filteredStack.isEmpty)
-      throw new IllegalArgumentException(s"Couldn't find [${classToStartFrom.getName}] in call stack")
+      throw new IllegalArgumentException(s"Couldn't find [$startFrom] in call stack")
 
     // sanitize for actor system name
-    scrubActorSystemName(filteredStack.next())
+    scrubActorSystemName(filteredStack.next().getName)
   }
 
   /**
@@ -66,8 +74,30 @@ object MultiNodeClusterShardingConfig {
       .replaceAll("[^a-zA-Z_0-9]", "_")
   }
 
+  /**
+   * The nodes share a RocksDB store that is started on one of the nodes. The RocksDB journal is from the
+   * persistence test sources and is not a supported Pekko feature. Like the shared LevelDB journal, every
+   * journal operation fails after `timeout`, which the specs that test journal failures rely on.
+   */
   def persistenceConfig(targetDir: String): Config =
-    ConfigFactory.parseString(s"""
+    ConfigFactory
+      .parseString(s"""
+      pekko.persistence.journal.plugin = "${SharedRocksDbJournal.PluginId}"
+      ${SharedRocksDbJournal.PluginId} {
+        timeout = 5s
+        store.dir = "$targetDir/journal"
+      }
+      pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
+      pekko.persistence.snapshot-store.local.dir = "$targetDir/snapshots"
+      """)
+      .withFallback(SharedRocksDbJournal.configToEnableJavaSerializationForTest)
+
+  /**
+   * The deprecated shared LevelDB journal. It is still supported, so a few specs keep using it.
+   */
+  def sharedLeveldbPersistenceConfig(targetDir: String): Config =
+    ConfigFactory
+      .parseString(s"""
       pekko.persistence.journal.plugin = "pekko.persistence.journal.leveldb-shared"
       pekko.persistence.journal.leveldb-shared {
         timeout = 5s
@@ -79,6 +109,7 @@ object MultiNodeClusterShardingConfig {
       pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
       pekko.persistence.snapshot-store.local.dir = "$targetDir/snapshots"
       """)
+      .withFallback(SharedLeveldbJournal.configToEnableJavaSerializationForTest)
 
 }
 
@@ -92,13 +123,15 @@ object MultiNodeClusterShardingConfig {
  * @param rememberEntities defaults to off
  * @param additionalConfig additional config
  * @param loglevel defaults to INFO
+ * @param sharedLeveldbJournal use the deprecated shared LevelDB journal instead of the RocksDB test journal
  */
 abstract class MultiNodeClusterShardingConfig(
     val mode: String = ClusterShardingSettings.StateStoreModeDData,
     val rememberEntities: Boolean = false,
     val rememberEntitiesStore: String = ClusterShardingSettings.RememberEntitiesStoreDData,
     additionalConfig: String = "",
-    loglevel: String = "INFO")
+    loglevel: String = "INFO",
+    val sharedLeveldbJournal: Boolean = false)
     extends MultiNodeConfig {
 
   import MultiNodeClusterShardingConfig._
@@ -111,6 +144,7 @@ abstract class MultiNodeClusterShardingConfig(
     if (mode == ClusterShardingSettings.StateStoreModeDData &&
       rememberEntitiesStore != ClusterShardingSettings.RememberEntitiesStoreEventsourced)
       ConfigFactory.empty
+    else if (sharedLeveldbJournal) MultiNodeClusterShardingConfig.sharedLeveldbPersistenceConfig(targetDir)
     else MultiNodeClusterShardingConfig.persistenceConfig(targetDir)
 
   val common: Config =
@@ -130,7 +164,6 @@ abstract class MultiNodeClusterShardingConfig(
         pekko.loglevel = $loglevel
         pekko.remote.log-remote-lifecycle-events = off
         """)
-      .withFallback(SharedLeveldbJournal.configToEnableJavaSerializationForTest)
       .withFallback(MultiNodeClusterSpec.clusterConfig)
 
   commonConfig(ConfigFactory.parseString(additionalConfig).withFallback(persistenceConfig).withFallback(common))

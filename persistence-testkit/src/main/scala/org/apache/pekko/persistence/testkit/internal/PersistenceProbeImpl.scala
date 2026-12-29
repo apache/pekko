@@ -16,7 +16,6 @@ package org.apache.pekko.persistence.testkit.internal
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.collection.mutable.ListBuffer
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
@@ -139,7 +138,7 @@ private[pekko] object PersistenceProbeImpl {
       }
 
       @tailrec
-      def applyEffects(curEffect: EffectImpl[Event, State], sideEffects: immutable.Seq[SideEffect[State]]): Unit =
+      def applyEffects(curEffect: EffectImpl[Event, State], sideEffects: Seq[SideEffect[State]]): Unit =
         curEffect match {
           case CompositeEffect(eff: EffectImpl[Event, State], se) =>
             applyEffects(eff, se ++ sideEffects)
@@ -152,20 +151,16 @@ private[pekko] object PersistenceProbeImpl {
             sideEffect(sideEffects)
 
           case PersistAll(events) =>
-            val eventsWithSeqNrs =
-              events.map { event =>
-                sequenceNr += 1
-                state = eventHandler(state, event)
-                event -> sequenceNr
-              }
-
-            eventsWithSeqNrs.foreach {
-              case (event, seqNr) =>
-                // technically doesn't persist them atomically, but in tests that shouldn't matter
-                onEvent(event, seqNr, tagger(state, event))
-                shouldSnapshot = shouldSnapshot || snapshotRequested(event)
+            // As in Running.handleEventPersistAll, tag and check snapshots using the state after each event.
+            // Stage the whole batch first, even for lazy inputs, so a failed handler publishes no partial effects.
+            val pending = List.newBuilder[(Event, Long, Set[String])]
+            events.foreach { event =>
+              sequenceNr += 1
+              state = eventHandler(state, event)
+              pending += ((event, sequenceNr, tagger(state, event)))
+              shouldSnapshot = shouldSnapshot || snapshotRequested(event)
             }
-
+            pending.result().foreach(onEvent.tupled)
             sideEffect(sideEffects)
 
           // From outside of the behavior, these are equivalent: no state update
@@ -181,7 +176,7 @@ private[pekko] object PersistenceProbeImpl {
             Behaviors.stopped
         }
 
-      def sideEffect(sideEffects: immutable.Seq[SideEffect[State]]): Unit =
+      def sideEffect(sideEffects: Seq[SideEffect[State]]): Unit =
         sideEffects.iterator.foreach { effect =>
           effect match {
             case _: Stop.type       => shouldStop = true
@@ -254,7 +249,7 @@ private[pekko] object PersistenceProbeImpl {
       }
 
       @tailrec
-      def applyEffects(curEffect: EffectImpl[State], sideEffects: immutable.Seq[SideEffect[State]]): Unit =
+      def applyEffects(curEffect: EffectImpl[State], sideEffects: Seq[SideEffect[State]]): Unit =
         curEffect match {
           case CompositeEffect(eff: EffectImpl[?], se) =>
             applyEffects(eff.asInstanceOf[EffectImpl[State]], se ++ sideEffects)
@@ -275,7 +270,7 @@ private[pekko] object PersistenceProbeImpl {
             Behaviors.stopped
         }
 
-      def sideEffect(sideEffects: immutable.Seq[SideEffect[State]]): Unit =
+      def sideEffect(sideEffects: Seq[SideEffect[State]]): Unit =
         sideEffects.iterator.foreach { effect =>
           effect match {
             case _: Stop.type       => shouldStop = true

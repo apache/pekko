@@ -13,11 +13,13 @@
 
 package docs.stream
 
+import org.apache.pekko
+import pekko.NotUsed
+import pekko.actor.{ Actor, Props }
+import pekko.stream.scaladsl._
+import pekko.testkit.PekkoSpec
+
 import docs.CompileOnlySpec
-import org.apache.pekko.NotUsed
-import org.apache.pekko.actor.{ Actor, Props }
-import org.apache.pekko.stream.scaladsl._
-import org.apache.pekko.testkit.PekkoSpec
 
 object FlowStreamRefsDocSpec {
   // #offer-source
@@ -86,7 +88,7 @@ class FlowStreamRefsDocSpec extends PekkoSpec with CompileOnlySpec {
 
       def receive: Receive = {
         case PrepareUpload(nodeId) =>
-          // obtain the source you want to offer:
+          // obtain the sink that will receive the data:
           val sink: Sink[String, NotUsed] = logsSinkFor(nodeId)
 
           // materialize the SinkRef (the remote is like a source of data for us):
@@ -124,12 +126,12 @@ class FlowStreamRefsDocSpec extends PekkoSpec with CompileOnlySpec {
 
     import scala.concurrent.duration._
 
-    // configuring Sink.sourceRef (notice that we apply the attributes to the Sink!):
+    // Configure the subscription timeout on the Sink returned by StreamRefs.sourceRef():
     Source
       .repeat("hello")
       .runWith(StreamRefs.sourceRef().addAttributes(StreamRefAttributes.subscriptionTimeout(5.seconds)))
 
-    // configuring SinkRef.source:
+    // Configure the subscription timeout on the Source returned by StreamRefs.sinkRef():
     StreamRefs
       .sinkRef()
       .addAttributes(StreamRefAttributes.subscriptionTimeout(5.seconds))

@@ -13,10 +13,14 @@
 
 package jdocs.stream;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import jdocs.AbstractJavaTest;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
@@ -109,6 +113,35 @@ public class CompositionDocTest extends AbstractJavaTest {
     final RunnableGraph<NotUsed> runnableGraph2 =
         Source.single(0).to(Sink.fold(0, (acc, i) -> acc + i));
     // #reuse
+  }
+
+  // #flow-helper
+  static <M> Flow<String, Integer, M> nonEmptyLengths(Flow<String, String, M> words) {
+    return words.via(Flow.of(String.class).filter(s -> !s.isEmpty()).map(String::length));
+  }
+
+  // #flow-helper
+
+  @Test
+  public void transformFlowBeforeRunning() throws Exception {
+    // #flow-helper-use
+    final Flow<String, String, NotUsed> trimmed = Flow.of(String.class).map(String::trim);
+    final Flow<String, Integer, NotUsed> lengths = nonEmptyLengths(trimmed);
+    final CompletionStage<List<Integer>> result =
+        Source.from(List.of(" red ", "  ", "blue")).via(lengths).runWith(Sink.seq(), system);
+    // #flow-helper-use
+    assertEquals(List.of(3, 4), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+    final Object marker = new Object();
+    final Flow<String, Integer, Object> marked =
+        nonEmptyLengths(trimmed.mapMaterializedValue(ignored -> marker));
+    final Pair<Object, CompletionStage<List<Integer>>> run =
+        Source.single(" green ")
+            .viaMat(marked, Keep.right())
+            .toMat(Sink.seq(), Keep.both())
+            .run(system);
+    assertSame(marker, run.first());
+    assertEquals(List.of(5), run.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
   }
 
   @Test

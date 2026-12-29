@@ -29,6 +29,7 @@ import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.pekko.actor.typed.javadsl.Adapter.toTyped;
 // #imports
@@ -81,44 +82,51 @@ public class FutureDocTest extends AbstractJavaTest {
 
   @Test
   public void useRetry() throws Exception {
-    // #retry
+    // #retry-basic
     Callable<CompletionStage<String>> attempt = () -> CompletableFuture.completedFuture("test");
 
     CompletionStage<String> retriedFuture =
         Patterns.retry(attempt, 3, java.time.Duration.ofMillis(200), system);
-    // #retry
+    // #retry-basic
 
-    retriedFuture.toCompletableFuture().get(2, SECONDS);
+    Assertions.assertEquals("test", retriedFuture.toCompletableFuture().get(2, SECONDS));
   }
 
   @Test
   public void useRetryWithPredicate() throws Exception {
-    // #retry
-    Callable<CompletionStage<String>> attempt = () -> CompletableFuture.completedFuture("test");
+    // #retry-result
+    AtomicInteger calls = new AtomicInteger();
+    Callable<CompletionStage<String>> lookup =
+        () -> CompletableFuture.completedFuture(calls.incrementAndGet() == 1 ? "pending" : "ready");
 
-    CompletionStage<String> retriedFuture =
+    CompletionStage<String> status =
         Patterns.retry(
-            attempt, (notUsed, e) -> e != null, 3, java.time.Duration.ofMillis(200), system);
-    // #retry
+            lookup,
+            (result, error) -> error == null && "pending".equals(result),
+            3,
+            java.time.Duration.ZERO,
+            system);
+    // #retry-result
 
-    retriedFuture.toCompletableFuture().get(2, SECONDS);
+    Assertions.assertEquals("ready", status.toCompletableFuture().get(2, SECONDS));
+    Assertions.assertEquals(2, calls.get());
   }
 
   @Test
   public void useRetryWithPredicateWithIntFunction() throws Exception {
-    // #retry
-    Callable<CompletionStage<String>> attempt = () -> CompletableFuture.completedFuture("test");
+    // #retry-delay
+    Callable<CompletionStage<String>> request = () -> CompletableFuture.completedFuture("test");
 
-    CompletionStage<String> retriedFuture =
+    CompletionStage<String> withDelay =
         Patterns.retry(
-            attempt,
+            request,
             (notUsed, e) -> e != null,
             3,
             current -> Optional.of(java.time.Duration.ofMillis(200)),
             system.classicSystem().scheduler(),
             system.executionContext());
-    // #retry
+    // #retry-delay
 
-    retriedFuture.toCompletableFuture().get(2, SECONDS);
+    Assertions.assertEquals("test", withDelay.toCompletableFuture().get(2, SECONDS));
   }
 }

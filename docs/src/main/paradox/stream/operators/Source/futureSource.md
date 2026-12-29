@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.futureSource
 
 Streams the elements of the given future source once it successfully completes.
@@ -13,6 +22,8 @@ Streams the elements of the given future source once it successfully completes.
 
 Streams the elements of the given future source once it successfully completes. 
 If the future fails the stream is failed.
+
+![Source.futureSource marble diagram](../../../images/operators/Source/futureSource.svg)
 
 For the corresponding operator for the Java standard library `CompletionStage` see @ref:[completionStageSource](completionStageSource.md).
 

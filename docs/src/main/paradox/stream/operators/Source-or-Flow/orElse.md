@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # orElse
 
 If the primary source completes without emitting any elements, the elements from the secondary source are emitted.
@@ -14,6 +23,8 @@ If the primary source completes without emitting any elements, the elements from
 
 If the primary source completes without emitting any elements, the elements from the secondary source
 are emitted. If the primary source emits any elements the secondary source is cancelled.
+
+![orElse marble diagram](../../../images/operators/orElse.svg)
 
 Note that both sources are materialized directly and the secondary source is backpressured until it becomes
 the source of elements or is cancelled.

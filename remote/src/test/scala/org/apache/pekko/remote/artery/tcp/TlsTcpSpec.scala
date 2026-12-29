@@ -22,8 +22,8 @@ import scala.concurrent.duration._
 import scala.util.{ Failure, Success }
 
 import org.apache.pekko
-import pekko.actor.{ ActorIdentity, ActorPath, ActorRef, Identify, RootActorPath }
 import pekko.actor.setup.ActorSystemSetup
+import pekko.actor.{ ActorIdentity, ActorPath, ActorRef, Identify, RootActorPath }
 import pekko.remote.artery.tcp.ssl.CipherSuiteSupportCheck
 import pekko.testkit.EventFilter
 import pekko.testkit.ImplicitSender
@@ -69,6 +69,24 @@ class TlsTcpWithRotatingKeysSSLEngineSpec extends TlsTcpSpec(ConfigFactory.parse
          key-file = "${resourcePath("ssl/node.example.com.pem")}"
          cert-file = "${resourcePath("ssl/node.example.com.crt")}"
          ca-cert-file = "${resourcePath("ssl/exampleca.crt")}"
+       }
+    }
+    """))
+
+class TlsTcpWithNamedGroupsSpec extends TlsTcpSpec(ConfigFactory.parseString(s"""
+    pekko.remote.artery.ssl.config-ssl-engine {
+      ${NamedGroupsSpec.namedGroupsSetting(NamedGroupsSpec.namedGroupsForRuntime)}
+    }
+    """))
+
+class TlsTcpWithRotatingKeysSSLEngineAndNamedGroupsSpec extends TlsTcpSpec(ConfigFactory.parseString(s"""
+    pekko.remote.artery.ssl {
+       ssl-engine-provider = org.apache.pekko.remote.artery.tcp.ssl.RotatingKeysSSLEngineProvider
+       rotating-keys-engine {
+         key-file = "${resourcePath("ssl/node.example.com.pem")}"
+         cert-file = "${resourcePath("ssl/node.example.com.crt")}"
+         ca-cert-file = "${resourcePath("ssl/exampleca.crt")}"
+         ${NamedGroupsSpec.namedGroupsSetting(NamedGroupsSpec.namedGroupsForRuntime)}
        }
     }
     """))

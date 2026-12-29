@@ -13,8 +13,8 @@
 
 package org.apache.pekko.actor.typed.internal
 
-import java.util.function.{ Function => JFunction }
 import java.util.function.Predicate
+import java.util.function.{ Function => JFunction }
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
@@ -98,11 +98,13 @@ import pekko.util.OptionVal
   }
 
   @InternalStableApi
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   private def createNode(message: T, @nowarn("msg=never used") ctx: scaladsl.ActorContext[T]): Node[T] = {
     new Node(null, message)
   }
 
   @InternalStableApi
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   private def dropHeadForUnstash(): Node[T] = {
     val message = rawHead
     _first = _first.next
@@ -114,6 +116,7 @@ import pekko.util.OptionVal
   }
 
   @InternalStableApi
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   private def interpretUnstashedMessage(
       behavior: Behavior[T],
       ctx: TypedActorContext[T],
@@ -138,7 +141,7 @@ import pekko.util.OptionVal
     }
   }
 
-  override def forEach(f: Procedure[T]): Unit = foreach(f.apply)
+  override def forEach(f: Procedure[? >: T]): Unit = foreach(f.apply)
 
   override def contains[U >: T](message: U): Boolean =
     exists(_ == message)
@@ -153,7 +156,7 @@ import pekko.util.OptionVal
     hasElement
   }
 
-  override def anyMatch(predicate: Predicate[T]): Boolean = exists(predicate.test)
+  override def anyMatch(predicate: Predicate[? >: T]): Boolean = exists(predicate.test)
 
   override def unstashAll(behavior: Behavior[T]): Behavior[T] = {
     val behav = unstash(behavior, size, ConstantFun.scalaIdentityFunction[T])
@@ -253,17 +256,19 @@ import pekko.util.OptionVal
       scalaCtx.system.deadLetters ! DeadLetter(wrap(node.message), classicDeadLetters, ctx.asScala.self.toClassic))
   }
 
-  override def unstash(behavior: Behavior[T], numberOfMessages: Int, wrap: JFunction[T, T]): Behavior[T] =
+  override def unstash(behavior: Behavior[T], numberOfMessages: Int, wrap: JFunction[? >: T, ? <: T]): Behavior[T] =
     unstash(behavior, numberOfMessages, x => wrap.apply(x))
 
   override def toString: String =
     s"StashBuffer($size/$capacity)"
 
   @InternalStableApi
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   private[pekko] def unstashed(@nowarn("msg=never used") ctx: ActorContext[T], @nowarn("msg=never used") node: Node[T])
       : Unit = ()
 
   @InternalStableApi
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   private def stashCleared(@nowarn("msg=never used") ctx: ActorContext[T]): Unit = ()
 
 }

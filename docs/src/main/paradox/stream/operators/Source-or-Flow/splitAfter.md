@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # splitAfter
 
 End the current substream whenever a predicate returns `true`, starting a new substream for the next element.
@@ -9,12 +18,19 @@ End the current substream whenever a predicate returns `true`, starting a new su
 @apidoc[Source.splitAfter](Source) { scala="#splitAfter(p:Out=&gt;Boolean):org.apache.pekko.stream.scaladsl.SubFlow[Out,Mat,FlowOps.this.Repr,FlowOps.this.Closed]" java="#splitAfter(org.apache.pekko.japi.function.Predicate)" }
 @apidoc[Flow.splitAfter](Flow) { scala="#splitAfter(p:Out=&gt;Boolean):org.apache.pekko.stream.scaladsl.SubFlow[Out,Mat,FlowOps.this.Repr,FlowOps.this.Closed]" java="#splitAfter(org.apache.pekko.japi.function.Predicate)" }
 
-The `splitAfter` operator adheres to the ActorAttributes.SupervisionStrategy attribute with the caveat that
-`Supervision.restart` behaves the same way as `Supervision.resume` since `Supervision.restart` for `SubFlow`s semantically doesn't make sense.
+`splitAfter` uses the configured `ActorAttributes.SupervisionStrategy` in two cases:
+
+* If the predicate throws a non-fatal exception, `Resume` drops that element without treating it as a split point.
+  `Stop` and `Restart` fail the stream, whether or not a substream has already started.
+* If downstream cancels the current substream before it reaches a split, `Stop` propagates the cancellation
+  to the outer stream. `Resume` and `Restart` drain the rest of that substream, including the element that
+  ends it, and continue with the next substream, if any.
 
 ## Description
 
 End the current substream whenever a predicate returns `true`, starting a new substream for the next element.
+
+![splitAfter marble diagram](../../../images/operators/splitAfter.svg)
 
 ## Example
 
@@ -33,7 +49,7 @@ An alternative way of implementing this is shown in @ref:[splitWhen example](spl
 
 @@@div { .callout }
 
-**emits** when an element passes through. When the provided predicate is true it emits the element * and opens a new substream for subsequent element
+**emits** when an element passes through. When the provided predicate is true it emits the element and opens a new substream for subsequent element
 
 **backpressures** when there is an element pending for the next substream, but the previous is not fully consumed yet, or the substream backpressures
 

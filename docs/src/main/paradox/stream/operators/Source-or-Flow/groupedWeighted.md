@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # groupedWeighted
 
 Accumulate incoming events until the combined weight of elements is greater than or equal to the minimum weight and then pass the collection of elements downstream.
@@ -6,13 +15,20 @@ Accumulate incoming events until the combined weight of elements is greater than
 
 ## Signature
 
-@apidoc[Source.groupedWeighted](Source) { scala="#groupedWeighted(minWeight:Long)(costFn:Out=&gt;Long):FlowOps.this.Repr[scala.collection.immutable.Seq[Out]]" java="#groupedWeighted(long,org.apache.pekko.japi.function.Function)" }
-@apidoc[Flow.groupedWeighted](Flow) { scala="#groupedWeighted(minWeight:Long)(costFn:Out=&gt;Long):FlowOps.this.Repr[scala.collection.immutable.Seq[Out]]" java="#groupedWeighted(long,org.apache.pekko.japi.function.Function)" }
+@apidoc[Source.groupedWeighted](Source) { scala="#groupedWeighted(minWeight:Long)(costFn:Out=&gt;Long):FlowOps.this.Repr[Seq[Out]]" java="#groupedWeighted(long,org.apache.pekko.japi.function.Function)" }
+@apidoc[Flow.groupedWeighted](Flow) { scala="#groupedWeighted(minWeight:Long)(costFn:Out=&gt;Long):FlowOps.this.Repr[Seq[Out]]" java="#groupedWeighted(long,org.apache.pekko.japi.function.Function)" }
 
 
 ## Description
 
-Chunk up this stream into groups of elements that have a cumulative weight greater than or equal to the `minWeight`, with the last group possibly smaller than requested `minWeight` due to end-of-stream.
+The stage waits for downstream demand before pulling the first element of each group. It then pulls
+until the cumulative weight reaches or exceeds `minWeight`. With a minimum of `5`, weights `2, 3`
+fill one group, as do `2, 4`. The element that crosses the threshold belongs to that group.
+
+![groupedWeighted marble diagram](../../../images/operators/groupedWeighted.svg)
+
+The stage does not start collecting the next group without demand for it. An asynchronous boundary
+may prefetch independently.
 
 See also:
 
@@ -35,9 +51,10 @@ Java
 
 @@@div { .callout }
 
-**emits** when the cumulative weight of elements is greater than or equal to the minimum weight or upstream completed
+**emits** when the cumulative weight reaches or exceeds `minWeight`, or when upstream completes normally
+          with a nonempty partial group
 
-**backpressures** when a group has been assembled and downstream backpressures
+**backpressures** before the first group and between groups if downstream has no demand
 
 **completes** when upstream completes
 

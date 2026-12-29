@@ -13,12 +13,15 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.annotation.nowarn
-import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ Future, Promise }
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.stream._
 import pekko.stream.stage.{ GraphStage, GraphStageLogic }
 import pekko.stream.testkit.StreamSpec
@@ -68,6 +71,21 @@ class FlowRecoverWithSpec
         .expectNextN(1 to 2)
         .request(1)
         .expectComplete()
+    }
+
+    "materialize an empty recovery source with a materialized value callback" in {
+      val materializations = new AtomicInteger(0)
+      val empty = Source.empty[Int].mapMaterializedValue { _ =>
+        val _ = materializations.incrementAndGet()
+        NotUsed
+      }
+
+      val result = Source.failed[Int](ex)
+        .recoverWith { case `ex` => empty }
+        .runWith(Sink.seq)
+
+      result.futureValue shouldBe Seq.empty
+      materializations.get() shouldBe 1
     }
 
     "recover with a completed future source" in {
@@ -122,6 +140,72 @@ class FlowRecoverWithSpec
         .request(4)
         .expectNextN(1 to 3)
         .expectComplete()
+    }
+
+    "close the Java recovery stream after consuming its elements" in {
+      val closes = new AtomicInteger(0)
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream.of(1, 2, 3).onClose(() => {
+          val _ = closes.incrementAndGet()
+        }))
+      val probe = Source.failed[Int](ex)
+        .recoverWith { case `ex` => replacement }
+        .runWith(TestSink[Int]())
+
+      probe.request(1).expectNext(1)
+      closes.get() shouldBe 0
+      probe.request(3).expectNextN(2 to 3).expectComplete()
+      awaitAssert(closes.get() shouldBe 1)
+    }
+
+    "close the Java recovery stream when it is empty" in {
+      val closes = new AtomicInteger(0)
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream.empty[Int]().onClose(() => {
+          val _ = closes.incrementAndGet()
+        }))
+
+      Source.failed[Int](ex)
+        .recoverWithRetries(1, { case `ex` => replacement })
+        .runWith(Sink.seq)
+        .futureValue shouldBe Seq.empty
+      awaitAssert(closes.get() shouldBe 1)
+    }
+
+    "close the Java recovery stream after downstream cancellation" in {
+      val closed = Promise[Unit]()
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream.of(1, 2, 3).onClose(() => {
+          val _ = closed.trySuccess(())
+        }))
+      val probe = Source.failed[Int](ex)
+        .recoverWith { case `ex` => replacement }
+        .runWith(TestSink[Int]())
+
+      probe.request(1).expectNext(1)
+      closed.isCompleted shouldBe false
+      probe.cancel()
+      val _ = closed.future.futureValue
+    }
+
+    "close the Java recovery stream after a traversal failure" in {
+      val closed = Promise[Unit]()
+      val failure = new IllegalArgumentException("Java stream traversal")
+      val replacement = Source.fromJavaStream(() =>
+        java.util.stream.Stream
+          .of(1, 2, 3)
+          .map[Int](i => if (i == 2) throw failure else i)
+          .onClose(() => {
+            val _ = closed.trySuccess(())
+          }))
+      val probe = Source.failed[Int](ex)
+        .recoverWith { case `ex` => replacement }
+        .runWith(TestSink[Int]())
+
+      probe.request(1).expectNext(1)
+      closed.isCompleted shouldBe false
+      probe.request(1).expectError(failure)
+      val _ = closed.future.futureValue
     }
 
     "recover with single source" in {

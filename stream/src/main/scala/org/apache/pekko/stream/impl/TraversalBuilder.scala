@@ -633,7 +633,6 @@ import pekko.util.OptionVal
     extends TraversalBuilder {
 
   override def add(submodule: TraversalBuilder, shape: Shape, combineMat: AnyFunction2): TraversalBuilder = {
-    // TODO: Use automatically a linear builder if applicable
     // Create a composite, add ourselves, then the other.
     CompositeTraversalBuilder(attributes = attributes)
       .add(this, module.shape, Keep.right)
@@ -689,7 +688,6 @@ import pekko.util.OptionVal
  */
 @InternalApi private[pekko] object LinearTraversalBuilder {
 
-  // TODO: Remove
   private val cachedEmptyLinear =
     LinearTraversalBuilder(OptionVal.None, OptionVal.None, 0, 0, PushNotUsed, OptionVal.None, Attributes.none)
 
@@ -799,16 +797,18 @@ import pekko.util.OptionVal
       graphStage: GraphStageWithMaterializedValue[? <: Shape, ?]): LinearTraversalBuilder = {
     val builder = graphStage.traversalBuilder
     val attributes = builder.attributes
-    val linear = builder match {
-      case atomic: AtomicTraversalBuilder =>
-        LinearTraversalBuilder.fromModule(atomic.module, Attributes.none)
+    builder match {
+      case atomic: AtomicTraversalBuilder => fromModule(atomic.module, attributes)
+      case _ if attributes.isAsync        =>
+        // The generic builder already wraps this single stage in an island. Give the linear builder its own
+        // island without importing the generic one as well.
+        fromModule(GraphStageModule(graphStage.shape, attributes, graphStage), attributes).makeIsland(GraphStageTag)
       case _ =>
         val builderWithoutAttributes =
           if (attributes eq Attributes.none) builder else builder.setAttributes(Attributes.none)
-        fromBuilder(builderWithoutAttributes, graphStage.shape, Keep.right)
+        val linear = fromBuilder(builderWithoutAttributes, graphStage.shape, Keep.right)
+        if (attributes eq Attributes.none) linear else linear.setAttributes(attributes)
     }
-
-    if (attributes eq Attributes.none) linear else linear.setAttributes(attributes)
   }
 }
 
@@ -893,10 +893,9 @@ import pekko.util.OptionVal
           copy(
             inPort = OptionVal.None,
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder
-                .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
-                .concat(traversalSoFar)),
+            traversalSoFar = beforeBuilder
+              .concat(composite.assign(out, inOffset - composite.offsetOfModule(out)).traversal)
+              .concat(traversalSoFar),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
@@ -934,8 +933,9 @@ import pekko.util.OptionVal
         case OptionVal.Some(composite) =>
           copy(
             outPort = OptionVal.None,
-            traversalSoFar = applyIslandAndAttributes(
-              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar))),
+            // The completed traversal wraps this builder's scope exactly once.
+            traversalSoFar =
+              beforeBuilder.concat(composite.assign(out, relativeSlot).traversal.concat(traversalSoFar)),
             pendingBuilder = OptionVal.None,
             beforeBuilder = EmptyTraversal)
         case _ =>
@@ -960,7 +960,17 @@ import pekko.util.OptionVal
   def append(toAppend: LinearTraversalBuilder, matCompose: AnyFunction2): LinearTraversalBuilder = {
 
     if (toAppend.isEmpty) {
-      copy(traversalSoFar = PushNotUsed.concat(LinearTraversalBuilder.addMatCompose(traversalSoFar, matCompose)))
+      if (pendingBuilder.isEmpty) {
+        copy(traversalSoFar = PushNotUsed.concat(LinearTraversalBuilder.addMatCompose(traversalSoFar, matCompose)))
+      } else if (matCompose eq Keep.left) {
+        this
+      } else {
+        // The pending composite and the existing tail produce the left value before the empty right value.
+        val composed =
+          if ((matCompose eq Keep.right) || (matCompose eq Keep.none)) traversalSoFar.concat(Pop).concat(PushNotUsed)
+          else traversalSoFar.concat(PushNotUsed).concat(Compose(matCompose))
+        copy(traversalSoFar = composed)
+      }
     } else if (this.isEmpty) {
       toAppend.copy(
         traversalSoFar = toAppend.traversalSoFar.concat(LinearTraversalBuilder.addMatCompose(traversal, matCompose)))
@@ -1318,26 +1328,13 @@ import pekko.util.OptionVal
 
     // Do the assignment in the submodule
     val result = submodule.assign(out.mappedTo, relativeSlot)
-    val wired = if (result.isTraversalComplete) {
-      // Remove the builder (and associated data).
-      // We can't simply append its Traversal as there might be uncompleted builders that come earlier in the
-      // final traversal (remember, input ports are assigned in traversal order of modules, and the inOffsets
-      // and inBaseOffseForOut Maps are updated when adding a module; we must respect addition order).
-
+    val wired =
       copy(
         inBaseOffsetForOut = inBaseOffsetForOut - out,
         outOwners = outOwners - out,
-        // TODO Optimize Map access
         pendingBuilders = pendingBuilders.updated(builderKey, result),
         // pendingBuilders = pendingBuilders - builderKey,
         unwiredOuts = unwiredOuts - 1)
-    } else {
-      // Update structures with result
-      copy(
-        inBaseOffsetForOut = inBaseOffsetForOut - out,
-        unwiredOuts = unwiredOuts - 1,
-        pendingBuilders = pendingBuilders.updated(builderKey, result))
-    }
 
     // If we have no more unconnected outputs, we can finally build the Traversal and shed most of the auxiliary data.
     wired.completeIfPossible
@@ -1378,7 +1375,6 @@ import pekko.util.OptionVal
         val in = inIterator.next()
         // Calculate offset in the current scope. This is the our first unused input slot plus
         // the relative offset of the input port in the submodule.
-        // TODO Optimize Map access
         newInOffsets = newInOffsets.updated(in, inSlots + submodule.offsetOf(in.mappedTo))
       }
 
@@ -1399,7 +1395,6 @@ import pekko.util.OptionVal
       while (inIterator.hasNext) {
         val in = inIterator.next()
         // Calculate offset in the current scope
-        // TODO Optimize Map access
         newInOffsets = newInOffsets.updated(in, inSlots + submodule.offsetOf(in.mappedTo))
       }
 
@@ -1409,7 +1404,6 @@ import pekko.util.OptionVal
         // Record the base offsets of all the modules we included and which have unwired output ports. We need
         // to adjust their offset by inSlots as that would be their new position in this module.
         newBaseOffsetsForOut = newBaseOffsetsForOut.updated(out, inSlots + submodule.offsetOfModule(out.mappedTo))
-        // TODO Optimize Map access
         newOutOwners = newOutOwners.updated(out, builderKey)
       }
 

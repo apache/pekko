@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Substreams
 
 ## Dependency
@@ -35,7 +44,7 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #groupBy1 }
 
-![stream-substream-groupBy1.png](../../images/stream-substream-groupBy1.png)
+![stream-substream-groupBy1.png](../images/stream-substream-groupBy1.png)
 
 This operation splits the incoming stream into separate output
 streams, one for each element key. The key is computed for each element
@@ -54,7 +63,7 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #groupBy2 }
 
-![stream-substream-groupBy2.png](../../images/stream-substream-groupBy2.png)
+![stream-substream-groupBy2.png](../images/stream-substream-groupBy2.png)
 
 Also substreams, more precisely, @apidoc[stream.*.SubFlow] @java[and @javadoc[SubSource](pekko.stream.javadsl.SubSource)] have methods that allow you to
 merge or concat substreams into the main stream again.
@@ -67,10 +76,24 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #groupBy3 }
 
-![stream-substream-groupBy3.png](../../images/stream-substream-groupBy3.png)
+![stream-substream-groupBy3.png](../images/stream-substream-groupBy3.png)
 
-You can limit the number of active substreams running and being merged at a time,
+You can limit how many substreams the merge consumes at a time
 with either the @apidoc[mergeSubstreamsWithParallelism](stream.*.SubFlow) {scala="#mergeSubstreamsWithParallelism(parallelism:Int):F[Out]" java="#mergeSubstreamsWithParallelism(int)"} or @apidoc[concatSubstreams](stream.*.SubFlow) {scala="#concatSubstreams:F[Out]" java="#concatSubstreams()"} method.
+
+Here, `groupBy` allows three keys. The input contains all three remainders, and each group stays open
+until the input ends. Giving the merge three slots lets it consume all three groups at once. This bound
+fits this example, not every use of `groupBy`. The result contains all ten numbers in order within
+each group, but the groups can interleave.
+
+Scala
+:   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #boundedMerge }
+
+Java
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #boundedMerge }
+
+**Counterexamples: do not run these graphs.** With the same input, a two-slot merge and
+`concatSubstreams` (one slot) can both deadlock. The snippets only build the graphs.
 
 Scala
 :   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #groupBy4 }
@@ -78,14 +101,12 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #groupBy4 }
 
-However, since the number of running (i.e. not yet completed) substreams is capped,
-be careful so that these methods do not cause deadlocks with back pressure like in the below diagram.
+In the diagram below, elements 1 and 2 occupy both merge slots with their groups. Element 3 opens a
+third group, but the merge cannot accept it until a slot is free. While that group is waiting,
+`groupBy` cannot pull the rest of the input, so the first two groups cannot finish and free a slot.
+With `concatSubstreams`, the same dependency arises at element 2.
 
-Element one and two leads to two created substreams, but since the number of substreams are capped to 2 
-when element 3 comes in it cannot lead to creation of a new substream until one of the previous two are completed 
-and this leads to the stream being deadlocked.
-
-![stream-substream-groupBy4.png](../../images/stream-substream-groupBy4.png)
+![stream-substream-groupBy4.png](../images/stream-substream-groupBy4.png)
 
 ### splitWhen and splitAfter
 
@@ -103,24 +124,71 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #splitWhenAfter }
 
-These are useful when you scanned over something and you don't need to care about anything behind it.
-A typical example is counting the number of characters for each line like below.
+To count characters per line, split after each line feed (`\n`). The line feed belongs to the line
+it ends, so filter it out **after** splitting. A blank line then has no characters left to count.
+Starting each substream's `fold` at zero gives that line a count of zero. Use `concatSubstreams`
+to keep the counts in input order. Both examples count UTF-16 code units.
 
 Scala
 :   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #wordCount }
 
 Java
-:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #wordCount }
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #lineLengths }
 
-This prints out the following output.
+    @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #wordCount }
 
-```
-23
-16
-26
-``` 
+For this finite input, `Sink.seq` collects the counts `[23, 16, 26]`. A final line feed ends the last
+line without adding another one. For example, `a\n\nbc` gives `[1, 0, 2]`: the second line is blank
+and the last line has no trailing line feed.
 
-![stream-substream-splitWhen-splitAfter.png](../../images/stream-substream-splitWhen-splitAfter.png)
+![stream-substream-splitWhen-splitAfter.png](../images/stream-substream-splitWhen-splitAfter.png)
+
+@@@ warning
+
+`mergeSubstreams` and `mergeSubstreamsWithParallelism` (for `parallelism > 1`) emit elements from
+concurrent substreams as they become available and **do not preserve ordering across substreams**.
+If a substream created by `splitWhen` or `splitAfter` contains an asynchronous boundary or a
+separate dispatcher (such as `ActorAttributes.IODispatcher`), a smaller or faster later substream
+can overtake an earlier one. With `splitWhen` or `splitAfter`, use `concatSubstreams` when downstream logic depends on
+substream order (for example, before zipping substream results with sequential indices or part numbers).
+
+@@@
+
+#### A sink result for each segment
+
+Suppose an empty line ends a batch of numbers. A simple sum only needs a `fold` on each substream.
+If you already have a sink that produces a result when it finishes, you can instead emit each result
+as an element of the outer stream.
+
+`prefixAndTail(0)` takes no elements, so each tail is a live `Source` for the entire segment.
+`concatSubstreams` puts these sources in input order. For each source, `mapAsync(1)` runs the sink and
+waits for its materialized `Future` or `CompletionStage` before starting the next sink.
+Use a non-null result for each segment: `mapAsync` skips `null`. For a completion signal in Java,
+convert a `CompletionStage<Void>` to a `CompletionStage<Done>` with `stage.thenApply(ignored -> Done.getInstance())`.
+The examples use an actor system named `system` (implicit in Scala).
+
+Scala
+:   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #segmentSink }
+
+Java
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #segmentSink }
+
+`splitAfter` includes the empty line in the segment it ends. Filtering it out **after** splitting means
+two consecutive empty lines give the sink an empty batch. The last batch ends when the input completes.
+
+Scala
+:   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #segmentResults }
+
+Java
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #segmentResults }
+
+This prints `5`, `7`, `0` and `11` in order. With the default supervision strategy, a failed sink result fails
+the outer stream, even for the last segment.
+
+Subscribe to each tail once and promptly. If a sink takes a long time to report its result after consuming
+a segment, the next tail may time out before it is used. Cancelling the outer stream does not automatically
+cancel an already running sink. Do not apply this serial pattern to `groupBy`: a waiting key can backpressure
+the input that the active key needs to finish.
 
 ## Flattening operators
 
@@ -138,7 +206,7 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #flatMapConcat }
 
-![stream-substream-flatMapConcat1.png](../../images/stream-substream-flatMapConcat1.png)
+![stream-substream-flatMapConcat1.png](../images/stream-substream-flatMapConcat1.png)
 
 Like the `concat` operation on @apidoc[stream.*.Flow], it fully consumes one @apidoc[stream.*.Source] after the other.
 So, there is only one substream actively running at a given time.
@@ -146,7 +214,7 @@ So, there is only one substream actively running at a given time.
 Then once the active substream is fully consumed, the next substream can start running.
 Elements from all the substreams are concatenated to the sink.
 
-![stream-substream-flatMapConcat2.png](../../images/stream-substream-flatMapConcat2.png)
+![stream-substream-flatMapConcat2.png](../images/stream-substream-flatMapConcat2.png)
 
 ### flatMapMerge
 
@@ -159,4 +227,4 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #flatMapMerge }
 
-![stream-substream-flatMapMerge.png](../../images/stream-substream-flatMapMerge.png)
+![stream-substream-flatMapMerge.png](../images/stream-substream-flatMapMerge.png)

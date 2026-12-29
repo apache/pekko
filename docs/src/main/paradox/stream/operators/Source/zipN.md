@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.zipN
 
 Combine the elements of multiple sources into a source of sequences of value.
@@ -6,12 +15,14 @@ Combine the elements of multiple sources into a source of sequences of value.
 
 ## Signature
 
-@apidoc[Source.zipN](Source$) { scala="#zipN[T](sources:scala.collection.immutable.Seq[org.apache.pekko.stream.scaladsl.Source[T,_]]):org.apache.pekko.stream.scaladsl.Source[scala.collection.immutable.Seq[T],org.apache.pekko.NotUsed]" java="#zipN(java.util.List)" } 
+@apidoc[Source.zipN](Source$) { scala="#zipN[T](sources:Seq[org.apache.pekko.stream.scaladsl.Source[T,_]]):org.apache.pekko.stream.scaladsl.Source[Seq[T],org.apache.pekko.NotUsed]" java="#zipN(java.util.List)" } 
 
 ## Description
 
 Collects one element for every upstream and when all upstreams has emitted one element all of them are emitted downstream as a collection.
 The element order in the downstream collection will be the same order as the sources were listed.
+
+![Source.zipN marble diagram](../../../images/operators/Source/zipN.svg)
 
 Since the sources are provided as a list the individual types are lost and @scala[the downstream sequences will end up containing the closest supertype shared by all sources]@java[you may have to make sure to have sources type casted to the same common supertype of all stream elements to use `zipN`].
 

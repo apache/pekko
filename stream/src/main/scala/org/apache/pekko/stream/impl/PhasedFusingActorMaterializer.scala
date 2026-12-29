@@ -36,14 +36,14 @@ import pekko.annotation.InternalStableApi
 import pekko.dispatch.Dispatchers
 import pekko.event.Logging
 import pekko.event.LoggingAdapter
-import pekko.stream._
 import pekko.stream.Attributes.InputBuffer
+import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl.StreamLayout.AtomicModule
-import pekko.stream.impl.fusing._
 import pekko.stream.impl.fusing.ActorGraphInterpreter.ActorOutputBoundary
 import pekko.stream.impl.fusing.ActorGraphInterpreter.BatchingActorInputBoundary
 import pekko.stream.impl.fusing.GraphInterpreter.Connection
+import pekko.stream.impl.fusing._
 import pekko.stream.impl.io.TLSActor
 import pekko.stream.impl.io.TlsModule
 import pekko.stream.stage.GraphStageLogic
@@ -173,11 +173,11 @@ private final case class SavedIslandData(
     phase: PhaseIsland[Any])
 
 @InternalApi private[pekko] class IslandTracking(
-    val phases: Map[IslandTag, Phase[Any]],
-    val settings: ActorMaterializerSettings,
+    phases: Map[IslandTag, Phase[Any]],
+    settings: ActorMaterializerSettings,
     attributes: Attributes,
     defaultPhase: Phase[Any],
-    val materializer: PhasedFusingActorMaterializer,
+    materializer: PhasedFusingActorMaterializer,
     islandNamePrefix: String) {
 
   import PhasedFusingActorMaterializer.Debug
@@ -509,7 +509,8 @@ private final case class SavedIslandData(
 
     var current: Traversal = graph.traversalBuilder.traversal
     val attributesStack = new java.util.ArrayDeque[Attributes](8)
-    attributesStack.addLast(defaultAndGraphAttributes)
+    // The traversal itself pushes the root graph's attributes.
+    attributesStack.addLast(defaultAttributes)
 
     val traversalStack = new java.util.ArrayDeque[Traversal](16)
     traversalStack.addLast(current)

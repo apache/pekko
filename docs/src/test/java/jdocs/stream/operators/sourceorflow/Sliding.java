@@ -38,7 +38,6 @@ public class Sliding {
     Source<Integer, NotUsed> source = Source.range(1, 4);
     source.sliding(3, 2).runForeach(n -> System.out.println(n), system);
     // prints:
-    // Vector(1, 2, 3)
     // [1, 2, 3]
     // [3, 4] - shorter because stream ended before we got 3 elements
     // #sliding-2

@@ -1,6 +1,15 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # limit
 
-Limit number of element from upstream to given `max` number.
+Limit number of elements from upstream to given `max` number.
 
 @ref[Simple operators](../index.md#simple-operators)
 
@@ -11,6 +20,8 @@ Limit number of element from upstream to given `max` number.
 ## Description
 
 Limits the number of elements from upstream to a given `max` number, if the limit is passed the operator fails the stream with a @apidoc[StreamLimitReachedException](StreamLimitReachedException).
+
+![limit marble diagram](../../../images/operators/limit.svg)
 
 See also @ref:[limitWeighted](limitWeighted.md) which can choose a weight for each element counting to a total max limit weight. @ref:[take](take.md) is also closely related but completes the stream instead of failing it after a certain number of elements.
 

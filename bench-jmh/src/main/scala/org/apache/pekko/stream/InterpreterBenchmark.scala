@@ -28,7 +28,7 @@ import pekko.stream.stage._
 @State(Scope.Benchmark)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 @BenchmarkMode(Array(Mode.Throughput))
-class InterpreterBenchmark extends GraphInterpreterSpecKit {
+class InterpreterBenchmark {
   import InterpreterBenchmark._
 
   // manual, and not via @Param, because we want @OperationsPerInvocation on our tests
@@ -37,20 +37,19 @@ class InterpreterBenchmark extends GraphInterpreterSpecKit {
   @Param(Array("1", "5", "10"))
   var numberOfIds: Int = 0
 
-  // Earlier this benchmark instantiated `new GraphInterpreterSpecKit` inside @Benchmark, which
-  // created (and leaked) a fresh ActorSystem on every invocation and would exhaust native threads
-  // on long runs. Extending the SpecKit means JMH's @State(Scope.Benchmark) lifecycle reuses a
-  // single ActorSystem across all invocations.
+  // Keep ScalaTest out of JMH's generated Java superclass chain. Reuse one
+  // fixture (and ActorSystem) per trial, but build a fresh graph on each invocation.
+  private val fixture = new GraphInterpreterSpecKit {}
 
   @TearDown(Level.Trial)
   def shutdown(): Unit = {
-    Await.result(system.terminate(), 10.seconds)
+    Await.result(fixture.system.terminate(), 10.seconds)
   }
 
   @Benchmark
   @OperationsPerInvocation(100000)
   def graph_interpreter_100k_elements(): Unit = {
-    new TestSetup {
+    new fixture.TestSetup {
       val identities = Vector.fill(numberOfIds)(new IdentityStage[Int])
       val source = new GraphDataSource("source", data100k)
       val sink = new GraphDataSink[Int]("sink", data100k.size)

@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.unfold
 
 Stream the result of a function as long as it returns a @scala[`Some`] @java[non empty `Optional`].
@@ -12,6 +21,8 @@ Stream the result of a function as long as it returns a @scala[`Some`] @java[non
 ## Description
 
 Stream the result of a function as long as it returns a @scala[`Some`] @java[non empty `Optional`]. The value inside the option consists of a @scala[tuple] @java[pair] where the first value is a state passed back into the next call to the function allowing to pass a state. The first invocation of the provided fold function will receive the `zero` state. 
+
+![Source.unfold marble diagram](../../../images/operators/Source/unfold.svg)
 
 @@@ warning
 

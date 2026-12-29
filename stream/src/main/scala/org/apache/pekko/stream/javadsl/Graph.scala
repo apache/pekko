@@ -22,14 +22,14 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.japi.{ function, Pair }
+import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.scaladsl.GenericGraph
 import pekko.util.ConstantFun
 
 /**
- * Merge several streams, taking elements as they arrive from input streams
- * (picking randomly when several have elements ready).
+ * Merge several streams, emitting available elements from the inputs.
+ * The relative order of elements from different inputs is not guaranteed.
  *
  * '''Emits when''' one of the inputs has an element available
  *
@@ -327,11 +327,14 @@ object WireTap {
  *
  * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
  *
- * '''Emits when''' all of the outputs stops backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and the output selected by the partitioner has demand.
+ * Demand from any output can trigger a pull from upstream when no element is pending.
  *
- * '''Backpressures when''' one of the outputs backpressure
+ * '''Backpressures when''' the selected output is open but has no demand. The stage holds the element
+ * instead of pulling another one, even if other outputs have demand.
  *
- * '''Completes when''' upstream completes
+ * '''Completes when''' upstream completes normally and no element is pending. If the outputs stay open,
+ * the stage emits any pending element to its selected output before completing.
  *
  * '''Cancels when'''
  *   when any (eagerCancel=true) or all (eagerCancel=false) of the downstreams cancel
@@ -346,7 +349,7 @@ object Partition {
    */
   def create[T](
       outputCount: Int,
-      partitioner: function.Function[T, Integer]): Graph[UniformFanOutShape[T, T], NotUsed] =
+      partitioner: function.Function[? >: T, Integer]): Graph[UniformFanOutShape[T, T], NotUsed] =
     new scaladsl.Partition(outputCount, partitioner.apply, eagerCancel = false)
 
   /**
@@ -358,7 +361,7 @@ object Partition {
    */
   def create[T](
       outputCount: Int,
-      partitioner: function.Function[T, Integer],
+      partitioner: function.Function[? >: T, Integer],
       eagerCancel: Boolean): Graph[UniformFanOutShape[T, T], NotUsed] =
     new scaladsl.Partition(outputCount, partitioner.apply, eagerCancel)
 
@@ -372,7 +375,7 @@ object Partition {
   def create[T](
       @nowarn("msg=never used") clazz: Class[T],
       outputCount: Int,
-      partitioner: function.Function[T, Integer]): Graph[UniformFanOutShape[T, T], NotUsed] =
+      partitioner: function.Function[? >: T, Integer]): Graph[UniformFanOutShape[T, T], NotUsed] =
     new scaladsl.Partition(outputCount, partitioner.apply, eagerCancel = false)
 
   /**
@@ -386,16 +389,15 @@ object Partition {
   def create[T](
       @nowarn("msg=never used") clazz: Class[T],
       outputCount: Int,
-      partitioner: function.Function[T, Integer],
+      partitioner: function.Function[? >: T, Integer],
       eagerCancel: Boolean): Graph[UniformFanOutShape[T, T], NotUsed] =
     new scaladsl.Partition(outputCount, partitioner.apply, eagerCancel)
 
 }
 
 /**
- * Fan-out the stream to several streams. Each upstream element is emitted to the first available downstream consumer.
- * It will not shutdown until the subscriptions for at least
- * two downstream subscribers have been established.
+ * Each upstream element is emitted to the first available downstream consumer.
+ * A `Balance` has one `in` port and one or more `out` ports.
  *
  * '''Emits when''' any of the outputs stops backpressuring; emits the element to the first available output
  *
@@ -511,7 +513,8 @@ object Zip {
  * '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
  *                  available on either of the inputs
  *
- * '''Backpressures when''' downstream backpressures
+ * '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+ * an input that has supplied a value while it waits for another input's first value.
  *
  * '''Completes when''' any upstream completes
  *
@@ -564,7 +567,8 @@ object ZipN {
  * '''Cancels when''' downstream cancels
  */
 object ZipWithN {
-  def create[A, O](zipper: function.Function[java.util.List[A], O], n: Int): Graph[UniformFanInShape[A, O], NotUsed] = {
+  def create[A, O](zipper: function.Function[? >: java.util.List[A], ? <: O], n: Int)
+      : Graph[UniformFanInShape[A, O], NotUsed] = {
     import scala.jdk.CollectionConverters._
     scaladsl.ZipWithN[A, O](seq => zipper.apply(seq.asJava))(n)
   }
@@ -575,13 +579,13 @@ object ZipWithN {
  *
  * An `Unzip` has one `in` port and one `left` and one `right` output port.
  *
- * '''Emits when''' all of the outputs stops backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressures
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object Unzip {
 
@@ -675,7 +679,7 @@ object MergeSequence {
    *
    * @param extractSequence The function to extract the sequence from an element.
    */
-  def create[T](extractSequence: function.Function[T, Long]): Graph[UniformFanInShape[T, T], NotUsed] =
+  def create[T](extractSequence: function.Function[? >: T, Long]): Graph[UniformFanInShape[T, T], NotUsed] =
     scaladsl.MergeSequence[T]()(extractSequence.apply)
 
   /**
@@ -684,7 +688,8 @@ object MergeSequence {
    * @param inputCount The number of input streams.
    * @param extractSequence The function to extract the sequence from an element.
    */
-  def create[T](inputCount: Int, extractSequence: function.Function[T, Long]): Graph[UniformFanInShape[T, T], NotUsed] =
+  def create[T](inputCount: Int, extractSequence: function.Function[? >: T, Long])
+      : Graph[UniformFanInShape[T, T], NotUsed] =
     scaladsl.MergeSequence[T](inputCount)(extractSequence.apply)
 
   /**
@@ -697,7 +702,7 @@ object MergeSequence {
   def create[T](
       @nowarn("msg=never used") clazz: Class[T],
       inputCount: Int,
-      extractSequence: function.Function[T, Long]): Graph[UniformFanInShape[T, T], NotUsed] =
+      extractSequence: function.Function[? >: T, Long]): Graph[UniformFanInShape[T, T], NotUsed] =
     create(inputCount, extractSequence)
 
 }
@@ -743,7 +748,7 @@ object GraphDSL extends GraphCreate {
    */
   def create[IS <: Shape, S <: Shape, M, G <: Graph[IS, M]](
       graphs: java.util.List[G],
-      buildBlock: function.Function2[GraphDSL.Builder[java.util.List[M]], java.util.List[IS], S])
+      buildBlock: function.Function2[? >: GraphDSL.Builder[java.util.List[M]], ? >: java.util.List[IS], ? <: S])
       : Graph[S, java.util.List[M]] = {
     require(!graphs.isEmpty, "The input list must have one or more Graph elements")
     val gbuilder = builder[java.util.List[M]]()
@@ -807,7 +812,7 @@ object GraphDSL extends GraphCreate {
       def to(dst: SinkShape[? >: T]): Builder[Mat] = { _out ~> dst; self }
       def toFanIn[U](j: UniformFanInShape[? >: T, U]): Builder[Mat] = { _out ~> j; self }
       def toFanOut[U](j: UniformFanOutShape[? >: T, U]): Builder[Mat] = { _out ~> j; self }
-      def via[U](f: FlowShape[? >: T, U]): ForwardOps[U] = from((_out ~> f).outlet)
+      def via[U](f: FlowShape[? >: T, ? <: U]): ForwardOps[U] = from((_out ~> f).outlet.asInstanceOf[Outlet[U]])
       def viaFanIn[U](j: UniformFanInShape[? >: T, U]): ForwardOps[U] = from((_out ~> j).outlet)
       def viaFanOut[U](j: UniformFanOutShape[? >: T, U]): ForwardOps[U] = from((_out ~> j).outlet)
       def out(): Outlet[T] = _out

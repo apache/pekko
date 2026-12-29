@@ -20,7 +20,6 @@ import java.util.concurrent.CompletionStage
 import scala.annotation.nowarn
 import scala.annotation.unchecked.uncheckedVariance
 import scala.annotation.varargs
-import scala.collection.immutable
 import scala.concurrent.ExecutionContext
 import scala.jdk.DurationConverters._
 import scala.jdk.FutureConverters._
@@ -39,9 +38,9 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.Pair
 import pekko.japi.function
 import pekko.japi.function.Creator
-import pekko.stream.{ javadsl, _ }
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
+import pekko.stream.{ javadsl, _ }
 import pekko.util.ConstantFun
 import pekko.util.Timeout
 
@@ -52,11 +51,11 @@ object Flow {
   /** Create a `Flow` which can process elements of type `T`. */
   def create[T](): javadsl.Flow[T, T, NotUsed] = fromGraph(scaladsl.Flow[T])
 
-  def fromProcessor[I, O](processorFactory: function.Creator[Processor[I, O]]): javadsl.Flow[I, O, NotUsed] =
+  def fromProcessor[I, O](processorFactory: function.Creator[? <: Processor[I, O]]): javadsl.Flow[I, O, NotUsed] =
     new Flow(scaladsl.Flow.fromProcessor(() => processorFactory.create()))
 
   def fromProcessorMat[I, O, Mat](
-      processorFactory: function.Creator[Pair[Processor[I, O], Mat]]): javadsl.Flow[I, O, Mat] =
+      processorFactory: function.Creator[? <: Pair[? <: Processor[I, O], ? <: Mat]]): javadsl.Flow[I, O, Mat] =
     new Flow(scaladsl.Flow.fromProcessorMat { () =>
       val javaPair = processorFactory.create()
       (javaPair.first, javaPair.second)
@@ -66,7 +65,7 @@ object Flow {
    * Creates a [Flow] which will use the given function to transform its inputs to outputs. It is equivalent
    * to `Flow.create[T].map(f)`
    */
-  def fromFunction[I, O](f: function.Function[I, O]): javadsl.Flow[I, O, NotUsed] =
+  def fromFunction[I, O](f: function.Function[? >: I, ? <: O]): javadsl.Flow[I, O, NotUsed] =
     Flow.create[I]().map(f)
 
   /**
@@ -91,9 +90,10 @@ object Flow {
    */
   def optionalVia[FIn, FOut, FViaOut, FMat, FViaMat, Mat](flow: Flow[FIn, Optional[FOut], FMat],
       viaFlow: Flow[FOut, FViaOut, FViaMat],
-      combine: function.Function2[FMat, FViaMat, Mat]
+      combine: function.Function2[? >: FMat, ? >: FViaMat, ? <: Mat]
   ): Flow[FIn, Optional[FViaOut], Mat] =
-    scaladsl.Flow.optionalVia(flow.map(_.toScala).asScala, viaFlow.asScala)(combinerToScala(combine)).map(
+    scaladsl.Flow.optionalVia(flow.map(_.toScala).asScala, viaFlow.asScala)(combinerToScala[FMat, FViaMat, Mat](
+      combine)).map(
       _.toJava).asJava
 
   /** Create a `Flow` which can process elements of type `T`. */
@@ -102,10 +102,10 @@ object Flow {
   /**
    * A graph with the shape of a flow logically is a flow, this method makes it so also in type.
    */
-  def fromGraph[I, O, M](g: Graph[FlowShape[I, O], M]): Flow[I, O, M] =
+  def fromGraph[I, O, M](g: Graph[? <: FlowShape[? >: I, ? <: O], M]): Flow[I, O, M] =
     g match {
       case f: Flow[I, O, M] @unchecked => f
-      case other                       => new Flow(scaladsl.Flow.fromGraph(other))
+      case other                       => new Flow(scaladsl.Flow.fromGraph(flowGraph(other)))
     }
 
   /**
@@ -114,8 +114,12 @@ object Flow {
    * [[Attributes]] of the [[Flow]] returned by this method.
    */
   def fromMaterializer[I, O, M](
-      factory: function.Function2[Materializer, Attributes, Flow[I, O, M]]): Flow[I, O, CompletionStage[M]] =
-    scaladsl.Flow.fromMaterializer((mat, attr) => factory(mat, attr).asScala).mapMaterializedValue(_.asJava).asJava
+      factory: function.Function2[? >: Materializer, ? >: Attributes, ? <: Graph[? <: FlowShape[? >: I, ? <: O], M]])
+      : Flow[I, O, CompletionStage[M]] =
+    scaladsl.Flow
+      .fromMaterializer((mat, attr) => scaladsl.Flow.fromGraph(flowGraph(factory(mat, attr))))
+      .mapMaterializedValue(_.asJava)
+      .asJava
 
   /**
    * Creates a `Flow` from a `Sink` and a `Source` where the Flow's input
@@ -141,8 +145,9 @@ object Flow {
    *
    * See also [[fromSinkAndSourceMat]] when access to materialized values of the parameters is needed.
    */
-  def fromSinkAndSource[I, O](sink: Graph[SinkShape[I], ?], source: Graph[SourceShape[O], ?]): Flow[I, O, NotUsed] =
-    new Flow(scaladsl.Flow.fromSinkAndSourceMat(sink, source)(scaladsl.Keep.none))
+  def fromSinkAndSource[I, O](sink: Graph[? <: SinkShape[? >: I], ?], source: Graph[? <: SourceShape[? <: O], ?])
+      : Flow[I, O, NotUsed] =
+    new Flow(scaladsl.Flow.fromSinkAndSourceMat(sinkGraph(sink), sourceGraph(source))(scaladsl.Keep.none))
 
   /**
    * Creates a `Flow` from a `Sink` and a `Source` where the Flow's input
@@ -170,10 +175,10 @@ object Flow {
    * into the materialized value of the resulting [[Flow]].
    */
   def fromSinkAndSourceMat[I, O, M1, M2, M](
-      sink: Graph[SinkShape[I], M1],
-      source: Graph[SourceShape[O], M2],
-      combine: function.Function2[M1, M2, M]): Flow[I, O, M] =
-    new Flow(scaladsl.Flow.fromSinkAndSourceMat(sink, source)(combinerToScala(combine)))
+      sink: Graph[? <: SinkShape[? >: I], M1],
+      source: Graph[? <: SourceShape[? <: O], M2],
+      combine: function.Function2[? >: M1, ? >: M2, ? <: M]): Flow[I, O, M] =
+    new Flow(scaladsl.Flow.fromSinkAndSourceMat(sinkGraph(sink), sourceGraph(source))(combinerToScala(combine)))
 
   /**
    * Allows coupling termination (cancellation, completion, erroring) of Sinks and Sources while creating a Flow from them.
@@ -236,9 +241,9 @@ object Flow {
    * See also [[fromSinkAndSourceCoupledMat]] when access to materialized values of the parameters is needed.
    */
   def fromSinkAndSourceCoupled[I, O](
-      sink: Graph[SinkShape[I], ?],
-      source: Graph[SourceShape[O], ?]): Flow[I, O, NotUsed] =
-    new Flow(scaladsl.Flow.fromSinkAndSourceCoupled(sink, source))
+      sink: Graph[? <: SinkShape[? >: I], ?],
+      source: Graph[? <: SourceShape[? <: O], ?]): Flow[I, O, NotUsed] =
+    new Flow(scaladsl.Flow.fromSinkAndSourceCoupled(sinkGraph(sink), sourceGraph(source)))
 
   /**
    * Allows coupling termination (cancellation, completion, erroring) of Sinks and Sources while creating a Flow from them.
@@ -265,22 +270,34 @@ object Flow {
    * into the materialized value of the resulting [[Flow]].
    */
   def fromSinkAndSourceCoupledMat[I, O, M1, M2, M](
-      sink: Graph[SinkShape[I], M1],
-      source: Graph[SourceShape[O], M2],
-      combine: function.Function2[M1, M2, M]): Flow[I, O, M] =
-    new Flow(scaladsl.Flow.fromSinkAndSourceCoupledMat(sink, source)(combinerToScala(combine)))
+      sink: Graph[? <: SinkShape[? >: I], M1],
+      source: Graph[? <: SourceShape[? <: O], M2],
+      combine: function.Function2[? >: M1, ? >: M2, ? <: M]): Flow[I, O, M] =
+    new Flow(scaladsl.Flow.fromSinkAndSourceCoupledMat(sinkGraph(sink), sourceGraph(source))(combinerToScala(combine)))
 
   /**
-   * Turn a `CompletionStage<Flow>` into a flow that will consume the values of the source when the future completes successfully.
-   * If the `Future` is completed with a failure the stream is failed.
+   * Pass elements through the nested flow once the supplied `CompletionStage` completes successfully.
+   * The materialized `CompletionStage` completes with the nested flow's materialized value.
    *
-   * The materialized completion stage value is completed with the materialized value of the future flow or failed with a
-   * [[NeverMaterializedException]] if upstream fails or downstream cancels before the completion stage has completed.
+   * An upstream failure while the supplied stage is pending does not prevent materialization.
+   * Once the nested flow materializes, it receives the upstream failure and can recover from it.
+   *
+   * If the supplied stage itself completes exceptionally, the stream fails with that error and the
+   * materialized stage completes exceptionally with a
+   * [[org.apache.pekko.stream.NeverMaterializedException]] whose cause is that error.
+   *
+   * By default, if downstream cancels while the operator is waiting, the operator cancels upstream without
+   * materializing the nested flow. The materialized stage fails with a `NeverMaterializedException`. With
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, the operator instead waits
+   * for the nested flow to materialize and then cancels it with the original cause.
    */
-  def completionStageFlow[I, O, M](flow: CompletionStage[Flow[I, O, M]]): Flow[I, O, CompletionStage[M]] = {
+  def completionStageFlow[I, O, M](
+      flow: CompletionStage[? <: Graph[? <: FlowShape[? >: I, ? <: O], M]]): Flow[I, O, CompletionStage[M]] = {
     import scala.jdk.FutureConverters._
     val sflow =
-      scaladsl.Flow.futureFlow(flow.asScala.map(_.asScala)(ExecutionContext.parasitic)).mapMaterializedValue(_.asJava)
+      scaladsl.Flow
+        .futureFlow(flow.asScala.map(g => scaladsl.Flow.fromGraph(flowGraph(g)))(ExecutionContext.parasitic))
+        .mapMaterializedValue(_.asJava)
     new javadsl.Flow(sflow)
   }
 
@@ -299,7 +316,7 @@ object Flow {
    *
    * '''Cancels when''' downstream cancels
    */
-  def lazyFlow[I, O, M](create: Creator[Flow[I, O, M]]): Flow[I, O, CompletionStage[M]] = {
+  def lazyFlow[I, O, M](create: Creator[? <: Flow[I, O, M]]): Flow[I, O, CompletionStage[M]] = {
     import scala.jdk.FutureConverters._
     val sflow = scaladsl.Flow
       .lazyFlow { () =>
@@ -331,9 +348,9 @@ object Flow {
    * '''Cancels when''' downstream cancels
    */
   def lazyCompletionStageFlow[I, O, M](
-      create: Creator[CompletionStage[Flow[I, O, M]]]): Flow[I, O, CompletionStage[M]] =
+      create: Creator[? <: CompletionStage[? <: Flow[I, O, M]]]): Flow[I, O, CompletionStage[M]] =
     scaladsl.Flow
-      .lazyFutureFlow[I, O, M](() => create.create().asScala.map(_.asScala)(ExecutionContext.parasitic))
+      .lazyFutureFlow[I, O, M](() => stageToScala(create.create()).map(_.asScala)(ExecutionContext.parasitic))
       .mapMaterializedValue(_.asJava)
       .asJava
 
@@ -384,7 +401,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   /**
    * Transform only the materialized value of this Flow, leaving all other properties as they were.
    */
-  def mapMaterializedValue[Mat2](f: function.Function[Mat, Mat2]): Flow[In, Out, Mat2] =
+  def mapMaterializedValue[Mat2](f: function.Function[? >: Mat, ? <: Mat2]): Flow[In, Out, Mat2] =
     new Flow(delegate.mapMaterializedValue(f.apply _))
 
   /**
@@ -431,8 +448,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * See also [[viaMat]] when access to materialized values of the parameter is needed.
    */
-  def via[T, M](flow: Graph[FlowShape[Out, T], M]): javadsl.Flow[In, T, Mat] =
-    new Flow(delegate.via(flow))
+  def via[T, M](flow: Graph[? <: FlowShape[? >: Out, ? <: T], M]): javadsl.Flow[In, T, Mat] =
+    new Flow(delegate.via(flowGraph(flow)))
 
   /**
    * Transform this [[Flow]] by appending the given processing steps.
@@ -454,9 +471,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def viaMat[T, M, M2](
-      flow: Graph[FlowShape[Out, T], M],
-      combine: function.Function2[Mat, M, M2]): javadsl.Flow[In, T, M2] =
-    new Flow(delegate.viaMat(flow)(combinerToScala(combine)))
+      flow: Graph[? <: FlowShape[? >: Out, ? <: T], M],
+      combine: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, T, M2] =
+    new Flow(delegate.viaMat(flowGraph(flow))(combinerToScala(combine)))
 
   /**
    * Connect this [[Flow]] to a [[Sink]], concatenating the processing steps of both.
@@ -477,8 +494,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * See also [[toMat]] when access to materialized values of the parameter is needed.
    */
-  def to(sink: Graph[SinkShape[Out], ?]): javadsl.Sink[In, Mat] =
-    new Sink(delegate.to(sink))
+  def to(sink: Graph[? <: SinkShape[? >: Out], ?]): javadsl.Sink[In, Mat] =
+    new Sink(delegate.to(sinkGraph(sink)))
 
   /**
    * Connect this [[Flow]] to a [[Sink]], concatenating the processing steps of both.
@@ -499,8 +516,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
-  def toMat[M, M2](sink: Graph[SinkShape[Out], M], combine: function.Function2[Mat, M, M2]): javadsl.Sink[In, M2] =
-    new Sink(delegate.toMat(sink)(combinerToScala(combine)))
+  def toMat[M, M2](sink: Graph[? <: SinkShape[? >: Out], M], combine: function.Function2[? >: Mat, ? >: M, ? <: M2])
+      : javadsl.Sink[In, M2] =
+    new Sink(delegate.toMat(sinkGraph(sink))(combinerToScala(combine)))
 
   /**
    * Transform this Flow by applying a function to each *incoming* upstream element before
@@ -511,7 +529,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' original [[Flow]] cancels
    * @since 1.1.0
    */
-  def contramap[In2](f: function.Function[In2, In]): javadsl.Flow[In2, Out, Mat] =
+  def contramap[In2](f: function.Function[? >: In2, ? <: In]): javadsl.Flow[In2, Out, Mat] =
     new Flow(delegate.contramap(elem => f(elem)))
 
   /**
@@ -527,7 +545,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' original [[Flow]] cancels
    * @since 1.1.0
    */
-  def dimap[In2, Out2](f: function.Function[In2, In], g: function.Function[Out, Out2]): javadsl.Flow[In2, Out2, Mat] =
+  def dimap[In2, Out2](f: function.Function[? >: In2, ? <: In], g: function.Function[? >: Out, ? <: Out2])
+      : javadsl.Flow[In2, Out2, Mat] =
     new Flow(delegate.dimap(f(_))(g(_)))
 
   /**
@@ -545,8 +564,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * See also [[joinMat]] when access to materialized values of the parameter is needed.
    */
-  def join[M](flow: Graph[FlowShape[Out, In], M]): javadsl.RunnableGraph[Mat] =
-    RunnableGraph.fromGraph(delegate.join(flow))
+  def join[M](flow: Graph[? <: FlowShape[? >: Out, ? <: In], M]): javadsl.RunnableGraph[Mat] =
+    RunnableGraph.fromGraph(delegate.join(flowGraph(flow)))
 
   /**
    * Join this [[Flow]] to another [[Flow]], by cross connecting the inputs and outputs, creating a [[RunnableGraph]]
@@ -564,9 +583,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def joinMat[M, M2](
-      flow: Graph[FlowShape[Out, In], M],
-      combine: function.Function2[Mat, M, M2]): javadsl.RunnableGraph[M2] =
-    RunnableGraph.fromGraph(delegate.joinMat(flow)(combinerToScala(combine)))
+      flow: Graph[? <: FlowShape[? >: Out, ? <: In], M],
+      combine: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.RunnableGraph[M2] =
+    RunnableGraph.fromGraph(delegate.joinMat(flowGraph(flow))(combinerToScala(combine)))
 
   /**
    * Join this [[Flow]] to a [[BidiFlow]] to close off the “top” of the protocol stack:
@@ -611,7 +630,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def joinMat[I2, O1, Mat2, M](
       bidi: Graph[BidiShape[Out, O1, I2, In], Mat2],
-      combine: function.Function2[Mat, Mat2, M]): Flow[I2, O1, M] =
+      combine: function.Function2[? >: Mat, ? >: Mat2, ? <: M]): Flow[I2, O1, M] =
     new Flow(delegate.joinMat(bidi)(combinerToScala(combine)))
 
   /**
@@ -624,10 +643,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @tparam U materialized type of given Sink
    */
   def runWith[T, U](
-      source: Graph[SourceShape[In], T],
-      sink: Graph[SinkShape[Out], U],
+      source: Graph[? <: SourceShape[? <: In], T],
+      sink: Graph[? <: SinkShape[? >: Out], U],
       systemProvider: ClassicActorSystemProvider): pekko.japi.Pair[T, U] = {
-    val (som, sim) = delegate.runWith(source, sink)(SystemMaterializer(systemProvider.classicSystem).materializer)
+    val (som, sim) = delegate.runWith(sourceGraph(source), sinkGraph(sink))(
+      SystemMaterializer(systemProvider.classicSystem).materializer)
     pekko.japi.Pair(som, sim)
   }
 
@@ -642,12 +662,12 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *         [[Source]]'s elements run with the [[Sink]]
    * @since 1.2.0
    */
-  def materializeIntoSource[Mat1, Mat2](source: Graph[SourceShape[In], Mat1],
-      sink: Graph[SinkShape[Out], CompletionStage[Mat2]])
+  def materializeIntoSource[Mat1, Mat2](source: Graph[? <: SourceShape[? <: In], Mat1],
+      sink: Graph[? <: SinkShape[? >: Out], CompletionStage[Mat2]])
       : Source[Mat2, CompletionStage[NotUsed]] = {
     Source.fromMaterializer { (mat, attr) =>
       Source.completionStage(
-        Source.fromGraph(source).via(this).withAttributes(attr).toMat(sink,
+        Source.fromGraph(sourceGraph(source)).via(this).withAttributes(attr).toMat(sinkGraph(sink),
           Keep.right[Mat1, CompletionStage[Mat2]]).run(mat)
       )
     }
@@ -665,10 +685,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @tparam U materialized type of given Sink
    */
   def runWith[T, U](
-      source: Graph[SourceShape[In], T],
-      sink: Graph[SinkShape[Out], U],
+      source: Graph[? <: SourceShape[? <: In], T],
+      sink: Graph[? <: SinkShape[? >: Out], U],
       materializer: Materializer): pekko.japi.Pair[T, U] = {
-    val (som, sim) = delegate.runWith(source, sink)(materializer)
+    val (som, sim) = delegate.runWith(sourceGraph(source), sinkGraph(sink))(materializer)
     pekko.japi.Pair(som, sim)
   }
 
@@ -686,7 +706,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def map[T](f: function.Function[Out, T]): javadsl.Flow[In, T, Mat] =
+  def map[T](f: function.Function[? >: Out, ? <: T]): javadsl.Flow[In, T, Mat] =
     new Flow(delegate.map(f.apply))
 
   /**
@@ -705,35 +725,32 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 1.3.0
    */
-  def mapOption[T](f: function.Function[Out, Optional[T]]): javadsl.Flow[In, T, Mat] =
+  def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): javadsl.Flow[In, T, Mat] =
     new Flow(delegate.map(f(_)).collect {
       case e if e.isPresent => e.get()
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
+   * If `f` throws a non-fatal exception, the element is still forwarded. The default supervision
+   * strategy disables the tap for subsequent elements. Resume and Restart keep the tap active.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   * It is similar to [[#alsoTo]] but will not affect (i.e. backpressure) the flow tapped into.
-   *
-   * This operation is useful for inspecting the passed through element, usually by means of side-effecting
-   * operations (such as `println`, or emitting metrics), for each element without having to modify it.
+   * Use this to inspect elements without changing them, for example to record metrics.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
    * For logging signals (elements, completion, error) consider using the [[log]] operator instead,
    * along with appropriate `ActorAttributes.logLevels`.
    *
-   * '''Emits when''' upstream emits an element; the same element will be passed to the attached function,
-   *                  as well as to the downstream operator
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: function.Procedure[Out]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.wireTap(f(_)))
+    new Flow(delegate.via(WireTapFunction(f)))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is
@@ -756,8 +773,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def mapConcat[T](f: function.Function[Out, java.lang.Iterable[T]]): javadsl.Flow[In, T, Mat] =
-    new Flow(delegate.mapConcat(f(_).asScala))
+  def mapConcat[T](f: function.Function[? >: Out, ? <: java.lang.Iterable[? <: T]]): javadsl.Flow[In, T, Mat] =
+    new Flow(delegate.mapConcat(elem => iterableToScala(f(elem))))
 
   /**
    * Transform each stream element with the help of a state.
@@ -770,16 +787,17 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * For stateless variant see [[map]].
    *
-   * The `onComplete` function is called only once when the upstream or downstream finished, You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * `onComplete` closes the current state once, whether upstream completes or fails, or downstream cancels.
+   * The stage waits for demand to emit any final element from `onComplete` before signaling completion or failure.
+   * Downstream cancellation discards any pending final element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' downstream has demand for a mapped element or an element returned by `onComplete`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes and any final element has been emitted
    *
    * '''Cancels when''' downstream cancels
    *
@@ -790,23 +808,28 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @param onComplete a function that transforms the ongoing state into an optional output element
    */
   def statefulMap[S, T](
-      create: function.Creator[S],
-      f: function.Function2[S, Out, Pair[S, T]],
-      onComplete: function.Function[S, Optional[T]]): javadsl.Flow[In, T, Mat] =
+      create: function.Creator[? <: S],
+      f: function.Function2[? >: S, ? >: Out, ? <: Pair[? <: S, ? <: T]],
+      onComplete: function.Function[? >: S, ? <: Optional[? <: T]]): javadsl.Flow[In, T, Mat] =
     new Flow(
       delegate.statefulMap(() => create.create())(
         (s: S, out: Out) => f.apply(s, out).toScala,
-        (s: S) => onComplete.apply(s).toScala))
+        (s: S) => optionalToScala(onComplete.apply(s))))
 
   /**
    * Transform each stream element with the help of a resource.
    *
-   * The resource creation function is invoked once when the stream is materialized and the returned resource is passed to
-   * the mapping function for mapping the first element. The mapping function returns a mapped element to emit
-   * downstream. The returned `T` MUST NOT be `null` as it is illegal as stream element - according to the Reactive Streams specification.
+   * The stage calls `create` before processing any input. For each element, `f` receives the current resource
+   * and must return a non-null element.
    *
-   * The `close` function is called only once when the upstream or downstream finishes or fails. You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
+   * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
+   * `create` again if cleanup succeeds. Neither directive retries the input.
+   * With `Stop`, the stage can emit a value returned by `close` before signaling the mapper failure.
+   *
+   * The stage calls `close` once per successful acquisition, not once per stream. On restart, a value
+   * returned by `close` can be emitted before the next mapped result. On upstream completion or failure,
+   * the stage waits for demand to emit any such value before terminating. Downstream cancellation discards it.
    *
    * Early completion can be done with combination of the [[takeWhile]] operator.
    *
@@ -815,7 +838,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
    * set it for a given Source by using [[ActorAttributes]].
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' `f` or `close` returns an element and downstream is ready to consume it
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -827,26 +850,32 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @tparam T the type of the output elements
    * @param create function that creates the resource
    * @param f function that transforms the upstream element and the resource to output element
-   * @param close function that closes the resource, optionally outputting a last element
+   * @param close function that closes the current resource and may return an element to emit
    * @since 1.1.0
    */
   def mapWithResource[R, T](
-      create: function.Creator[R],
-      f: function.Function2[R, Out, T],
-      close: function.Function[R, Optional[T]]): javadsl.Flow[In, T, Mat] =
+      create: function.Creator[? <: R],
+      f: function.Function2[? >: R, ? >: Out, ? <: T],
+      close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.Flow[In, T, Mat] =
     new Flow(
-      delegate.mapWithResource(() => create.create())(
+      ResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => close.apply(resource).toScala))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.
    *
-   * The resource creation function is invoked once when the stream is materialized and the returned resource is passed to
-   * the mapping function for mapping the first element. The mapping function returns a mapped element to emit
-   * downstream. The returned `T` MUST NOT be `null` as it is illegal as stream element - according to the Reactive Streams specification.
+   * The stage calls `create` before processing any input. For each element, `f` receives the current resource
+   * and must return a non-null element.
    *
-   * The [[AutoCloseable]] resource is closed only once when the upstream or downstream finishes or fails.
+   * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
+   * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
+   * `create` again if cleanup succeeds. Neither directive retries the input.
+   *
+   * The stage calls `AutoCloseable.close()` once per successful acquisition, including when replacing the
+   * resource on restart. Closing the resource does not emit an element.
    *
    * Early completion can be done with combination of the [[takeWhile]] operator.
    *
@@ -870,8 +899,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @since 1.1.0
    */
   def mapWithResource[R <: AutoCloseable, T](
-      create: function.Creator[R],
-      f: function.Function2[R, Out, T]): javadsl.Flow[In, T, Mat] =
+      create: function.Creator[? <: R],
+      f: function.Function2[? >: R, ? >: Out, ? <: T]): javadsl.Flow[In, T, Mat] =
     mapWithResource(create, f,
       (resource: AutoCloseable) => {
         resource.close()
@@ -908,9 +937,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def statefulMapConcat[T](
-      f: function.Creator[function.Function[Out, java.lang.Iterable[T]]]): javadsl.Flow[In, T, Mat] = {
+      f: function.Creator[? <: function.Function[Out, ? <: java.lang.Iterable[? <: T]]]): javadsl.Flow[In, T, Mat] = {
     import scaladsl.StatefulMapConcatAccumulatorFactory._
-    new Flow(delegate.via(new StatefulMapConcat(f.asFactory)))
+    // cast drops the wildcards so Scala 3 can resolve `asFactory`; erasure is unchanged
+    new Flow(delegate.via(new StatefulMapConcat(f.asInstanceOf[function.Creator[function.Function[Out,
+      java.lang.Iterable[T]]]].asFactory)))
   }
 
   /**
@@ -943,8 +974,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @see [[#mapAsyncUnordered]]
    */
-  def mapAsync[T](parallelism: Int, f: function.Function[Out, CompletionStage[T]]): javadsl.Flow[In, T, Mat] =
-    new Flow(delegate.mapAsync(parallelism)(x => f(x).asScala))
+  def mapAsync[T](parallelism: Int, f: function.Function[? >: Out, ? <: CompletionStage[? <: T]])
+      : javadsl.Flow[In, T, Mat] =
+    new Flow(delegate.mapAsync(parallelism)(x => stageToScala(f(x))))
 
   /**
    * Transforms this stream. Works very similarly to [[#mapAsync]] but with an additional
@@ -975,9 +1007,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def mapAsyncPartitioned[T, P](
       parallelism: Int,
-      partitioner: function.Function[Out, P],
-      f: function.Function2[Out, P, CompletionStage[T]]): Flow[In, T, Mat] =
-    new Flow(delegate.mapAsyncPartitioned(parallelism)(partitioner(_))(f(_, _).asScala))
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: T]]): Flow[In, T, Mat] =
+    new Flow(delegate.mapAsyncPartitioned(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
 
   /**
    * Transforms this stream. Works very similarly to [[#mapAsyncUnordered]] but with an additional
@@ -1008,9 +1040,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def mapAsyncPartitionedUnordered[T, P](
       parallelism: Int,
-      partitioner: function.Function[Out, P],
-      f: function.Function2[Out, P, CompletionStage[T]]): Flow[In, T, Mat] =
-    new Flow(delegate.mapAsyncPartitionedUnordered(parallelism)(partitioner(_))(f(_, _).asScala))
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: T]]): Flow[In, T, Mat] =
+    new Flow(delegate.mapAsyncPartitionedUnordered(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
 
   /**
    * Transform this stream by applying the given function to each of the elements
@@ -1044,8 +1076,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @see [[#mapAsync]]
    */
-  def mapAsyncUnordered[T](parallelism: Int, f: function.Function[Out, CompletionStage[T]]): javadsl.Flow[In, T, Mat] =
-    new Flow(delegate.mapAsyncUnordered(parallelism)(x => f(x).asScala))
+  def mapAsyncUnordered[T](parallelism: Int, f: function.Function[? >: Out, ? <: CompletionStage[? <: T]])
+      : javadsl.Flow[In, T, Mat] =
+    new Flow(delegate.mapAsyncUnordered(parallelism)(x => stageToScala(f(x))))
 
   /**
    * Use the `ask` pattern to send a request-reply message to the target `ref` actor.
@@ -1136,7 +1169,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def filter(p: function.Predicate[Out]): javadsl.Flow[In, Out, Mat] =
+  def filter(p: function.Predicate[? >: Out]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.filter(p.test))
 
   /**
@@ -1152,7 +1185,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def filterNot(p: function.Predicate[Out]): javadsl.Flow[In, Out, Mat] =
+  def filterNot(p: function.Predicate[? >: Out]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.filterNot(p.test))
 
   /**
@@ -1228,7 +1261,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 1.2.0
    */
-  def dropRepeated(p: function.Function2[Out, Out, Boolean]): javadsl.Flow[In, Out, Mat] =
+  def dropRepeated(p: function.Function2[? >: Out, ? >: Out, Boolean]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.dropRepeated(p.apply))
 
   /**
@@ -1315,9 +1348,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * `n` must be positive, otherwise IllegalArgumentException is thrown.
    *
-   * '''Emits when''' the specified number of elements has been accumulated or upstream completed
+   * '''Emits when''' the group contains `n` elements, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a group has been assembled and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
@@ -1334,16 +1369,18 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * `costFn` must return a non-negative result for all inputs, otherwise the stage will fail
    * with an IllegalArgumentException.
    *
-   * '''Emits when''' the cumulative weight of elements is greater than or equal to the `minWeight` or upstream completed
+   * '''Emits when''' the cumulative weight reaches or exceeds `minWeight`, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a buffered group weighs more than `minWeight` and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
   def groupedWeighted(minWeight: Long,
-      costFn: function.Function[Out, java.lang.Long]): javadsl.Flow[In, java.util.List[Out], Mat] =
+      costFn: function.Function[? >: Out, java.lang.Long]): javadsl.Flow[In, java.util.List[Out], Mat] =
     new Flow(delegate.groupedWeighted(minWeight)(costFn.apply).map(_.asJava)) // TODO optimize to one step
 
   /**
@@ -1366,7 +1403,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @since 1.2.0
    */
   def groupedAdjacentBy[R](
-      f: function.Function[Out, R]): javadsl.Flow[In, java.util.List[Out @uncheckedVariance], Mat] =
+      f: function.Function[? >: Out, ? <: R]): javadsl.Flow[In, java.util.List[Out @uncheckedVariance], Mat] =
     new Flow(delegate.groupedAdjacentBy(f.apply).map(_.asJava))
 
   /**
@@ -1379,7 +1416,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute (applied to both the key and cost functions). On `Supervision.Resume` the offending element is skipped; on `Supervision.Restart` the current group is dropped.
    *
-   * '''Emits when''' the delimiter function returns a different value than the previous element's result, or exceeds the `maxWeight`.
+   * '''Emits when''' the grouping key changes or the configured weight limit requires a split
+   * based on the accumulated weight.
+   * On normal upstream completion, the final nonempty chunk is emitted when downstream has demand.
    *
    * '''Backpressures when''' a chunk has been assembled and downstream backpressures
    *
@@ -1389,66 +1428,60 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 1.2.0
    */
-  def groupedAdjacentByWeighted[R](f: function.Function[Out, R],
+  def groupedAdjacentByWeighted[R](f: function.Function[? >: Out, ? <: R],
       maxWeight: Long,
-      costFn: function.Function[Out, java.lang.Long])
+      costFn: function.Function[? >: Out, java.lang.Long])
       : javadsl.Flow[In, java.util.List[Out @uncheckedVariance], Mat] =
     new Flow(delegate.groupedAdjacentByWeighted(f.apply, maxWeight)(costFn.apply).map(_.asJava))
 
   /**
    * Ensure stream boundedness by limiting the number of elements from upstream.
    * If the number of incoming elements exceeds max, it will signal
-   * upstream failure `StreamLimitException` downstream.
+   * upstream failure `StreamLimitReachedException` downstream.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
    * of this step.
    *
-   * The stream will be completed without producing any elements if `n` is zero
-   * or negative.
-   *
-   * '''Emits when''' the specified number of elements to take has not yet been reached
+   * '''Emits when''' upstream emits and the number of emitted elements has not reached max
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' the defined number of elements has been taken or upstream completes
+   * '''Completes when''' upstream completes and the number of emitted elements has not reached max
    *
-   * '''Errors when''' the total number of incoming element exceeds max
+   * '''Errors when''' the total number of incoming elements exceeds max
    *
-   * '''Cancels when''' the defined number of elements has been taken or downstream cancels
+   * '''Cancels when''' downstream cancels
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
   def limit(n: Long): javadsl.Flow[In, Out, Mat] = new Flow(delegate.limit(n))
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `n`.
+   * A zero-cost element can still pass after the total reaches `n`.
+   * If the next element would put the total over `n`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
    * of this step.
    *
-   * The stream will be completed without producing any elements if `n` is zero
-   * or negative.
-   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the specified number of elements to take has not yet been reached
+   * '''Emits when''' upstream emits and the total cost including that element is at most `n`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' the defined number of elements has been taken or upstream completes
+   * '''Completes when''' upstream completes normally, even if the total cost equals `n`
    *
-   * '''Errors when''' when the accumulated cost exceeds max
+   * '''Errors when''' the accumulated cost exceeds `n`
    *
-   * '''Cancels when''' the defined number of elements has been taken or downstream cancels
+   * '''Cancels when''' downstream cancels
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
-  def limitWeighted(n: Long, costFn: function.Function[Out, java.lang.Long]): javadsl.Flow[In, Out, Mat] = {
+  def limitWeighted(n: Long, costFn: function.Function[? >: Out, java.lang.Long]): javadsl.Flow[In, Out, Mat] = {
     new Flow(delegate.limitWeighted(n)(costFn.apply))
   }
 
@@ -1492,14 +1525,14 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def scan[T](zero: T, f: function.Function2[T, Out, T]): javadsl.Flow[In, T, Mat] =
+  def scan[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: T]): javadsl.Flow[In, T, Mat] =
     new Flow(delegate.scan(zero)(f.apply))
 
   /**
-   * Similar to `scan` but with an asynchronous function,
-   * emits its current value which starts at `zero` and then
-   * applies the current and next value to the given function `f`,
-   * emitting a `Future` that resolves to the next current value.
+   * Like `scan`, this operator emits `zero` on first demand, even if the
+   * input completes normally without an element. For each input element,
+   * `f` takes the current value and the element and returns a `CompletionStage`.
+   * The operator emits the resolved value and uses it as the next accumulator.
    *
    * If the function `f` throws an exception and the supervision decision is
    * [[pekko.stream.Supervision.Restart]] current value starts at `zero` again
@@ -1513,19 +1546,20 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Note that the `zero` value must be immutable.
    *
-   * '''Emits when''' the future returned by f` completes
+   * '''Emits when''' downstream first requests an element (`zero`), then when each `CompletionStage` completes successfully
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the last future returned by `f` completes
+   * '''Completes when''' upstream has completed and the operator has emitted `zero` and any pending result
    *
    * '''Cancels when''' downstream cancels
    *
    * See also [[#scan]]
    */
-  def scanAsync[T](zero: T, f: function.Function2[T, Out, CompletionStage[T]]): javadsl.Flow[In, T, Mat] =
+  def scanAsync[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: CompletionStage[? <: T]])
+      : javadsl.Flow[In, T, Mat] =
     new Flow(delegate.scanAsync(zero) { (out, in) =>
-      f(out, in).asScala
+      stageToScala(f(out, in))
     })
 
   /**
@@ -1549,7 +1583,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def fold[T](zero: T, f: function.Function2[T, Out, T]): javadsl.Flow[In, T, Mat] =
+  def fold[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: T]): javadsl.Flow[In, T, Mat] =
     new Flow(delegate.fold(zero)(f.apply))
 
   /**
@@ -1577,7 +1611,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 1.1.0
    */
-  def foldWhile[T](zero: T, p: function.Predicate[T], f: function.Function2[T, Out, T]): javadsl.Flow[In, T, Mat] =
+  def foldWhile[T](zero: T, p: function.Predicate[? >: T], f: function.Function2[? >: T, ? >: Out, ? <: T])
+      : javadsl.Flow[In, T, Mat] =
     new Flow(delegate.foldWhile(zero)(p.test)(f.apply))
 
   /**
@@ -1601,9 +1636,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def foldAsync[T](zero: T, f: function.Function2[T, Out, CompletionStage[T]]): javadsl.Flow[In, T, Mat] =
+  def foldAsync[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: CompletionStage[? <: T]])
+      : javadsl.Flow[In, T, Mat] =
     new Flow(delegate.foldAsync(zero) { (out, in) =>
-      f(out, in).asScala
+      stageToScala(f(out, in))
     })
 
   /**
@@ -1626,7 +1662,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def reduce(f: function.Function2[Out, Out, Out]): javadsl.Flow[In, Out, Mat] =
+  def reduce(f: function.Function2[? >: Out, ? >: Out, ? <: Out]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.reduce(f.apply))
 
   /**
@@ -1716,6 +1752,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
+   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
    * group is dropped.
@@ -1733,7 +1772,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def groupedWeightedWithin(
       maxWeight: Long,
-      costFn: function.Function[Out, java.lang.Long],
+      costFn: function.Function[? >: Out, java.lang.Long],
       duration: java.time.Duration): javadsl.Flow[In, java.util.List[Out], Mat] =
     new Flow(delegate.groupedWeightedWithin(maxWeight, duration.toScala)(costFn.apply).map(_.asJava))
 
@@ -1743,6 +1782,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
@@ -1763,7 +1805,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def groupedWeightedWithin(
       maxWeight: Long,
       maxNumber: Int,
-      costFn: function.Function[Out, java.lang.Long],
+      costFn: function.Function[? >: Out, java.lang.Long],
       duration: java.time.Duration): javadsl.Flow[In, java.util.List[Out], Mat] =
     new Flow(delegate.groupedWeightedWithin(maxWeight, maxNumber, duration.toScala)(costFn.apply).map(_.asJava))
 
@@ -1831,7 +1873,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @param overFlowStrategy Strategy that is used when incoming elements cannot fit inside the buffer
    */
   def delayWith(
-      delayStrategyCreator: function.Creator[DelayStrategy[Out]],
+      delayStrategyCreator: function.Creator[? <: DelayStrategy[Out]],
       overFlowStrategy: DelayOverflowStrategy): Flow[In, Out, Mat] =
     new Flow(delegate.delayWith(() => DelayStrategy.asScala(delayStrategyCreator.create()), overFlowStrategy))
 
@@ -1865,70 +1907,63 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.dropWithin(duration.toScala))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time. When inclusive is `true`, include the element
-   * for which the predicate returned `false`.
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. When `p` first returns `false`, emit that element
+   * only if `inclusive` is `true`, then complete without waiting for another element.
+   * This also applies to the first element.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * Input buffering may have requested more elements than this stage processes.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`, or when it first returns `false` and `inclusive` is `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive` or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    *
    * See also [[Flow.limit]], [[Flow.limitWeighted]]
    */
-  def takeWhile(p: function.Predicate[Out], inclusive: Boolean): javadsl.Flow[In, Out, Mat] =
+  def takeWhile(p: function.Predicate[? >: Out], inclusive: Boolean): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.takeWhile(p.test, inclusive))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time. When inclusive is `true`, include the element
-   * for which the predicate returned `false`.
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. Complete without emitting the first element for which
+   * `p` returns `false`. If this is the first element, the result is empty.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * Input buffering may have requested more elements than this stage processes.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive` or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    *
    * See also [[Flow.limit]], [[Flow.limitWeighted]]
    */
-  def takeWhile(p: function.Predicate[Out]): javadsl.Flow[In, Out, Mat] = takeWhile(p, inclusive = false)
+  def takeWhile(p: function.Predicate[? >: Out]): javadsl.Flow[In, Out, Mat] = takeWhile(p, inclusive = false)
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns true for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements up to and including the first element for which `p` returns `true`, then complete.
+   * If the first element matches, emit just that element.
    *
-   * '''Emits when''' the predicate is false or the first time the predicate is true
+   * Input buffering may have requested more elements than this stage processes.
+   *
+   * '''Emits when''' `p` returns `false` or first returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' after predicate returned true or upstream completes
+   * '''Completes when''' `p` first returns `true` or upstream completes
    *
-   * '''Cancels when''' after predicate returned true or downstream cancels
+   * '''Cancels when''' `p` first returns `true` or downstream cancels
    *
    * See also [[Flow.limit]], [[Flow.limitWeighted]], [[Flow.takeWhile]]
    * @since 1.2.0
    */
-  def takeUntil(p: function.Predicate[Out]): javadsl.Flow[In, Out, Mat] = new Flow(delegate.takeUntil(p.test))
+  def takeUntil(p: function.Predicate[? >: Out]): javadsl.Flow[In, Out, Mat] = new Flow(delegate.takeUntil(p.test))
 
   /**
    * Discard elements at the beginning of the stream while predicate is true.
@@ -1944,7 +1979,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def dropWhile(p: function.Predicate[Out]): javadsl.Flow[In, Out, Mat] = new Flow(delegate.dropWhile(p.test))
+  def dropWhile(p: function.Predicate[? >: Out]): javadsl.Flow[In, Out, Mat] = new Flow(delegate.dropWhile(p.test))
 
   /**
    * Recover allows to send last element on failure and gracefully complete the stream
@@ -1981,7 +2016,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def recover(clazz: Class[? <: Throwable], creator: function.Creator[Out]): javadsl.Flow[In, Out, Mat] =
+  def recover(clazz: Class[? <: Throwable], creator: function.Creator[? <: Out]): javadsl.Flow[In, Out, Mat] =
     recover {
       case elem if clazz.isInstance(elem) => creator.create()
     }
@@ -2027,7 +2062,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 1.3.0
    */
-  def recover(p: function.Predicate[? >: Throwable], creator: function.Creator[Out]): javadsl.Flow[In, Out, Mat] =
+  def recover(p: function.Predicate[? >: Throwable], creator: function.Creator[? <: Out]): javadsl.Flow[In, Out, Mat] =
     recover {
       case elem if p.test(elem) => creator.create()
     }
@@ -2056,20 +2091,22 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     }
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use `recover` to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If `pf` matches, downstream receives the exception returned by `pf`.
+   * Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -2077,24 +2114,27 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.mapError(pf))
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use `recover` to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If the exception is an instance of `clazz` or a subclass, downstream
+   * receives the exception returned by `f`. Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
-  def mapError[E <: Throwable](clazz: Class[E], f: function.Function[E, Throwable]): javadsl.Flow[In, Out, Mat] =
+  def mapError[E <: Throwable](clazz: Class[E], f: function.Function[? >: E, ? <: Throwable])
+      : javadsl.Flow[In, Out, Mat] =
     mapError {
       case err if clazz.isInstance(err) => f(clazz.cast(err))
     }
@@ -2111,44 +2151,44 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * It will keep trying to recover indefinitely, if you want to limit the number of attempts, use `recoverWithRetries`.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
-  def recoverWith(pf: PartialFunction[Throwable, ? <: Graph[SourceShape[Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.recoverWith(pf))
+  def recoverWith(
+      pf: PartialFunction[Throwable, ? <: Graph[? <: SourceShape[? <: Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.recoverWith(pf.asInstanceOf[PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]]))
 
   /**
-   * RecoverWith allows to switch to alternative Source on flow failure. It will stay in effect after
-   * a failure has been recovered so that each time there is a failure it is fed into the `pf` and a new
-   * Source may be materialized.
+   * Switches to a replacement source for failures of type `clazz` or any subclass.
+   * On a match, `creator.create()` supplies the replacement without receiving the exception.
+   * A non-matching failure propagates without calling the creator.
    *
    * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
    * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
    *
    * Throwing an exception inside `recoverWith` _will_ be logged on ERROR level automatically.
    *
-   * It will keep trying to recover indefinitely, if you want to limit the number of attempts, use `recoverWithRetries`.
+   * Matching failures from replacement sources can also trigger recovery, without a limit.
+   * Use `recoverWithRetries` to limit the number of replacements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
   def recoverWith(
       clazz: Class[? <: Throwable],
-      creator: function.Creator[Graph[SourceShape[Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
+      creator: function.Creator[? <: Graph[? <: SourceShape[? <: Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
     recoverWith({
-      case elem if clazz.isInstance(elem) => creator.create()
+      case elem if clazz.isInstance(elem) => sourceGraph(creator.create())
     }: PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]])
 
   /**
@@ -2164,12 +2204,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Throwing an exception inside `recoverWithRetries` _will_ be logged on ERROR level automatically.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2178,42 +2217,44 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def recoverWithRetries(
       attempts: Int,
-      pf: PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.recoverWithRetries(attempts, pf))
+      pf: PartialFunction[Throwable, ? <: Graph[? <: SourceShape[? <: Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.recoverWithRetries(attempts,
+      pf.asInstanceOf[PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]]))
 
   /**
-   * RecoverWithRetries allows to switch to alternative Source on flow failure. It will stay in effect after
-   * a failure has been recovered up to `attempts` number of times so that each time there is a failure
-   * it is fed into the `pf` and a new Source may be materialized. Note that if you pass in 0, this won't
-   * attempt to recover at all.
+   * Switches to a replacement source for failures of type `clazz` or any subclass.
+   * If a match occurs with attempts left, `creator.create()` supplies the replacement
+   * without receiving the exception.
+   * A non-matching failure propagates without calling the creator.
    *
-   * A negative `attempts` number is interpreted as "infinite", which results in the exact same behavior as `recoverWith`.
+   * Each switch counts towards `attempts`, including switches after a replacement source fails.
+   * Once the limit is reached, the next failure propagates without calling the creator.
    *
    * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
    * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
    *
    * Throwing an exception inside `recoverWithRetries` _will_ be logged on ERROR level automatically.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    *
-   * @param attempts Maximum number of retries or -1 to retry indefinitely
-   * @param clazz the class object of the failure cause
-   * @param creator supply the new Source to be materialized
+   * @param attempts maximum number of replacements; zero disables recovery and any negative value
+   *                 removes the limit, as in `recoverWith`
+   * @param clazz exception class to match
+   * @param creator creates a new source for each recovery
    */
   def recoverWithRetries(
       attempts: Int,
       clazz: Class[? <: Throwable],
-      creator: function.Creator[Graph[SourceShape[Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
+      creator: function.Creator[? <: Graph[? <: SourceShape[? <: Out], NotUsed]]): javadsl.Flow[In, Out, Mat] =
     recoverWithRetries(attempts,
       {
-        case elem if clazz.isInstance(elem) => creator.create()
+        case elem if clazz.isInstance(elem) => sourceGraph(creator.create())
       })
 
   /**
@@ -2365,9 +2406,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @param fallback Function which produces a Source to continue the stream
    * @since 1.3.0
    */
-  def onErrorResume[T >: Out](fallback: function.Function[? >: Throwable, ? <: Graph[SourceShape[T], NotUsed]])
+  def onErrorResume[T >: Out](
+      fallback: function.Function[? >: Throwable, ? <: Graph[? <: SourceShape[? <: T], NotUsed]])
       : javadsl.Flow[In, T, Mat] = new Flow(delegate.recoverWith {
-    case NonFatal(ex) => fallback(ex)
+    case NonFatal(ex) => sourceGraph(fallback(ex))
   })
 
   /**
@@ -2391,9 +2433,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def onErrorResume[T >: Out](
       clazz: Class[? <: Throwable],
-      fallback: function.Function[? >: Throwable, ? <: Graph[SourceShape[T], NotUsed]])
+      fallback: function.Function[? >: Throwable, ? <: Graph[? <: SourceShape[? <: T], NotUsed]])
       : javadsl.Flow[In, T, Mat] = new Flow(delegate.recoverWith {
-    case NonFatal(ex) if clazz.isInstance(ex) => fallback(ex)
+    case NonFatal(ex) if clazz.isInstance(ex) => sourceGraph(fallback(ex))
   })
 
   /**
@@ -2417,9 +2459,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def onErrorResume[T >: Out](
       predicate: function.Predicate[? >: Throwable],
-      fallback: function.Function[? >: Throwable, ? <: Graph[SourceShape[T], NotUsed]])
+      fallback: function.Function[? >: Throwable, ? <: Graph[? <: SourceShape[? <: T], NotUsed]])
       : javadsl.Flow[In, T, Mat] = new Flow(delegate.recoverWith {
-    case NonFatal(ex) if predicate.test(ex) => fallback(ex)
+    case NonFatal(ex) if predicate.test(ex) => sourceGraph(fallback(ex))
   })
 
   /**
@@ -2493,8 +2535,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @param aggregate Takes the currently aggregated value and the current pending element to produce a new aggregate
    */
   def conflateWithSeed[S](
-      seed: function.Function[Out, S],
-      aggregate: function.Function2[S, Out, S]): javadsl.Flow[In, S, Mat] =
+      seed: function.Function[? >: Out, ? <: S],
+      aggregate: function.Function2[? >: S, ? >: Out, ? <: S]): javadsl.Flow[In, S, Mat] =
     new Flow(delegate.conflateWithSeed(seed.apply)(aggregate.apply))
 
   /**
@@ -2522,7 +2564,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @param aggregate Takes the currently aggregated value and the current pending element to produce a new aggregate
    */
-  def conflate(aggregate: function.Function2[Out, Out, Out]): javadsl.Flow[In, Out, Mat] =
+  def conflate(aggregate: function.Function2[? >: Out, ? >: Out, ? <: Out]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.conflate(aggregate.apply))
 
   /**
@@ -2551,8 +2593,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def batch[S](
       max: Long,
-      seed: function.Function[Out, S],
-      aggregate: function.Function2[S, Out, S]): javadsl.Flow[In, S, Mat] =
+      seed: function.Function[? >: Out, ? <: S],
+      aggregate: function.Function2[? >: S, ? >: Out, ? <: S]): javadsl.Flow[In, S, Mat] =
     new Flow(delegate.batch(max, seed.apply)(aggregate.apply))
 
   /**
@@ -2585,9 +2627,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def batchWeighted[S](
       max: Long,
-      costFn: function.Function[Out, java.lang.Long],
-      seed: function.Function[Out, S],
-      aggregate: function.Function2[S, Out, S]): javadsl.Flow[In, S, Mat] =
+      costFn: function.Function[? >: Out, java.lang.Long],
+      seed: function.Function[? >: Out, ? <: S],
+      aggregate: function.Function2[? >: S, ? >: Out, ? <: S]): javadsl.Flow[In, S, Mat] =
     new Flow(delegate.batchWeighted(max, costFn.apply, seed.apply)(aggregate.apply))
 
   /**
@@ -2623,7 +2665,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *                       state.
    * @see [[#extrapolate]]
    */
-  def expand[U](expander: function.Function[Out, java.util.Iterator[U]]): javadsl.Flow[In, U, Mat] =
+  def expand[U](expander: function.Function[? >: Out, ? <: java.util.Iterator[U]]): javadsl.Flow[In, U, Mat] =
     new Flow(delegate.expand(in => expander(in).asScala))
 
   /**
@@ -2648,7 +2690,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2656,7 +2699,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *                     on the original, to be emitted in case downstream signals demand.
    * @see [[#expand]]
    */
-  def extrapolate(extrapolator: function.Function[Out @uncheckedVariance, java.util.Iterator[Out @uncheckedVariance]])
+  def extrapolate(
+      extrapolator: function.Function[? >: Out @uncheckedVariance, ? <: java.util.Iterator[Out @uncheckedVariance]])
       : javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.extrapolate(in => extrapolator(in).asScala))
 
@@ -2682,7 +2726,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -2692,7 +2737,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#expand]]
    */
   def extrapolate(
-      extrapolator: function.Function[Out @uncheckedVariance, java.util.Iterator[Out @uncheckedVariance]],
+      extrapolator: function.Function[? >: Out @uncheckedVariance, ? <: java.util.Iterator[Out @uncheckedVariance]],
       initial: Out @uncheckedVariance): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.extrapolate(in => extrapolator(in).asScala, Some(initial)))
 
@@ -2721,64 +2766,71 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.buffer(size, overflowStrategy))
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` if the upstream completes before emitting `n` elements)
-   * and returns a pair containing a strict sequence of the taken element
-   * and a stream representing the remaining elements. If ''n'' is zero or negative, then this will return a pair
-   * of an empty collection and a stream containing the whole upstream unchanged.
+   * Emits one pair: a prefix of up to `n` elements
+   * and a source for the remaining elements.
+   * If upstream completes early, the pair contains the available prefix and an empty tail.
+   * If `n` is zero or negative, the prefix is empty and the tail contains the entire input.
    *
-   * In case of an upstream error, depending on the current state
-   *  - the master stream signals the error if less than `n` elements have been seen, and therefore the substream
-   *    has not yet been emitted
-   *  - the tail substream signals the error after the prefix and tail has been emitted by the main stream
-   *    (at that point the main stream has already completed)
+   * An upstream failure before the pair is emitted fails the output of this operator. A later upstream
+   * failure is signalled on the still-open tail instead.
    *
-   * '''Emits when''' the configured number of prefix elements are available. Emits this prefix, and the rest
-   * as a substream
+   * Materialize a live tail promptly, even if only to cancel it. The subscription timeout
+   * (`pekko.stream.materializer.subscription-timeout.timeout`, default `5s`) is not a deadline for
+   * consuming the tail. Observe the tail consumer's result to check whether processing succeeded.
    *
-   * '''Backpressures when''' downstream backpressures or substream backpressures
+   * '''Emits when''' there is demand and either the prefix is ready or upstream has completed normally
    *
-   * '''Completes when''' prefix elements have been consumed and substream has been consumed
+   * '''Backpressures when''' downstream has not requested the pair or the live tail backpressures
    *
-   * '''Cancels when''' downstream cancels or substream cancels
+   * '''Completes when''' the pair has been emitted, without waiting for the tail to be consumed
+   *
+   * '''Cancels when''' downstream cancels before the pair is emitted, the live tail is cancelled,
+   * or an unmaterialized tail times out in `cancel` mode (the default)
    */
   def prefixAndTail(n: Int): javadsl.Flow[In, pekko.japi.Pair[java.util.List[Out], javadsl.Source[Out, NotUsed]], Mat] =
     new Flow(delegate.prefixAndTail(n).map { case (taken, tail) => pekko.japi.Pair(taken.asJava, tail.asJava) })
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements),
-   * then apply `f` on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
-   * This method returns a flow consuming the rest of the stream producing the materialized flow's output.
+   * Collects up to `n` elements and passes this prefix to `f` to select a nested flow. Only the remaining
+   * elements are sent to that flow. If upstream completes normally before emitting `n` elements,
+   * `f` receives the shorter prefix. The selected flow then sees completed input and can still emit elements.
    *
-   * '''Emits when''' the materialized flow emits.
-   *  Notice the first `n` elements are buffered internally before materializing the flow and connecting it to the rest of the upstream - producing elements at its own discretion (might 'swallow' or multiply elements).
+   * <strong>Emits when</strong> the nested flow emits and downstream has demand.
    *
-   * '''Backpressures when''' downstream backpressures
+   * <strong>Backpressures when</strong> the nested flow's input backpressures. For positive `n` on a live upstream,
+   * downstream demand normally starts prefix collection. The operator can collect the whole prefix
+   * without another downstream request. After materialization, the nested flow's input drives further pulls.
+   * A flow with independent input and output can keep consuming input after its output completes.
    *
-   * '''Completes when''' the materialized flow completes.
-   *  If upstream completes before producing `n` elements, `f` will be applied with the provided elements,
-   *  the resulting flow will be materialized and signalled for upstream completion, it can then complete or continue to emit elements at its own discretion.
+   * <strong>Completes when</strong> the nested flow's output completes.
    *
-   * '''Cancels when''' the materialized flow cancels.
-   *  Notice that when downstream cancels prior to prefix completion, the cancellation cause is stashed until prefix completion (or upstream completion) and then handed to the materialized flow.
+   * <strong>Cancels when</strong> the nested flow cancels its input. If downstream cancellation reaches this operator
+   * before the nested flow materializes, the default `EagerCancellation` policy cancels without calling `f`.
+   * The opt-in `PropagateToNested` policy, available through
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, lets the operator continue
+   * collecting the prefix. If the nested flow materializes, the operator cancels its output with the original cause.
    *
-   *  @param n the number of elements to accumulate before materializing the downstream flow.
-   *  @param f a function that produces the downstream flow based on the upstream's prefix.
+   * @param n the maximum number of elements to collect for the prefix
+   * @param f selects the nested flow from the prefix
    */
   def flatMapPrefix[Out2, Mat2](
       n: Int,
-      f: function.Function[java.util.List[Out], javadsl.Flow[Out, Out2, Mat2]]): javadsl.Flow[In, Out2, Mat] = {
+      f: function.Function[? >: java.util.List[Out], ? <: javadsl.Flow[Out, Out2, Mat2]])
+      : javadsl.Flow[In, Out2, Mat] = {
     val newDelegate = delegate.flatMapPrefix(n)(seq => f(seq.asJava).asScala)
     new javadsl.Flow(newDelegate)
   }
 
   /**
-   * mat version of [[#flatMapPrefix]], this method gives access to a future materialized value of the downstream flow (as a completion stage).
-   * see [[#flatMapPrefix]] for details.
+   * Like [[#flatMapPrefix]], but `matF` combines the original materialized value with a `CompletionStage`
+   * for the nested flow's materialized value. This stage reports materialization, not stream completion.
+   * If upstream fails or downstream cancels under the default `EagerCancellation` policy before the nested
+   * flow materializes, the `CompletionStage` fails with a `NeverMaterializedException`.
    */
   def flatMapPrefixMat[Out2, Mat2, Mat3](
       n: Int,
-      f: function.Function[java.util.List[Out], javadsl.Flow[Out, Out2, Mat2]],
-      matF: function.Function2[Mat, CompletionStage[Mat2], Mat3]): javadsl.Flow[In, Out2, Mat3] = {
+      f: function.Function[? >: java.util.List[Out], ? <: javadsl.Flow[Out, Out2, Mat2]],
+      matF: function.Function2[? >: Mat, ? >: CompletionStage[Mat2], ? <: Mat3]): javadsl.Flow[In, Out2, Mat3] = {
     val newDelegate = delegate.flatMapPrefixMat(n)(seq => f(seq.asJava).asScala) { (m1, fm2) =>
       matF(m1, fm2.asJava)
     }
@@ -2788,9 +2840,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   /**
    * This operation demultiplexes the incoming stream into separate output
    * streams, one for each element key. The key is computed for each element
-   * using the given function. When a new key is encountered for the first time
-   * a new substream is opened and subsequently fed with all elements belonging to
-   * that key.
+   * using the given function. A new key opens a substream if there is room.
+   * Elements for an active key go to its existing substream even at the limit.
    *
    * WARNING: If `allowClosedSubstreamRecreation` is set to `false` (default behavior) the operator
    * keeps track of all keys of streams that have already been closed. If you expect an infinite
@@ -2801,12 +2852,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * elements are subject to race-conditions. If elements arrive for a stream that is in the process
    * of closing these elements might get lost.
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubFlow]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubFlow]] for more information.
+   * This method returns a [[SubFlow]]. Subsequent operators apply to each substream.
+   * Call [[SubFlow#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Flow]].
+   * To attach a [[Sink]] to each substream instead, use [[SubFlow#to to(sink)]], which returns a sink for the input.
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `groupBy`
@@ -2823,8 +2871,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Function `f`  MUST NOT return `null`. This will throw exception and trigger supervision decision mechanism.
    *
-   * '''Emits when''' an element for which the grouping function returns a group that has not yet been created.
-   * Emits the new group
+   * '''Emits when''' a new substream is opened for a key. Emits that substream.
    *
    * '''Backpressures when''' there is an element pending for a group whose substream backpressures
    *
@@ -2832,32 +2879,37 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels and all substreams cancel
    *
-   * @param maxSubstreams configures the maximum number of substreams (keys)
-   *        that are supported; if more distinct keys are encountered then the stream fails
+   * @param maxSubstreams maximum number of active and remembered closed keys combined.
+   *        With recreation enabled, only active keys count. If a new substream would exceed the limit,
+   *        the supervision decider receives `TooManySubstreamsOpenException`. The default `Stop` fails
+   *        the stream and active substreams. `Resume` drops that element and keeps the existing groups.
    * @param f computes the key for each element
    * @param allowClosedSubstreamRecreation enables recreation of already closed substreams if elements with their
    *        corresponding keys arrive after completion
    */
   def groupBy[K](
       maxSubstreams: Int,
-      f: function.Function[Out, K],
+      f: function.Function[? >: Out, ? <: K],
       allowClosedSubstreamRecreation: Boolean): SubFlow[In, Out, Mat] =
     new SubFlow(delegate.groupBy(maxSubstreams, f.apply, allowClosedSubstreamRecreation))
 
   /**
    * This operation demultiplexes the incoming stream into separate output
    * streams, one for each element key. The key is computed for each element
-   * using the given function. When a new key is encountered for the first time
-   * a new substream is opened and subsequently fed with all elements belonging to
-   * that key.
+   * using the given function. A new key opens a substream if there is room.
+   * Elements for an active key go to its existing substream even at the limit.
    *
    * WARNING: The operator keeps track of all keys of streams that have already been closed.
    * If you expect an infinite number of keys this can cause memory issues. Elements belonging
    * to those keys are drained directly and not send to the substream.
    *
+   * @param maxSubstreams maximum number of active and remembered closed keys combined.
+   *        If a new substream would exceed the limit, the supervision decider receives
+   *        `TooManySubstreamsOpenException`. The default `Stop` fails the stream and active substreams.
+   *        `Resume` drops that element and keeps the existing groups.
    * @see [[#groupBy]]
    */
-  def groupBy[K](maxSubstreams: Int, f: function.Function[Out, K]): SubFlow[In, Out, Mat] =
+  def groupBy[K](maxSubstreams: Int, f: function.Function[? >: Out, ? <: K]): SubFlow[In, Out, Mat] =
     new SubFlow(delegate.groupBy(maxSubstreams, f.apply, false))
 
   /**
@@ -2881,39 +2933,40 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * true, false        // subsequent substreams operate the same way
    * }}}
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubFlow]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubFlow]] for more information.
+   * This method returns a [[SubFlow]]. Subsequent operators apply to each substream.
+   * Call [[SubFlow#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Flow]].
+   * To attach a [[Sink]] to each substream instead, use [[SubFlow#to to(sink)]], which returns a sink for the input.
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `splitWhen`
    * operator itself—and thereby all substreams—once all internal or
    * explicit buffers are filled.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision#stop]] the stream and substreams will be completed
-   * with failure.
+   * If the predicate `p` throws a non-fatal exception while a substream is active, the supervision
+   * decision `Resume` drops the element and continues in the same substream. `Stop` and `Restart`
+   * fail both the active substream and the outer stream with that exception.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision#resume]] or [[pekko.stream.Supervision#restart]]
-   * the element is dropped and the stream and substreams continue.
+   * If a consumer cancels the active substream normally while upstream and the outer stream are still open,
+   * `Stop` propagates cancellation upstream. With `Resume` or `Restart`, `splitWhen` skips non-matching
+   * elements and starts a new substream with the next matching element, if any.
    *
-   * '''Emits when''' an element for which the provided predicate is true, opening and emitting
-   * a new substream for subsequent element
+   * '''Emits when''' the first input element arrives or a later element satisfies the predicate.
+   * That element is the first element of the new substream.
    *
    * '''Backpressures when''' there is an element pending for the next substream, but the previous
    * is not fully consumed yet, or the substream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes. With the default cancellation strategy, `Stop` also
+   * completes the outer stream when the active substream is cancelled normally.
    *
-   * '''Cancels when''' downstream cancels and substreams cancel
+   * '''Cancels when''' the outer stream cancels with no active substream, the active substream
+   * cancels and the supervision decision is `Stop`, or both have cancelled. If the outer stream
+   * cancels first and the substream then cancels under `Resume` or `Restart`, `splitWhen` can
+   * keep pulling until the next match or upstream completion.
    *
    * See also [[Flow.splitAfter]].
    */
-  def splitWhen(p: function.Predicate[Out]): SubFlow[In, Out, Mat] =
+  def splitWhen(p: function.Predicate[? >: Out]): SubFlow[In, Out, Mat] =
     new SubFlow(delegate.splitWhen(p.test))
 
   /**
@@ -2928,25 +2981,22 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * false, false, true  // elements go into third substream
    * }}}
    *
-   * The object returned from this method is not a normal [[Flow]],
-   * it is a [[SubFlow]]. This means that after this operator all transformations
-   * are applied to all encountered substreams in the same fashion. Substream mode
-   * is exited either by closing the substream (i.e. connecting it to a [[Sink]])
-   * or by merging the substreams back together; see the `to` and `mergeBack` methods
-   * on [[SubFlow]] for more information.
+   * This method returns a [[SubFlow]]. Subsequent operators apply to each substream.
+   * Call [[SubFlow#mergeSubstreams mergeSubstreams()]] to merge the substreams into a single [[Flow]].
+   * To attach a [[Sink]] to each substream instead, use [[SubFlow#to to(sink)]], which returns a sink for the input.
    *
    * It is important to note that the substreams also propagate back-pressure as
    * any other stream, which means that blocking one substream will block the `splitAfter`
    * operator itself—and thereby all substreams—once all internal or
    * explicit buffers are filled.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision.Stop]] the stream and substreams will be completed
-   * with failure.
+   * If the predicate throws a non-fatal exception, [[pekko.stream.Supervision.Resume]] drops that element
+   * without treating it as a split point. [[pekko.stream.Supervision.Stop]] and
+   * [[pekko.stream.Supervision.Restart]] fail the stream.
    *
-   * If the split predicate `p` throws an exception and the supervision decision
-   * is [[pekko.stream.Supervision.Resume]] or [[pekko.stream.Supervision.Restart]]
-   * the element is dropped and the stream and substreams continue.
+   * If downstream cancels the current substream before it reaches a split, [[pekko.stream.Supervision.Stop]]
+   * propagates the cancellation to the outer stream. [[pekko.stream.Supervision.Resume]] and
+   * [[pekko.stream.Supervision.Restart]] drain the rest of that substream and continue at the next split.
    *
    * '''Emits when''' an element passes through. When the provided predicate is true it emits the element
    * and opens a new substream for subsequent element
@@ -2956,17 +3006,21 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels and substreams cancel
+   * '''Cancels when''' an active substream propagates cancellation, or downstream cancels with no active substream
    *
    * See also [[Flow.splitWhen]].
    */
-  def splitAfter(p: function.Predicate[Out]): SubFlow[In, Out, Mat] =
+  def splitAfter(p: function.Predicate[? >: Out]): SubFlow[In, Out, Mat] =
     new SubFlow(delegate.splitAfter(p.test))
 
   /**
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2976,14 +3030,19 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def flatMapConcat[T, M](f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): Flow[In, T, Mat] =
-    new Flow(delegate.flatMapConcat[T, M](x => f(x)))
+  def flatMapConcat[T, M](f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]]): Flow[In, T, Mat] =
+    new Flow(delegate.flatMapConcat[T, M]((x: Out) => sourceGraph(f(x))))
 
   /**
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
    * `parallelism` can be used to config the max inflight sources, which will be materialized at the same time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
+   * A later source's failure may be delayed until it is that source's turn to emit.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2996,13 +3055,17 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def flatMapConcat[T, M](
       parallelism: Int,
-      f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): Flow[In, T, Mat] =
-    new Flow(delegate.flatMapConcat[T, M](parallelism, x => f(x)))
+      f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]]): Flow[In, T, Mat] =
+    new Flow(delegate.flatMapConcat[T, M](parallelism, (x: Out) => sourceGraph(f(x))))
 
   /**
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by merging, where at most `breadth`
    * substreams are being consumed at any given time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -3012,8 +3075,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def flatMapMerge[T, M](breadth: Int, f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): Flow[In, T, Mat] =
-    new Flow(delegate.flatMapMerge(breadth, o => f(o)))
+  def flatMapMerge[T, M](breadth: Int, f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]])
+      : Flow[In, T, Mat] =
+    new Flow(delegate.flatMapMerge(breadth, o => sourceGraph(f(o))))
 
   /**
    * Transforms each input element into a `Source` of output elements that is
@@ -3031,8 +3095,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 1.2.0
    */
-  def switchMap[T, M](f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): Flow[In, T, Mat] =
-    new Flow(delegate.switchMap(o => f(o)))
+  def switchMap[T, M](f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]]): Flow[In, T, Mat] =
+    new Flow(delegate.switchMap(o => sourceGraph(f(o))))
 
   /**
    * Concatenate the given [[Source]] to this [[Flow]], meaning that once this
@@ -3055,8 +3119,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def concat[M](that: Graph[SourceShape[Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.concat(that))
+  def concat[M](that: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.concat(sourceGraph(that)))
 
   /**
    * Concatenate the given [[Source]] to this [[Flow]], meaning that once this
@@ -3081,8 +3145,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def concatLazy[M](that: Graph[SourceShape[Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.concatLazy(that))
+  def concatLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.concatLazy(sourceGraph(that)))
 
   /**
    * Concatenate the given [[Source]]s to this [[Flow]], meaning that once this
@@ -3109,8 +3173,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   @varargs
   @SafeVarargs
-  def concatAllLazy(those: Graph[SourceShape[Out], ?]*): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.concatAllLazy(those: _*))
+  def concatAllLazy(those: Graph[? <: SourceShape[? <: Out], ?]*): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.concatAllLazy(those.map(sourceGraph(_)): _*))
 
   /**
    * Concatenate the given [[Source]] to this [[Flow]], meaning that once this
@@ -3131,9 +3195,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#concat]]
    */
   def concatMat[M, M2](
-      that: Graph[SourceShape[Out], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.concatMat(that)(combinerToScala(matF)))
+      that: Graph[? <: SourceShape[? <: Out], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    new Flow(delegate.concatMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
    * Concatenate the given [[Source]] to this [[Flow]], meaning that once this
@@ -3153,9 +3217,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def concatLazyMat[M, M2](
-      that: Graph[SourceShape[Out], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.concatMat(that)(combinerToScala(matF)))
+      that: Graph[? <: SourceShape[? <: Out], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    new Flow(delegate.concatLazyMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
@@ -3178,8 +3242,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def prepend[M](that: Graph[SourceShape[Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.prepend(that))
+  def prepend[M](that: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.prepend(sourceGraph(that)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
@@ -3201,18 +3265,18 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def prependLazy[M](that: Graph[SourceShape[Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.prepend(that))
+  def prependLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.prependLazy(sourceGraph(that)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that this Flow will be materialized together with the [[Source]] and just kept
-   * from producing elements by asserting back-pressure until its time comes.
+   * Both inputs are materialized together. This operator eagerly requests one element
+   * from each input and buffers it until downstream needs it.
    *
-   * When needing a prepend operator that is not detached use [[#prependLazyMat]]
+   * For a prepend operator that does not prefetch, use [[#prependLazyMat]].
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3220,20 +3284,17 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#prepend]]
    */
   def prependMat[M, M2](
-      that: Graph[SourceShape[Out], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.prependMat(that)(combinerToScala(matF)))
+      that: Graph[? <: SourceShape[? <: Out], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    new Flow(delegate.prependMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
    * are generated from this Flow, the Source's elements will be produced until it
    * is exhausted, at which point Flow elements will start being produced.
    *
-   * Note that the [[Source]] is materialized together with this Flow.
-   *
-   * This flow will then be kept from producing elements by asserting back-pressure until its time comes.
-   *
-   * When needing a prepend operator that is detached use [[#prependMat]]
+   * Both inputs are materialized together, but this operator does not pull this Flow
+   * until the prepended [[Source]] completes. Use [[#prependMat]] to prefetch from both inputs.
    *
    * @see [[#prependLazy]].
    *
@@ -3241,9 +3302,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def prependLazyMat[M, M2](
-      that: Graph[SourceShape[Out], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.prependLazyMat(that)(combinerToScala(matF)))
+      that: Graph[? <: SourceShape[? <: Out], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    new Flow(delegate.prependLazyMat(sourceGraph(that))(combinerToScala(matF)))
 
   /**
    * Provides a secondary source that will be consumed if this source completes without any
@@ -3267,8 +3328,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels and additionally the alternative is cancelled as soon as an element passes
    *                    by from this stream.
    */
-  def orElse[M](secondary: Graph[SourceShape[Out], M]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.orElse(secondary))
+  def orElse[M](secondary: Graph[? <: SourceShape[? <: Out], M]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.orElse(sourceGraph(secondary)))
 
   /**
    * Provides a secondary source that will be consumed if this source completes without any
@@ -3281,9 +3342,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#orElse]]
    */
   def orElseMat[M2, M3](
-      secondary: Graph[SourceShape[Out], M2],
-      matF: function.Function2[Mat, M2, M3]): javadsl.Flow[In, Out, M3] =
-    new Flow(delegate.orElseMat(secondary)(combinerToScala(matF)))
+      secondary: Graph[? <: SourceShape[? <: Out], M2],
+      matF: function.Function2[? >: Mat, ? >: M2, ? <: M3]): javadsl.Flow[In, Out, M3] =
+    new Flow(delegate.orElseMat(sourceGraph(secondary))(combinerToScala(matF)))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements that passes
@@ -3299,8 +3360,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream or Sink cancels
    */
-  def alsoTo(that: Graph[SinkShape[Out], ?]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.alsoTo(that))
+  def alsoTo(that: Graph[? <: SinkShape[? >: Out], ?]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.alsoTo(sinkGraph(that)))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements that pass
@@ -3323,8 +3384,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * @since 2.0.0
    */
-  def alsoTo(that: Graph[SinkShape[Out], ?], propagateCancellation: Boolean): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.alsoTo(that, propagateCancellation))
+  def alsoTo(that: Graph[? <: SinkShape[? >: Out], ?], propagateCancellation: Boolean): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.alsoTo(sinkGraph(that), propagateCancellation))
 
   /**
    * Attaches the given [[Sink]]s to this [[Flow]], meaning that elements that passes
@@ -3342,8 +3403,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   @varargs
   @SafeVarargs
-  def alsoToAll(those: Graph[SinkShape[Out], ?]*): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.alsoToAll(those: _*))
+  def alsoToAll(those: Graph[? <: SinkShape[? >: Out], ?]*): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.alsoToAll(those.map(sinkGraph(_)): _*))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements that passes
@@ -3357,9 +3418,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#alsoTo]]
    */
   def alsoToMat[M2, M3](
-      that: Graph[SinkShape[Out], M2],
-      matF: function.Function2[Mat, M2, M3]): javadsl.Flow[In, Out, M3] =
-    new Flow(delegate.alsoToMat(that)(combinerToScala(matF)))
+      that: Graph[? <: SinkShape[? >: Out], M2],
+      matF: function.Function2[? >: Mat, ? >: M2, ? <: M3]): javadsl.Flow[In, Out, M3] =
+    new Flow(delegate.alsoToMat(sinkGraph(that))(combinerToScala(matF)))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements that pass
@@ -3373,10 +3434,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @since 2.0.0
    */
   def alsoToMat[M2, M3](
-      that: Graph[SinkShape[Out], M2],
+      that: Graph[? <: SinkShape[? >: Out], M2],
       propagateCancellation: Boolean,
-      matF: function.Function2[Mat, M2, M3]): javadsl.Flow[In, Out, M3] =
-    new Flow(delegate.alsoToMat(that, propagateCancellation)(combinerToScala(matF)))
+      matF: function.Function2[? >: Mat, ? >: M2, ? <: M3]): javadsl.Flow[In, Out, M3] =
+    new Flow(delegate.alsoToMat(sinkGraph(that), propagateCancellation)(combinerToScala(matF)))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements will be sent to the [[Sink]]
@@ -3390,8 +3451,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' any of the downstreams cancel
    */
-  def divertTo(that: Graph[SinkShape[Out], ?], when: function.Predicate[Out]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.divertTo(that, when.test))
+  def divertTo(that: Graph[? <: SinkShape[? >: Out], ?], when: function.Predicate[? >: Out])
+      : javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.divertTo(sinkGraph(that), when.test))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements will be sent to the [[Sink]]
@@ -3403,36 +3465,37 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def divertToMat[M2, M3](
-      that: Graph[SinkShape[Out], M2],
-      when: function.Predicate[Out],
-      matF: function.Function2[Mat, M2, M3]): javadsl.Flow[In, Out, M3] =
-    new Flow(delegate.divertToMat(that, when.test)(combinerToScala(matF)))
+      that: Graph[? <: SinkShape[? >: Out], M2],
+      when: function.Predicate[? >: Out],
+      matF: function.Function2[? >: Mat, ? >: M2, ? <: M3]): javadsl.Flow[In, Out, M3] =
+    new Flow(delegate.divertToMat(sinkGraph(that), when.test)(combinerToScala(matF)))
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
-   * '''Emits when''' element is available and demand exists from the downstream; the element will
-   * also be sent to the wire-tap Sink if there is demand.
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels
+   * '''Cancels when''' the main output cancels
    */
-  def wireTap(that: Graph[SinkShape[Out], ?]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.wireTap(that))
+  def wireTap(that: Graph[? <: SinkShape[? >: Out], ?]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.wireTap(sinkGraph(that)))
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to [[#alsoToMat]] which does backpressure instead of dropping elements.
+   * Use [[#alsoToMat]] if the side sink should backpressure the main stream.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3440,9 +3503,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#wireTap]]
    */
   def wireTapMat[M2, M3](
-      that: Graph[SinkShape[Out], M2],
-      matF: function.Function2[Mat, M2, M3]): javadsl.Flow[In, Out, M3] =
-    new Flow(delegate.wireTapMat(that)(combinerToScala(matF)))
+      that: Graph[? <: SinkShape[? >: Out], M2],
+      matF: function.Function2[? >: Mat, ? >: M2, ? <: M3]): javadsl.Flow[In, Out, M3] =
+    new Flow(delegate.wireTapMat(sinkGraph(that))(combinerToScala(matF)))
 
   /**
    * Interleave is a deterministic merge of the given [[Source]] with elements of this [[Flow]].
@@ -3469,8 +3532,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def interleave(that: Graph[SourceShape[Out], ?], segmentSize: Int): javadsl.Flow[In, Out, Mat] =
-    interleave(that, segmentSize, eagerClose = false)
+  def interleave(that: Graph[? <: SourceShape[? <: Out], ?], segmentSize: Int): javadsl.Flow[In, Out, Mat] =
+    interleave(sourceGraph(that), segmentSize, eagerClose = false)
 
   /**
    * Interleave is a deterministic merge of the given [[Source]] with elements of this [[Flow]].
@@ -3488,12 +3551,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' both upstreams complete if `eagerClose` is `false`, otherwise when either completes.
    *
    * '''Cancels when''' downstream cancels
    */
-  def interleave(that: Graph[SourceShape[Out], ?], segmentSize: Int, eagerClose: Boolean): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.interleave(that, segmentSize, eagerClose))
+  def interleave(that: Graph[? <: SourceShape[? <: Out], ?], segmentSize: Int, eagerClose: Boolean)
+      : javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.interleave(sourceGraph(that), segmentSize, eagerClose))
 
   /**
    * Interleave is a deterministic merge of the given [[Source]] with elements of this [[Flow]].
@@ -3510,10 +3574,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#interleave]]
    */
   def interleaveMat[M, M2](
-      that: Graph[SourceShape[Out], M],
+      that: Graph[? <: SourceShape[? <: Out], M],
       segmentSize: Int,
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    interleaveMat(that, segmentSize, eagerClose = false, matF)
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    interleaveMat(sourceGraph(that), segmentSize, eagerClose = false, matF)
 
   /**
    * Interleave is a deterministic merge of the given [[Source]] with elements of this [[Flow]].
@@ -3532,11 +3596,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#interleave]]
    */
   def interleaveMat[M, M2](
-      that: Graph[SourceShape[Out], M],
+      that: Graph[? <: SourceShape[? <: Out], M],
       segmentSize: Int,
       eagerClose: Boolean,
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.interleaveMat(that, segmentSize, eagerClose)(combinerToScala(matF)))
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    new Flow(delegate.interleaveMat(sourceGraph(that), segmentSize, eagerClose)(combinerToScala(matF)))
 
   /**
    * Interleave is a deterministic merge of the given [[Source]]s with elements of this [[Flow]].
@@ -3559,7 +3623,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def interleaveAll(
-      @Nullable those: java.util.List[? <: Graph[SourceShape[Out], ? <: Any]],
+      @Nullable those: java.lang.Iterable[? <: Graph[? <: SourceShape[? <: Out], ? <: Any]],
       segmentSize: Int,
       eagerClose: Boolean): javadsl.Flow[In, Out, Mat] = {
     import pekko.util.Collections._
@@ -3567,13 +3631,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
       case source: Source[Out @unchecked, ?] => source.asScala
       case other                             => other
     }
-    else immutable.Seq()
-    new Flow(delegate.interleaveAll(seq, segmentSize, eagerClose))
+    else Seq()
+    new Flow(delegate.interleaveAll(seq.map(sourceGraph(_)), segmentSize, eagerClose))
   }
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3583,12 +3647,12 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def merge(that: Graph[SourceShape[Out], ?]): javadsl.Flow[In, Out, Mat] =
-    merge(that, eagerComplete = false)
+  def merge(that: Graph[? <: SourceShape[? <: Out], ?]): javadsl.Flow[In, Out, Mat] =
+    merge(sourceGraph(that), eagerComplete = false)
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3598,12 +3662,12 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def merge(that: Graph[SourceShape[Out], ?], eagerComplete: Boolean): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.merge(that, eagerComplete))
+  def merge(that: Graph[? <: SourceShape[? <: Out], ?], eagerComplete: Boolean): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.merge(sourceGraph(that), eagerComplete))
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3611,13 +3675,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#merge]]
    */
   def mergeMat[M, M2](
-      that: Graph[SourceShape[Out], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out, M2] =
-    mergeMat(that, matF, eagerComplete = false)
+      that: Graph[? <: SourceShape[? <: Out], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out, M2] =
+    mergeMat(sourceGraph(that), matF, eagerComplete = false)
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
@@ -3625,14 +3689,14 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#merge]]
    */
   def mergeMat[M, M2](
-      that: Graph[SourceShape[Out], M],
-      matF: function.Function2[Mat, M, M2],
+      that: Graph[? <: SourceShape[? <: Out], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2],
       eagerComplete: Boolean): javadsl.Flow[In, Out, M2] =
-    new Flow(delegate.mergeMat(that, eagerComplete)(combinerToScala(matF)))
+    new Flow(delegate.mergeMat(sourceGraph(that), eagerComplete)(combinerToScala(matF)))
 
   /**
-   * Merge the given [[Source]]s to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -3643,15 +3707,15 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def mergeAll(
-      @Nullable those: java.util.List[? <: Graph[SourceShape[Out], ? <: Any]],
+      @Nullable those: java.lang.Iterable[? <: Graph[? <: SourceShape[? <: Out], ? <: Any]],
       eagerComplete: Boolean): javadsl.Flow[In, Out, Mat] = {
     import pekko.util.Collections._
     val seq = if (those ne null) those.collectToImmutableSeq {
       case source: Source[Out @unchecked, ?] => source.asScala
       case other                             => other
     }
-    else immutable.Seq()
-    new javadsl.Flow(delegate.mergeAll(seq, eagerComplete))
+    else Seq()
+    new javadsl.Flow(delegate.mergeAll(seq.map(sourceGraph(_)), eagerComplete))
   }
 
   /**
@@ -3662,12 +3726,15 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Emits when''' an element is available from some input and each input emits at least one element from stream start
    *
-   * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
+   * '''Backpressures when''' an input has a list waiting for demand. That input is not pulled again until its list is emitted.
+   *
+   * '''Completes when''' all upstreams complete (eagerComplete=false) or one upstream completes (eagerComplete=true),
+   * after emitting any pending lists
    */
   def mergeLatest(
-      that: Graph[SourceShape[Out], ?],
+      that: Graph[? <: SourceShape[? <: Out], ?],
       eagerComplete: Boolean): javadsl.Flow[In, java.util.List[Out], Mat] =
-    new Flow(delegate.mergeLatest(that, eagerComplete).map(_.asJava))
+    new Flow(delegate.mergeLatest(sourceGraph(that), eagerComplete).map(_.asJava))
 
   /**
    * MergeLatest joins elements from N input streams into stream of lists of size N.
@@ -3679,38 +3746,42 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def mergeLatestMat[Mat2, Mat3](
-      that: Graph[SourceShape[Out], Mat2],
+      that: Graph[? <: SourceShape[? <: Out], Mat2],
       eagerComplete: Boolean,
-      matF: function.Function2[Mat, Mat2, Mat3]): javadsl.Flow[In, java.util.List[Out], Mat3] =
-    new Flow(delegate.mergeLatestMat(that, eagerComplete)(combinerToScala(matF))).map(_.asJava)
+      matF: function.Function2[? >: Mat, ? >: Mat2, ? <: Mat3]): javadsl.Flow[In, java.util.List[Out], Mat3] =
+    new Flow(delegate.mergeLatestMat(sourceGraph(that), eagerComplete)(combinerToScala[Mat, Mat2, Mat3](matF))).map(
+      _.asJava)
 
   /**
    * Merge two sources. Prefer one source if both sources have elements ready.
    *
-   * '''emits''' when one of the inputs has an element available. If multiple have elements available, prefer the 'right' one when 'preferred' is 'true', or the 'left' one when 'preferred' is 'false'.
+   * '''emits''' when either input has an element available. When both do, `preferred = true` favors this
+   * stream (left) and `preferred = false` favors `that` (right).
    *
    * '''backpressures''' when downstream backpressures
    *
    * '''completes''' when all upstreams complete (This behavior is changeable to completing when any upstream completes by setting `eagerComplete=true`.)
    */
   def mergePreferred(
-      that: Graph[SourceShape[Out], ?],
+      that: Graph[? <: SourceShape[? <: Out], ?],
       preferred: Boolean,
       eagerComplete: Boolean): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.mergePreferred(that, preferred, eagerComplete))
+    new Flow(delegate.mergePreferred(sourceGraph(that), preferred, eagerComplete))
 
   /**
    * Merge two sources. Prefer one source if both sources have elements ready.
+   *
+   * @see [[#mergePreferred]]
    *
    * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def mergePreferredMat[Mat2, Mat3](
-      that: Graph[SourceShape[Out], Mat2],
+      that: Graph[? <: SourceShape[? <: Out], Mat2],
       preferred: Boolean,
       eagerComplete: Boolean,
-      matF: function.Function2[Mat, Mat2, Mat3]): javadsl.Flow[In, Out, Mat3] =
-    new Flow(delegate.mergePreferredMat(that, preferred, eagerComplete)(combinerToScala(matF)))
+      matF: function.Function2[? >: Mat, ? >: Mat2, ? <: Mat3]): javadsl.Flow[In, Out, Mat3] =
+    new Flow(delegate.mergePreferredMat(sourceGraph(that), preferred, eagerComplete)(combinerToScala(matF)))
 
   /**
    * Merge two sources. Prefer the sources depending on the 'priority' parameters.
@@ -3722,11 +3793,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''completes''' when both upstreams complete (This behavior is changeable to completing when any upstream completes by setting `eagerComplete=true`.)
    */
   def mergePrioritized(
-      that: Graph[SourceShape[Out], ?],
+      that: Graph[? <: SourceShape[? <: Out], ?],
       leftPriority: Int,
       rightPriority: Int,
       eagerComplete: Boolean): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.mergePrioritized(that, leftPriority, rightPriority, eagerComplete))
+    new Flow(delegate.mergePrioritized(sourceGraph(that), leftPriority, rightPriority, eagerComplete))
 
   /**
    * Merge two sources. Prefer the sources depending on the 'priority' parameters.
@@ -3735,12 +3806,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * where appropriate instead of manually writing functions that pass through one of the values.
    */
   def mergePrioritizedMat[Mat2, Mat3](
-      that: Graph[SourceShape[Out], Mat2],
+      that: Graph[? <: SourceShape[? <: Out], Mat2],
       leftPriority: Int,
       rightPriority: Int,
       eagerComplete: Boolean,
-      matF: function.Function2[Mat, Mat2, Mat3]): javadsl.Flow[In, Out, Mat3] =
-    new Flow(delegate.mergePrioritizedMat(that, leftPriority, rightPriority, eagerComplete)(combinerToScala(matF)))
+      matF: function.Function2[? >: Mat, ? >: Mat2, ? <: Mat3]): javadsl.Flow[In, Out, Mat3] =
+    new Flow(delegate.mergePrioritizedMat(sourceGraph(that), leftPriority, rightPriority, eagerComplete)(
+      combinerToScala(matF)))
 
   /**
    * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
@@ -3757,8 +3829,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def mergeSorted[M](that: Graph[SourceShape[Out], M], comp: Comparator[Out]): javadsl.Flow[In, Out, Mat] =
-    new Flow(delegate.mergeSorted(that)(Ordering.comparatorToOrdering(comp)))
+  def mergeSorted[M](that: Graph[? <: SourceShape[? <: Out], M], comp: Comparator[Out]): javadsl.Flow[In, Out, Mat] =
+    new Flow(delegate.mergeSorted(sourceGraph(that))(Ordering.comparatorToOrdering(comp)))
 
   /**
    * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
@@ -3773,10 +3845,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#mergeSorted]].
    */
   def mergeSortedMat[Mat2, Mat3](
-      that: Graph[SourceShape[Out], Mat2],
+      that: Graph[? <: SourceShape[? <: Out], Mat2],
       comp: Comparator[Out],
-      matF: function.Function2[Mat, Mat2, Mat3]): javadsl.Flow[In, Out, Mat3] =
-    new Flow(delegate.mergeSortedMat(that)(combinerToScala(matF))(Ordering.comparatorToOrdering(comp)))
+      matF: function.Function2[? >: Mat, ? >: Mat2, ? <: Mat3]): javadsl.Flow[In, Out, Mat3] =
+    new Flow(delegate.mergeSortedMat(sourceGraph(that))(combinerToScala(matF))(Ordering.comparatorToOrdering(comp)))
 
   /**
    * Combine the elements of current [[Flow]] and the given [[Source]] into a stream of tuples.
@@ -3789,8 +3861,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def zip[T](source: Graph[SourceShape[T], ?]): javadsl.Flow[In, Out Pair T, Mat] =
-    zipMat(source, Keep.left)
+  def zip[T](source: Graph[? <: SourceShape[? <: T], ?]): javadsl.Flow[In, Out Pair T, Mat] =
+    zipMat(sourceGraph(source), Keep.left)
 
   /**
    * Combine the elements of current [[Flow]] and the given [[Source]] into a stream of tuples.
@@ -3801,11 +3873,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#zip]]
    */
   def zipMat[T, M, M2](
-      that: Graph[SourceShape[T], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out Pair T, M2] =
+      that: Graph[? <: SourceShape[? <: T], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out Pair T, M2] =
     this.viaMat(
       Flow.fromGraph(
-        GraphDSL.create(that,
+        GraphDSL.create(sourceGraph(that),
           new function.Function2[GraphDSL.Builder[M], SourceShape[T], FlowShape[Out, Out Pair T]] {
             def apply(b: GraphDSL.Builder[M], s: SourceShape[T]): FlowShape[Out, Out Pair T] = {
               val zip: FanInShape2[Out, T, Out Pair T] = b.add(Zip.create[Out, T])
@@ -3826,8 +3898,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def zipAll[U, A >: Out](that: Graph[SourceShape[U], ?], thisElem: A, thatElem: U): Flow[In, Pair[A, U], Mat] =
-    new Flow(delegate.zipAll(that, thisElem, thatElem).map { case (a, u) => Pair.create(a, u) })
+  def zipAll[U, A >: Out](that: Graph[? <: SourceShape[? <: U], ?], thisElem: A, thatElem: U)
+      : Flow[In, Pair[A, U], Mat] =
+    new Flow(delegate.zipAll(sourceGraph(that), thisElem, thatElem).map { case (a, u) => Pair.create(a, u) })
 
   /**
    * Combine the elements of current flow and the given [[Source]] into a stream of tuples.
@@ -3842,9 +3915,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def zipAllMat[U, Mat2, Mat3, A >: Out](that: Graph[SourceShape[U], Mat2], thisElem: A, thatElem: U,
+  def zipAllMat[U, Mat2, Mat3, A >: Out](that: Graph[? <: SourceShape[? <: U], Mat2], thisElem: A, thatElem: U,
       matF: (Mat, Mat2) => Mat3): Flow[In, Pair[A, U], Mat3] =
-    new Flow(delegate.zipAllMat(that, thisElem, thatElem)(matF).map { case (a, u) => Pair.create(a, u) })
+    new Flow(delegate.zipAllMat(sourceGraph(that), thisElem, thatElem)(matF).map { case (a, u) => Pair.create(a, u) })
 
   /**
    * Combine the elements of 2 streams into a stream of tuples, picking always the latest element of each.
@@ -3856,14 +3929,15 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
    * *   available on either of the inputs
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+   * an input that has supplied a value while it waits for another input's first value.
    *
    * '''Completes when''' any upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
-  def zipLatest[T](source: Graph[SourceShape[T], ?]): javadsl.Flow[In, Out Pair T, Mat] =
-    zipLatestMat(source, Keep.left)
+  def zipLatest[T](source: Graph[? <: SourceShape[? <: T], ?]): javadsl.Flow[In, Out Pair T, Mat] =
+    zipLatestMat(sourceGraph(source), Keep.left)
 
   /**
    * Combine the elements of current [[Flow]] and the given [[Source]] into a stream of tuples, picking always the latest element of each.
@@ -3874,11 +3948,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#zipLatest]]
    */
   def zipLatestMat[T, M, M2](
-      that: Graph[SourceShape[T], M],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out Pair T, M2] =
+      that: Graph[? <: SourceShape[? <: T], M],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out Pair T, M2] =
     this.viaMat(
       Flow.fromGraph(
-        GraphDSL.create(that,
+        GraphDSL.create(sourceGraph(that),
           new function.Function2[GraphDSL.Builder[M], SourceShape[T], FlowShape[Out, Out Pair T]] {
             def apply(b: GraphDSL.Builder[M], s: SourceShape[T]): FlowShape[Out, Out Pair T] = {
               val zip: FanInShape2[Out, T, Out Pair T] = b.add(ZipLatest.create[Out, T])
@@ -3907,9 +3981,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * '''Cancels when''' downstream cancels
    */
   def zipWith[Out2, Out3](
-      that: Graph[SourceShape[Out2], ?],
-      combine: function.Function2[Out, Out2, Out3]): javadsl.Flow[In, Out3, Mat] =
-    new Flow(delegate.zipWith[Out2, Out3](that)(combinerToScala(combine)))
+      that: Graph[? <: SourceShape[? <: Out2], ?],
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3]): javadsl.Flow[In, Out3, Mat] =
+    new Flow(delegate.zipWith[Out2, Out3](sourceGraph(that))(combinerToScala(combine)))
 
   /**
    * Put together the elements of current [[Flow]] and the given [[Source]]
@@ -3921,10 +3995,10 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#zipWith]]
    */
   def zipWithMat[Out2, Out3, M, M2](
-      that: Graph[SourceShape[Out2], M],
-      combine: function.Function2[Out, Out2, Out3],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out3, M2] =
-    new Flow(delegate.zipWithMat[Out2, Out3, M, M2](that)(combinerToScala(combine))(combinerToScala(matF)))
+      that: Graph[? <: SourceShape[? <: Out2], M],
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out3, M2] =
+    new Flow(delegate.zipWithMat[Out2, Out3, M, M2](sourceGraph(that))(combinerToScala(combine))(combinerToScala(matF)))
 
   /**
    * Combine the elements of multiple streams into a stream of combined elements using a combiner function,
@@ -3937,16 +4011,18 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *   '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
    *   available on either of the inputs
    *
-   *   '''Backpressures when''' downstream backpressures
+   *   '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+   *   an input that has supplied a value while it waits for another input's first value.
    *
-   *   '''Completes when''' any of the upstreams completes
+   *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+   *   completion ends the stream. If a combination is pending, it is emitted before completion.
    *
    *   '''Cancels when''' downstream cancels
    */
   def zipLatestWith[Out2, Out3](
-      that: Graph[SourceShape[Out2], ?],
-      combine: function.Function2[Out, Out2, Out3]): javadsl.Flow[In, Out3, Mat] =
-    new Flow(delegate.zipLatestWith[Out2, Out3](that)(combinerToScala(combine)))
+      that: Graph[? <: SourceShape[? <: Out2], ?],
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3]): javadsl.Flow[In, Out3, Mat] =
+    new Flow(delegate.zipLatestWith[Out2, Out3](sourceGraph(that))(combinerToScala(combine)))
 
   /**
    * Combine the elements of multiple streams into a stream of combined elements using a combiner function,
@@ -3959,17 +4035,20 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *   '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
    *   available on either of the inputs
    *
-   *   '''Backpressures when''' downstream backpressures
+   *   '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+   *   an input that has supplied a value while it waits for another input's first value.
    *
-   *   '''Completes when''' any upstream completes if `eagerComplete` is enabled or wait for all upstreams to complete
+   *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+   *   completion ends the stream if `eagerComplete` is true, or the last if it is false.
+   *   If a combination is pending, it is emitted before completion.
    *
    *   '''Cancels when''' downstream cancels
    */
   def zipLatestWith[Out2, Out3](
-      that: Graph[SourceShape[Out2], ?],
+      that: Graph[? <: SourceShape[? <: Out2], ?],
       eagerComplete: Boolean,
-      combine: function.Function2[Out, Out2, Out3]): javadsl.Flow[In, Out3, Mat] =
-    new Flow(delegate.zipLatestWith[Out2, Out3](that, eagerComplete)(combinerToScala(combine)))
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3]): javadsl.Flow[In, Out3, Mat] =
+    new Flow(delegate.zipLatestWith[Out2, Out3](sourceGraph(that), eagerComplete)(combinerToScala(combine)))
 
   /**
    * Put together the elements of current [[Flow]] and the given [[Source]]
@@ -3981,12 +4060,12 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#zipLatestWith]]
    */
   def zipLatestWithMat[Out2, Out3, M, M2](
-      that: Graph[SourceShape[Out2], M],
+      that: Graph[? <: SourceShape[? <: Out2], M],
       eagerComplete: Boolean,
-      combine: function.Function2[Out, Out2, Out3],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out3, M2] =
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out3, M2] =
     new Flow(
-      delegate.zipLatestWithMat[Out2, Out3, M, M2](that, eagerComplete)(combinerToScala(combine))(
+      delegate.zipLatestWithMat[Out2, Out3, M, M2](sourceGraph(that), eagerComplete)(combinerToScala(combine))(
         combinerToScala(matF)))
 
   /**
@@ -3999,10 +4078,11 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @see [[#zipLatestWith]]
    */
   def zipLatestWithMat[Out2, Out3, M, M2](
-      that: Graph[SourceShape[Out2], M],
-      combine: function.Function2[Out, Out2, Out3],
-      matF: function.Function2[Mat, M, M2]): javadsl.Flow[In, Out3, M2] =
-    new Flow(delegate.zipLatestWithMat[Out2, Out3, M, M2](that)(combinerToScala(combine))(combinerToScala(matF)))
+      that: Graph[? <: SourceShape[? <: Out2], M],
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3],
+      matF: function.Function2[? >: Mat, ? >: M, ? <: M2]): javadsl.Flow[In, Out3, M2] =
+    new Flow(delegate.zipLatestWithMat[Out2, Out3, M, M2](sourceGraph(that))(combinerToScala(combine))(
+      combinerToScala(matF)))
 
   /**
    * Combine the elements of current flow into a stream of tuples consisting
@@ -4051,8 +4131,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -4067,8 +4147,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -4082,15 +4162,13 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
     new Flow(delegate.backpressureTimeout(timeout.toScala))
 
   /**
-   * Injects additional elements if upstream does not emit for a configured amount of time. In other words, this
-   * operator attempts to maintains a base rate of emitted elements towards the downstream.
+   * Injects additional elements when upstream is idle for `maxIdle`. The idle period restarts when the operator
+   * receives an upstream element or injects one, not when it delivers a buffered upstream element downstream.
+   * `maxIdle` is not a minimum gap between downstream elements.
    *
-   * If the downstream backpressures then no element is injected until downstream demand arrives. Injected elements
-   * do not accumulate during this period.
+   * Available upstream elements take precedence. No keep-alive elements are generated or queued without downstream demand.
    *
-   * Upstream elements are always preferred over injected elements.
-   *
-   * '''Emits when''' upstream emits an element or if the upstream was idle for the configured period
+   * '''Emits when''' there is downstream demand and either an upstream element is available or the idle period has elapsed
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -4098,7 +4176,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def keepAlive(maxIdle: java.time.Duration, injectedElem: function.Creator[Out]): javadsl.Flow[In, Out, Mat] =
+  def keepAlive(maxIdle: java.time.Duration, injectedElem: function.Creator[? <: Out]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.keepAlive(maxIdle.toScala, () => injectedElem.create()))
 
   /**
@@ -4213,7 +4291,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def throttle(
       cost: Int,
       per: java.time.Duration,
-      costCalculation: function.Function[Out, Integer]): javadsl.Flow[In, Out, Mat] =
+      costCalculation: function.Function[? >: Out, Integer]): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.throttle(cost, per.toScala, costCalculation.apply))
 
   /**
@@ -4262,7 +4340,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
       cost: Int,
       per: java.time.Duration,
       maximumBurst: Int,
-      costCalculation: function.Function[Out, Integer],
+      costCalculation: function.Function[? >: Out, Integer],
       mode: ThrottleMode): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.throttle(cost, per.toScala, maximumBurst, costCalculation.apply, mode))
 
@@ -4281,15 +4359,20 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
   def detach: javadsl.Flow[In, Out, Mat] = new Flow(delegate.detach)
 
   /**
-   * Materializes to `CompletionStage<Done>` that completes on getting termination message.
-   * The future completes with success when received complete message from upstream or cancel
-   * from downstream. It fails with the same error when received error message from
-   * downstream.
+   * At materialization, `matF` receives the previous materialized value and a `CompletionStage` that reports
+   * termination at this point in the stream. Its return value is the new materialized value.
+   * If you only need one value, prefer `Keep.left()` for the previous value or `Keep.right()` for the watch
+   * instead of writing a custom combiner.
    *
-   * It is recommended to use the internally optimized `Keep.left` and `Keep.right` combiners
-   * where appropriate instead of manually writing functions that pass through one of the values.
+   * The watch succeeds with `Done` on normal upstream completion or ordinary downstream cancellation.
+   * An upstream failure fails the watch with the same error. A downstream cancellation carrying a failure
+   * fails the watch with that cause if it reaches the watch before it completes.
+   * If the stage stops without observing completion, failure or cancellation, the watch fails with
+   * `AbruptStageTerminationException`.
+   * Success does not imply that all input was consumed or that the sink finished its cleanup.
    */
-  def watchTermination[M](matF: function.Function2[Mat, CompletionStage[Done], M]): javadsl.Flow[In, Out, M] =
+  def watchTermination[M](
+      matF: function.Function2[? >: Mat, ? >: CompletionStage[Done], ? <: M]): javadsl.Flow[In, Out, M] =
     new Flow(delegate.watchTermination((left, right) => matF(left, right.asJava)))
 
   /**
@@ -4299,7 +4382,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * The `combine` function is used to combine the `FlowMonitor` with this flow's materialized value.
    */
-  def monitorMat[M](combine: function.Function2[Mat, FlowMonitor[Out], M]): javadsl.Flow[In, Out, M] =
+  def monitorMat[M](combine: function.Function2[? >: Mat, ? >: FlowMonitor[Out], ? <: M]): javadsl.Flow[In, Out, M] =
     new Flow(delegate.monitorMat(combinerToScala(combine)))
 
   /**
@@ -4399,7 +4482,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def log(name: String, extract: function.Function[Out, Any], @Nullable log: LoggingAdapter)
+  def log(name: String, extract: function.Function[? >: Out, Any], @Nullable log: LoggingAdapter)
       : javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.log(name, e => extract.apply(e))(log))
 
@@ -4422,7 +4505,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def log(name: String, extract: function.Function[Out, Any]): javadsl.Flow[In, Out, Mat] =
+  def log(name: String, extract: function.Function[? >: Out, Any]): javadsl.Flow[In, Out, Mat] =
     this.log(name, extract, null)
 
   /**
@@ -4486,8 +4569,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def logWithMarker(
       name: String,
-      marker: function.Function[Out, LogMarker],
-      extract: function.Function[Out, Any],
+      marker: function.Function[? >: Out, ? <: LogMarker],
+      extract: function.Function[? >: Out, Any],
       @Nullable log: MarkerLoggingAdapter): javadsl.Flow[In, Out, Mat] =
     new Flow(delegate.logWithMarker(name, e => marker.apply(e), e => extract.apply(e))(log))
 
@@ -4512,8 +4595,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def logWithMarker(
       name: String,
-      marker: function.Function[Out, LogMarker],
-      extract: function.Function[Out, Any]): javadsl.Flow[In, Out, Mat] =
+      marker: function.Function[? >: Out, ? <: LogMarker],
+      extract: function.Function[? >: Out, Any]): javadsl.Flow[In, Out, Mat] =
     this.logWithMarker(name, marker, extract, null)
 
   /**
@@ -4534,7 +4617,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    */
   def logWithMarker(
       name: String,
-      marker: function.Function[Out, LogMarker],
+      marker: function.Function[? >: Out, ? <: LogMarker],
       @Nullable log: MarkerLoggingAdapter): javadsl.Flow[In, Out, Mat] =
     this.logWithMarker(name, marker, ConstantFun.javaIdentityFunction[Out], log)
 
@@ -4554,7 +4637,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    */
-  def logWithMarker(name: String, marker: function.Function[Out, LogMarker]): javadsl.Flow[In, Out, Mat] =
+  def logWithMarker(name: String, marker: function.Function[? >: Out, ? <: LogMarker]): javadsl.Flow[In, Out, Mat] =
     this.logWithMarker(name, marker, ConstantFun.javaIdentityFunction[Out], null)
 
   /**
@@ -4575,8 +4658,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @param extractContext turn each outgoing element of this Flow into an outgoing context value
    */
   def asFlowWithContext[U, CtxU, CtxOut](
-      collapseContext: function.Function2[U, CtxU, In],
-      extractContext: function.Function[Out, CtxOut]): FlowWithContext[U, CtxU, Out, CtxOut, Mat] =
+      collapseContext: function.Function2[? >: U, ? >: CtxU, ? <: In],
+      extractContext: function.Function[? >: Out, ? <: CtxOut]): FlowWithContext[U, CtxU, Out, CtxOut, Mat] =
     this.asScala.asFlowWithContext((x: U, c: CtxU) => collapseContext.apply(x, c))(x => extractContext.apply(x)).asJava
 
   /**
@@ -4604,9 +4687,9 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @param harvest     this is invoked before emit within the current stage/operator
    * @param emitOnTimer decide whether the current aggregated elements can be emitted, the custom function is invoked on every interval
    */
-  def aggregateWithBoundary[Agg, Emit](allocate: function.Creator[Agg],
-      aggregate: function.Function2[Agg, Out, Pair[Agg, Boolean]],
-      harvest: function.Function[Agg, Emit],
+  def aggregateWithBoundary[Agg, Emit](allocate: function.Creator[? <: Agg],
+      aggregate: function.Function2[? >: Agg, ? >: Out, ? <: Pair[? <: Agg, Boolean]],
+      harvest: function.Function[? >: Agg, ? <: Emit],
       emitOnTimer: Optional[Pair[function.Predicate[Agg], java.time.Duration]])
       : javadsl.Flow[In, Emit, Mat] = {
     import scala.jdk.OptionConverters._
@@ -4641,7 +4724,7 @@ object RunnableGraph {
 
     override def toString: String = runnable.toString
 
-    override def mapMaterializedValue[Mat2](f: function.Function[Mat, Mat2]): RunnableGraphAdapter[Mat2] =
+    override def mapMaterializedValue[Mat2](f: function.Function[? >: Mat, ? <: Mat2]): RunnableGraphAdapter[Mat2] =
       new RunnableGraphAdapter(runnable.mapMaterializedValue(f.apply _))
 
     override def run(materializer: Materializer): Mat = runnable.run()(materializer)
@@ -4682,15 +4765,16 @@ abstract class RunnableGraph[+Mat] extends Graph[ClosedShape, Mat] {
   /**
    * Transform only the materialized value of this RunnableGraph, leaving all other properties as they were.
    */
-  def mapMaterializedValue[Mat2](f: function.Function[Mat, Mat2]): RunnableGraph[Mat2]
+  def mapMaterializedValue[Mat2](f: function.Function[? >: Mat, ? <: Mat2]): RunnableGraph[Mat2]
 
   override def withAttributes(attr: Attributes): RunnableGraph[Mat]
 
   override def addAttributes(attr: Attributes): RunnableGraph[Mat] =
     withAttributes(traversalBuilder.attributes and attr)
 
+  /** Give this graph a name without removing its existing attributes. */
   override def named(name: String): RunnableGraph[Mat] =
-    withAttributes(Attributes.name(name))
+    addAttributes(Attributes.name(name))
 
   /**
    * Converts this Java DSL element to its Scala DSL counterpart.

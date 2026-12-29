@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Flow.fromSinkAndSourceCoupled
 
 Allows coupling termination (cancellation, completion, erroring) of Sinks and Sources while creating a Flow between them.
@@ -11,6 +20,8 @@ Allows coupling termination (cancellation, completion, erroring) of Sinks and So
 ## Description
 
 See @ref[Flow.fromSinkAndSource](fromSinkAndSource.md) for docs on the general workings and examples.
+
+![Flow.fromSinkAndSourceCoupled marble diagram](../../../images/operators/Flow/fromSinkAndSourceCoupled.svg)
 
 This operator only adds coupled termination to what `fromSinkAndSource` does: If the emitted `Flow` gets a cancellation, the `Source` is cancelled,
 however the Sink will also be completed. The table below illustrates the effects in detail:

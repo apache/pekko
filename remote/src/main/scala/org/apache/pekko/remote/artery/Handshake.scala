@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2016-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2016-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.remote.artery
@@ -67,8 +67,27 @@ private[remote] class OutboundHandshake(
     timeout: FiniteDuration,
     retryInterval: FiniteDuration,
     injectHandshakeInterval: FiniteDuration,
-    livenessProbeInterval: Duration)
+    livenessProbeInterval: Duration,
+    postStopAction: (Vector[OutboundEnvelope], Option[Long]) => Unit)
     extends GraphStage[FlowShape[OutboundEnvelope, OutboundEnvelope]] {
+
+  def this(
+      system: ActorSystem,
+      outboundContext: OutboundContext,
+      outboundEnvelopePool: ObjectPool[ReusableOutboundEnvelope],
+      timeout: FiniteDuration,
+      retryInterval: FiniteDuration,
+      injectHandshakeInterval: FiniteDuration,
+      livenessProbeInterval: Duration) =
+    this(
+      system,
+      outboundContext,
+      outboundEnvelopePool,
+      timeout,
+      retryInterval,
+      injectHandshakeInterval,
+      livenessProbeInterval,
+      (pending, _) => pending.foreach(system.deadLetters ! _))
 
   val in: Inlet[OutboundEnvelope] = Inlet("OutboundHandshake.in")
   val out: Outlet[OutboundEnvelope] = Outlet("OutboundHandshake.out")
@@ -80,7 +99,9 @@ private[remote] class OutboundHandshake(
 
       private var handshakeState: HandshakeState = Start
       private var pendingMessage: OptionVal[OutboundEnvelope] = OptionVal.None
+      private var pendingMessageUid: Option[Long] = None
       private var injectHandshakeTickScheduled = false
+      private var retryHandshakeOnPull = false
 
       private val uniqueRemoteAddressAsyncCallback = getAsyncCallback[UniqueAddress] { _ =>
         if (handshakeState != Completed) {
@@ -104,8 +125,16 @@ private[remote] class OutboundHandshake(
       }
 
       override def postStop(): Unit = {
-        outboundContext.associationState.removeUniqueRemoteAddressListener(uniqueRemoteAddressListener)
-        super.postStop()
+        val pending = pendingMessage match {
+          case OptionVal.Some(envelope) => Vector(envelope)
+          case _                        => Vector.empty
+        }
+        pendingMessage = OptionVal.None
+        try postStopAction(pending, pendingMessageUid)
+        finally {
+          try outboundContext.associationState.removeUniqueRemoteAddressListener(uniqueRemoteAddressListener)
+          finally super.postStop()
+        }
       }
 
       // InHandler
@@ -122,12 +151,17 @@ private[remote] class OutboundHandshake(
           else {
             if (pendingMessage.isDefined)
               throw new IllegalStateException(s"pendingMessage expected to be empty")
-            pendingMessage = OptionVal.Some(grab(in))
+            holdPendingMessage()
           }
         } else {
+          holdPendingMessage()
           pushHandshakeReq()
-          pendingMessage = OptionVal.Some(grab(in))
         }
+      }
+
+      private def holdPendingMessage(): Unit = {
+        pendingMessageUid = outboundContext.associationState.uniqueRemoteAddress().map(_.uid)
+        pendingMessage = OptionVal.Some(grab(in))
       }
 
       // OutHandler
@@ -138,6 +172,7 @@ private[remote] class OutboundHandshake(
               case OptionVal.Some(p) =>
                 push(out, p)
                 pendingMessage = OptionVal.None
+                pendingMessageUid = None
               case _ =>
                 if (!hasBeenPulled(in))
                   pull(in)
@@ -160,11 +195,16 @@ private[remote] class OutboundHandshake(
             // always push a HandshakeReq as the first message
             pushHandshakeReq()
 
-          case ReqInProgress => // will pull when handshake reply is received
+          case ReqInProgress =>
+            // Push immediately if a HandshakeRetryTick fired while downstream was backpressuring
+            // (e.g. during TCP RestartFlow backoff), otherwise wait for handshake reply or next tick.
+            if (retryHandshakeOnPull)
+              pushHandshakeReq()
         }
       }
 
       private def pushHandshakeReq(): Unit = {
+        retryHandshakeOnPull = false
         injectHandshakeTickScheduled = true
         scheduleOnce(InjectHandshakeTick, injectHandshakeInterval)
         outboundContext.associationState.lastUsedTimestamp.set(System.nanoTime())
@@ -199,6 +239,7 @@ private[remote] class OutboundHandshake(
 
       private def handshakeCompleted(): Unit = {
         handshakeState = Completed
+        retryHandshakeOnPull = false
         cancelTimer(HandshakeRetryTick)
         cancelTimer(HandshakeTimeout)
       }
@@ -211,8 +252,12 @@ private[remote] class OutboundHandshake(
           case LivenessProbeTick =>
             pushLivenessProbeReq()
           case HandshakeRetryTick =>
-            if (isAvailable(out))
-              pushHandshakeReq()
+            if (handshakeState == ReqInProgress) {
+              if (isAvailable(out))
+                pushHandshakeReq()
+              else
+                retryHandshakeOnPull = true
+            }
           case HandshakeTimeout =>
             failStage(
               new HandshakeTimeoutException(
@@ -258,7 +303,7 @@ private[remote] class InboundHandshake(inboundContext: InboundContext, inControl
                   // that the other system is alive.
                   inboundContext.association(from.address).associationState.lastUsedTimestamp.set(System.nanoTime())
 
-                  after(inboundContext.completeHandshake(from)) { () =>
+                  after(inboundContext.completeHandshake(from)) { _ =>
                     pull(in)
                   }
                 case _ =>
@@ -281,8 +326,9 @@ private[remote] class InboundHandshake(inboundContext: InboundContext, inControl
 
       private def onHandshakeReq(from: UniqueAddress, to: Address): Unit = {
         if (to == inboundContext.localAddress.address) {
-          after(inboundContext.completeHandshake(from)) { () =>
-            inboundContext.sendControl(from.address, HandshakeRsp(inboundContext.localAddress))
+          after(inboundContext.completeHandshake(from)) { success =>
+            if (success)
+              inboundContext.sendControl(from.address, HandshakeRsp(inboundContext.localAddress))
             pull(in)
           }
         } else {
@@ -300,15 +346,16 @@ private[remote] class InboundHandshake(inboundContext: InboundContext, inControl
         }
       }
 
-      private def after(first: Future[Done])(thenInside: () => Unit): Unit = {
+      private def after(first: Future[Done])(thenInside: Boolean => Unit): Unit = {
         first.value match {
-          case Some(_) =>
+          case Some(result) =>
             // This in the normal case (all but the first). The future will be completed
             // because handshake was already completed. Note that we send those HandshakeReq
             // periodically.
-            thenInside()
+            thenInside(result.isSuccess)
           case None =>
-            first.onComplete(_ => runInStage.invoke(thenInside))(ExecutionContext.parasitic)
+            first.onComplete(result => runInStage.invoke(() => thenInside(result.isSuccess)))(
+              ExecutionContext.parasitic)
         }
 
       }

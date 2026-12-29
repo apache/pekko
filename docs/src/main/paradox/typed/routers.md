@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Routers
 
 You are viewing the documentation for the new actor APIs, to view the Pekko Classic documentation, see @ref:[Classic Routing](../routing.md).
@@ -117,7 +126,7 @@ of routees stays relatively stable, but may be unfair if the set of routees chan
 
 This is the default for pool routers as the pool of routees is expected to remain the same.
 
-An optional parameter `preferLocalRoutees` can be used for this strategy. Routers will only use routees located in local actor system if `preferLocalRoutees` is true and local routees do exist. The default value for this parameter is false.
+For group routers, an optional parameter `preferLocalRoutees` can be used for this strategy (it is not available for pool routers). Group routers will only use routees located in local actor system if `preferLocalRoutees` is true and local routees do exist. The default value for this parameter is false.
 
 ### Random
 
@@ -125,7 +134,7 @@ Randomly selects a routee when a message is sent through the router.
 
 This is the default for group routers as the group of routees is expected to change as nodes join and leave the cluster.
 
-An optional parameter `preferLocalRoutees` can be used for this strategy. Routers will only use routees located in local actor system if `preferLocalRoutees` is true and local routees do exist. The default value for this parameter is false.
+For group routers, an optional parameter `preferLocalRoutees` can be used for this strategy (it is not available for pool routers). Group routers will only use routees located in local actor system if `preferLocalRoutees` is true and local routees do exist. The default value for this parameter is false.
 
 ### Consistent Hashing
 
@@ -155,5 +164,5 @@ actors will actually give higher throughput or faster answers. For example if th
 it will not give better performance to create more routees than there are threads to execute the actors.
 
 Since the router itself is an actor and has a mailbox this means that messages are routed sequentially to the routees
-where it can be processed in parallel (depending on the available threads in the dispatcher).
+where they can be processed in parallel (depending on the available threads in the dispatcher).
 In a high throughput use cases the sequential routing could become a bottle neck. Pekko Typed does not provide an optimized tool for this.

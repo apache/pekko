@@ -21,16 +21,16 @@ import scala.concurrent.{ Future, Promise }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.stream.{ AbruptStageTerminationException, Attributes, Inlet, SinkShape }
 import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
+import pekko.stream.{ AbruptStageTerminationException, Attributes, Inlet, SinkShape }
 
 /**
  * INTERNAL API
  */
 @InternalApi private[pekko] object CountSink
     extends GraphStageWithMaterializedValue[SinkShape[Any], Future[Long]] {
-  private val in = Inlet[Any]("seq.in")
+  private val in = Inlet[Any]("countSink.in")
   override def shape: SinkShape[Any] = SinkShape.of(in)
   override def toString: String = "CountSink"
   override protected def initialAttributes: Attributes = DefaultAttributes.countSink
@@ -41,6 +41,7 @@ import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, In
       private var counter: Long = 0L
       override def preStart(): Unit = pull(in)
       override def onPush(): Unit = {
+        val _ = grab(in)
         counter += 1
         pull(in)
       }

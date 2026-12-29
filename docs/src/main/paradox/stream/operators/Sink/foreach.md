@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Sink.foreach
 
 Invoke a given procedure for each element received.
@@ -11,6 +20,8 @@ Invoke a given procedure for each element received.
 ## Description
 
 Invoke a given procedure for each element received. Note that it is not safe to mutate shared state from the procedure.
+
+![Sink.foreach marble diagram](../../../images/operators/Sink/foreach.svg)
 
 The sink materializes into a @scala[`Future[Done]`] @java[`CompletionStage<Done>`] which completes when the
 stream completes, or fails if the stream fails.

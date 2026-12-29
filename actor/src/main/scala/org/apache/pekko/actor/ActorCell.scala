@@ -16,8 +16,8 @@ package org.apache.pekko.actor
 import java.io.{ NotSerializableException, ObjectOutputStream }
 import java.util.concurrent.ThreadLocalRandom
 
-import scala.annotation.{ switch, tailrec }
 import scala.annotation.nowarn
+import scala.annotation.{ switch, tailrec }
 import scala.collection.immutable
 import scala.concurrent.ExecutionContextExecutor
 import scala.concurrent.duration.Duration
@@ -26,8 +26,8 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.actor.dungeon.ChildrenContainer
 import pekko.annotation.{ InternalApi, InternalStableApi }
-import pekko.dispatch.{ Envelope, MessageDispatcher }
 import pekko.dispatch.sysmsg._
+import pekko.dispatch.{ Envelope, MessageDispatcher }
 import pekko.event.Logging.{ Debug, Error, LogEvent }
 import pekko.japi.function.Procedure
 
@@ -476,7 +476,17 @@ private[pekko] class ActorCell(
   /*
    * MESSAGE PROCESSING
    */
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this method so avoid changing it. The agent makes the
+   *   context that `DefaultSystemMessageQueue.systemEnqueue` attached to the system
+   *   message current again while the message is handled.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/blob/6f9ca5672ce84edbbe36ce0e14386c31d68f479f/instrumentation/pekko/pekko-actor-1.0/javaagent/src/main/java/io/opentelemetry/javaagent/instrumentation/pekkoactor/v1_0/PekkoActorCellInstrumentation.java
   // Memory consistency is handled by the Mailbox (reading mailbox status then processing messages, then writing mailbox status
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   final def systemInvoke(message: SystemMessage): Unit = {
     /*
      * When recreate/suspend/resume are received while restarting (i.e. between
@@ -544,7 +554,17 @@ private[pekko] class ActorCell(
     invokeAll(new EarliestFirstSystemMessageList(message), calculateState)
   }
 
+  /**
+   * <p>
+   *   Opentelemetry Java Instrumentation relies on this method so avoid changing it. The agent makes the
+   *   context that `Dispatcher.dispatch` attached to the `Envelope` current again while
+   *   the message is handled.
+   *   See https://github.com/apache/pekko/issues/3472
+   * </p>
+   */
+  // see https://github.com/open-telemetry/opentelemetry-java-instrumentation/blob/6f9ca5672ce84edbbe36ce0e14386c31d68f479f/instrumentation/pekko/pekko-actor-1.0/javaagent/src/main/java/io/opentelemetry/javaagent/instrumentation/pekkoactor/v1_0/PekkoActorCellInstrumentation.java
   // Memory consistency is handled by the Mailbox (reading mailbox status then processing messages, then writing mailbox status
+  @noinline // Not inlined so that the agent can match the method in the bytecode
   final def invoke(messageHandle: Envelope): Unit = {
     val msg = messageHandle.message
     val timeoutBeforeReceive = cancelReceiveTimeoutIfNeeded(msg)
@@ -639,11 +659,31 @@ private[pekko] class ActorCell(
   }
 
   protected def create(failure: Option[ActorInitializationException]): Unit = {
-    def failActor(): Unit =
+    def failActor(): Unit = {
+      // DO NOT CHANGE this to setFailedFatally(): failed creation leaves no actor instance.
+      // handleInvokeFailure owns setting the self-owned failure that faultCreate requires
+      // and finishCreate clears; setting it here would suppress the first report to the supervisor.
       if (_actor ne null) {
+        // A failed create bypasses both timer lifecycle hooks. Keep the original failure
+        // for supervision and do not run arbitrary postStop code on a partially started actor.
+        actor match {
+          case owner: Timers =>
+            def reportTimerFailure(e: Throwable): Unit =
+              publish(Error(e, self.path.toString, clazz(owner), "timer cleanup failed during actor creation"))
+
+            try owner.timers.cancelAll()
+            catch {
+              case e: InterruptedException =>
+                Thread.currentThread().interrupt()
+                reportTimerFailure(e)
+              case NonFatal(e) => reportTimerFailure(e)
+            }
+          case _ =>
+        }
         clearActorFields(actor, recreate = false)
         _actor = null // ensure that we know that we failed during creation
       }
+    }
 
     failure.foreach { throw _ }
 
@@ -655,12 +695,10 @@ private[pekko] class ActorCell(
         publish(Debug(self.path.toString, clazz(created), "started (" + created + ")"))
     } catch {
       case e: InterruptedException =>
-        setFailedFatally()
         failActor()
         Thread.currentThread().interrupt()
         throw ActorInitializationException(self, "interruption during creation", e)
       case NonFatal(e) =>
-        if (actor ne null) setFailed(actor.self)
         failActor()
         e match {
           case i: InstantiationException =>

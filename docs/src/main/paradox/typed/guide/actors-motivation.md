@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Why modern systems need a new programming model
 
 The actor model was proposed decades ago by @extref[Carl Hewitt](wikipedia:Carl_Hewitt#Actor_model) as a way to handle parallel processing in a high performance network &#8212; an environment that was not available at the time. Today, hardware and infrastructure capabilities have caught up with and exceeded Hewitt's vision. Consequently, organizations building distributed systems with demanding requirements encounter challenges that cannot fully be solved with a traditional object-oriented programming (OOP) model, but that can benefit from the actor model.
@@ -138,7 +147,7 @@ This bad situation gets worse when things go really wrong and a worker backed by
 up in an unrecoverable situation. For example, an internal exception caused by a bug bubbles up to the root of
 the thread and makes the thread shut down. This immediately raises the question, who should restart the normal operation
 of the service hosted by the thread, and how should it be restored to a known-good state? At first glance,
-this might seem manageable, but we are suddenly faced by a new, unexpected phenomena: the actual task,
+this might seem manageable, but we are suddenly faced by a new, unexpected phenomenon: the actual task,
 that the thread was currently working on, is no longer in the shared memory location where tasks are taken from
 (usually a queue). In fact, due to the exception reaching to the top, unwinding all of the call stack,
 the task state is fully lost! **We have lost a message even though this is local communication with no networking

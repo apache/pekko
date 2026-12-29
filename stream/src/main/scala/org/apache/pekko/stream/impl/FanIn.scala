@@ -17,10 +17,7 @@ import scala.annotation.nowarn
 
 import org.apache.pekko
 import pekko.actor._
-import pekko.annotation.{ DoNotInherit, InternalApi }
-import pekko.stream.AbruptTerminationException
-import pekko.stream.ActorAttributes
-import pekko.stream.Attributes
+import pekko.annotation.InternalApi
 
 import org.reactivestreams.{ Subscriber, Subscription }
 
@@ -100,15 +97,17 @@ import org.reactivestreams.{ Subscriber, Subscription }
     private final def marked(index: Int): Boolean = hasState(index, Marked)
     private final def marked(index: Int, on: Boolean): Unit = setState(index, Marked, on)
 
-    override def toString: String =
+    override def toString: String = {
+      val ports = states.indices
       s"""|InputBunch
-          |  marked:    ${states.iterator.map(marked(_)).mkString(", ")}
-          |  pending:   ${states.iterator.map(pending(_)).mkString(", ")}
-          |  depleted:  ${states.iterator.map(depleted(_)).mkString(", ")}
-          |  completed: ${states.iterator.map(completed(_)).mkString(", ")}
-          |  cancelled: ${states.iterator.map(cancelled(_)).mkString(", ")}
+          |  marked:    ${ports.iterator.map(marked(_)).mkString(", ")}
+          |  pending:   ${ports.iterator.map(pending(_)).mkString(", ")}
+          |  depleted:  ${ports.iterator.map(depleted(_)).mkString(", ")}
+          |  completed: ${ports.iterator.map(completed(_)).mkString(", ")}
+          |  cancelled: ${ports.iterator.map(cancelled(_)).mkString(", ")}
           |
           |    mark=$markCount pend=$markedPending depl=$markedDepleted pref=$preferredId""".stripMargin
+    }
 
     private var preferredId = 0
     private var _lastDequeuedId = 0
@@ -266,54 +265,5 @@ import org.reactivestreams.{ Subscriber, Subscription }
       })
 
   }
-
-}
-
-/**
- * INTERNAL API
- */
-@DoNotInherit private[pekko] class FanIn(attributes: Attributes, val inputCount: Int)
-    extends Actor
-    with ActorLogging
-    with Pump {
-  import FanIn._
-
-  protected val primaryOutputs: Outputs = new SimpleOutputs(self, this)
-  protected val inputBunch = {
-    val maxInputBufferSize = attributes.mandatoryAttribute[Attributes.InputBuffer].max
-    new InputBunch(inputCount, maxInputBufferSize, this) {
-      override def onError(input: Int, e: Throwable): Unit = fail(e)
-      override def onCompleteWhenNoInput(): Unit = pumpFinished()
-    }
-  }
-  private val debugLoggingEnabled = attributes.mandatoryAttribute[ActorAttributes.DebugLogging].enabled
-
-  override def pumpFinished(): Unit = {
-    inputBunch.cancel()
-    primaryOutputs.complete()
-    context.stop(self)
-  }
-
-  override def pumpFailed(e: Throwable): Unit = fail(e)
-
-  protected def fail(e: Throwable): Unit = {
-    if (debugLoggingEnabled)
-      log.debug("fail due to: {}", e.getMessage)
-    nextPhase(completedPhase)
-    primaryOutputs.error(e)
-    pump()
-  }
-
-  override def postStop(): Unit = {
-    inputBunch.cancel()
-    primaryOutputs.error(AbruptTerminationException(self))
-  }
-
-  override def postRestart(reason: Throwable): Unit = {
-    super.postRestart(reason)
-    throw new IllegalStateException("This actor cannot be restarted")
-  }
-
-  def receive = inputBunch.subreceive.orElse[Any, Unit](primaryOutputs.subreceive)
 
 }

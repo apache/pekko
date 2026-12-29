@@ -36,6 +36,7 @@ import scala.annotation.tailrec
 import scala.collection.immutable
 
 import org.apache.pekko
+import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.cluster.UniqueAddress
 import pekko.util.HashCode
@@ -68,7 +69,9 @@ object ORSet {
    */
   @InternalApi private[pekko] type Dot = VersionVector
 
-  sealed trait DeltaOp extends ReplicatedDelta with RequiresCausalDeliveryOfDeltas with ReplicatedDataSerialization {
+  /** Not for user extension */
+  @DoNotInherit sealed trait DeltaOp extends ReplicatedDelta with RequiresCausalDeliveryOfDeltas
+      with ReplicatedDataSerialization {
     type T = DeltaOp
   }
 
@@ -540,8 +543,10 @@ final class ORSet[A] private[pekko] (
   override def pruningCleanup(removedNode: UniqueAddress): ORSet[A] = {
     val updated = elementsMap.foldLeft(elementsMap) {
       case (acc, (elem, dot)) =>
-        if (dot.needPruningFrom(removedNode)) acc.updated(elem, dot.pruningCleanup(removedNode))
-        else acc
+        if (dot.needPruningFrom(removedNode)) {
+          val newDot = dot.pruningCleanup(removedNode)
+          if (newDot.isEmpty) acc - elem else acc.updated(elem, newDot)
+        } else acc
     }
     new ORSet(updated, vvector.pruningCleanup(removedNode))
   }

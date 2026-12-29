@@ -62,12 +62,15 @@ class FileSourcesBenchmark {
   var bufSize = 0
 
   var fileChannelSource: Source[ByteString, Future[IOResult]] = _
+  var oneChunkSource: Source[ByteString, Future[IOResult]] = _
   var fileInputStreamSource: Source[ByteString, Future[IOResult]] = _
   var ioSourceLinesIterator: Source[ByteString, NotUsed] = _
 
   @Setup
   def setup(): Unit = {
     fileChannelSource = FileIO.fromPath(file, bufSize)
+    // Limit each read-ahead batch to one chunk without replacing the FileIO dispatcher.
+    oneChunkSource = fileChannelSource.addAttributes(Attributes.inputBuffer(1, 1))
     fileInputStreamSource = StreamConverters.fromInputStream(() => Files.newInputStream(file), bufSize)
     ioSourceLinesIterator =
       Source.fromIterator(() => scala.io.Source.fromFile(file.toFile).getLines()).map(ByteString(_))
@@ -92,7 +95,7 @@ class FileSourcesBenchmark {
 
   @Benchmark
   def fileChannel_noReadAhead(): Unit = {
-    val h = fileChannelSource.withAttributes(Attributes.inputBuffer(1, 1)).to(Sink.ignore).run()
+    val h = oneChunkSource.to(Sink.ignore).run()
 
     Await.result(h, 30.seconds)
   }

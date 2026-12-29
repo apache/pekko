@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.tick
 
 A periodical repetition of an arbitrary object.
@@ -13,6 +22,8 @@ A periodical repetition of an arbitrary object.
 
 A periodical repetition of an arbitrary object. Delay of first tick is specified
 separately from interval of the following ticks. 
+
+![Source.tick marble diagram](../../../images/operators/Source/tick.svg)
 
 If downstream is applying backpressure when the time period has passed the tick is dropped.
 

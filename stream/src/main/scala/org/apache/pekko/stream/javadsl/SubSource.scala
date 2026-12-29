@@ -13,16 +13,13 @@
 
 package org.apache.pekko.stream.javadsl
 
-import java.util.{ Comparator, Optional }
 import java.util.concurrent.CompletionStage
+import java.util.{ Comparator, Optional }
 
 import scala.annotation.unchecked.uncheckedVariance
 import scala.annotation.varargs
-import scala.collection.immutable
 import scala.jdk.CollectionConverters._
 import scala.jdk.DurationConverters._
-import scala.jdk.FutureConverters._
-import scala.jdk.OptionConverters._
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
@@ -31,10 +28,10 @@ import org.jspecify.annotations.Nullable
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
-import pekko.japi.{ function, Pair }
+import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 /**
@@ -63,6 +60,12 @@ final class SubSource[Out, Mat](
    * without parallelism limit (i.e. having an unbounded number of sub-flows
    * active concurrently).
    *
+   * Elements from concurrent substreams are emitted as they become available;
+   * ordering across substreams is not preserved. When flattening substreams
+   * produced by `splitWhen` or `splitAfter` whose output order matters
+   * (especially with async boundaries or custom dispatchers inside the
+   * substream), use [[#concatSubstreams]] instead.
+   *
    * This is identical in effect to `mergeSubstreamsWithParallelism(Integer.MAX_VALUE)`.
    */
   def mergeSubstreams(): Source[Out, Mat] =
@@ -75,6 +78,12 @@ final class SubSource[Out, Mat](
    * yet executed are also not materialized, meaning that back-pressure will
    * be exerted at the operator that creates the substreams when the parallelism
    * limit is reached.
+   *
+   * Elements from concurrent substreams are emitted as they become available;
+   * ordering across substreams is not preserved when `parallelism > 1`. When
+   * flattening substreams produced by `splitWhen` or `splitAfter` whose output
+   * order matters (especially with async boundaries or custom dispatchers inside
+   * the substream), use [[#concatSubstreams]] instead.
    */
   def mergeSubstreamsWithParallelism(parallelism: Int): Source[Out, Mat] =
     new Source(delegate.mergeSubstreamsWithParallelism(parallelism))
@@ -108,8 +117,8 @@ final class SubSource[Out, Mat](
    * value of the current flow (ignoring the other Flow’s value), use
    * [[Flow#viaMat viaMat]] if a different strategy is needed.
    */
-  def via[T, M](flow: Graph[FlowShape[Out, T], M]): SubSource[T, Mat] =
-    new SubSource(delegate.via(flow))
+  def via[T, M](flow: Graph[? <: FlowShape[? >: Out, ? <: T], M]): SubSource[T, Mat] =
+    new SubSource(delegate.via(flowGraph(flow)))
 
   /**
    * Connect this [[SubSource]] to a [[Sink]], concatenating the processing steps of both.
@@ -127,8 +136,8 @@ final class SubSource[Out, Mat](
    *     +----------------------------+
    * }}}
    */
-  def to(sink: Graph[SinkShape[Out], ?]): RunnableGraph[Mat] =
-    RunnableGraph.fromGraph(delegate.to(sink))
+  def to(sink: Graph[? <: SinkShape[? >: Out], ?]): RunnableGraph[Mat] =
+    RunnableGraph.fromGraph(delegate.to(sinkGraph(sink)))
 
   /**
    * Transform this stream by applying the given function to each of the elements
@@ -144,7 +153,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def map[T](f: function.Function[Out, T]): SubSource[T, Mat] =
+  def map[T](f: function.Function[? >: Out, ? <: T]): SubSource[T, Mat] =
     new SubSource(delegate.map(f.apply))
 
   /**
@@ -163,35 +172,32 @@ final class SubSource[Out, Mat](
    *
    * @since 1.3.0
    */
-  def mapOption[T](f: function.Function[Out, Optional[T]]): SubSource[T, Mat] =
+  def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): SubSource[T, Mat] =
     new SubSource(delegate.map(f(_)).collect {
       case e if e.isPresent => e.get()
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * This is a simplified version of `wireTap(Sink)` that takes only a simple procedure.
-   * Elements will be passed into this "side channel" function, and any of its results will be ignored.
+   * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
+   * If `f` throws a non-fatal exception, the element is still forwarded. The default supervision
+   * strategy disables the tap for subsequent elements. Resume and Restart keep the tap active.
    *
-   * If the wire-tap operation is slow (it backpressures), elements that would've been sent to it will be dropped instead.
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
-   *
-   * This operation is useful for inspecting the passed through element, usually by means of side-effecting
-   * operations (such as `println`, or emitting metrics), for each element without having to modify it.
+   * Use this to inspect elements without changing them, for example to record metrics.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
    * For logging signals (elements, completion, error) consider using the [[log]] operator instead,
    * along with appropriate `ActorAttributes.logLevels`.
    *
-   * '''Emits when''' upstream emits an element; the same element will be passed to the attached function,
-   *                  as well as to the downstream operator
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: function.Procedure[Out]): SubSource[Out, Mat] =
-    new SubSource(delegate.wireTap(f(_)))
+    new SubSource(delegate.via(WireTapFunction(f)))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is
@@ -214,9 +220,9 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def mapConcat[T](f: function.Function[Out, java.lang.Iterable[T]]): SubSource[T, Mat] =
+  def mapConcat[T](f: function.Function[? >: Out, ? <: java.lang.Iterable[? <: T]]): SubSource[T, Mat] =
     new SubSource(delegate.mapConcat { elem =>
-      f(elem).asScala
+      iterableToScala(f(elem))
     })
 
   /**
@@ -230,16 +236,17 @@ final class SubSource[Out, Mat](
    *
    * For stateless variant see [[map]].
    *
-   * The `onComplete` function is called only once when the upstream or downstream finished, You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * `onComplete` closes the current state once, whether upstream completes or fails, or downstream cancels.
+   * The stage waits for demand to emit any final element from `onComplete` before signaling completion or failure.
+   * Downstream cancellation discards any pending final element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' downstream has demand for a mapped element or an element returned by `onComplete`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes
+   * '''Completes when''' upstream completes and any final element has been emitted
    *
    * '''Cancels when''' downstream cancels
    *
@@ -250,23 +257,28 @@ final class SubSource[Out, Mat](
    * @param onComplete a function that transforms the ongoing state into an optional output element
    */
   def statefulMap[S, T](
-      create: function.Creator[S],
-      f: function.Function2[S, Out, Pair[S, T]],
-      onComplete: function.Function[S, Optional[T]]): javadsl.SubSource[T, Mat] =
+      create: function.Creator[? <: S],
+      f: function.Function2[? >: S, ? >: Out, ? <: Pair[? <: S, ? <: T]],
+      onComplete: function.Function[? >: S, ? <: Optional[? <: T]]): javadsl.SubSource[T, Mat] =
     new SubSource(
       delegate.statefulMap(() => create.create())(
         (s: S, out: Out) => f.apply(s, out).toScala,
-        (s: S) => onComplete.apply(s).toScala))
+        (s: S) => optionalToScala(onComplete.apply(s))))
 
   /**
    * Transform each stream element with the help of a resource.
    *
-   * The resource creation function is invoked once when the stream is materialized and the returned resource is passed to
-   * the mapping function for mapping the first element. The mapping function returns a mapped element to emit
-   * downstream. The returned `T` MUST NOT be `null` as it is illegal as stream element - according to the Reactive Streams specification.
+   * The stage calls `create` before processing any input. For each element, `f` receives the current resource
+   * and must return a non-null element.
    *
-   * The `close` function is called only once when the upstream or downstream finishes or fails. You can do some clean-up here,
-   * and if the returned value is not empty, it will be emitted to the downstream if available, otherwise the value will be dropped.
+   * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
+   * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
+   * `create` again if cleanup succeeds. Neither directive retries the input.
+   * With `Stop`, the stage can emit a value returned by `close` before signaling the mapper failure.
+   *
+   * The stage calls `close` once per successful acquisition, not once per stream. On restart, a value
+   * returned by `close` can be emitted before the next mapped result. On upstream completion or failure,
+   * the stage waits for demand to emit any such value before terminating. Downstream cancellation discards it.
    *
    * Early completion can be done with combination of the [[takeWhile]] operator.
    *
@@ -275,7 +287,7 @@ final class SubSource[Out, Mat](
    * You can configure the default dispatcher for this Source by changing the `pekko.stream.materializer.blocking-io-dispatcher` or
    * set it for a given Source by using [[ActorAttributes]].
    *
-   * '''Emits when''' the mapping function returns an element and downstream is ready to consume it
+   * '''Emits when''' `f` or `close` returns an element and downstream is ready to consume it
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -287,26 +299,32 @@ final class SubSource[Out, Mat](
    * @tparam T the type of the output elements
    * @param create function that creates the resource
    * @param f function that transforms the upstream element and the resource to output element
-   * @param close function that closes the resource, optionally outputting a last element
+   * @param close function that closes the current resource and may return an element to emit
    * @since 1.1.0
    */
   def mapWithResource[R, T](
-      create: function.Creator[R],
-      f: function.Function2[R, Out, T],
-      close: function.Function[R, Optional[T]]): javadsl.SubSource[T, Mat] =
+      create: function.Creator[? <: R],
+      f: function.Function2[? >: R, ? >: Out, ? <: T],
+      close: function.Function[? >: R, ? <: Optional[? <: T]]): javadsl.SubSource[T, Mat] =
     new SubSource(
-      delegate.mapWithResource(() => create.create())(
+      ResourceMapper[Out, Mat, R, T](delegate)(
+        () => create.create(),
         (resource, out) => f(resource, out),
-        resource => close.apply(resource).toScala))
+        resource => optionalToScala(close.apply(resource)),
+        f))
 
   /**
    * Transform each stream element with the help of an [[AutoCloseable]] resource and close it when the stream finishes or fails.
    *
-   * The resource creation function is invoked once when the stream is materialized and the returned resource is passed to
-   * the mapping function for mapping the first element. The mapping function returns a mapped element to emit
-   * downstream. The returned `T` MUST NOT be `null` as it is illegal as stream element - according to the Reactive Streams specification.
+   * The stage calls `create` before processing any input. For each element, `f` receives the current resource
+   * and must return a non-null element.
    *
-   * The [[AutoCloseable]] resource is closed only once when the upstream or downstream finishes or fails.
+   * If `f` throws a non-fatal exception, the default `Stop` fails the stream. `Resume` skips that input and keeps
+   * the resource, including any changes made by `f`. `Restart` skips the input, closes the resource and calls
+   * `create` again if cleanup succeeds. Neither directive retries the input.
+   *
+   * The stage calls `AutoCloseable.close()` once per successful acquisition, including when replacing the
+   * resource on restart. Closing the resource does not emit an element.
    *
    * Early completion can be done with combination of the [[takeWhile]] operator.
    *
@@ -330,8 +348,8 @@ final class SubSource[Out, Mat](
    * @since 1.1.0
    */
   def mapWithResource[R <: AutoCloseable, T](
-      create: function.Creator[R],
-      f: function.Function2[R, Out, T]): javadsl.SubSource[T, Mat] =
+      create: function.Creator[? <: R],
+      f: function.Function2[? >: R, ? >: Out, ? <: T]): javadsl.SubSource[T, Mat] =
     mapWithResource(create, f,
       (resource: AutoCloseable) => {
         resource.close()
@@ -367,9 +385,12 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def statefulMapConcat[T](f: function.Creator[function.Function[Out, java.lang.Iterable[T]]]): SubSource[T, Mat] = {
+  def statefulMapConcat[T](
+      f: function.Creator[? <: function.Function[Out, ? <: java.lang.Iterable[? <: T]]]): SubSource[T, Mat] = {
     import scaladsl.StatefulMapConcatAccumulatorFactory._
-    new SubSource(delegate.via(new StatefulMapConcat(f.asFactory)))
+    // cast drops the wildcards so Scala 3 can resolve `asFactory`; erasure is unchanged
+    new SubSource(delegate.via(new StatefulMapConcat(f.asInstanceOf[function.Creator[function.Function[Out,
+      java.lang.Iterable[T]]]].asFactory)))
   }
 
   /**
@@ -404,8 +425,8 @@ final class SubSource[Out, Mat](
    *
    * @see [[#mapAsyncUnordered]]
    */
-  def mapAsync[T](parallelism: Int, f: function.Function[Out, CompletionStage[T]]): SubSource[T, Mat] =
-    new SubSource(delegate.mapAsync(parallelism)(x => f(x).asScala))
+  def mapAsync[T](parallelism: Int, f: function.Function[? >: Out, ? <: CompletionStage[? <: T]]): SubSource[T, Mat] =
+    new SubSource(delegate.mapAsync(parallelism)(x => stageToScala(f(x))))
 
   /**
    * Transform this stream by applying the given function to each of the elements
@@ -439,8 +460,9 @@ final class SubSource[Out, Mat](
    *
    * @see [[#mapAsync]]
    */
-  def mapAsyncUnordered[T](parallelism: Int, f: function.Function[Out, CompletionStage[T]]): SubSource[T, Mat] =
-    new SubSource(delegate.mapAsyncUnordered(parallelism)(x => f(x).asScala))
+  def mapAsyncUnordered[T](parallelism: Int, f: function.Function[? >: Out, ? <: CompletionStage[? <: T]])
+      : SubSource[T, Mat] =
+    new SubSource(delegate.mapAsyncUnordered(parallelism)(x => stageToScala(f(x))))
 
   /**
    * Transforms this stream. Works very similarly to [[#mapAsync]] but with an additional
@@ -471,9 +493,9 @@ final class SubSource[Out, Mat](
    */
   def mapAsyncPartitioned[T, P](
       parallelism: Int,
-      partitioner: function.Function[Out, P],
-      f: function.Function2[Out, P, CompletionStage[T]]): SubSource[T, Mat] =
-    new SubSource(delegate.mapAsyncPartitioned(parallelism)(partitioner(_))(f(_, _).asScala))
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: T]]): SubSource[T, Mat] =
+    new SubSource(delegate.mapAsyncPartitioned(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
 
   /**
    * Transforms this stream. Works very similarly to [[#mapAsyncUnordered]] but with an additional
@@ -504,9 +526,9 @@ final class SubSource[Out, Mat](
    */
   def mapAsyncPartitionedUnordered[T, P](
       parallelism: Int,
-      partitioner: function.Function[Out, P],
-      f: function.Function2[Out, P, CompletionStage[T]]): SubSource[T, Mat] =
-    new SubSource(delegate.mapAsyncPartitionedUnordered(parallelism)(partitioner(_))(f(_, _).asScala))
+      partitioner: function.Function[? >: Out, ? <: P],
+      f: function.Function2[? >: Out, ? >: P, ? <: CompletionStage[? <: T]]): SubSource[T, Mat] =
+    new SubSource(delegate.mapAsyncPartitionedUnordered(parallelism)(partitioner(_))((a, b) => stageToScala(f(a, b))))
 
   /**
    * Only pass on those elements that satisfy the given predicate.
@@ -521,7 +543,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def filter(p: function.Predicate[Out]): SubSource[Out, Mat] =
+  def filter(p: function.Predicate[? >: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.filter(p.test))
 
   /**
@@ -537,7 +559,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def filterNot(p: function.Predicate[Out]): SubSource[Out, Mat] =
+  def filterNot(p: function.Predicate[? >: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.filterNot(p.test))
 
   /**
@@ -612,7 +634,7 @@ final class SubSource[Out, Mat](
    *
    * @since 1.2.0
    */
-  def dropRepeated(p: function.Function2[Out, Out, Boolean]): SubSource[Out, Mat] =
+  def dropRepeated(p: function.Function2[? >: Out, ? >: Out, Boolean]): SubSource[Out, Mat] =
     new SubSource(delegate.dropRepeated(p.apply))
 
   /**
@@ -699,9 +721,11 @@ final class SubSource[Out, Mat](
    *
    * `n` must be positive, otherwise IllegalArgumentException is thrown.
    *
-   * '''Emits when''' the specified number of elements has been accumulated or upstream completed
+   * '''Emits when''' the group contains `n` elements, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a group has been assembled and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
@@ -718,16 +742,18 @@ final class SubSource[Out, Mat](
    * `costFn` must return a non-negative result for all inputs, otherwise the stage will fail
    * with an IllegalArgumentException.
    *
-   * '''Emits when''' the cumulative weight of elements is greater than or equal to the `minWeight` or upstream completed
+   * '''Emits when''' the cumulative weight reaches or exceeds `minWeight`, or when upstream completes
+   * normally with a nonempty partial group.
    *
-   * '''Backpressures when''' a buffered group weighs more than `minWeight` and downstream backpressures
+   * '''Backpressures when''' there is no downstream demand, both before the first group and between groups.
+   * A request for one group lets the stage keep pulling to fill that group.
    *
    * '''Completes when''' upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
   def groupedWeighted(minWeight: Long,
-      costFn: function.Function[Out, java.lang.Long]): SubSource[java.util.List[Out @uncheckedVariance], Mat] =
+      costFn: function.Function[? >: Out, java.lang.Long]): SubSource[java.util.List[Out @uncheckedVariance], Mat] =
     new SubSource(delegate.groupedWeighted(minWeight)(costFn.apply).map(_.asJava)) // TODO optimize to one step
 
   /**
@@ -749,7 +775,8 @@ final class SubSource[Out, Mat](
    *
    * @since 1.2.0
    */
-  def groupedAdjacentBy[R](f: function.Function[Out, R]): SubSource[java.util.List[Out @uncheckedVariance], Mat] =
+  def groupedAdjacentBy[R](
+      f: function.Function[? >: Out, ? <: R]): SubSource[java.util.List[Out @uncheckedVariance], Mat] =
     new SubSource(delegate.groupedAdjacentBy(f.apply).map(_.asJava))
 
   /**
@@ -762,7 +789,9 @@ final class SubSource[Out, Mat](
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute (applied to both the key and cost functions). On `Supervision.Resume` the offending element is skipped; on `Supervision.Restart` the current group is dropped.
    *
-   * '''Emits when''' the delimiter function returns a different value than the previous element's result, or exceeds the `maxWeight`.
+   * '''Emits when''' the grouping key changes or the configured weight limit requires a split
+   * based on the accumulated weight.
+   * On normal upstream completion, the final nonempty chunk is emitted when downstream has demand.
    *
    * '''Backpressures when''' a chunk has been assembled and downstream backpressures
    *
@@ -772,9 +801,9 @@ final class SubSource[Out, Mat](
    *
    * @since 1.2.0
    */
-  def groupedAdjacentByWeighted[R](f: function.Function[Out, R],
+  def groupedAdjacentByWeighted[R](f: function.Function[? >: Out, ? <: R],
       maxWeight: Long,
-      costFn: function.Function[Out, java.lang.Long])
+      costFn: function.Function[? >: Out, java.lang.Long])
       : SubSource[java.util.List[Out @uncheckedVariance], Mat] =
     new SubSource(delegate.groupedAdjacentByWeighted(f.apply, maxWeight)(costFn.apply).map(_.asJava))
 
@@ -796,53 +825,51 @@ final class SubSource[Out, Mat](
   /**
    * Ensure stream boundedness by limiting the number of elements from upstream.
    * If the number of incoming elements exceeds max, it will signal
-   * upstream failure `StreamLimitException` downstream.
+   * upstream failure `StreamLimitReachedException` downstream.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
    * of this step.
    *
-   * The stream will be completed without producing any elements if `n` is zero
-   * or negative.
-   *
-   * '''Emits when''' the specified number of elements to take has not yet been reached
+   * '''Emits when''' upstream emits and the number of emitted elements has not reached max
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' the defined number of elements has been taken or upstream completes
+   * '''Completes when''' upstream completes and the number of emitted elements has not reached max
    *
-   * '''Cancels when''' the defined number of elements has been taken or downstream cancels
+   * '''Errors when''' the total number of incoming elements exceeds max
+   *
+   * '''Cancels when''' downstream cancels
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
   def limit(n: Int): javadsl.SubSource[Out, Mat] = new SubSource(delegate.limit(n))
 
   /**
-   * Ensure stream boundedness by evaluating the cost of incoming elements
-   * using a cost function. Exactly how many elements will be allowed to travel downstream depends on the
-   * evaluated cost of each element. If the accumulated cost exceeds max, it will signal
-   * upstream failure `StreamLimitException` downstream.
+   * Use `costFn` to assign a cost to each element. The total cost may reach `n`.
+   * A zero-cost element can still pass after the total reaches `n`.
+   * If the next element would put the total over `n`, the stream fails with
+   * `StreamLimitReachedException` instead of emitting that element.
    *
    * Due to input buffering some elements may have been
    * requested from upstream publishers that will then not be processed downstream
    * of this step.
    *
-   * The stream will be completed without producing any elements if `n` is zero
-   * or negative.
-   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the specified number of elements to take has not yet been reached
+   * '''Emits when''' upstream emits and the total cost including that element is at most `n`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' the defined number of elements has been taken or upstream completes
+   * '''Completes when''' upstream completes normally, even if the total cost equals `n`
    *
-   * '''Cancels when''' the defined number of elements has been taken or downstream cancels
+   * '''Errors when''' the accumulated cost exceeds `n`
+   *
+   * '''Cancels when''' downstream cancels
    *
    * See also [[Flow.take]], [[Flow.takeWithin]], [[Flow.takeWhile]]
    */
-  def limitWeighted(n: Long, costFn: function.Function[Out, java.lang.Long]): javadsl.SubSource[Out, Mat] = {
+  def limitWeighted(n: Long, costFn: function.Function[? >: Out, java.lang.Long]): javadsl.SubSource[Out, Mat] = {
     new SubSource(delegate.limitWeighted(n)(costFn.apply))
   }
 
@@ -871,14 +898,14 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def scan[T](zero: T, f: function.Function2[T, Out, T]): SubSource[T, Mat] =
+  def scan[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: T]): SubSource[T, Mat] =
     new SubSource(delegate.scan(zero)(f.apply))
 
   /**
-   * Similar to `scan` but with an asynchronous function,
-   * emits its current value which starts at `zero` and then
-   * applies the current and next value to the given function `f`,
-   * emitting a `Future` that resolves to the next current value.
+   * Each materialized substream emits `zero` on first demand, even if it
+   * completes normally without an input element. For each input element,
+   * `f` takes the current value and the element and returns a `CompletionStage`.
+   * The operator emits the resolved value and uses it as the next accumulator.
    *
    * If the function `f` throws an exception and the supervision decision is
    * [[pekko.stream.Supervision.Restart]] current value starts at `zero` again
@@ -892,19 +919,19 @@ final class SubSource[Out, Mat](
    *
    * Note that the `zero` value must be immutable.
    *
-   * '''Emits when''' the future returned by f` completes
+   * '''Emits when''' downstream first requests an element (`zero`), then when each `CompletionStage` completes successfully
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes and the last future returned by `f` completes
+   * '''Completes when''' upstream has completed and the operator has emitted `zero` and any pending result
    *
    * '''Cancels when''' downstream cancels
    *
    * See also [[#scan]]
    */
-  def scanAsync[T](zero: T, f: function.Function2[T, Out, CompletionStage[T]]): SubSource[T, Mat] =
+  def scanAsync[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: CompletionStage[? <: T]]): SubSource[T, Mat] =
     new SubSource(delegate.scanAsync(zero) { (out, in) =>
-      f(out, in).asScala
+      stageToScala(f(out, in))
     })
 
   /**
@@ -928,7 +955,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def fold[T](zero: T, f: function.Function2[T, Out, T]): SubSource[T, Mat] =
+  def fold[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: T]): SubSource[T, Mat] =
     new SubSource(delegate.fold(zero)(f.apply))
 
   /**
@@ -954,7 +981,8 @@ final class SubSource[Out, Mat](
    *
    * See also [[FlowOps.fold]]
    */
-  def foldWhile[T](zero: T, p: function.Predicate[T], f: function.Function2[T, Out, T]): SubSource[T, Mat] =
+  def foldWhile[T](zero: T, p: function.Predicate[? >: T], f: function.Function2[? >: T, ? >: Out, ? <: T])
+      : SubSource[T, Mat] =
     new SubSource(delegate.foldWhile(zero)(p.test)(f.apply))
 
   /**
@@ -976,9 +1004,9 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def foldAsync[T](zero: T, f: function.Function2[T, Out, CompletionStage[T]]): SubSource[T, Mat] =
+  def foldAsync[T](zero: T, f: function.Function2[? >: T, ? >: Out, ? <: CompletionStage[? <: T]]): SubSource[T, Mat] =
     new SubSource(delegate.foldAsync(zero) { (out, in) =>
-      f(out, in).asScala
+      stageToScala(f(out, in))
     })
 
   /**
@@ -996,7 +1024,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def reduce(f: function.Function2[Out, Out, Out @uncheckedVariance]): SubSource[Out, Mat] =
+  def reduce(f: function.Function2[? >: Out, ? >: Out, ? <: Out @uncheckedVariance]): SubSource[Out, Mat] =
     new SubSource(delegate.reduce(f.apply))
 
   /**
@@ -1088,6 +1116,9 @@ final class SubSource[Out, Mat](
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
    *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
+   *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
    * group is dropped.
@@ -1105,7 +1136,7 @@ final class SubSource[Out, Mat](
    */
   def groupedWeightedWithin(
       maxWeight: Long,
-      costFn: function.Function[Out, java.lang.Long],
+      costFn: function.Function[? >: Out, java.lang.Long],
       duration: java.time.Duration): javadsl.SubSource[java.util.List[Out @uncheckedVariance], Mat] =
     new SubSource(delegate.groupedWeightedWithin(maxWeight, duration.toScala)(costFn.apply).map(_.asJava))
 
@@ -1115,6 +1146,9 @@ final class SubSource[Out, Mat](
    * Empty groups will not be emitted if no elements are received from upstream.
    * The last group before end-of-stream will contain the buffered elements
    * since the previously emitted group.
+   *
+   * For example, with `maxWeight = 10`, an element of weight 11 forms a group of its own.
+   * If a group is already open, the operator emits it first. Each group requires downstream demand.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute. On `Supervision.Resume` the
    * offending element is skipped and the current group is kept; on `Supervision.Restart` the current
@@ -1135,7 +1169,7 @@ final class SubSource[Out, Mat](
   def groupedWeightedWithin(
       maxWeight: Long,
       maxNumber: Int,
-      costFn: function.Function[Out, java.lang.Long],
+      costFn: function.Function[? >: Out, java.lang.Long],
       duration: java.time.Duration): javadsl.SubSource[java.util.List[Out @uncheckedVariance], Mat] =
     new SubSource(delegate.groupedWeightedWithin(maxWeight, maxNumber, duration.toScala)(costFn.apply).map(_.asJava))
 
@@ -1169,64 +1203,62 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.dropWithin(duration.toScala))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. Complete without emitting the first element for which
+   * `p` returns `false`. If this is the first element, the result is empty.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * The stopping condition applies separately to each substream.
+   * Input buffering may have requested more elements than this stage processes.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive` or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    */
-  def takeWhile(p: function.Predicate[Out]): SubSource[Out, Mat] = takeWhile(p, inclusive = false)
+  def takeWhile(p: function.Predicate[? >: Out]): SubSource[Out, Mat] = takeWhile(p, inclusive = false)
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns false for the first time, including the first failed element iff inclusive is true
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements while `p` returns `true`. When `p` first returns `false`, emit that element
+   * only if `inclusive` is `true`, then complete without waiting for another element.
+   * This also applies to the first element.
    *
-   * The stream will be completed without producing any elements if predicate is false for
-   * the first stream element.
+   * The stopping condition applies separately to each substream.
+   * Input buffering may have requested more elements than this stage processes.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the predicate is true
+   * '''Emits when''' `p` returns `true`, or when it first returns `false` and `inclusive` is `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' predicate returned false (or 1 after predicate returns false if `inclusive`) or upstream completes
+   * '''Completes when''' `p` first returns `false` or upstream completes
    *
-   * '''Cancels when''' predicate returned false or downstream cancels
+   * '''Cancels when''' `p` first returns `false` or downstream cancels
    */
-  def takeWhile(p: function.Predicate[Out], inclusive: Boolean): SubSource[Out, Mat] =
+  def takeWhile(p: function.Predicate[? >: Out], inclusive: Boolean): SubSource[Out, Mat] =
     new SubSource(delegate.takeWhile(p.test, inclusive))
 
   /**
-   * Terminate processing (and cancel the upstream publisher) after predicate
-   * returns true for the first time,
-   * Due to input buffering some elements may have been requested from upstream publishers
-   * that will then not be processed downstream of this step.
+   * Emit elements up to and including the first element for which `p` returns `true`, then complete.
+   * If the first element matches, emit just that element.
    *
-   * '''Emits when''' the predicate is false or the first time the predicate is true
+   * The stopping condition applies separately to each substream.
+   * Input buffering may have requested more elements than this stage processes.
+   *
+   * '''Emits when''' `p` returns `false` or first returns `true`
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' after predicate returned true or upstream completes
+   * '''Completes when''' `p` first returns `true` or upstream completes
    *
-   * '''Cancels when''' after predicate returned true or downstream cancels
+   * '''Cancels when''' `p` first returns `true` or downstream cancels
    *
    * See also [[SubSource.limit]], [[SubSource.limitWeighted]], [[SubSource.takeWhile]]
    * @since 1.2.0
    */
-  def takeUntil(p: function.Predicate[Out]): SubSource[Out, Mat] = new SubSource(delegate.takeUntil(p.test))
+  def takeUntil(p: function.Predicate[? >: Out]): SubSource[Out, Mat] = new SubSource(delegate.takeUntil(p.test))
 
   /**
    * Discard elements at the beginning of the stream while predicate is true.
@@ -1242,7 +1274,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def dropWhile(p: function.Predicate[Out]): SubSource[Out, Mat] =
+  def dropWhile(p: function.Predicate[? >: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.dropWhile(p.test))
 
   /**
@@ -1309,7 +1341,7 @@ final class SubSource[Out, Mat](
    * @param overFlowStrategy Strategy that is used when incoming elements cannot fit inside the buffer
    */
   def delayWith(
-      delayStrategyCreator: function.Creator[DelayStrategy[Out]],
+      delayStrategyCreator: function.Creator[? <: DelayStrategy[Out]],
       overFlowStrategy: DelayOverflowStrategy): SubSource[Out, Mat] =
     new SubSource(delegate.delayWith(() => DelayStrategy.asScala(delayStrategyCreator.create()), overFlowStrategy))
 
@@ -1346,7 +1378,7 @@ final class SubSource[Out, Mat](
    *
    * @since 1.3.0
    */
-  def recover(clazz: Class[? <: Throwable], creator: function.Creator[Out]): SubSource[Out, Mat] =
+  def recover(clazz: Class[? <: Throwable], creator: function.Creator[? <: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.recover {
       case elem if clazz.isInstance(elem) => creator.create()
     })
@@ -1388,7 +1420,7 @@ final class SubSource[Out, Mat](
    *
    * @since 1.3.0
    */
-  def recover(p: function.Predicate[? >: Throwable], creator: function.Creator[Out]): SubSource[Out, Mat] =
+  def recover(p: function.Predicate[? >: Throwable], creator: function.Creator[? <: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.recover {
       case elem if p.test(elem) => creator.create()
     })
@@ -1424,17 +1456,17 @@ final class SubSource[Out, Mat](
    *
    * It will keep trying to recover indefinitely, if you want to limit the number of attempts, use `recoverWithRetries`.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
-  def recoverWith(pf: PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]): SubSource[Out, Mat] =
-    new SubSource(delegate.recoverWith(pf))
+  def recoverWith(
+      pf: PartialFunction[Throwable, ? <: Graph[? <: SourceShape[? <: Out], NotUsed]]): SubSource[Out, Mat] =
+    new SubSource(delegate.recoverWith(pf.asInstanceOf[PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]]))
 
   /**
    * RecoverWithRetries allows to switch to alternative Source on flow failure. It will stay in effect after
@@ -1447,19 +1479,19 @@ final class SubSource[Out, Mat](
    * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
    * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and element is available
-   * from alternative Source
+   * '''Emits when''' an element is available from the original upstream or the current recovery source
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' the original upstream or the current recovery source completes normally
    *
    * '''Cancels when''' downstream cancels
    */
   def recoverWithRetries(
       attempts: Int,
-      pf: PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]): SubSource[Out, Mat] =
-    new SubSource(delegate.recoverWithRetries(attempts, pf))
+      pf: PartialFunction[Throwable, ? <: Graph[? <: SourceShape[? <: Out], NotUsed]]): SubSource[Out, Mat] =
+    new SubSource(delegate.recoverWithRetries(attempts,
+      pf.asInstanceOf[PartialFunction[Throwable, Graph[SourceShape[Out], NotUsed]]]))
 
   /**
    * onErrorComplete allows to complete the stream when an upstream error occurs.
@@ -1610,9 +1642,9 @@ final class SubSource[Out, Mat](
    * @since 1.3.0
    */
   def onErrorResume[T >: Out](
-      fallback: function.Function[? >: Throwable, ? <: Graph[SourceShape[T], NotUsed]]): SubSource[T, Mat] =
+      fallback: function.Function[? >: Throwable, ? <: Graph[? <: SourceShape[? <: T], NotUsed]]): SubSource[T, Mat] =
     new SubSource(delegate.recoverWith {
-      case NonFatal(ex) => fallback(ex)
+      case NonFatal(ex) => sourceGraph(fallback(ex))
     })
 
   /**
@@ -1636,9 +1668,9 @@ final class SubSource[Out, Mat](
    */
   def onErrorResume[T >: Out](
       clazz: Class[? <: Throwable],
-      fallback: function.Function[? >: Throwable, ? <: Graph[SourceShape[T], NotUsed]]): SubSource[T, Mat] =
+      fallback: function.Function[? >: Throwable, ? <: Graph[? <: SourceShape[? <: T], NotUsed]]): SubSource[T, Mat] =
     new SubSource(delegate.recoverWith {
-      case NonFatal(ex) if clazz.isInstance(ex) => fallback(ex)
+      case NonFatal(ex) if clazz.isInstance(ex) => sourceGraph(fallback(ex))
     })
 
   /**
@@ -1662,26 +1694,28 @@ final class SubSource[Out, Mat](
    */
   def onErrorResume[T >: Out](
       predicate: function.Predicate[? >: Throwable],
-      fallback: function.Function[? >: Throwable, ? <: Graph[SourceShape[T], NotUsed]]): SubSource[T, Mat] =
+      fallback: function.Function[? >: Throwable, ? <: Graph[? <: SourceShape[? <: T], NotUsed]]): SubSource[T, Mat] =
     new SubSource(delegate.recoverWith {
-      case NonFatal(ex) if predicate.test(ex) => fallback(ex)
+      case NonFatal(ex) if predicate.test(ex) => sourceGraph(fallback(ex))
     })
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use `recover` to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If `pf` matches, downstream receives the exception returned by `pf`.
+   * Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
@@ -1689,24 +1723,27 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.mapError(pf))
 
   /**
-   * While similar to [[recover]] this operator can be used to transform an error signal to a different one *without* logging
-   * it as an error in the process. So in that sense it is NOT exactly equivalent to `recover(t => throw t2)` since recover
-   * would log the `t2` error.
+   * Transforms a matching upstream failure into another failure, not a fallback element.
+   * Use `recover` to emit a final element and complete normally instead.
    *
-   * Since the underlying failure signal onError arrives out-of-band, it might jump over existing elements.
-   * This operator can recover the failure signal, but not the skipped elements, which will be dropped.
+   * Return the mapped exception rather than throwing it. Returning it does not log a stage error.
+   * A non-fatal exception thrown by the mapper is subject to the stage's error logging settings.
    *
-   * Similarly to [[recover]] throwing an exception inside `mapError` _will_ be logged.
+   * A failure can overtake buffered elements. This operator cannot restore skipped elements.
    *
-   * '''Emits when''' element is available from the upstream or upstream is failed and pf returns an element
+   * '''Emits when''' upstream provides an element and downstream has demand. The element passes through unchanged.
    *
    * '''Backpressures when''' downstream backpressures
    *
-   * '''Completes when''' upstream completes or upstream failed with exception pf can handle
+   * '''Completes when''' upstream completes normally
+   *
+   * '''Fails when''' upstream fails. If the exception is an instance of `clazz` or a subclass, downstream
+   * receives the exception returned by `f`. Otherwise, the original failure passes through unchanged.
    *
    * '''Cancels when''' downstream cancels
    */
-  def mapError[E <: Throwable](clazz: Class[E], f: function.Function[E, Throwable]): javadsl.SubSource[Out, Mat] =
+  def mapError[E <: Throwable](clazz: Class[E], f: function.Function[? >: E, ? <: Throwable])
+      : javadsl.SubSource[Out, Mat] =
     mapError {
       case err if clazz.isInstance(err) => f(clazz.cast(err))
     }
@@ -1778,8 +1815,8 @@ final class SubSource[Out, Mat](
    * @param aggregate Takes the currently aggregated value and the current pending element to produce a new aggregate
    */
   def conflateWithSeed[S](
-      seed: function.Function[Out, S],
-      aggregate: function.Function2[S, Out, S]): SubSource[S, Mat] =
+      seed: function.Function[? >: Out, ? <: S],
+      aggregate: function.Function2[? >: S, ? >: Out, ? <: S]): SubSource[S, Mat] =
     new SubSource(delegate.conflateWithSeed(seed.apply)(aggregate.apply))
 
   /**
@@ -1807,7 +1844,7 @@ final class SubSource[Out, Mat](
    *
    * @param aggregate Takes the currently aggregated value and the current pending element to produce a new aggregate
    */
-  def conflate(aggregate: function.Function2[Out, Out, Out]): SubSource[Out, Mat] =
+  def conflate(aggregate: function.Function2[? >: Out, ? >: Out, ? <: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.conflate(aggregate.apply))
 
   /**
@@ -1836,8 +1873,8 @@ final class SubSource[Out, Mat](
    */
   def batch[S](
       max: Long,
-      seed: function.Function[Out, S],
-      aggregate: function.Function2[S, Out, S]): SubSource[S, Mat] =
+      seed: function.Function[? >: Out, ? <: S],
+      aggregate: function.Function2[? >: S, ? >: Out, ? <: S]): SubSource[S, Mat] =
     new SubSource(delegate.batch(max, seed.apply)(aggregate.apply))
 
   /**
@@ -1870,9 +1907,9 @@ final class SubSource[Out, Mat](
    */
   def batchWeighted[S](
       max: Long,
-      costFn: function.Function[Out, java.lang.Long],
-      seed: function.Function[Out, S],
-      aggregate: function.Function2[S, Out, S]): SubSource[S, Mat] =
+      costFn: function.Function[? >: Out, java.lang.Long],
+      seed: function.Function[? >: Out, ? <: S],
+      aggregate: function.Function2[? >: S, ? >: Out, ? <: S]): SubSource[S, Mat] =
     new SubSource(delegate.batchWeighted(max, costFn.apply, seed.apply)(aggregate.apply))
 
   /**
@@ -1908,7 +1945,7 @@ final class SubSource[Out, Mat](
    *                       state.
    * @see [[#extrapolate]]
    */
-  def expand[U](expander: function.Function[Out, java.util.Iterator[U]]): SubSource[U, Mat] =
+  def expand[U](expander: function.Function[? >: Out, ? <: java.util.Iterator[U]]): SubSource[U, Mat] =
     new SubSource(delegate.expand(in => expander(in).asScala))
 
   /**
@@ -1933,7 +1970,8 @@ final class SubSource[Out, Mat](
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1941,7 +1979,8 @@ final class SubSource[Out, Mat](
    *                    on the original, to be emitted in case downstream signals demand.
    * @see [[#expand]]
    */
-  def extrapolate(extrapolator: function.Function[Out @uncheckedVariance, java.util.Iterator[Out @uncheckedVariance]])
+  def extrapolate(
+      extrapolator: function.Function[? >: Out @uncheckedVariance, ? <: java.util.Iterator[Out @uncheckedVariance]])
       : SubSource[Out, Mat] =
     new SubSource(delegate.extrapolate(in => extrapolator(in).asScala))
 
@@ -1967,7 +2006,8 @@ final class SubSource[Out, Mat](
    *
    * '''Backpressures when''' downstream backpressures or current `extrapolate` runs empty
    *
-   * '''Completes when''' upstream completes and current `extrapolate` runs empty
+   * <strong>Completes when</strong> upstream completes normally and any pending original element has been emitted.
+   * The operator does not drain the remaining extrapolated elements.
    *
    * '''Cancels when''' downstream cancels
    *
@@ -1977,7 +2017,7 @@ final class SubSource[Out, Mat](
    * @see [[#expand]]
    */
   def extrapolate(
-      extrapolator: function.Function[Out @uncheckedVariance, java.util.Iterator[Out @uncheckedVariance]],
+      extrapolator: function.Function[? >: Out @uncheckedVariance, ? <: java.util.Iterator[Out @uncheckedVariance]],
       initial: Out @uncheckedVariance): SubSource[Out, Mat] =
     new SubSource(delegate.extrapolate(in => extrapolator(in).asScala, Some(initial)))
 
@@ -2006,53 +2046,58 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.buffer(size, overflowStrategy))
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements)
-   * and returns a pair containing a strict sequence of the taken element
-   * and a stream representing the remaining elements. If ''n'' is zero or negative, then this will return a pair
-   * of an empty collection and a stream containing the whole upstream unchanged.
+   * Within each substream, this operator emits one pair: a prefix of up to `n` elements
+   * and a source for the remaining elements.
+   * If upstream completes early, the pair contains the available prefix and an empty tail.
+   * If `n` is zero or negative, the prefix is empty and the tail contains the entire input.
    *
-   * In case of an upstream error, depending on the current state
-   *  - the master stream signals the error if less than `n` elements has been seen, and therefore the substream
-   *    has not yet been emitted
-   *  - the tail substream signals the error after the prefix and tail has been emitted by the main stream
-   *    (at that point the main stream has already completed)
+   * An upstream failure before the pair is emitted fails the output of this operator. A later upstream
+   * failure is signalled on the still-open tail instead.
    *
-   * '''Emits when''' the configured number of prefix elements are available. Emits this prefix, and the rest
-   * as a substream
+   * Materialize a live tail promptly, even if only to cancel it. The subscription timeout
+   * (`pekko.stream.materializer.subscription-timeout.timeout`, default `5s`) is not a deadline for
+   * consuming the tail. Observe the tail consumer's result to check whether processing succeeded.
    *
-   * '''Backpressures when''' downstream backpressures or substream backpressures
+   * '''Emits when''' there is demand and either the prefix is ready or upstream has completed normally
    *
-   * '''Completes when''' prefix elements has been consumed and substream has been consumed
+   * '''Backpressures when''' downstream has not requested the pair or the live tail backpressures
    *
-   * '''Cancels when''' downstream cancels or substream cancels
+   * '''Completes when''' the pair has been emitted, without waiting for the tail to be consumed
+   *
+   * '''Cancels when''' downstream cancels before the pair is emitted, the live tail is cancelled,
+   * or an unmaterialized tail times out in `cancel` mode (the default)
    */
   def prefixAndTail(n: Int): SubSource[
     pekko.japi.Pair[java.util.List[Out @uncheckedVariance], javadsl.Source[Out @uncheckedVariance, NotUsed]], Mat] =
     new SubSource(delegate.prefixAndTail(n).map { case (taken, tail) => pekko.japi.Pair(taken.asJava, tail.asJava) })
 
   /**
-   * Takes up to `n` elements from the stream (less than `n` only if the upstream completes before emitting `n` elements),
-   * then apply `f` on these elements in order to obtain a flow, this flow is then materialized and the rest of the input is processed by this flow (similar to via).
-   * This method returns a flow consuming the rest of the stream producing the materialized flow's output.
+   * Collects up to `n` elements and passes this prefix to `f` to select a nested flow. Only the remaining
+   * elements are sent to that flow. If upstream completes normally before emitting `n` elements,
+   * `f` receives the shorter prefix. The selected flow then sees completed input and can still emit elements.
    *
-   * '''Emits when''' the materialized flow emits.
-   *  Notice the first `n` elements are buffered internally before materializing the flow and connecting it to the rest of the upstream - producing elements at its own discretion (might 'swallow' or multiply elements).
+   * <strong>Emits when</strong> the nested flow emits and downstream has demand.
    *
-   * '''Backpressures when''' downstream backpressures
+   * <strong>Backpressures when</strong> the nested flow's input backpressures. For positive `n` on a live upstream,
+   * downstream demand normally starts prefix collection. The operator can collect the whole prefix
+   * without another downstream request. After materialization, the nested flow's input drives further pulls.
+   * A flow with independent input and output can keep consuming input after its output completes.
    *
-   * '''Completes when''' the materialized flow completes.
-   *  If upstream completes before producing `n` elements, `f` will be applied with the provided elements,
-   *  the resulting flow will be materialized and signalled for upstream completion, it can then complete or continue to emit elements at its own discretion.
+   * <strong>Completes when</strong> the nested flow's output completes.
    *
-   * '''Cancels when''' the materialized flow cancels.
-   *  Notice that when downstream cancels prior to prefix completion, the cancellation cause is stashed until prefix completion (or upstream completion) and then handed to the materialized flow.
+   * <strong>Cancels when</strong> the nested flow cancels its input. If downstream cancellation reaches this operator
+   * before the nested flow materializes, the default `EagerCancellation` policy cancels without calling `f`.
+   * The opt-in `PropagateToNested` policy, available through
+   * `Attributes.nestedMaterializationCancellationPolicyPropagateToNested()`, lets the operator continue
+   * collecting the prefix. If the nested flow materializes, the operator cancels its output with the original cause.
    *
-   *  @param n the number of elements to accumulate before materializing the downstream flow.
-   *  @param f a function that produces the downstream flow based on the upstream's prefix.
+   * @param n the maximum number of elements to collect for the prefix
+   * @param f selects the nested flow from the prefix
    */
   def flatMapPrefix[Out2, Mat2](
       n: Int,
-      f: function.Function[java.util.List[Out], javadsl.Flow[Out, Out2, Mat2]]): javadsl.SubSource[Out2, Mat] = {
+      f: function.Function[? >: java.util.List[Out], ? <: javadsl.Flow[Out, Out2, Mat2]])
+      : javadsl.SubSource[Out2, Mat] = {
     val newDelegate = delegate.flatMapPrefix(n)(seq => f(seq.asJava).asScala)
     new javadsl.SubSource(newDelegate)
   }
@@ -2062,6 +2107,10 @@ final class SubSource[Out, Mat](
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
    *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
+   *
    * '''Emits when''' a currently consumed substream has an element available
    *
    * '''Backpressures when''' downstream backpressures
@@ -2070,14 +2119,19 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def flatMapConcat[T, M](f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): SubSource[T, Mat] =
-    new SubSource(delegate.flatMapConcat(x => f(x)))
+  def flatMapConcat[T, M](f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]]): SubSource[T, Mat] =
+    new SubSource(delegate.flatMapConcat(x => sourceGraph(f(x))))
 
   /**
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by concatenation,
    * fully consuming one Source after the other.
    * `parallelism` can be used to config the max inflight sources, which will be materialized at the same time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
+   * A later source's failure may be delayed until it is that source's turn to emit.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2090,13 +2144,17 @@ final class SubSource[Out, Mat](
    */
   def flatMapConcat[T, M](
       parallelism: Int,
-      f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): SubSource[T, Mat] =
-    new SubSource(delegate.flatMapConcat(parallelism, x => f(x)))
+      f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]]): SubSource[T, Mat] =
+    new SubSource(delegate.flatMapConcat(parallelism, x => sourceGraph(f(x))))
 
   /**
    * Transform each input element into a `Source` of output elements that is
    * then flattened into the output stream by merging, where at most `breadth`
    * substreams are being consumed at any given time.
+   *
+   * If `f` throws a non-fatal exception, [[ActorAttributes.SupervisionStrategy]] applies.
+   * The default `Stop` fails the stream, while `Resume` skips that input.
+   * A failure signalled by the returned `Source` still fails the stream, even with `Resume`.
    *
    * '''Emits when''' a currently consumed substream has an element available
    *
@@ -2106,8 +2164,9 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def flatMapMerge[T, M](breadth: Int, f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): SubSource[T, Mat] =
-    new SubSource(delegate.flatMapMerge(breadth, o => f(o)))
+  def flatMapMerge[T, M](breadth: Int, f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]])
+      : SubSource[T, Mat] =
+    new SubSource(delegate.flatMapMerge(breadth, o => sourceGraph(f(o))))
 
   /**
    * Transforms each input element into a `Source` of output elements that is
@@ -2125,8 +2184,8 @@ final class SubSource[Out, Mat](
    *
    * @since 1.2.0
    */
-  def switchMap[T, M](f: function.Function[Out, ? <: Graph[SourceShape[T], M]]): SubSource[T, Mat] =
-    new SubSource(delegate.switchMap(o => f(o)))
+  def switchMap[T, M](f: function.Function[? >: Out, ? <: Graph[? <: SourceShape[? <: T], M]]): SubSource[T, Mat] =
+    new SubSource(delegate.switchMap(o => sourceGraph(f(o))))
 
   /**
    * Concatenate the given [[Source]] to this [[Flow]], meaning that once this
@@ -2149,8 +2208,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def concat[M](that: Graph[SourceShape[Out], M]): SubSource[Out, Mat] =
-    new SubSource(delegate.concat(that))
+  def concat[M](that: Graph[? <: SourceShape[? <: Out], M]): SubSource[Out, Mat] =
+    new SubSource(delegate.concat(sourceGraph(that)))
 
   /**
    * Concatenate the given [[Source]] to this [[Flow]], meaning that once this
@@ -2175,8 +2234,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def concatLazy[M](that: Graph[SourceShape[Out], M]): SubSource[Out, Mat] =
-    new SubSource(delegate.concatLazy(that))
+  def concatLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): SubSource[Out, Mat] =
+    new SubSource(delegate.concatLazy(sourceGraph(that)))
 
   /**
    * Concatenate the given [[Source]]s to this [[Source]], meaning that once this
@@ -2203,8 +2262,8 @@ final class SubSource[Out, Mat](
    */
   @varargs
   @SafeVarargs
-  def concatAllLazy(those: Graph[SourceShape[Out], ?]*): SubSource[Out, Mat] =
-    new SubSource(delegate.concatAllLazy(those: _*))
+  def concatAllLazy(those: Graph[? <: SourceShape[? <: Out], ?]*): SubSource[Out, Mat] =
+    new SubSource(delegate.concatAllLazy(those.map(sourceGraph(_)): _*))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
@@ -2227,8 +2286,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def prepend[M](that: Graph[SourceShape[Out], M]): SubSource[Out, Mat] =
-    new SubSource(delegate.prepend(that))
+  def prepend[M](that: Graph[? <: SourceShape[? <: Out], M]): SubSource[Out, Mat] =
+    new SubSource(delegate.prepend(sourceGraph(that)))
 
   /**
    * Prepend the given [[Source]] to this [[Flow]], meaning that before elements
@@ -2250,8 +2309,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def prependLazy[M](that: Graph[SourceShape[Out], M]): SubSource[Out, Mat] =
-    new SubSource(delegate.prependLazy(that))
+  def prependLazy[M](that: Graph[? <: SourceShape[? <: Out], M]): SubSource[Out, Mat] =
+    new SubSource(delegate.prependLazy(sourceGraph(that)))
 
   /**
    * Provides a secondary source that will be consumed if this source completes without any
@@ -2275,8 +2334,8 @@ final class SubSource[Out, Mat](
    * '''Cancels when''' downstream cancels and additionally the alternative is cancelled as soon as an element passes
    *                    by from this stream.
    */
-  def orElse[M](secondary: Graph[SourceShape[Out], M]): javadsl.SubSource[Out, Mat] =
-    new SubSource(delegate.orElse(secondary))
+  def orElse[M](secondary: Graph[? <: SourceShape[? <: Out], M]): javadsl.SubSource[Out, Mat] =
+    new SubSource(delegate.orElse(sourceGraph(secondary)))
 
   /**
    * Attaches the given [[Sink]] to this [[Source]], meaning that elements that passes
@@ -2292,8 +2351,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream or Sink cancels
    */
-  def alsoTo(that: Graph[SinkShape[Out], ?]): SubSource[Out, Mat] =
-    new SubSource(delegate.alsoTo(that))
+  def alsoTo(that: Graph[? <: SinkShape[? >: Out], ?]): SubSource[Out, Mat] =
+    new SubSource(delegate.alsoTo(sinkGraph(that)))
 
   /**
    * Attaches the given [[Sink]] to this [[Source]], meaning that elements that pass
@@ -2316,8 +2375,8 @@ final class SubSource[Out, Mat](
    *
    * @since 2.0.0
    */
-  def alsoTo(that: Graph[SinkShape[Out], ?], propagateCancellation: Boolean): SubSource[Out, Mat] =
-    new SubSource(delegate.alsoTo(that, propagateCancellation))
+  def alsoTo(that: Graph[? <: SinkShape[? >: Out], ?], propagateCancellation: Boolean): SubSource[Out, Mat] =
+    new SubSource(delegate.alsoTo(sinkGraph(that), propagateCancellation))
 
   /**
    * Attaches the given [[Sink]]s to this [[Source]], meaning that elements that passes
@@ -2335,8 +2394,8 @@ final class SubSource[Out, Mat](
    */
   @varargs
   @SafeVarargs
-  def alsoToAll(those: Graph[SinkShape[Out], ?]*): SubSource[Out, Mat] =
-    new SubSource(delegate.alsoToAll(those: _*))
+  def alsoToAll(those: Graph[? <: SinkShape[? >: Out], ?]*): SubSource[Out, Mat] =
+    new SubSource(delegate.alsoToAll(those.map(sinkGraph(_)): _*))
 
   /**
    * Attaches the given [[Sink]] to this [[Flow]], meaning that elements will be sent to the [[Sink]]
@@ -2350,31 +2409,31 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' any of the downstreams cancel
    */
-  def divertTo(that: Graph[SinkShape[Out], ?], when: function.Predicate[Out]): SubSource[Out, Mat] =
-    new SubSource(delegate.divertTo(that, when.test))
+  def divertTo(that: Graph[? <: SinkShape[? >: Out], ?], when: function.Predicate[? >: Out]): SubSource[Out, Mat] =
+    new SubSource(delegate.divertTo(sinkGraph(that), when.test))
 
   /**
-   * Attaches the given [[Sink]] to this [[Flow]] as a wire tap, meaning that elements that pass
-   * through will also be sent to the wire-tap Sink, without the latter affecting the mainline flow.
-   * If the wire-tap Sink backpressures, elements that would've been sent to it will be dropped instead.
+   * Attaches the given [[Sink]] as a tap without letting it backpressure the main stream.
+   * When the tap outlet has no demand, the junction keeps only the latest element for it.
+   * A later pull can receive that element without waiting for another element on the main stream.
+   * The stream can end without delivering the pending element.
    *
-   * It is similar to [[#alsoTo]] which does backpressure instead of dropping elements.
+   * Use [[#alsoTo]] if the side sink should backpressure the main stream.
    *
-   * '''Emits when''' element is available and demand exists from the downstream; the element will
-   * also be sent to the wire-tap Sink if there is demand.
+   * '''Emits when''' an element is available and the main output has demand
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' the main output backpressures
    *
    * '''Completes when''' upstream completes
    *
-   * '''Cancels when''' downstream cancels
+   * '''Cancels when''' the main output cancels
    */
-  def wireTap(that: Graph[SinkShape[Out], ?]): SubSource[Out, Mat] =
-    new SubSource(delegate.wireTap(that))
+  def wireTap(that: Graph[? <: SinkShape[? >: Out], ?]): SubSource[Out, Mat] =
+    new SubSource(delegate.wireTap(sinkGraph(that)))
 
   /**
-   * Merge the given [[Source]] to this [[Flow]], taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]] to this [[Flow]], emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -2384,12 +2443,12 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def merge(that: Graph[SourceShape[Out], ?]): SubSource[Out, Mat] =
-    new SubSource(delegate.merge(that))
+  def merge(that: Graph[? <: SourceShape[? <: Out], ?]): SubSource[Out, Mat] =
+    new SubSource(delegate.merge(sourceGraph(that)))
 
   /**
-   * Merge the given [[Source]]s to the current one, taking elements as they arrive from input streams,
-   * picking randomly when several elements ready.
+   * Merge the given [[Source]]s to the current one, emitting available elements from the inputs.
+   * The relative order of elements from different inputs is not guaranteed.
    *
    * '''Emits when''' one of the inputs has an element available
    *
@@ -2400,15 +2459,15 @@ final class SubSource[Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def mergeAll(
-      @Nullable those: java.util.List[? <: Graph[SourceShape[Out], ? <: Any]],
+      @Nullable those: java.lang.Iterable[? <: Graph[? <: SourceShape[? <: Out], ? <: Any]],
       eagerComplete: Boolean): SubSource[Out, Mat] = {
     import pekko.util.Collections._
     val seq = if (those ne null) those.collectToImmutableSeq {
       case source: Source[Out @unchecked, ?] => source.asScala
       case other                             => other
     }
-    else immutable.Seq()
-    new SubSource(delegate.mergeAll(seq, eagerComplete))
+    else Seq()
+    new SubSource(delegate.mergeAll(seq.map(sourceGraph(_)), eagerComplete))
   }
 
   /**
@@ -2435,8 +2494,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def interleave(that: Graph[SourceShape[Out], ?], segmentSize: Int): SubSource[Out, Mat] =
-    new SubSource(delegate.interleave(that, segmentSize))
+  def interleave(that: Graph[? <: SourceShape[? <: Out], ?], segmentSize: Int): SubSource[Out, Mat] =
+    new SubSource(delegate.interleave(sourceGraph(that), segmentSize))
 
   /**
    * Interleave is a deterministic merge of the given [[Source]] with elements of this [[Flow]].
@@ -2454,12 +2513,12 @@ final class SubSource[Out, Mat](
    * '''Backpressures when''' downstream backpressures. Signal to current
    * upstream, switch to next upstream when received `segmentSize` elements
    *
-   * '''Completes when''' the [[Flow]] and given [[Source]] completes
+   * '''Completes when''' all upstreams complete if `eagerClose` is `false`, otherwise when any completes.
    *
    * '''Cancels when''' downstream cancels
    */
   def interleaveAll(
-      @Nullable those: java.util.List[? <: Graph[SourceShape[Out], ? <: Any]],
+      @Nullable those: java.lang.Iterable[? <: Graph[? <: SourceShape[? <: Out], ? <: Any]],
       segmentSize: Int,
       eagerClose: Boolean): SubSource[Out, Mat] = {
     import pekko.util.Collections._
@@ -2467,8 +2526,8 @@ final class SubSource[Out, Mat](
       case source: Source[Out @unchecked, ?] => source.asScala
       case other                             => other
     }
-    else immutable.Seq()
-    new SubSource(delegate.interleaveAll(seq, segmentSize, eagerClose))
+    else Seq()
+    new SubSource(delegate.interleaveAll(seq.map(sourceGraph(_)), segmentSize, eagerClose))
   }
 
   /**
@@ -2479,27 +2538,31 @@ final class SubSource[Out, Mat](
    *
    * '''Emits when''' an element is available from some input and each input emits at least one element from stream start
    *
-   * '''Completes when''' all upstreams complete (eagerClose=false) or one upstream completes (eagerClose=true)
+   * '''Backpressures when''' an input has a list waiting for demand. That input is not pulled again until its list is emitted.
+   *
+   * '''Completes when''' all upstreams complete (eagerComplete=false) or one upstream completes (eagerComplete=true),
+   * after emitting any pending lists
    */
   def mergeLatest[M](
-      that: Graph[SourceShape[Out], M],
+      that: Graph[? <: SourceShape[? <: Out], M],
       eagerComplete: Boolean): javadsl.SubSource[java.util.List[Out], Mat] =
-    new SubSource(delegate.mergeLatest(that, eagerComplete).map(_.asJava))
+    new SubSource(delegate.mergeLatest(sourceGraph(that), eagerComplete).map(_.asJava))
 
   /**
    * Merge two sources. Prefer one source if both sources have elements ready.
    *
-   * '''emits''' when one of the inputs has an element available. If multiple have elements available, prefer the 'right' one when 'preferred' is 'true', or the 'left' one when 'preferred' is 'false'.
+   * '''emits''' when either input has an element available. When both do, `preferred = true` favors this
+   * stream (left) and `preferred = false` favors `that` (right).
    *
    * '''backpressures''' when downstream backpressures
    *
    * '''completes''' when all upstreams complete (This behavior is changeable to completing when any upstream completes by setting `eagerComplete=true`.)
    */
   def mergePreferred[M](
-      that: Graph[SourceShape[Out], M],
+      that: Graph[? <: SourceShape[? <: Out], M],
       preferred: Boolean,
       eagerComplete: Boolean): javadsl.SubSource[Out, Mat] =
-    new SubSource(delegate.mergePreferred(that, preferred, eagerComplete))
+    new SubSource(delegate.mergePreferred(sourceGraph(that), preferred, eagerComplete))
 
   /**
    * Merge two sources. Prefer the sources depending on the 'priority' parameters.
@@ -2511,11 +2574,11 @@ final class SubSource[Out, Mat](
    * '''completes''' when both upstreams complete (This behavior is changeable to completing when any upstream completes by setting `eagerComplete=true`.)
    */
   def mergePrioritized[M](
-      that: Graph[SourceShape[Out], M],
+      that: Graph[? <: SourceShape[? <: Out], M],
       leftPriority: Int,
       rightPriority: Int,
       eagerComplete: Boolean): javadsl.SubSource[Out, Mat] =
-    new SubSource(delegate.mergePrioritized(that, leftPriority, rightPriority, eagerComplete))
+    new SubSource(delegate.mergePrioritized(sourceGraph(that), leftPriority, rightPriority, eagerComplete))
 
   /**
    * Merge the given [[Source]] to this [[Source]], taking elements as they arrive from input streams,
@@ -2532,8 +2595,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def mergeSorted[M](that: Graph[SourceShape[Out], M], comp: Comparator[Out]): javadsl.SubSource[Out, Mat] =
-    new SubSource(delegate.mergeSorted(that)(Ordering.comparatorToOrdering(comp)))
+  def mergeSorted[M](that: Graph[? <: SourceShape[? <: Out], M], comp: Comparator[Out]): javadsl.SubSource[Out, Mat] =
+    new SubSource(delegate.mergeSorted(sourceGraph(that))(Ordering.comparatorToOrdering(comp)))
 
   /**
    * Combine the elements of current [[Flow]] and the given [[Source]] into a stream of tuples.
@@ -2546,8 +2609,8 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def zip[T](source: Graph[SourceShape[T], ?]): SubSource[pekko.japi.Pair[Out @uncheckedVariance, T], Mat] =
-    new SubSource(delegate.zip(source).map { case (o, t) => pekko.japi.Pair.create(o, t) })
+  def zip[T](source: Graph[? <: SourceShape[? <: T], ?]): SubSource[pekko.japi.Pair[Out @uncheckedVariance, T], Mat] =
+    new SubSource(delegate.zip(sourceGraph(source)).map { case (o, t) => pekko.japi.Pair.create(o, t) })
 
   /**
    * Combine the elements of current flow and the given [[Source]] into a stream of tuples.
@@ -2561,10 +2624,10 @@ final class SubSource[Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def zipAll[U, A >: Out](
-      that: Graph[SourceShape[U], ?],
+      that: Graph[? <: SourceShape[? <: U], ?],
       thisElem: A,
       thatElem: U): SubSource[pekko.japi.Pair[A, U], Mat] =
-    new SubSource(delegate.zipAll(that, thisElem, thatElem).map { case (a, u) => Pair.create(a, u) })
+    new SubSource(delegate.zipAll(sourceGraph(that), thisElem, thatElem).map { case (a, u) => Pair.create(a, u) })
 
   /**
    * Combine the elements of current [[Flow]] and the given [[Source]] into a stream of tuples, picking always the latest element of each.
@@ -2572,14 +2635,16 @@ final class SubSource[Out, Mat](
    * '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
    *                  available on either of the inputs
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+   * an input that has supplied a value while it waits for another input's first value.
    *
    * '''Completes when''' any upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
-  def zipLatest[T](source: Graph[SourceShape[T], ?]): SubSource[pekko.japi.Pair[Out @uncheckedVariance, T], Mat] =
-    new SubSource(delegate.zipLatest(source).map { case (o, t) => pekko.japi.Pair.create(o, t) })
+  def zipLatest[T](
+      source: Graph[? <: SourceShape[? <: T], ?]): SubSource[pekko.japi.Pair[Out @uncheckedVariance, T], Mat] =
+    new SubSource(delegate.zipLatest(sourceGraph(source)).map { case (o, t) => pekko.japi.Pair.create(o, t) })
 
   /**
    * Put together the elements of current [[Flow]] and the given [[Source]]
@@ -2600,9 +2665,9 @@ final class SubSource[Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def zipWith[Out2, Out3](
-      that: Graph[SourceShape[Out2], ?],
-      combine: function.Function2[Out, Out2, Out3]): SubSource[Out3, Mat] =
-    new SubSource(delegate.zipWith[Out2, Out3](that)(combinerToScala(combine)))
+      that: Graph[? <: SourceShape[? <: Out2], ?],
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3]): SubSource[Out3, Mat] =
+    new SubSource(delegate.zipWith[Out2, Out3](sourceGraph(that))(combinerToScala(combine)))
 
   /**
    * Put together the elements of current [[Flow]] and the given [[Source]]
@@ -2611,16 +2676,17 @@ final class SubSource[Out, Mat](
    * '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
    *                  available on either of the inputs
    *
-   * '''Backpressures when''' downstream backpressures
+   * '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+   * an input that has supplied a value while it waits for another input's first value.
    *
    * '''Completes when''' any upstream completes
    *
    * '''Cancels when''' downstream cancels
    */
   def zipLatestWith[Out2, Out3](
-      that: Graph[SourceShape[Out2], ?],
-      combine: function.Function2[Out, Out2, Out3]): SubSource[Out3, Mat] =
-    new SubSource(delegate.zipLatestWith[Out2, Out3](that)(combinerToScala(combine)))
+      that: Graph[? <: SourceShape[? <: Out2], ?],
+      combine: function.Function2[? >: Out, ? >: Out2, ? <: Out3]): SubSource[Out3, Mat] =
+    new SubSource(delegate.zipLatestWith[Out2, Out3](sourceGraph(that))(combinerToScala(combine)))
 
   /**
    * Combine the elements of current [[Source]] into a stream of tuples consisting
@@ -2670,8 +2736,8 @@ final class SubSource[Out, Mat](
 
   /**
    * If the time between two processed elements exceeds the provided timeout, the stream is failed
-   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * with a [[org.apache.pekko.stream.StreamIdleTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -2686,8 +2752,8 @@ final class SubSource[Out, Mat](
 
   /**
    * If the time between the emission of an element and the following downstream demand exceeds the provided timeout,
-   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. The timeout is checked periodically,
-   * so the resolution of the check is one period (equals to timeout value).
+   * the stream is failed with a [[org.apache.pekko.stream.BackpressureTimeoutException]]. Checks run periodically.
+   * The timeout sets the threshold, not the check interval; detection can occur after the threshold is reached.
    *
    * '''Emits when''' upstream emits an element
    *
@@ -2701,15 +2767,13 @@ final class SubSource[Out, Mat](
     new SubSource(delegate.backpressureTimeout(timeout.toScala))
 
   /**
-   * Injects additional elements if upstream does not emit for a configured amount of time. In other words, this
-   * operator attempts to maintains a base rate of emitted elements towards the downstream.
+   * Injects additional elements when upstream is idle for `maxIdle`. The idle period restarts when the operator
+   * receives an upstream element or injects one, not when it delivers a buffered upstream element downstream.
+   * `maxIdle` is not a minimum gap between downstream elements.
    *
-   * If the downstream backpressures then no element is injected until downstream demand arrives. Injected elements
-   * do not accumulate during this period.
+   * Available upstream elements take precedence. No keep-alive elements are generated or queued without downstream demand.
    *
-   * Upstream elements are always preferred over injected elements.
-   *
-   * '''Emits when''' upstream emits an element or if the upstream was idle for the configured period
+   * '''Emits when''' there is downstream demand and either an upstream element is available or the idle period has elapsed
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -2717,7 +2781,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def keepAlive(maxIdle: java.time.Duration, injectedElem: function.Creator[Out]): SubSource[Out, Mat] =
+  def keepAlive(maxIdle: java.time.Duration, injectedElem: function.Creator[? <: Out]): SubSource[Out, Mat] =
     new SubSource(delegate.keepAlive(maxIdle.toScala, () => injectedElem.create()))
 
   /**
@@ -2832,7 +2896,7 @@ final class SubSource[Out, Mat](
   def throttle(
       cost: Int,
       per: java.time.Duration,
-      costCalculation: function.Function[Out, Integer]): javadsl.SubSource[Out, Mat] =
+      costCalculation: function.Function[? >: Out, Integer]): javadsl.SubSource[Out, Mat] =
     new SubSource(delegate.throttle(cost, per.toScala, costCalculation.apply _))
 
   /**
@@ -2881,7 +2945,7 @@ final class SubSource[Out, Mat](
       cost: Int,
       per: java.time.Duration,
       maximumBurst: Int,
-      costCalculation: function.Function[Out, Integer],
+      costCalculation: function.Function[? >: Out, Integer],
       mode: ThrottleMode): javadsl.SubSource[Out, Mat] =
     new SubSource(delegate.throttle(cost, per.toScala, maximumBurst, costCalculation.apply _, mode))
 
@@ -2965,7 +3029,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def log(name: String, extract: function.Function[Out, Any], @Nullable log: LoggingAdapter): SubSource[Out, Mat] =
+  def log(name: String, extract: function.Function[? >: Out, Any], @Nullable log: LoggingAdapter): SubSource[Out, Mat] =
     new SubSource(delegate.log(name, e => extract.apply(e))(log))
 
   /**
@@ -2987,7 +3051,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def log(name: String, extract: function.Function[Out, Any]): SubSource[Out, Mat] =
+  def log(name: String, extract: function.Function[? >: Out, Any]): SubSource[Out, Mat] =
     this.log(name, extract, null)
 
   /**
@@ -3051,8 +3115,8 @@ final class SubSource[Out, Mat](
    */
   def logWithMarker(
       name: String,
-      marker: function.Function[Out, LogMarker],
-      extract: function.Function[Out, Any],
+      marker: function.Function[? >: Out, ? <: LogMarker],
+      extract: function.Function[? >: Out, Any],
       @Nullable log: MarkerLoggingAdapter): SubSource[Out, Mat] =
     new SubSource(delegate.logWithMarker(name, e => marker.apply(e), e => extract.apply(e))(log))
 
@@ -3077,8 +3141,8 @@ final class SubSource[Out, Mat](
    */
   def logWithMarker(
       name: String,
-      marker: function.Function[Out, LogMarker],
-      extract: function.Function[Out, Any]): SubSource[Out, Mat] =
+      marker: function.Function[? >: Out, ? <: LogMarker],
+      extract: function.Function[? >: Out, Any]): SubSource[Out, Mat] =
     this.logWithMarker(name, marker, extract, null)
 
   /**
@@ -3099,7 +3163,7 @@ final class SubSource[Out, Mat](
    */
   def logWithMarker(
       name: String,
-      marker: function.Function[Out, LogMarker],
+      marker: function.Function[? >: Out, ? <: LogMarker],
       @Nullable log: MarkerLoggingAdapter): SubSource[Out, Mat] =
     this.logWithMarker(name, marker, ConstantFun.javaIdentityFunction[Out], log)
 
@@ -3119,7 +3183,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    */
-  def logWithMarker(name: String, marker: function.Function[Out, LogMarker]): SubSource[Out, Mat] =
+  def logWithMarker(name: String, marker: function.Function[? >: Out, ? <: LogMarker]): SubSource[Out, Mat] =
     this.logWithMarker(name, marker, ConstantFun.javaIdentityFunction[Out], null)
 
   /**
@@ -3147,9 +3211,9 @@ final class SubSource[Out, Mat](
    * @param harvest     this is invoked before emit within the current stage/operator
    * @param emitOnTimer decide whether the current aggregated elements can be emitted, the custom function is invoked on every interval
    */
-  def aggregateWithBoundary[Agg, Emit](allocate: function.Creator[Agg],
-      aggregate: function.Function2[Agg, Out, Pair[Agg, Boolean]],
-      harvest: function.Function[Agg, Emit],
+  def aggregateWithBoundary[Agg, Emit](allocate: function.Creator[? <: Agg],
+      aggregate: function.Function2[? >: Agg, ? >: Out, ? <: Pair[? <: Agg, Boolean]],
+      harvest: function.Function[? >: Agg, ? <: Emit],
       emitOnTimer: Optional[Pair[function.Predicate[Agg], java.time.Duration]])
       : javadsl.SubSource[Emit, Mat] = {
     import scala.jdk.OptionConverters._

@@ -8,17 +8,17 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package doc.org.apache.pekko.serialization.jackson3.v2a
 
 import com.fasterxml.jackson.annotation.JsonCreator
-import jdoc.org.apache.pekko.serialization.jackson3.MySerializable
+import org.apache.pekko.serialization.jackson3.JsonSerializable
 
 // #add-optional
 case class ItemAdded(shoppingCartId: String, productId: String, quantity: Int, discount: Option[Double], note: String)
-    extends MySerializable {
+    extends JsonSerializable {
 
   // alternative constructor because `note` should have default value "" when not defined in json
   @JsonCreator

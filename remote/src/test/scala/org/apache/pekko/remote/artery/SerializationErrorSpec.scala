@@ -13,13 +13,20 @@
 
 package org.apache.pekko.remote.artery
 
+import java.nio.{ ByteBuffer, ByteOrder }
 import java.nio.charset.StandardCharsets
 
 import org.apache.pekko
-import pekko.actor.{ ActorIdentity, Identify, RootActorPath }
+import pekko.actor.{ ActorIdentity, ExtendedActorSystem, Identify, RootActorPath }
+import pekko.event.Logging
+import pekko.remote.{ MessageSerializer, UniqueAddress }
+import pekko.remote.artery.compress.NoInboundCompressions
+import pekko.serialization.SerializationExtension
+import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit.EventFilter
 import pekko.testkit.ImplicitSender
 import pekko.testkit.TestActors
+import pekko.util.OptionVal
 
 object SerializationErrorSpec {
 
@@ -59,6 +66,45 @@ class SerializationErrorSpec extends ArteryMultiNodeSpec(ArterySpecSupport.defau
 
       remoteRef ! "ping2"
       expectMsg("ping2")
+    }
+
+    "preserve the decoder failure in the warning and process the next envelope" in {
+      val failure = new IllegalStateException("association lookup failed")
+      val local = UniqueAddress(address(system), 42L)
+      val context = new TestInboundContext(local) {
+        override def association(uid: Long): OptionVal[OutboundContext] =
+          if (uid == 1L) throw failure else OptionVal.None
+      }
+
+      def envelope(uid: Long): EnvelopeBuffer = {
+        val header = HeaderBuilder.out()
+        header.setUid(uid)
+        header.setVersion(ArteryTransport.HighestVersion)
+        val buffer = new EnvelopeBuffer(ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN))
+        val message = OutboundEnvelope(OptionVal.None, "ping", OptionVal.None)
+        MessageSerializer.serializeForArtery(SerializationExtension(system), message, header, buffer)
+        buffer.byteBuffer.flip()
+        buffer
+      }
+
+      val decoder = new Decoder(
+        context,
+        system.asInstanceOf[ExtendedActorSystem],
+        local,
+        context.settings,
+        NoInboundCompressions,
+        ReusableInboundEnvelope.createObjectPool(8))
+
+      EventFilter.custom({
+          case warning @ Logging.Warning(_, _, text: String) if text.contains(failure.toString) =>
+            warning match {
+              case event: Logging.LogEventWithCause => event.cause eq failure
+              case _                                => false
+            }
+        }, occurrences = 1).intercept {
+        val decoded = Source(List(envelope(1L), envelope(2L))).via(decoder).map(_.originUid)
+        decoded.runWith(Sink.seq).futureValue should ===(Seq(2L))
+      }
     }
 
     "be logged when deserialize fails" in {

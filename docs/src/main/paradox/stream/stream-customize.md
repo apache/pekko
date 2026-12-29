@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Custom stream processing
 
 ## Dependency
@@ -87,7 +96,7 @@ Similarly, to create a custom @apidoc[stream.*.Sink] one can register a subclass
 The @apidoc[onPush()](stage.InHandler) {scala="#onPush():Unit" java="#onPush()"} callback is used to signal the handler a new element has been pushed to the operator,
 and can hence be grabbed and used. `onPush()` can be overridden to provide custom behavior.
 Please note, most Sinks would need to request upstream elements as soon as they are created: this can be
-done by calling @apidoc[pull(inlet)](stage.OutHandler) {scala="#onPull():Unit" java="#onPull()"} in the @apidoc[preStart()](stage.GraphStageLogic) {scala="#preStart():Unit" java="#preStart()"} callback.
+done by calling @apidoc[pull(inlet)](stage.GraphStageLogic) {scala="#pull[T](in:org.apache.pekko.stream.Inlet[T]):Unit" java="#pull(org.apache.pekko.stream.Inlet)"} in the @apidoc[preStart()](stage.GraphStageLogic) {scala="#preStart():Unit" java="#preStart()"} callback.
 
 Scala
 :   @@snip [GraphStageDocSpec.scala](/docs/src/test/scala/docs/stream/GraphStageDocSpec.scala) { #custom-sink-example }
@@ -133,7 +142,10 @@ in that state.
 
 The following operations are available for *input* ports:
 
- * `pull(in)` requests a new element from an input port. This is only possible after the port has been pushed by upstream.
+ * `pull(in)` requests a new element from an input port. This is only possible if the port is not closed and has not already been pulled
+(i.e. after a previous element has been pushed by upstream, or initially before any element has been requested).
+Calling `pull(in)` while an ungrabbed element is still available (`isAvailable(in)` is `true`) drops/overwrites that
+buffered element rather than buffering multiple elements; call `grab(in)` first if the element must not be discarded.
  * `grab(in)` acquires the element that has been received during an `onPush()`. It cannot be called again until the
 port is pushed again by the upstream.
  * `cancel(in)` closes the input port.
@@ -217,7 +229,7 @@ Java
 :   @@snip [GraphStageDocTest.java](/docs/src/test/java/jdocs/stream/GraphStageDocTest.java) { #one-to-one }
 
 Map is a typical example of a one-to-one transformation of a stream where
-demand is passed along upstream elements passed on downstream.
+demand is passed along upstream and elements are passed on downstream.
 
 To demonstrate a many-to-one operator we will implement
 filter. The conceptual wiring of `Filter` looks like this:
@@ -295,7 +307,7 @@ operator has been completed. This can be done by overriding the `onUpstreamFinis
 Operators by default automatically stop once all of their ports (input and output) have been closed externally or internally.
 It is possible to opt out from this behavior by invoking `setKeepGoing(true)` (which is not supported from the operator’s
 constructor and usually done in `preStart`). In this case the operator **must** be explicitly closed by calling @apidoc[completeStage()](stage.GraphStageLogic) {scala="#completeStage():Unit" java="#completeStage()"}
-or `@apidoc[failStage(exception)](stage.GraphStageLogic) {scala="#failStage(ex:Throwable):Unit" java="#failStage(java.lang.Throwable)"}. This feature carries the risk of leaking streams and actors, therefore it should be used
+or @apidoc[failStage(exception)](stage.GraphStageLogic) {scala="#failStage(ex:Throwable):Unit" java="#failStage(java.lang.Throwable)"}. This feature carries the risk of leaking streams and actors, therefore it should be used
 with care.
 
 ### Logging inside GraphStages
@@ -388,27 +400,38 @@ Java
 
 ### Integration with actors
 
-**This section is a stub and will be extended in the next release**
-**This is a @ref:[may change](../common/may-change.md) feature***
+**This is a @ref:[may change](../common/may-change.md) feature**
 
-It is possible to acquire an ActorRef that can be addressed from the outside of the operator, similarly how
-@apidoc[stage.AsyncCallback] allows injecting asynchronous events into an operator logic. This reference can be obtained
-by calling `getStageActor(receive)` passing in a function that takes a `Pair` of the sender
-@apidoc[actor.ActorRef] and the received message. This reference can be used to watch other actors by calling its `watch(ref)`
-or `unwatch(ref)` methods. The reference can be also watched by external actors. The current limitations of this
-`ActorRef` are:
+To receive actor messages in a custom operator, call `getStageActor(receive)` in the
+`preStart` hook of @apidoc[stage.GraphStageLogic], not in its constructor. As with
+@apidoc[stage.AsyncCallback], the stream interpreter runs the callback so it can safely access operator state.
 
- * they are not location transparent, they cannot be accessed via remoting.
- * they cannot be returned as materialized values.
- * they cannot be accessed from the constructor of the `GraphStageLogic`, but they can be accessed from the
-`preStart()` method.
+The returned `StageActor` belongs to the operator. Call `watch(ref)` and `unwatch(ref)` on this wrapper
+from the operator logic. Give other actors its @apidoc[actor.ActorRef] via
+@scala[`actor.ref`]@java[`actor.ref()`] so they can send messages to the operator or watch it.
+An address obtained in `preStart` comes too late to return directly as the materialized value.
+Its lifetime is tied to the operator.
+
+The callback takes a single tuple containing the sender and the message, in that order.
+@scala[Its type is `((ActorRef, Any)) => Unit`.]
+@java[The argument is a `scala.Tuple2<ActorRef, Object>`, not an `org.apache.pekko.japi.Pair`.
+Read the sender with `_1()` and the message with `_2()`, then return `scala.runtime.BoxedUnit.UNIT`.]
+
+@@@ div { .group-java }
+
+In this local example the source gives its address to a listener. A caller sends one string to that address
+with an explicit sender. The stage replies to the sender, emits the string when there is demand and completes.
+
+@@snip [GraphStageDocTest.java](/docs/src/test/java/jdocs/stream/GraphStageDocTest.java) { #stage-actor }
+
+@@@
 
 ### Custom materialized values
 
-Custom operators can return materialized values instead of @apidoc[NotUsed] by inheriting from @scala[@scaladoc[GraphStageWithMaterializedValue](pekko.stream.stage.GraphStageWithMaterializedValue)]@java[@javadoc[AbstractGraphStageWithMaterializedValue](pekko.stream.stage.AbstractGraphStageWithMaterializedValue)]
-instead of the simpler `GraphStage`. The difference is that in this case the method
-@scala[@scaladoc[createLogicAndMaterializedValue(inheritedAttributes)](pekko.stream.stage.GraphStageWithMaterializedValue#createLogicAndMaterializedValue(inheritedAttributes:org.apache.pekko.stream.Attributes):(org.apache.pekko.stream.stage.GraphStageLogic,M))]@java[@javadoc[createLogicAndMaterializedValue(inheritedAttributes](pekko.stream.stage.AbstractGraphStageWithMaterializedValue#createLogicAndMaterializedValue(org.apache.pekko.stream.Attributes))] needs to be overridden, and in addition to the
-operator logic the materialized value must be provided
+To return a custom materialized value instead of @apidoc[NotUsed], extend @scala[@scaladoc[GraphStageWithMaterializedValue](pekko.stream.stage.GraphStageWithMaterializedValue)]@java[@javadoc[AbstractGraphStageWithMaterializedValue](pekko.stream.stage.AbstractGraphStageWithMaterializedValue)]
+rather than `GraphStage`. Override
+@scala[@scaladoc[createLogicAndMaterializedValue(inheritedAttributes)](pekko.stream.stage.GraphStageWithMaterializedValue#createLogicAndMaterializedValue(inheritedAttributes:org.apache.pekko.stream.Attributes):(org.apache.pekko.stream.stage.GraphStageLogic,M))]@java[@javadoc[createLogicAndMaterializedValuePair(inheritedAttributes)](pekko.stream.stage.AbstractGraphStageWithMaterializedValue#createLogicAndMaterializedValuePair(org.apache.pekko.stream.Attributes))].
+Return @scala[a tuple]@java[a `Pair` from `org.apache.pekko.japi`] with the `GraphStageLogic` first and the materialized value second.
 
 @@@ warning
 
@@ -428,12 +451,13 @@ Java
 
 ### Using attributes to affect the behavior of an operator
 
-**This section is a stub and will be extended in the next release**
+The materializer passes @apidoc[stream.Attributes] to the operator as `inheritedAttributes`, ordered from most to least
+specific. Use @scala[`get`]@java[`getAttribute`] to select the first match for the requested type, including subtypes.
+If you add the same type more than once at the same graph level, the last addition takes precedence.
 
-Operators can access the @apidoc[stream.Attributes] object created by the materializer. This contains all the applied (inherited)
-attributes applying to the operator, ordered from least specific (outermost) towards the most specific (innermost)
-attribute. It is the responsibility of the operator to decide how to reconcile this inheritance chain to a final effective
-decision.
+For example, if a stage is named `original-name` and its enclosing graph is named `whole-graph`,
+@scala[`inheritedAttributes.get[Attributes.Name]`]@java[`inheritedAttributes.getAttribute(Attributes.Name.class)`]
+selects the stage's name, `original-name`. An operator can also define its own policy for combining matching attributes.
 
 See @ref:[Modularity, Composition and Hierarchy](stream-composition.md) for an explanation on how attributes work.
 
@@ -476,7 +500,7 @@ Java
 ## Thread safety of custom operators
 
 All of the above custom operators (linear or graph) provide a few simple guarantees that implementers can rely on.
-: 
+
  * The callbacks exposed by all of these classes are never called concurrently.
  * The state encapsulated by these classes can be safely modified from the provided callbacks, without any further
 synchronization.
@@ -515,11 +539,12 @@ operator to integrate it into your stream topology. This works with all @scalado
 ports that you connect with the graph DSL.
 
 Advanced Scala users may wonder whether it is possible to write extension methods that enrich `FlowOps` to
-allow nicer syntax. The short answer is that Scala 2 does not support this in a fully generic fashion, the problem is
-that it is impossible to abstract over the kind of stream that is being extended because `Source`, `Flow`
-and `SubFlow` differ in the number and kind of their type parameters. While it would be possible to write
-an implicit class that enriches them generically, this class would require explicit instantiation with all type
-parameters due to [SI-2712](https://github.com/scala/bug/issues/2712). For a partial workaround that unifies
+allow nicer syntax. The short answer is that this is not possible in a fully generic fashion, the problem is
+that it is hard to abstract over the kind of stream that is being extended because `Source`, `Flow`
+and `SubFlow` differ in the number and kind of their type parameters. Partial unification (the fix for
+[SI-2712](https://github.com/scala/bug/issues/2712)), which is always enabled in Scala 2.13 and Scala 3, helps the
+compiler infer such type constructors, but it does not remove the need to abstract over these differently shaped
+type constructors. For a partial workaround that unifies
 extensions to `Source` and `Flow` see [this sketch by R. Kuhn](https://gist.github.com/rkuhn/2870fcee4937dda2cad5).
 
 A lot simpler is the task of adding an extension method to `Source` as shown below:
@@ -537,6 +562,6 @@ shown in the linked sketch the author encountered such a density of compiler Sta
 that he gave up).
 
 It is interesting to note that a simplified form of this problem has found its way into the [dotty test suite](https://github.com/lampepfl/dotty/pull/1186/files).
-Dotty is the development version of Scala on its way to Scala 3.
+Dotty was the development name of the compiler that became Scala 3.
 
 @@@

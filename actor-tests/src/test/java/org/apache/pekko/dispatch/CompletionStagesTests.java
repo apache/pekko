@@ -26,9 +26,12 @@ import scala.concurrent.duration.Duration;
 import java.util.Collections;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class CompletionStagesTests {
@@ -42,8 +45,8 @@ public class CompletionStagesTests {
         assertEquals(42, Await.result(scalaFuture, timeout).intValue());
         //failed
         assertThrows(RuntimeException.class, () -> {
-            final CompletionStage<Integer> failedCs = Futures.failedCompletionStage(new RuntimeException(
-                "Simulated failure"));
+            final CompletionStage<Integer> failedCs = CompletableFuture.failedStage(
+                new RuntimeException("Simulated failure"));
             Await.result(CompletionStages.asScala(failedCs), timeout);
         });
     }
@@ -58,6 +61,74 @@ public class CompletionStagesTests {
         assertEquals(Optional.of(3), found.toCompletableFuture().get(3, TimeUnit.SECONDS));
         final CompletionStage<Optional<Integer>> notFound = CompletionStages.find(stages, i -> i == 42);
         assertEquals(Optional.empty(), notFound.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testFindWithManyCompletedStages() throws Exception {
+        final var stages = IntStream.rangeClosed(1, 10_000).mapToObj(CompletableFuture::completedFuture).toList();
+        final var result = CompletionStages.find(stages, i -> i == stages.size());
+        assertEquals(Optional.of(stages.size()), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testFoldWithManyCompletedStages() throws Exception {
+        final var stages = Collections.nCopies(10_000, CompletableFuture.completedFuture(1));
+        assertEquals(stages.size(),
+            CompletionStages.fold(0, stages, Integer::sum).toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void testReduceWithManyCompletedStages() throws Exception {
+        final var stages = Collections.nCopies(10_000, CompletableFuture.completedFuture(1));
+        assertEquals(stages.size(),
+            CompletionStages.reduce(stages, Integer::sum).toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void testFindStopsAtFirstMatchInInputOrder() throws Exception {
+        final var first = new CompletableFuture<Integer>();
+        final var second = CompletableFuture.completedFuture(2);
+        final var iterator = List.<CompletionStage<? extends Integer>>of(first, second).iterator();
+        final var result = CompletionStages.<Integer>find(() -> iterator, i -> i > 0).toCompletableFuture();
+
+        assertFalse(result.isDone());
+        first.complete(1);
+        assertEquals(Optional.of(1), result.get(3, TimeUnit.SECONDS));
+        assertSame(second, iterator.next());
+    }
+
+    @Test
+    public void testFoldResumesInInputOrder() throws Exception {
+        final var middle = new CompletableFuture<String>();
+        final var stages = List.of(CompletableFuture.completedFuture("a"), middle, CompletableFuture.completedFuture("c"));
+        final var result = CompletionStages.fold("z", stages, String::concat).toCompletableFuture();
+
+        assertFalse(result.isDone());
+        middle.complete("b");
+        assertEquals("zabc", result.get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testNestedFoldsAreIndependent() throws Exception {
+        final var stages = List.of(CompletableFuture.completedFuture(1));
+        final var result = CompletionStages.fold(0, stages, (sum, i) ->
+            CompletionStages.fold(sum + i, stages, Integer::sum).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        assertEquals(2, result.toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void testReducePropagatesFunctionFailure() {
+        final var failure = new IllegalStateException("boom");
+        final var stages = List.of(CompletableFuture.completedFuture(1), CompletableFuture.completedFuture(2),
+            CompletableFuture.completedFuture(3));
+        final CompletionStage<Integer> result = CompletionStages.reduce(stages, (sum, i) -> {
+            if (i == 3) throw failure;
+            return sum + i;
+        });
+
+        final var exception = assertThrows(ExecutionException.class,
+            () -> result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+        assertSame(failure, exception.getCause());
     }
 
     @Test

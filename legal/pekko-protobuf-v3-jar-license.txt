@@ -202,6 +202,7 @@
 
 ---------------
 
-pekko-protobuf-v3 contains the sources of Google protobuf 3.19.6 runtime support,
-moved into the source package `org.apache.pekko.protobufv3.internal` so as to avoid version conflicts.
+pekko-protobuf-v3 embeds compiled classes from the Google Protocol Buffers Java runtime
+(com.google.protobuf:protobuf-java:4.36.2), relocated into the package
+`org.apache.pekko.protobufv3.internal` to avoid version conflicts.
 For license information see COPYING.protobuf

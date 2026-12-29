@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Testing streams
 
 ## Dependency
@@ -92,7 +101,7 @@ Java
 :   @@snip [StreamTestKitDocTest.java](/docs/src/test/java/jdocs/stream/StreamTestKitDocTest.java) { #sink-actorref }
 
 Similarly to `Sink.actorRef` that provides control over received
-elements, we can use @apidoc[Source.actorRef](stream.*.Source$) {scala="#actorRef[T](completionMatcher:PartialFunction[Any,org.apache.pekko.stream.CompletionStrategy],failureMatcher:PartialFunction[Any,Throwable],bufferSize:Int,overflowStrategy:org.apache.pekko.stream.OverflowStrategy):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.actor.ActorRef]" java="#actorRef(int,org.apache.pekko.stream.OverflowStrategy)"} and have full control over
+elements, we can use @apidoc[Source.actorRef](stream.*.Source$) {scala="#actorRef[T](completionMatcher:PartialFunction[Any,org.apache.pekko.stream.CompletionStrategy],failureMatcher:PartialFunction[Any,Throwable],bufferSize:Int,overflowStrategy:org.apache.pekko.stream.OverflowStrategy):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.actor.ActorRef]" java="#actorRef(org.apache.pekko.japi.function.Function,org.apache.pekko.japi.function.Function,int,org.apache.pekko.stream.OverflowStrategy)"} and have full control over
 elements to be sent.
 
 Scala
@@ -111,7 +120,7 @@ provide sources and sinks that materialize to probes that allow fluent API.
 
 ### Using the TestKit
 
-A sink returned by @apidoc[TestSink.probe](stream.testkit.*.TestSink$) {scala="#probe[T](implicitsystem:org.apache.pekko.actor.ActorSystem):org.apache.pekko.stream.scaladsl.Sink[T,org.apache.pekko.stream.testkit.TestSubscriber.Probe[T]]" java="#probe(org.apache.pekko.actor.ActorSystem)"} allows manual control over demand and
+A sink returned by @scala[@scaladoc[TestSink()](pekko.stream.testkit.scaladsl.TestSink$#apply[T]()(implicitsystem:org.apache.pekko.actor.ClassicActorSystemProvider):org.apache.pekko.stream.scaladsl.Sink[T,org.apache.pekko.stream.testkit.TestSubscriber.Probe[T]])]@java[@javadoc[TestSink.create](pekko.stream.testkit.javadsl.TestSink#create(org.apache.pekko.actor.ClassicActorSystemProvider))] allows manual control over demand and
 assertions over elements coming downstream.
 
 Scala
@@ -120,7 +129,7 @@ Scala
 Java
 :   @@snip [StreamTestKitDocTest.java](/docs/src/test/java/jdocs/stream/StreamTestKitDocTest.java) { #test-sink-probe }
 
-A source returned by @apidoc[TestSource.probe](stream.testkit.*.TestSource$) {scala="#probe[T](implicitsystem:org.apache.pekko.actor.ActorSystem):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.stream.testkit.TestPublisher.Probe[T]]" java="#probe(org.apache.pekko.actor.ActorSystem)"} can be used for asserting demand or
+A source returned by @scala[@scaladoc[TestSource()](pekko.stream.testkit.scaladsl.TestSource$#apply[T]()(implicitsystem:org.apache.pekko.actor.ClassicActorSystemProvider):org.apache.pekko.stream.scaladsl.Source[T,org.apache.pekko.stream.testkit.TestPublisher.Probe[T]])]@java[@javadoc[TestSource.create](pekko.stream.testkit.javadsl.TestSource#create(org.apache.pekko.actor.ClassicActorSystemProvider))] can be used for asserting demand or
 controlling when stream is completed or ended with an error.
 
 Scala
@@ -144,6 +153,23 @@ Scala
 
 Java
 :   @@snip [StreamTestKitDocTest.java](/docs/src/test/java/jdocs/stream/StreamTestKitDocTest.java) { #test-source-and-sink }
+
+### Testing stream timeouts
+
+Calling `timePasses` on `ManualTime` advances the @ref:[test scheduler](../typed/testing-async.md#controlling-the-scheduler),
+not the JVM's `System.nanoTime()` clock. Advance the scheduler after the timer is registered.
+A stream timer notifies its stage asynchronously, so wait for an observable stream signal
+rather than assuming the stage has handled the timer when `timePasses` returns.
+
+For example, `initialTimeout` checks whether the first element has passed when it handles
+its one-shot timer. In contrast, `idleTimeout` periodically checks a deadline based on
+`System.nanoTime()`. `backpressureTimeout` checks such a deadline only while waiting for
+demand. Advancing the scheduler can trigger a check without making the deadline expire.
+
+To test `idleTimeout`, use the normal scheduler. Send one element, observe it at the
+downstream probe and leave the input open without sending more. Wait for
+`StreamIdleTimeoutException` with a bounded timeout instead of sleeping or asserting an
+exact delivery time.
 
 ## Fuzzing Mode
 

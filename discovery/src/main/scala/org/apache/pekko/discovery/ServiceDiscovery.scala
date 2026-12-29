@@ -18,7 +18,6 @@ import java.util.Optional
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.TimeUnit
 
-import scala.collection.immutable
 import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.DurationConverters._
@@ -40,15 +39,15 @@ object ServiceDiscovery {
   final class DiscoveryTimeoutException(reason: String) extends RuntimeException(reason)
 
   object Resolved {
-    def apply(serviceName: String, addresses: immutable.Seq[ResolvedTarget]): Resolved =
+    def apply(serviceName: String, addresses: Seq[ResolvedTarget]): Resolved =
       new Resolved(serviceName, addresses)
 
-    def unapply(resolved: Resolved): Option[(String, immutable.Seq[ResolvedTarget])] =
+    def unapply(resolved: Resolved): Option[(String, Seq[ResolvedTarget])] =
       Some((resolved.serviceName, resolved.addresses))
   }
 
   /** Result of a successful resolve request */
-  final class Resolved(val serviceName: String, val addresses: immutable.Seq[ResolvedTarget])
+  final class Resolved(val serviceName: String, val addresses: Seq[ResolvedTarget])
       extends DeadLetterSuppression
       with NoSerializationVerificationNeeded {
 
@@ -144,9 +143,18 @@ object ServiceDiscovery {
  * Apache Pekko remoting ports and HTTP ports.
  *
  * @param serviceName must not be 'null' or an empty String
+ * @param discardCache Ask the discovery implementation to drop any cached result and do a new resolution.
+ *                     Optionally supported by implementations. Not part of `equals` and `hashCode`.
  */
-final class Lookup(val serviceName: String, val portName: Option[String], val protocol: Option[String])
+final class Lookup(
+    val serviceName: String,
+    val portName: Option[String],
+    val protocol: Option[String],
+    val discardCache: Boolean)
     extends NoSerializationVerificationNeeded {
+
+  def this(serviceName: String, portName: Option[String], protocol: Option[String]) =
+    this(serviceName, portName, protocol, discardCache = false)
 
   require(serviceName != null, "'serviceName' cannot be null")
   require(serviceName.trim.nonEmpty, "'serviceName' cannot be empty")
@@ -164,6 +172,14 @@ final class Lookup(val serviceName: String, val portName: Option[String], val pr
   def withProtocol(value: String): Lookup = copy(protocol = Some(value))
 
   /**
+   * Ask the discovery implementation to drop any cached result and do a new resolution.
+   * Optionally supported by implementations. The DNS based discovery (`pekko-dns`) supports it.
+   *
+   * @since 2.1.0
+   */
+  def withDiscardCache: Lookup = copy(discardCache = true)
+
+  /**
    * Java API
    */
   def getPortName: Optional[String] =
@@ -178,10 +194,13 @@ final class Lookup(val serviceName: String, val portName: Option[String], val pr
   private def copy(
       serviceName: String = serviceName,
       portName: Option[String] = portName,
-      protocol: Option[String] = protocol): Lookup =
-    new Lookup(serviceName, portName, protocol)
+      protocol: Option[String] = protocol,
+      discardCache: Boolean = discardCache): Lookup =
+    new Lookup(serviceName, portName, protocol, discardCache)
 
-  override def toString: String = s"Lookup($serviceName,$portName,$protocol)"
+  override def toString: String =
+    if (discardCache) s"Lookup($serviceName,$portName,$protocol,discardCache)"
+    else s"Lookup($serviceName,$portName,$protocol)"
 
   override def equals(obj: Any): Boolean = obj match {
     case other: Lookup => serviceName == other.serviceName && portName == other.portName && protocol == other.protocol

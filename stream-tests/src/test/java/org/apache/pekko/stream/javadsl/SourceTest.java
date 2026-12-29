@@ -22,9 +22,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
+import java.io.BufferedReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
-import java.util.Collections;
 import java.util.*;
+import java.util.Collections;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -56,6 +60,7 @@ import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import scala.util.Try;
 
 @SuppressWarnings("serial")
@@ -101,6 +106,27 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustKeepRightWhenCompositeSourceIsFollowedByIdentityFlow() throws Exception {
+    final Source<Integer, Object> composite =
+        Source.fromGraph(
+            GraphDSL.create(
+                Source.single(1).<Object>mapMaterializedValue(unused -> "source"),
+                (builder, first) -> {
+                  final var increment = builder.add(Flow.of(Integer.class).map(value -> value + 1));
+                  builder.from(first).via(increment);
+                  return SourceShape.of(increment.out());
+                }));
+    final var result =
+        composite
+            .viaMat(Flow.of(Integer.class), Keep.<Object, Object>right())
+            .toMat(Sink.seq(), Keep.both())
+            .run(system);
+
+    assertEquals(List.of(2), result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertSame(NotUsed.getInstance(), result.first());
+  }
+
+  @Test
   public void mustBeAbleToUseSimpleOperators() {
     final TestKit probe = new TestKit(system);
     final String[] lookup = {"a", "b", "c", "d", "e", "f"};
@@ -120,6 +146,34 @@ public class SourceTest extends StreamTestJupiter {
         .thenAccept(elem -> probe.getRef().tell(elem, ActorRef.noSender()));
 
     probe.expectMsgEquals("de");
+  }
+
+  @Test
+  public void groupedWeightedWithinMustKeepAnOverweightElementInItsOwnGroup() throws Exception {
+    assertWeightedGroups(Source.single(11L), List.of(List.of(11L)));
+  }
+
+  @Test
+  public void groupedWeightedWithinMustKeepAnOverweightMiddleElement() throws Exception {
+    assertWeightedGroups(
+        Source.from(List.of(1L, 11L, 1L)), List.of(List.of(1L), List.of(11L), List.of(1L)));
+  }
+
+  private void assertWeightedGroups(Source<Long, NotUsed> source, List<List<Long>> expected)
+      throws Exception {
+    final var window = Duration.ofSeconds(30);
+    final var byWeight = source.groupedWeightedWithin(10L, value -> value, window);
+    final var byWeightAndCount = source.groupedWeightedWithin(10L, 3, value -> value, window);
+
+    assertEquals(
+        expected,
+        byWeight.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        byWeightAndCount
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 
   @Test
@@ -511,6 +565,50 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustPreserveQueuedCompletionStagesBeforeTheirCallbacksAreHandled() throws Exception {
+    assertEquals(
+        List.of(2, 3), runQueuedCompletionStage(p -> p.complete(2)).get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(3), runQueuedCompletionStage(p -> p.complete(null)).get(3, TimeUnit.SECONDS));
+    final var cause = new IllegalStateException("inner source failed");
+    final var failed = runQueuedCompletionStage(p -> p.completeExceptionally(cause));
+    assertSame(
+        cause,
+        assertThrows(ExecutionException.class, () -> failed.get(3, TimeUnit.SECONDS)).getCause());
+  }
+
+  private CompletableFuture<List<Integer>> runQueuedCompletionStage(
+      java.util.function.Consumer<CompletableFuture<Integer>> publish) throws Exception {
+    final var head = new CompletableFuture<Integer>();
+    final var pending = new CompletableFuture<Integer>();
+    final var queued = new CompletableFuture<Void>();
+    final var published = new CompletableFuture<Void>();
+    final var output =
+        Source.from(List.of(1, 2, 3))
+            .flatMapConcat(
+                3,
+                n -> {
+                  if (n == 1) return Source.completionStage(head);
+                  if (n == 2) return Source.completionStage(pending);
+                  // Keep both callbacks in the mailbox until both stages have completed.
+                  queued.complete(null);
+                  published.get(3, TimeUnit.SECONDS);
+                  return Source.single(n);
+                })
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture();
+
+    try {
+      queued.get(3, TimeUnit.SECONDS);
+      head.complete(null);
+      publish.accept(pending);
+    } finally {
+      published.complete(null);
+    }
+    return output;
+  }
+
+  @Test
   public void mustBeAbleToUseFlatMapMerge() throws Exception {
     final TestKit probe = new TestKit(system);
     final Iterable<Integer> input1 = List.of(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
@@ -792,26 +890,26 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
-  public void mustBeAbleToUseActorRefSource() throws Exception {
-    final TestKit probe = new TestKit(system);
+  public void mustBeAbleToUseActorRefSource() {
     final Source<Integer, ActorRef> actorRefSource =
         Source.actorRef(
-            msg -> Optional.empty(), msg -> Optional.empty(), 10, OverflowStrategy.fail());
-    final ActorRef ref =
-        actorRefSource
-            .to(
-                Sink.foreach(
-                    new Procedure<Integer>() {
-                      public void apply(Integer elem) {
-                        probe.getRef().tell(elem, ActorRef.noSender());
-                      }
-                    }))
-            .run(system);
+            msg ->
+                msg instanceof Status.Success
+                    ? Optional.of(CompletionStrategy.draining())
+                    : Optional.empty(),
+            msg -> Optional.empty(),
+            10,
+            OverflowStrategy.fail());
+    final var run = actorRefSource.toMat(TestSink.<Integer>create(system), Keep.both()).run(system);
+    final ActorRef ref = run.first();
+    final TestSubscriber.Probe<Integer> probe = run.second();
+    probe.request(3); // Leave demand for an unexpected third element.
     ref.tell(1, ActorRef.noSender());
-    probe.expectMsgEquals(1);
+    probe.expectNext(1);
     ref.tell(2, ActorRef.noSender());
-    probe.expectMsgEquals(2);
+    probe.expectNext(2);
     ref.tell(new Status.Success("ok"), ActorRef.noSender());
+    probe.expectComplete();
   }
 
   @Test
@@ -860,6 +958,25 @@ public class SourceTest extends StreamTestJupiter {
             .runFold("", (acc, elem) -> acc + elem, system);
     Assertions.assertEquals(
         "[1, 2][3, 4][5]", grouped.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustWaitForDemandForTheFinalStatefulMapElement() throws Exception {
+    final var closed = new CompletableFuture<Integer>();
+    final var out =
+        Source.single(2)
+            .statefulMap(
+                () -> 10,
+                (state, elem) -> Pair.create(state + elem, elem),
+                state -> {
+                  closed.complete(state);
+                  return Optional.of(state);
+                })
+            .runWith(TestSink.create(system), system);
+
+    out.request(1).expectNext(2);
+    assertEquals(12, closed.get(3, TimeUnit.SECONDS));
+    out.request(1).expectNext(12).expectComplete();
   }
 
   @Test
@@ -922,6 +1039,55 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void unfoldResourceReadsBlankLinesAndClosesAtEndOfFile(@TempDir Path directory)
+      throws Exception {
+    final Path path = directory.resolve("lines.txt");
+    Files.writeString(path, "caf\u00e9\n\nend", StandardCharsets.UTF_8);
+    final AtomicInteger closes = new AtomicInteger();
+
+    final Source<String, NotUsed> lines =
+        Source.<String, BufferedReader>unfoldResource(
+            () -> Files.newBufferedReader(path, StandardCharsets.UTF_8),
+            reader -> Optional.ofNullable(reader.readLine()),
+            reader -> {
+              reader.close();
+              closes.incrementAndGet();
+            });
+
+    assertEquals(
+        List.of("caf\u00e9", "", "end"),
+        lines.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(1, closes.get());
+  }
+
+  @Test
+  public void unfoldResourceReadsAFreshQueueOnEachRun() throws Exception {
+    // #unfold-resource-queue
+    final List<Optional<String>> entries =
+        List.of(
+            Optional.of("A"),
+            Optional.of("B"),
+            Optional.of("A"),
+            Optional.of("C"),
+            Optional.empty());
+
+    final Source<String, NotUsed> source =
+        Source.unfoldResource(
+            () -> new ArrayBlockingQueue<>(entries.size(), false, entries),
+            BlockingQueue::take,
+            queue -> {});
+
+    final CompletionStage<List<String>> result = source.runWith(Sink.seq(), system);
+    // #unfold-resource-queue
+
+    final List<String> expected = List.of("A", "B", "A", "C");
+    assertEquals(expected, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        expected,
+        source.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseMapWithResource() {
     final AtomicBoolean gate = new AtomicBoolean(true);
     Source.from(List.of("1", "2", "3"))
@@ -937,6 +1103,51 @@ public class SourceTest extends StreamTestJupiter {
         .expectNext("1", "2", "3", "end")
         .expectComplete();
     Assertions.assertFalse(gate.get());
+  }
+
+  @Test
+  public void mapWithResourceShouldEmitCloseResultsOnRestartAndCompletion() throws Exception {
+    checkResourceLifecycle(
+        ActorAttributes.withSupervisionStrategy(Supervision.getResumingDecider()),
+        List.of("open 1", "close 1"),
+        List.of("1:1", "1:3", "close-1"));
+    checkResourceLifecycle(
+        ActorAttributes.withSupervisionStrategy(Supervision.getRestartingDecider()),
+        List.of("open 1", "close 1", "open 2", "close 2"),
+        List.of("1:1", "close-1", "2:3", "close-2"));
+  }
+
+  private void checkResourceLifecycle(
+      Attributes supervision, List<String> expectedLifecycle, List<String> expectedOutput)
+      throws Exception {
+    var lifecycle = new ArrayList<String>();
+    var inputs = new ArrayList<Integer>();
+    var nextId = new AtomicInteger();
+    var failOnce = new AtomicBoolean(true);
+    var result =
+        Source.from(List.of(1, 2, 3))
+            .mapWithResource(
+                () -> {
+                  int id = nextId.incrementAndGet();
+                  lifecycle.add("open " + id);
+                  return id;
+                },
+                (id, input) -> {
+                  inputs.add(input);
+                  if (input == 2 && failOnce.getAndSet(false))
+                    throw new IllegalStateException("mapper failed");
+                  return id + ":" + input;
+                },
+                id -> {
+                  lifecycle.add("close " + id);
+                  return Optional.of("close-" + id);
+                })
+            .addAttributes(supervision)
+            .runWith(Sink.seq(), system);
+
+    assertEquals(expectedOutput, result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(List.of(1, 2, 3), inputs);
+    assertEquals(expectedLifecycle, lifecycle);
   }
 
   @Test
@@ -1216,6 +1427,278 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustBeAbleToCombineRestWithConcreteSourceList() throws Exception {
+    final Source<Integer, NotUsed> source1 = Source.from(List.of(0, 1));
+    final Source<Integer, NotUsed> source2 = Source.from(List.of(2, 3));
+    // a list typed with the concrete materialized value must be accepted as is
+    final List<Source<Integer, NotUsed>> rest = List.of(Source.from(List.of(4, 5)));
+
+    final List<Integer> result =
+        Source.combine(source1, source2, rest, Concat::create)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(0, 1, 2, 3, 4, 5), result);
+  }
+
+  @Test
+  public void mustBeAbleToZipNWithConcreteSourceList() throws Exception {
+    final List<Source<Integer, NotUsed>> sources =
+        List.of(Source.from(List.of(0, 1)), Source.from(List.of(2, 3)));
+
+    final List<List<Integer>> result =
+        Source.zipN(sources)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(List.of(0, 2), List.of(1, 3)), result);
+  }
+
+  @Test
+  public void mustBeAbleToZipWithNWithConcreteSourceList() throws Exception {
+    final List<Source<Integer, NotUsed>> sources =
+        List.of(Source.from(List.of(0, 1)), Source.from(List.of(2, 3)));
+
+    final List<Integer> result =
+        Source.zipWithN((List<Integer> list) -> list.get(0) + list.get(1), sources)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(2, 4), result);
+  }
+
+  @Test
+  public void mustBeAbleToMergePrioritizedNWithConcreteSourceList() throws Exception {
+    final List<Pair<Source<Integer, NotUsed>, Integer>> sourcesAndPriorities =
+        List.of(
+            Pair.create(Source.from(List.of(0, 1)), 1), Pair.create(Source.from(List.of(2, 3)), 2));
+
+    final List<Integer> result =
+        new ArrayList<>(
+            Source.mergePrioritizedN(sourcesAndPriorities, false)
+                .runWith(Sink.seq(), system)
+                .toCompletableFuture()
+                .get(3, TimeUnit.SECONDS));
+    Collections.sort(result);
+
+    assertEquals(List.of(0, 1, 2, 3), result);
+  }
+
+  // a partial function typed with a concrete Source result must be accepted as is
+  private static scala.PartialFunction<Throwable, Source<Integer, NotUsed>> recoverWithZero() {
+    return PFBuilder.<Throwable, Source<Integer, NotUsed>>create()
+        .match(RuntimeException.class, ex -> Source.single(0))
+        .build();
+  }
+
+  private static Integer failOnTwo(Integer elem) {
+    if (elem == 2) throw new RuntimeException("ex");
+    else return elem;
+  }
+
+  @Test
+  public void mustAcceptConcreteIterableFunctionsInSourceAndSubSourceMapConcat() throws Exception {
+    // functions typed with a concrete Iterable subtype must be accepted as is
+    final Function<Integer, List<Integer>> duplicate = elem -> List.of(elem, elem);
+    final Creator<Function<Integer, List<Integer>>> duplicateCreator = () -> duplicate;
+
+    assertEquals(
+        List.of(1, 1, 2, 2),
+        Source.from(List.of(1, 2))
+            .statefulMapConcat(duplicateCreator)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+
+    assertEquals(
+        List.of(1, 1, 1, 1, 2, 2, 2, 2),
+        Source.from(List.of(1, 2))
+            .groupBy(1, elem -> 0)
+            .mapConcat(duplicate)
+            .statefulMapConcat(duplicateCreator)
+            .mergeSubstreams()
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void subSourceRecoverWithMustAcceptConcreteSourcePartialFunction() throws Exception {
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .groupBy(1, elem -> 0)
+            .map(SourceTest::failOnTwo)
+            .recoverWith(recoverWithZero())
+            .mergeSubstreams()
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 0), result);
+  }
+
+  @Test
+  public void subSourceRecoverWithRetriesMustAcceptConcreteSourcePartialFunction()
+      throws Exception {
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .groupBy(1, elem -> 0)
+            .map(SourceTest::failOnTwo)
+            .recoverWithRetries(1, recoverWithZero())
+            .mergeSubstreams()
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(List.of(1, 0), result);
+  }
+
+  @Test
+  public void mustAcceptConcreteFanInStrategyInCombine() throws Exception {
+    // a fan-in strategy typed with a concrete Graph subtype must be accepted as is
+    final Function<Integer, org.apache.pekko.stream.scaladsl.Concat<Integer>> concat =
+        width -> new org.apache.pekko.stream.scaladsl.Concat<>(width);
+    final List<Source<Integer, NotUsed>> sources =
+        List.of(Source.from(List.of(0, 1)), Source.from(List.of(2, 3)));
+
+    assertEquals(
+        List.of(0, 1, 2, 3),
+        Source.combine(sources, concat)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptNonListIterablesOfSources() throws Exception {
+    // any Iterable of Source subtypes must be accepted, not only a List
+    final Deque<Source<Integer, NotUsed>> sources =
+        new ArrayDeque<>(List.of(Source.from(List.of(0, 1)), Source.from(List.of(2, 3))));
+    final Deque<Pair<Source<Integer, NotUsed>, Integer>> sourcesAndPriorities =
+        new ArrayDeque<>(
+            List.of(
+                Pair.create(Source.from(List.of(0, 1)), 1),
+                Pair.create(Source.from(List.of(2, 3)), 2)));
+
+    assertEquals(
+        List.of(0, 1, 2, 3, 4),
+        Source.combine(
+                Source.from(List.of(0, 1)),
+                Source.from(List.of(2, 3)),
+                new ArrayDeque<>(List.of(Source.single(4))),
+                Concat::create)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(0, 1, 2, 3),
+        Source.combine(sources, Concat::create)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(List.of(0, 2), List.of(1, 3)),
+        Source.zipN(sources)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(2, 4),
+        Source.zipWithN((List<Integer> list) -> list.get(0) + list.get(1), sources)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3),
+        Source.mergePrioritizedN(sourcesAndPriorities, false)
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .mergeAll(sources, false)
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .interleaveAll(sources, 1, false)
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .groupBy(1, elem -> 0)
+            .mergeAll(sources, false)
+            .mergeSubstreams()
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        Set.of(0, 1, 2, 3, 4),
+        Source.single(4)
+            .groupBy(1, elem -> 0)
+            .interleaveAll(sources, 1, false)
+            .mergeSubstreams()
+            .runWith(Sink.collect(Collectors.toSet()), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptWiderAndNarrowerTypesInSourceFactories() throws Exception {
+    // element types can be widened from the argument to the target type
+    final Source<Number, NotUsed> fromIterable = Source.from(List.of(1, 2));
+    final Source<Number, NotUsed> fromOption = Source.fromOption(Optional.of(3));
+    final Source<Number, NotUsed> fromCompletionStage =
+        Source.completionStage(CompletableFuture.completedFuture(4));
+    // any Graph can be supplied, not only a javadsl.Source
+    final CompletionStage<Graph<SourceShape<Number>, NotUsed>> futureGraph =
+        CompletableFuture.completedFuture(Source.single(5));
+    final Function2<Materializer, Attributes, Graph<SourceShape<Number>, NotUsed>> factory =
+        (mat, attr) -> Source.single(6);
+
+    final List<Number> result =
+        fromIterable
+            .concat(fromOption)
+            .concat(fromCompletionStage)
+            .concat(Source.completionStageSource(futureGraph))
+            .concat(Source.fromMaterializer(factory))
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(1, 2, 3, 4, 5, 6), result);
+  }
+
+  @Test
+  public void mustAcceptConcreteSourceCreatorsInRecoverWith() throws Exception {
+    // a creator typed with a concrete Source result must be accepted as is
+    final Creator<Source<Integer, NotUsed>> recover = () -> Source.single(0);
+
+    assertEquals(
+        List.of(1, 0),
+        Source.from(List.of(1, 2, 3))
+            .map(SourceTest::failOnTwo)
+            .recoverWith(RuntimeException.class, recover)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(1, 0),
+        Source.from(List.of(1, 2, 3))
+            .map(SourceTest::failOnTwo)
+            .recoverWithRetries(1, RuntimeException.class, recover)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToZipAll() {
     final TestKit probe = new TestKit(system);
     final Iterable<String> input1 =
@@ -1262,6 +1745,15 @@ public class SourceTest extends StreamTestJupiter {
     List<Integer> emittedValues = result.toCompletableFuture().get();
     assertThat(emittedValues, is(List.of(1, 2, 3, 1, 2, 3, 1, 2, 3)));
     // #cycle
+  }
+
+  @Test
+  public void cycleSourceMustStartEachMaterializationIndependently() throws Exception {
+    final Source<Integer, NotUsed> source = Source.cycle(() -> List.of(11, 22, 33).iterator());
+    for (int run = 0; run < 2; run++) {
+      assertEquals(
+          11, source.runWith(Sink.head(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
   }
 
   @Test
@@ -1432,6 +1924,67 @@ public class SourceTest extends StreamTestJupiter {
     assertTrue(
         TimeoutException.class.isAssignableFrom(exception.getCause().getClass()),
         "The cause of ExecutionException should be TimeoutException");
+  }
+
+  @Test
+  public void maybeCompletesWithEmptyOnDownstreamCancellation() throws Exception {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    final var future = result.first();
+    final var probe = result.second();
+
+    probe.ensureSubscription();
+    assertFalse(future.isDone());
+    probe.cancel();
+
+    assertEquals(Optional.empty(), future.get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void maybeEmitsSuppliedValue() {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    result.second().request(1);
+    assertTrue(result.first().complete(Optional.of(42)));
+    result.second().expectNext(42).expectComplete();
+  }
+
+  @Test
+  public void maybeCompletesWithoutElementForEmptyOptional() {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    result.second().ensureSubscription();
+    assertTrue(result.first().complete(Optional.empty()));
+    result.second().expectComplete();
+  }
+
+  @Test
+  public void maybePropagatesSuppliedFailure() {
+    final var result =
+        Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(system);
+    final var failure = new RuntimeException("failed");
+    result.second().ensureSubscription();
+    assertTrue(result.first().completeExceptionally(failure));
+    assertSame(failure, result.second().expectError());
+  }
+
+  @Test
+  public void maybeFailsOnMaterializerShutdown() {
+    final var materializer = Materializer.createMaterializer(system);
+    final CompletableFuture<Optional<Integer>> future;
+    try {
+      final var result =
+          Source.<Integer>maybe().toMat(TestSink.create(system), Keep.both()).run(materializer);
+      future = result.first();
+      result.second().ensureSubscription();
+      assertFalse(future.isDone());
+    } finally {
+      materializer.shutdown();
+    }
+
+    final var failure =
+        assertThrows(ExecutionException.class, () -> future.get(3, TimeUnit.SECONDS));
+    assertInstanceOf(AbruptStageTerminationException.class, failure.getCause());
   }
 
   @Test
@@ -1613,6 +2166,18 @@ public class SourceTest extends StreamTestJupiter {
             .toCompletableFuture()
             .join();
     assertTrue(emptyList.isEmpty());
+    assertEquals(
+        List.of(0, 1),
+        Source.iterate(0, i -> i < 2, i -> i + 1)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(0),
+        Source.iterate(0, i -> i == 0, i -> i + 1)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 
   @Test
@@ -1960,5 +2525,124 @@ public class SourceTest extends StreamTestJupiter {
             .toCompletableFuture()
             .get(3, TimeUnit.SECONDS);
     assertEquals(List.of(20, 40), values);
+  }
+
+  @Test
+  public void mustAcceptFunctionsOverWiderAndNarrowerTypes() throws Exception {
+    // functions may accept a supertype of the element and return a subtype of the result
+    final Predicate<Number> positive = n -> n.intValue() > 0;
+    final Function<Object, String> describe = Object::toString;
+    final Function<Object, Integer> length = o -> o.toString().length();
+    final Function2<Number, Number, Integer> sum = (acc, n) -> acc.intValue() + n.intValue();
+
+    final Integer result =
+        Source.from(List.of(-1, 1, 22, 333))
+            .filter(positive)
+            .map(describe)
+            .map(length)
+            .fold(0, sum)
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(6, result);
+
+    final String mat =
+        Source.single(1).mapMaterializedValue(describe).to(Sink.ignore()).run(system);
+    assertEquals(NotUsed.getInstance().toString(), mat);
+  }
+
+  @Test
+  public void mustAcceptConcreteSourceCreatorsInRestartSource() throws Exception {
+    // a creator typed with a concrete materialized value must be accepted as is
+    final Creator<Source<Integer, NotUsed>> sourceFactory = () -> Source.single(7);
+    final RestartSettings settings =
+        RestartSettings.create(Duration.ofMillis(10), Duration.ofMillis(100), 0.2);
+
+    assertEquals(
+        7,
+        RestartSource.withBackoff(settings, sourceFactory)
+            .take(1)
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptAsyncFunctionsReturningCompletionStagesOfSubtypes() throws Exception {
+    // async functions may complete with a subtype of the element type of the resulting stream
+    final Function<Integer, CompletableFuture<Integer>> twice =
+        i -> CompletableFuture.completedFuture(i * 2);
+    final Function2<Number, Number, CompletableFuture<Integer>> sum =
+        (acc, n) -> CompletableFuture.completedFuture(acc.intValue() + n.intValue());
+
+    final Number result =
+        Source.from(List.of(1, 2, 3))
+            .<Number>mapAsync(2, twice)
+            .<Number>foldAsync(0, sum)
+            .runWith(Sink.head(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    assertEquals(12, result.intValue());
+  }
+
+  @Test
+  public void mustAcceptGraphsOfNarrowerAndWiderElementTypes() throws Exception {
+    // sources of a subtype can be combined in, and flows and sinks of a supertype can consume
+    final Source<Integer, NotUsed> integers = Source.from(List.of(1, 2));
+    final Source<Double, NotUsed> doubles = Source.single(3.0);
+    final Flow<Object, String, NotUsed> describe = Flow.fromFunction(Object::toString);
+    final Sink<Object, CompletionStage<List<Object>>> collect = Sink.seq();
+
+    final Source<Number, NotUsed> numbers = Source.<Number>empty().concat(integers).merge(doubles);
+
+    assertEquals(
+        List.of("1", "2", "3.0"),
+        numbers
+            .via(describe)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS)
+            .stream()
+            .sorted()
+            .collect(Collectors.toList()));
+    assertEquals(
+        3, numbers.runWith(collect, system).toCompletableFuture().get(3, TimeUnit.SECONDS).size());
+  }
+
+  @Test
+  public void mustAcceptFlowsEmittingASubtypeOfTheResultingElementType() throws Exception {
+    // a flow emitting a subtype can be used where a wider output element type is expected
+    final Flow<Integer, Integer, NotUsed> doubled = Flow.fromFunction(i -> i * 2);
+    final Source<Number, NotUsed> numbers =
+        Source.from(List.of(1, 2)).<Number, NotUsed>via(doubled);
+    final Flow<Integer, Number, NotUsed> asNumbers = Flow.fromGraph(doubled);
+
+    assertEquals(
+        List.of(2, 4),
+        numbers.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertEquals(
+        List.of(6),
+        Source.single(3)
+            .via(asNumbers)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustAcceptFunctionsReturningOptionalsAndIterablesOfSubtypes() throws Exception {
+    // functions may return an Optional or Iterable of a subtype of the resulting element type
+    final Function<Integer, Optional<Integer>> evenOnly =
+        i -> i % 2 == 0 ? Optional.of(i) : Optional.empty();
+    final Function<Number, List<Integer>> twice = n -> List.of(n.intValue(), n.intValue());
+
+    assertEquals(
+        List.of(2, 2, 4, 4),
+        Source.from(List.of(1, 2, 3, 4))
+            .<Number>mapOption(evenOnly)
+            .<Number>mapConcat(twice)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS));
   }
 }

@@ -16,15 +16,14 @@ package org.apache.pekko.stream.impl
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
-import pekko.actor.{ Actor, ActorRef, Terminated }
+import pekko.actor.ActorRef
 import pekko.annotation.InternalApi
 
-import org.reactivestreams.{ Publisher, Subscriber }
 import org.reactivestreams.Subscription
+import org.reactivestreams.{ Publisher, Subscriber }
 
 /**
  * INTERNAL API
@@ -58,7 +57,7 @@ import org.reactivestreams.Subscription
   // SubscribePending message. The AtomicReference is set to null by the shutdown method, which is
   // called by the actor from postStop. Pending (unregistered) subscription attempts are denied by
   // the shutdown method. Subscription attempts after shutdown can be denied immediately.
-  private val pendingSubscribers = new AtomicReference[immutable.Seq[Subscriber[? >: T]]](Nil)
+  private val pendingSubscribers = new AtomicReference[Seq[Subscriber[? >: T]]](Nil)
 
   protected val wakeUpMsg: Any = SubscribePending
 
@@ -79,7 +78,7 @@ import org.reactivestreams.Subscription
     doSubscribe()
   }
 
-  def takePendingSubscribers(): immutable.Seq[Subscriber[? >: T]] = {
+  def takePendingSubscribers(): Seq[Subscriber[? >: T]] = {
     val pending = pendingSubscribers.getAndSet(Nil)
     if (pending eq null) Nil else pending.reverse
   }
@@ -119,29 +118,4 @@ import org.reactivestreams.Subscription
     extends Subscription {
   override def request(elements: Long): Unit = impl ! RequestMore(this, elements)
   override def cancel(): Unit = impl ! Cancel(this)
-}
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] class ActorSubscriptionWithCursor[T](_impl: ActorRef, _subscriber: Subscriber[? >: T])
-    extends ActorSubscription[T](_impl, _subscriber)
-    with SubscriptionWithCursor[T]
-
-/**
- * INTERNAL API
- */
-@InternalApi private[pekko] trait SoftShutdown { this: Actor =>
-  def softShutdown(): Unit = {
-    val children = context.children
-    if (children.isEmpty) {
-      context.stop(self)
-    } else {
-      context.children.foreach(context.watch)
-      context.become {
-        case Terminated(_) => if (context.children.isEmpty) context.stop(self)
-        case _             => // ignore all the rest, we’re practically dead
-      }
-    }
-  }
 }

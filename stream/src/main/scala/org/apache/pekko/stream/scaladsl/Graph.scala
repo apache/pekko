@@ -23,11 +23,12 @@ import scala.util.control.{ NoStackTrace, NonFatal }
 
 import org.apache.pekko
 import pekko.NotUsed
+import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
-import pekko.stream._
 import pekko.stream.ActorAttributes.SupervisionStrategy
-import pekko.stream.impl._
+import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
+import pekko.stream.impl._
 import pekko.stream.impl.fusing.GraphStages
 import pekko.stream.scaladsl.Partition.PartitionOutOfBoundsException
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
@@ -85,8 +86,8 @@ object Merge {
 }
 
 /**
- * Merge several streams, taking elements as they arrive from input streams
- * (picking randomly when several have elements ready).
+ * Merge several streams, emitting available elements from the inputs.
+ * The relative order of elements from different inputs is not guaranteed.
  *
  * '''Emits when''' one of the inputs has an element available
  *
@@ -766,12 +767,10 @@ object WireTap {
 }
 
 /**
- * Fan-out the stream to two output streams - a 'main' and a 'tap' one. Each incoming element is emitted
- * to the 'main' output; elements are also emitted to the 'tap' output if there is demand;
- * otherwise they are dropped.
+ * Sends each incoming element to the main output and, if it has demand, to the tap output.
+ * While the tap has no demand, the junction keeps only the latest element for a later pull.
  *
- * '''Emits when''' element is available and demand exists from the 'main' output; the element will
- * also be sent to the 'tap' output if there is demand.
+ * '''Emits when''' an element is available and the main output has demand
  *
  * '''Backpressures when''' the 'main' output backpressures
  *
@@ -958,7 +957,7 @@ final class Partition[T](val outputPorts: Int, val partitioner: T => Int, val ea
                   else if (outPendingElem != null && idx == outPendingIdx) {
                     outPendingElem = null
                     if (isClosed(in))
-                      cancelStage(cause)
+                      completeStage()
                     else if (!hasBeenPulled(in))
                       pull(in)
                   }
@@ -988,11 +987,9 @@ object Balance {
 }
 
 /**
- * Fan-out the stream to several streams. Each upstream element is emitted to the first available downstream consumer.
- * It will not shut down until the subscriptions
- * for at least two downstream subscribers have been established.
+ * Each upstream element is emitted to the first available downstream consumer.
  *
- * A `Balance` has one `in` port and 2 or more `out` ports.
+ * A `Balance` has one `in` port and one or more `out` ports.
  *
  * '''Emits when''' any of the outputs stops backpressuring; emits the element to the first available output
  *
@@ -1130,7 +1127,8 @@ object ZipLatest {
  * '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
  * *   available on either of the inputs
  *
- * '''Backpressures when''' downstream backpressures
+ * '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+ * an input that has supplied a value while it waits for another input's first value.
  *
  * '''Completes when''' any upstream completes if `eagerComplete` is enabled or wait for all upstreams to complete
  *
@@ -1164,11 +1162,7 @@ object ZipWith extends ZipWithApply
 
 /**
  * Combine the elements of multiple streams into a stream of combined elements using a combiner function,
- * picking always the latest of the elements of each source. The combined stream completes immediately if
- * some upstreams have already completed while some upstreams did not emitted any value yet.
- * If all upstreams produced some value and the optional parameter `eagerComplete` is true (default),
- * the combined stream completes when any of the upstreams completes, otherwise, the combined stream
- * will wait for all upstreams to complete.
+ * picking always the latest of the elements of each source.
  *
  * No element is emitted until at least one element from each Source becomes available. Whenever a new
  * element appears, the zipping function is invoked with a tuple containing the new element
@@ -1177,9 +1171,12 @@ object ZipWith extends ZipWithApply
  *   '''Emits when''' all of the inputs have at least an element available, and then each time an element becomes
  *   available on either of the inputs
  *
- *   '''Backpressures when''' downstream backpressures
+ *   '''Backpressures when''' downstream backpressures. Even with downstream demand, the stage may stop pulling
+ *   an input that has supplied a value while it waits for another input's first value.
  *
- *   '''Completes when''' any of the upstreams completes
+ *   '''Completes when''' an upstream completes without ever emitting an element. Otherwise, the first upstream
+ *   completion ends the stream if `eagerComplete` is true (the default), or the last if it is false.
+ *   If a combination is pending, it is emitted before completion.
  *
  *   '''Cancels when''' downstream cancels
  */
@@ -1190,13 +1187,13 @@ object ZipLatestWith extends ZipLatestWithApply
  *
  * An `Unzip` has one `in` port and one `left` and one `right` output port.
  *
- * '''Emits when''' all of the outputs stop backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressure
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object Unzip {
 
@@ -1211,13 +1208,13 @@ object Unzip {
  *
  * An `Unzip` has one `in` port and one `left` and one `right` output port.
  *
- * '''Emits when''' all of the outputs stop backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressure
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 final class Unzip[A, B]() extends UnzipWith2[(A, B), A, B](ConstantFun.scalaIdentityFunction) {
   override def toString = "Unzip"
@@ -1226,13 +1223,13 @@ final class Unzip[A, B]() extends UnzipWith2[(A, B), A, B](ConstantFun.scalaIden
 /**
  * Transforms each element of input stream into multiple streams using a splitter function.
  *
- * '''Emits when''' all of the outputs stop backpressuring and there is an input element available
+ * '''Emits when''' an input element is available and every open output has demand
  *
- * '''Backpressures when''' any of the outputs backpressure
+ * '''Backpressures when''' any open output lacks demand
  *
  * '''Completes when''' upstream completes
  *
- * '''Cancels when''' any downstream cancels
+ * '''Cancels when''' the last open output cancels
  */
 object UnzipWith extends UnzipWithApply
 
@@ -1257,7 +1254,7 @@ object ZipN {
  *
  * '''Cancels when''' downstream cancels
  */
-final class ZipN[A](n: Int) extends ZipWithN[A, immutable.Seq[A]](ConstantFun.scalaIdentityFunction)(n) {
+final class ZipN[A](n: Int) extends ZipWithN[A, Seq[A]](ConstantFun.scalaIdentityFunction)(n) {
   override def initialAttributes = DefaultAttributes.zipN
   override def toString = "ZipN"
 }
@@ -1267,7 +1264,7 @@ object ZipWithN {
   /**
    * Create a new `ZipWithN`.
    */
-  def apply[A, O](zipper: immutable.Seq[A] => O)(n: Int) = new ZipWithN[A, O](zipper)(n)
+  def apply[A, O](zipper: Seq[A] => O)(n: Int) = new ZipWithN[A, O](zipper)(n)
 }
 
 /**
@@ -1289,7 +1286,7 @@ object ZipWithN {
  * the stream fails. If the supervision decision is [[pekko.stream.Supervision.Resume]] or
  * [[pekko.stream.Supervision.Restart]] the zipped element is dropped and the stream continues.
  */
-class ZipWithN[A, O](zipper: immutable.Seq[A] => O)(n: Int) extends GraphStage[UniformFanInShape[A, O]] {
+class ZipWithN[A, O](zipper: Seq[A] => O)(n: Int) extends GraphStage[UniformFanInShape[A, O]] {
   override def initialAttributes = DefaultAttributes.zipWithN
   override val shape = new UniformFanInShape[A, O](n)
   def out: Outlet[O] = shape.out
@@ -1685,15 +1682,15 @@ object GraphDSL extends GraphApply {
    * Creates a new [[Graph]] by importing the given graph list `graphs` and passing their [[Shape]]s
    * along with the [[GraphDSL.Builder]] to the given create function.
    */
-  def create[S <: Shape, IS <: Shape, Mat](graphs: immutable.Seq[Graph[IS, Mat]])(
-      buildBlock: GraphDSL.Builder[immutable.Seq[Mat]] => immutable.Seq[IS] => S): Graph[S, immutable.Seq[Mat]] = {
+  def create[S <: Shape, IS <: Shape, Mat](graphs: Seq[Graph[IS, Mat]])(
+      buildBlock: GraphDSL.Builder[Seq[Mat]] => Seq[IS] => S): Graph[S, Seq[Mat]] = {
     require(graphs.nonEmpty, "The input list must have one or more Graph elements")
     val builder = new GraphDSL.Builder
     val toList = (m1: Mat) => Seq(m1)
     val combine = (s: Seq[Mat], m2: Mat) => s :+ m2
     val sListH = builder.add(graphs.head, toList)
     val sListT = graphs.tail.map(g => builder.add(g, combine))
-    val s = buildBlock(builder)(immutable.Seq(sListH) ++ sListT)
+    val s = buildBlock(builder)(Seq(sListH) ++ sListT)
 
     new GenericGraph(s, builder.result(s))
   }
@@ -1715,11 +1712,17 @@ object GraphDSL extends GraphApply {
       } catch {
         case NonFatal(ex) =>
           if (!traversalBuilderInProgress.isUnwired(from))
-            throw new IllegalArgumentException(s"[${from.s}] is already connected")
+            throw unavailablePort(from.s)
           else if (!traversalBuilderInProgress.isUnwired(to))
-            throw new IllegalArgumentException(s"[${to.s}] is already connected")
+            throw unavailablePort(to.s)
           else throw ex
       }
+
+    // The traversal tracks free ports, not whether a missing port was ever added to this builder.
+    private def unavailablePort(name: String): IllegalArgumentException =
+      new IllegalArgumentException(
+        s"[$name] is already connected or does not belong to this builder. " +
+        "Wire each port once, using the shape returned by builder.add(...) or supplied by the graph factory.")
 
     /**
      * Import a graph into this module, performing a deep copy, discarding its
@@ -1841,7 +1844,8 @@ object GraphDSL extends GraphApply {
       else junction.in(n)
     }
 
-    sealed trait CombinerBase[+T] extends Any {
+    /** Not for user extension */
+    @DoNotInherit sealed trait CombinerBase[+T] extends Any {
       def importAndGetPort(b: Builder[?]): Outlet[T @uncheckedVariance]
 
       def ~>[U >: T](to: Inlet[U])(implicit b: Builder[?]): Unit =
@@ -1884,7 +1888,8 @@ object GraphDSL extends GraphApply {
         b.addEdge(importAndGetPort(b), to.in)
     }
 
-    sealed trait ReverseCombinerBase[T] extends Any {
+    /** Not for user extension */
+    @DoNotInherit sealed trait ReverseCombinerBase[T] extends Any {
       def importAndGetPortReverse(b: Builder[?]): Inlet[T]
 
       def <~[U <: T](from: Outlet[U])(implicit b: Builder[?]): Unit =

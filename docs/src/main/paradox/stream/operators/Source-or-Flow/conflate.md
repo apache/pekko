@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # conflate
 
 Allow for a slower downstream by passing incoming elements and a summary into an aggregate function as long as there is backpressure.
@@ -15,6 +24,8 @@ Allow for a slower downstream by passing incoming elements and a summary into an
 Allow for a slower downstream by passing incoming elements and a summary into an aggregate function as long as
 there is backpressure. The summary value must be of the same type as the incoming elements, for example the sum or
 average of incoming numbers, if aggregation should lead to a different type `conflateWithSeed` can be used:
+
+![conflate marble diagram](../../../images/operators/conflate.svg)
 
 ## Example
 

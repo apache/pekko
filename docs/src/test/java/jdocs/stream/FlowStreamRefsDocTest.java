@@ -155,11 +155,11 @@ public class FlowStreamRefsDocTest extends AbstractJavaTest {
         FiniteDuration timeout = FiniteDuration.create(5, TimeUnit.SECONDS);
         Attributes timeoutAttributes = StreamRefAttributes.subscriptionTimeout(timeout);
 
-        // configuring Sink.sourceRef (notice that we apply the attributes to the Sink!):
+        // Configure the subscription timeout on the Sink returned by StreamRefs.sourceRef():
         Source.repeat("hello")
             .runWith(StreamRefs.<String>sourceRef().addAttributes(timeoutAttributes), mat);
 
-        // configuring SinkRef.source:
+        // Configure the subscription timeout on the Source returned by StreamRefs.sinkRef():
         StreamRefs.<String>sinkRef()
             .addAttributes(timeoutAttributes)
             .runWith(Sink.<String>ignore(), mat); // not very interesting sink, just an example

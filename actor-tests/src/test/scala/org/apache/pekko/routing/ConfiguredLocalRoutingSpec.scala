@@ -20,15 +20,15 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.ConfigurationException
-import pekko.actor.{ Actor, ActorRef, Deploy, Props }
 import pekko.actor.ActorPath
 import pekko.actor.ActorSystem
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.UnstartedCell
+import pekko.actor.{ Actor, ActorRef, Deploy, Props }
 import pekko.pattern.gracefulStop
-import pekko.testkit.{ DefaultTimeout, ImplicitSender, PekkoSpec }
 import pekko.testkit.TestActors.echoActorProps
 import pekko.testkit.TestProbe
+import pekko.testkit.{ DefaultTimeout, ImplicitSender, PekkoSpec }
 
 import com.typesafe.config.Config
 
@@ -127,7 +127,7 @@ class ConfiguredLocalRoutingSpec
     case _ => throw new IllegalArgumentException(s"Unexpected actorref $ref")
   }
 
-  def collectRouteePaths(probe: TestProbe, router: ActorRef, n: Int): immutable.Seq[ActorPath] = {
+  def collectRouteePaths(probe: TestProbe, router: ActorRef, n: Int): Seq[ActorPath] = {
     for (i <- 1 to n) yield {
       val msg = i.toString
       router.tell(msg, probe.ref)

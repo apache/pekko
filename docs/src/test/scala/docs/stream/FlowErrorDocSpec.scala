@@ -14,10 +14,12 @@
 package docs.stream
 
 import scala.concurrent.Await
-import org.apache.pekko.stream.Supervision
-import org.apache.pekko.stream.scaladsl._
-import org.apache.pekko.testkit.PekkoSpec
-import org.apache.pekko.stream.ActorAttributes
+import org.apache.pekko
+import pekko.stream.Supervision
+import pekko.stream.scaladsl._
+import pekko.testkit.PekkoSpec
+import pekko.stream.{ ActorAttributes, TooManySubstreamsOpenException }
+
 import scala.concurrent.duration._
 
 class FlowErrorDocSpec extends PekkoSpec {
@@ -53,6 +55,24 @@ class FlowErrorDocSpec extends PekkoSpec {
     // #resume
 
     Await.result(result, 3.seconds) should be(228)
+  }
+
+  "resume only at the groupBy substream limit" in {
+    // #groupBy-limit
+    val decider: Supervision.Decider = {
+      case _: TooManySubstreamsOpenException => Supervision.Resume
+      case _                                 => Supervision.Stop
+    }
+
+    val result = Source(List("A1", "B1", "A2"))
+      .groupBy(1, _.head)
+      .mergeSubstreams
+      .withAttributes(ActorAttributes.supervisionStrategy(decider))
+      .runWith(Sink.seq)
+    // #groupBy-limit
+
+    result.futureValue shouldBe Seq("A1", "A2")
+    decider(new IllegalArgumentException("invalid key")) shouldBe Supervision.Stop
   }
 
   "demonstrate resume section" in {

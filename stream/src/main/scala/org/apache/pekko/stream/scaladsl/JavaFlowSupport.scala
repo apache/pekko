@@ -24,7 +24,7 @@ import pekko.stream.scaladsl
 
 /**
  * Provides support for `java.util.concurrent.Flow.*` interfaces which mirror the Reactive Streams
- * interfaces from `org.reactivestreams`. See: [http://www.reactive-streams.org/](reactive-streams.org).
+ * interfaces from `org.reactivestreams`. See <a href="https://www.reactive-streams.org/">Reactive Streams</a>.
  */
 object JavaFlowSupport {
   import JavaFlowAndRsConverters.Implicits._
@@ -70,14 +70,17 @@ object JavaFlowSupport {
   object Flow {
 
     /**
-     * Creates a Flow from a Reactive Streams [[org.reactivestreams.Processor]]
+     * Creates a flow from a JDK
+     * <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Flow.Processor.html">Flow.Processor</a>.
      */
     def fromProcessor[I, O](processorFactory: () => juc.Flow.Processor[I, O]): Flow[I, O, NotUsed] = {
       fromProcessorMat(() => (processorFactory(), NotUsed))
     }
 
     /**
-     * Creates a Flow from a Reactive Streams [[java.util.concurrent.Flow.Processor]] and returns a materialized value.
+     * Creates a flow from a JDK
+     * <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Flow.Processor.html">Flow.Processor</a>
+     * and returns a materialized value.
      */
     def fromProcessorMat[I, O, M](processorFactory: () => (juc.Flow.Processor[I, O], M)): Flow[I, O, M] =
       scaladsl.Flow.fromProcessorMat { () =>
@@ -115,12 +118,12 @@ object JavaFlowSupport {
     /**
      * A `Sink` that materializes into a [[java.util.concurrent.Flow.Publisher]].
      *
-     * If `fanout` is `WITH_FANOUT`, the materialized `Publisher` will support multiple `Subscriber`s and
+     * If `fanout` is `true`, the materialized `Publisher` will support multiple `Subscriber`s and
      * the size of the `inputBuffer` configured for this operator becomes the maximum number of elements that
      * the fastest [[java.util.concurrent.Flow.Subscriber]] can be ahead of the slowest one before slowing
      * the processing down due to back pressure.
      *
-     * If `fanout` is `WITHOUT_FANOUT` then the materialized `Publisher` will only support a single `Subscriber` and
+     * If `fanout` is `false` then the materialized `Publisher` will only support a single `Subscriber` and
      * reject any additional `Subscriber`s.
      */
     final def asPublisher[T](fanout: Boolean): Sink[T, juc.Flow.Publisher[T]] =

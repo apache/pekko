@@ -16,6 +16,8 @@ package org.apache.pekko.remote.artery
 import org.apache.pekko
 import pekko.actor.Actor
 import pekko.remote.RARP
+import pekko.remote.artery.aeron.ArteryAeronUdpTransport
+import pekko.remote.testkit.MultiNodeSpec
 import pekko.serialization.jackson.CborSerializable
 import pekko.testkit.SocketUtil
 
@@ -29,8 +31,17 @@ object UdpPortActor {
 class UdpPortActor extends Actor {
   import UdpPortActor._
 
-  val port =
-    SocketUtil.temporaryServerAddress(RARP(context.system).provider.getDefaultAddress.host.get, udp = true).getPort
+  val port = {
+    val provider = RARP(context.system).provider
+    // The test stream uses its own media driver. It cannot share Artery's UDP socket.
+    val remotingPort = provider.transport match {
+      case aeron: ArteryAeronUdpTransport => aeron.bindAddress.address.port
+      case _                              => None
+    }
+    MultiNodeSpec.udpPort.filter(p => p != 0 && !remotingPort.contains(p)).getOrElse {
+      SocketUtil.temporaryServerAddress(provider.getDefaultAddress.host.get, udp = true).getPort
+    }
+  }
 
   def receive = {
     case GetUdpPort => sender() ! port

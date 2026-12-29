@@ -13,21 +13,24 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import scala.collection.immutable
-import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 
 import org.apache.pekko
 import pekko.Done
-import pekko.stream.KillSwitches
 import pekko.stream.ThrottleMode
 import pekko.stream.impl.ActorPublisher
+import pekko.stream.stage.{ GraphStage, GraphStageLogic }
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
+import pekko.stream.{ Attributes, Inlet, KillSwitches, Materializer, SinkShape }
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
 
@@ -84,20 +87,40 @@ class HubSpec extends StreamSpec {
       result.futureValue.sorted should ===(1 to 5)
     }
 
-    "notify new producers if consumer cancels after a few elements" in {
-      val (sink, result) = MergeHub.source[Int](16).take(5).toMat(Sink.seq)(Keep.both).run()
-      val upstream1 = TestPublisher.probe[Int]()
-      val upstream2 = TestPublisher.probe[Int]()
+    "notify new producers and release producer demand after consumer cancellation" in {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new MergeHub[Int](16) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
 
-      Source.fromPublisher(upstream1).runWith(sink)
-      for (i <- 1 to 5) upstream1.sendNext(i)
+      assertAllStagesStopped {
+        val ((sink, _), result) = Source.fromGraph(hub).take(5).toMat(Sink.seq)(Keep.both).run()
+        val first = TestPublisher.probe[Int]()
+        val second = TestPublisher.probe[Int]()
 
-      upstream1.expectCancellation()
-      result.futureValue.sorted should ===(1 to 5)
+        Source.fromPublisher(first).runWith(sink)
+        Source.fromPublisher(second).runWith(sink)
+        for (i <- 1 to 3) first.sendNext(i)
+        for (i <- 4 to 5) second.sendNext(i)
 
-      Source.fromPublisher(upstream2).runWith(sink)
+        result.futureValue.sorted should ===(1 to 5)
+        first.expectCancellation()
+        second.expectCancellation()
 
-      upstream2.expectCancellation()
+        val late = TestPublisher.probe[Int]()
+        Source.fromPublisher(late).runWith(sink)
+        late.expectCancellation()
+      }
+
+      // Inspect only after the actor has stopped, without adding an accessor to the stage.
+      val logic = materializedLogic.future.futureValue
+      val field = logic.getClass.getDeclaredField("demands")
+      field.setAccessible(true)
+      field.get(logic).asInstanceOf[scala.collection.mutable.LongMap[?]].nonEmpty shouldBe false
     }
 
     "respect buffer size" in {
@@ -151,6 +174,93 @@ class HubSpec extends StreamSpec {
       expectMsg(7)
 
       sub.cancel()
+    }
+
+    "apply maxTotalBufferSize only at admission" in pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+      val downstream = TestSubscriber.manualProbe[Int]()
+      val sink = Sink.fromSubscriber(downstream).runWith(
+        MergeHub.source[Int](perProducerBufferSize = 5, maxTotalBufferSize = 3))
+      val sub = downstream.expectSubscription()
+      val fourth = Promise[Option[(Int, Int)]]()
+      val fifth = Promise[Option[(Int, Int)]]()
+
+      def expectRejected(): Unit = {
+        val producer = TestPublisher.probe[Int]()
+        Source.fromPublisher(producer).runWith(sink)
+        producer.expectCancellation()
+      }
+
+      try {
+        // Keep the producer fused with the hub sink: it pulls again only after enqueueing the previous element.
+        Source.unfoldAsync[Int, Int](1) {
+          case 4 =>
+            testActor ! "ready for 4"
+            fourth.future
+          case 5 =>
+            testActor ! "ready for 5"
+            fifth.future
+          case n => Future.successful(Some((n + 1, n)))
+        }.runWith(sink)
+
+        // With no downstream demand, three elements are buffered. The admitted producer still has credit.
+        expectMsg("ready for 4")
+        expectRejected()
+        fourth.success(Some((5, 4)))
+        expectMsg("ready for 5")
+        expectRejected() // four buffered
+
+        sub.request(1)
+        downstream.expectNext(1)
+        expectRejected() // back at the threshold
+        sub.request(1)
+        downstream.expectNext(2)
+
+        // A new producer can enqueue 99 while 3 and 4 are still buffered.
+        Source.unfold(false) {
+          case false => Some((true, 99))
+          case true  =>
+            testActor ! "accepted 99"
+            None
+        }.runWith(sink)
+        expectMsg("accepted 99")
+        fifth.success(None)
+
+        sub.request(3)
+        val remaining = downstream.expectNextN(3)
+        remaining should contain theSameElementsAs (List(3, 4, 99))
+        remaining.indexOf(3) should be < remaining.indexOf(4)
+      } finally {
+        sub.cancel()
+        fourth.trySuccess(None)
+        fifth.trySuccess(None)
+      }
+    }
+
+    "allow new and existing producers after draining the buffer" in {
+      pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+        val downstream = TestSubscriber.manualProbe[Int]()
+        val sink = Sink.fromSubscriber(downstream).runWith(MergeHub.source[Int](4, 3))
+        val sub = downstream.expectSubscription()
+
+        try {
+          val existing = TestPublisher.probe[Int]()
+          Source.fromPublisher(existing).runWith(sink)
+          for (i <- 1 to 4) existing.sendNext(i)
+          sub.request(4)
+          downstream.expectNext(1, 2, 3, 4)
+
+          // The original producer needs replenished credit to deliver a fifth element.
+          existing.sendNext(5)
+          sub.request(1)
+          downstream.expectNext(5)
+
+          val joining = TestPublisher.probe[Int]()
+          Source.fromPublisher(joining).runWith(sink)
+          joining.sendNext(6)
+          sub.request(1)
+          downstream.expectNext(6)
+        } finally sub.cancel()
+      }
     }
 
     "work with long streams" in {
@@ -210,7 +320,7 @@ class HubSpec extends StreamSpec {
     }
 
     "work with different producers separated over time" in {
-      val downstream = TestSubscriber.probe[immutable.Seq[Int]]()
+      val downstream = TestSubscriber.probe[Seq[Int]]()
       val sink = MergeHub.source[Int](16).grouped(100).toMat(Sink.fromSubscriber(downstream))(Keep.left).run()
 
       Source(1 to 100).runWith(sink)
@@ -375,17 +485,35 @@ class HubSpec extends StreamSpec {
       Await.result(resultTwo, 3.seconds.dilated) should be(1 to 10)
     }
 
-    "broadcast all elements to all consumers with hot upstream even some subscriber unsubscribe" in {
-      val broadcast = Source(1 to 10).runWith(BroadcastHub.sink[Int](2, 256))
-      val sub = broadcast.runWith(TestSink.apply())
-      sub.request(1)
-      Thread.sleep(1000)
-      sub.cancel()
-      val resultOne = broadcast.runWith(Sink.seq) // nothing happening yet
-      val resultTwo = broadcast.runWith(Sink.seq) // nothing happening yet
+    "wait for two live consumers after an earlier consumer cancels" in {
+      import pekko.stream.ActorAttributes
+      import pekko.testkit.CallingThreadDispatcher
 
-      Await.result(resultOne, 3.seconds.dilated) should be(1 to 10)
-      Await.result(resultTwo, 3.seconds.dilated) should be(1 to 10)
+      // Use one calling-thread materializer for the hub and all consumers. This lets
+      // cancellation reach the hub before the next consumer registers.
+      val mat = Materializer(system, ActorAttributes.dispatcher(CallingThreadDispatcher.Id))
+      try {
+        // A fused map observes the hot source only when the hub pulls.
+        val firstElement = Promise[Int]()
+        val broadcast = Source(1 to 10)
+          .map { n =>
+            firstElement.trySuccess(n)
+            n
+          }
+          .runWith(BroadcastHub.sink[Int](2, 256))(mat)
+
+        val sub = broadcast.runWith(TestSink[Int]())(mat)
+        sub.request(1)
+        sub.cancel()
+
+        val resultOne = broadcast.runWith(Sink.seq)(mat)
+        firstElement.isCompleted shouldBe false
+
+        val resultTwo = broadcast.runWith(Sink.seq)(mat)
+        Await.result(resultOne, 3.seconds.dilated) should be(1 to 10)
+        Await.result(resultTwo, 3.seconds.dilated) should be(1 to 10)
+        firstElement.isCompleted shouldBe true
+      } finally mat.shutdown()
     }
 
     "send the same prefix to consumers attaching around the same time if one cancels earlier" in {
@@ -402,9 +530,22 @@ class HubSpec extends StreamSpec {
     }
 
     "ensure that subsequent consumers see subsequent elements without gap" in {
-      val source = Source(1 to 20).runWith(BroadcastHub.sink(8))
-      source.take(10).runWith(Sink.seq).futureValue should ===(1 to 10)
-      source.take(10).runWith(Sink.seq).futureValue should ===(11 to 20)
+      val bufferSize = 8
+      val firstCount = 10
+      val headAdvanced = Promise[Done]()
+      val source = Source(1 to 20)
+        .map { n =>
+          // Keep this map fused with the hub: it cannot pull element 18 until
+          // it has advanced past the first ten elements.
+          if (n == firstCount + bufferSize) headAdvanced.success(Done)
+          n
+        }
+        .runWith(BroadcastHub.sink(bufferSize))
+
+      source.take(firstCount).runWith(Sink.seq).futureValue should ===(1 to 10)
+      // The first sink can complete before the hub has seen its final offset.
+      headAdvanced.future.futureValue should ===(Done)
+      source.runWith(Sink.seq).futureValue should ===(11 to 20)
     }
 
     "send the same elements to consumers of different speed attaching around the same time" in {
@@ -559,6 +700,82 @@ class HubSpec extends StreamSpec {
       }
     }
 
+    def checkConsumerRelease(stopOwnerBeforeDrain: Boolean): Unit = {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new BroadcastHub[Int](2, 8) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
+      val owner = Materializer(system)
+      val monitor = pekko.testkit.TestProbe()
+      val supervisor = owner.supervisor
+      monitor.watch(supervisor)
+
+      def consume(): Source[Int, pekko.NotUsed] = {
+        val source = Source.single(7).runWith(Sink.fromGraph(hub))(owner)
+        val slow = source.runWith(TestSink[Int]()).request(1)
+        val fast = source.runWith(TestSink[Int]()).request(2)
+        // The hub has published the completion marker, but the slow consumer has no demand left.
+        fast.expectNext(7).expectComplete()
+        slow.expectNext(7)
+        if (stopOwnerBeforeDrain) owner.shutdown() else slow.request(1)
+        slow.expectComplete()
+        source
+      }
+
+      try {
+        val source = assertAllStagesStopped {
+          if (stopOwnerBeforeDrain) consume()
+          else assertAllStagesStopped { consume() }(owner)
+        }
+        if (!stopOwnerBeforeDrain) owner.shutdown()
+        monitor.expectTerminated(supervisor)
+        assertAllStagesStopped {
+          source.runWith(TestSink[Int]()).request(1).expectComplete()
+        }
+
+        // Inspect the wheel only after the owner and the consumers have stopped.
+        val logic = materializedLogic.future.futureValue
+        val field = logic.getClass.getDeclaredField("consumerWheel")
+        field.setAccessible(true)
+        val wheel = field.get(logic).asInstanceOf[Array[scala.collection.mutable.LongMap[?]]]
+        wheel.iterator.filter(_ ne null).flatMap(_.keysIterator).toList shouldBe empty
+      } finally if (!owner.isShutdown) owner.shutdown()
+    }
+
+    "release registrations after both consumers drain" in {
+      checkConsumerRelease(stopOwnerBeforeDrain = false)
+    }
+
+    "release registrations when the owner stops after upstream completion" in {
+      checkConsumerRelease(stopOwnerBeforeDrain = true)
+    }
+
+    "notify consumers when hub materializer is shut down" in {
+      val hubMat = Materializer(system)
+      val upstream = TestPublisher.probe[Int]()
+      val source = Source.fromPublisher(upstream).runWith(BroadcastHub.sink(8))(hubMat)
+
+      val downstream = TestSubscriber.probe[Int]()
+      source.runWith(Sink.fromSubscriber(downstream))
+
+      downstream.request(1)
+      upstream.expectRequest()
+
+      upstream.sendNext(1)
+      downstream.expectNext(1)
+
+      hubMat.shutdown()
+
+      // The consumer must be notified (not left hanging), which is the fix for #3345.
+      // The signal is an error because the SubSink output boundary failure
+      // arrives before the postStop completion callback.
+      downstream.expectError()
+    }
+
     "handle cancelled Sink" in {
       val in = TestPublisher.probe[Int]()
       val hubSource = Source.fromPublisher(in).runWith(BroadcastHub.sink(4))
@@ -693,6 +910,20 @@ class HubSpec extends StreamSpec {
       val result2 = source.runWith(Sink.seq)
       result1.futureValue should ===(0 to 8 by 2)
       result2.futureValue should ===(1 to 9 by 2)
+    }
+
+    "keep routing to a drain alongside a worker" in {
+      val source = Source(0 until 6)
+        .runWith(PartitionHub.sink((size, job) => job % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+      val discarded = Vector.newBuilder[Int]
+      val drain = source.map { job =>
+        discarded += job
+        job
+      }.runWith(Sink.ignore)
+      val worker = source.runWith(Sink.seq)
+
+      val (_, received) = Await.result(drain.zip(worker), 3.seconds.dilated)
+      Set(discarded.result(), received.toVector) should ===(Set(Vector(0, 2, 4), Vector(1, 3, 5)))
     }
 
     "be able to use as round-robin router" in {
@@ -903,6 +1134,22 @@ class HubSpec extends StreamSpec {
       source.runWith(Sink.seq).futureValue should ===(Nil)
     }
 
+    "complete a late consumer while an earlier consumer drains its queue" in {
+      pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped {
+        val hub = Source(0 to 3)
+          .runWith(PartitionHub.sink[Int]((size, elem) => elem % size, startAfterNrOfConsumers = 2, bufferSize = 8))
+        val slow = hub.runWith(TestSink[Int]())
+        val fast = hub.runWith(TestSink[Int]())
+
+        slow.request(1).expectNext(0)
+        // Seeing completion proves the hub has processed upstream finish. The slow queue still holds 2.
+        fast.request(3).expectNext(1, 3).expectComplete()
+
+        hub.runWith(TestSink[Int]()).ensureSubscription().expectComplete()
+        slow.request(2).expectNext(2).expectComplete()
+      }
+    }
+
     "remember completion for materialisations after completion" in {
 
       val (sourceProbe, source) =
@@ -944,6 +1191,194 @@ class HubSpec extends StreamSpec {
       val result2 = source.runWith(Sink.seq)
       result1.futureValue should ===((0 to 8 by 2).filterNot(_ == 4))
       result2.futureValue should ===((1 to 9 by 2).filterNot(_ == 3))
+    }
+
+    "release a waiting consumer after notifying it on hub shutdown" in assertAllStagesStopped {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val waiting = Promise[Done]()
+      val hub = new PartitionHub[Int](() => (info, _) => info.consumerIdByIdx(0), 1, 8) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+
+        override def createQueue() = new PartitionHub.Internal.PartitionQueueImpl {
+          private var offered = false
+
+          override def offer(id: Long, elem: Any): Unit = {
+            super.offer(id, elem)
+            offered = true
+          }
+
+          override def nonEmpty(id: Long): Boolean = {
+            val result = super.nonEmpty(id)
+            // Both queue checks and postStop run on the hub thread.
+            if (offered && !result) waiting.trySuccess(Done)
+            result
+          }
+        }
+      }
+
+      val hubMat = Materializer(system)
+      val supervisor = watch(hubMat.supervisor)
+      try {
+        val upstream = TestPublisher.probe[Int]()
+        val source = Source.fromPublisher(upstream).runWith(Sink.fromGraph(hub))(hubMat)
+        val downstream = source.runWith(TestSink[Int]()).request(4)
+        upstream.sendNext(23)
+        downstream.expectNext(23)
+        Await.result(waiting.future, 3.seconds.dilated)
+
+        hubMat.shutdown()
+        val cause = downstream.expectError()
+        expectTerminated(supervisor)
+        source.runWith(TestSink[Int]()).expectSubscriptionAndError(cause)
+
+        val logic = materializedLogic.future.futureValue
+        def read(name: String): AnyRef = {
+          val field = logic.getClass.getDeclaredField(name)
+          field.setAccessible(true)
+          field.get(logic)
+        }
+        val routing = read("consumerInfo").asInstanceOf[PartitionHub.ConsumerInfo]
+        val wakeups = read("needWakeup").asInstanceOf[scala.collection.mutable.LongMap[?]]
+        (routing.size, wakeups.size) should ===((0, 0))
+      } finally {
+        if (!hubMat.isShutdown) hubMat.shutdown()
+      }
+    }
+
+    // The first consumer is blocked while the hub registers it, and stops before it processes the hub's callback.
+    abstract class UninformedConsumer {
+      val upstream = TestPublisher.probe[Int]()
+      private val bothRegistered = Promise[Done]()
+      private val source = Source.fromPublisher(upstream).runWith(PartitionHub.statefulSink(
+        () =>
+          (info, _) =>
+            if (info.size == 1) info.consumerIdByIdx(0)
+            else {
+              // Drop elements until there is only one consumer.
+              bothRegistered.trySuccess(Done)
+              -1L
+            },
+        startAfterNrOfConsumers = 2, bufferSize = 8))
+
+      private val started = Promise[Done]()
+      val continue = new CountDownLatch(1)
+      source.runWith(Sink.fromGraph(new GraphStage[SinkShape[Int]] {
+        private val in = Inlet[Int]("BlockedSink.in")
+        override val shape: SinkShape[Int] = SinkShape(in)
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          setHandler(in, GraphStageLogic.IgnoreTerminateInput)
+          // Runs after `preStart` of the whole stream but before the hub's callback, which arrives later.
+          private val block = getAsyncCallback[Unit] { _ =>
+            started.success(Done)
+            continue.await(10.seconds.dilated.toMillis, TimeUnit.MILLISECONDS)
+            cancel(in)
+          }
+          override def preStart(): Unit = block.invoke(())
+        }
+      }))
+
+      def registerBoth(): TestSubscriber.Probe[Int] = {
+        Await.result(started.future, 3.seconds.dilated)
+        val downstream = source.runWith(TestSink[Int]()).request(1)
+        upstream.sendNext(0)
+        // The hub registers both consumers when it handles the registration of the second one.
+        Await.result(bothRegistered.future, 3.seconds.dilated)
+        downstream
+      }
+    }
+
+    "not count a consumer that stopped before it was registered" in assertAllStagesStopped {
+      val source = Source(0 until 20)
+        .runWith(PartitionHub.sink((size, elem) => elem % size, startAfterNrOfConsumers = 2, bufferSize = 4))
+
+      val cancelledMat = Materializer(system)
+      val cancelledSupervisor = watch(cancelledMat.supervisor)
+      source.runWith(Sink.cancelled)(cancelledMat)
+      cancelledMat.shutdown()
+      expectTerminated(cancelledSupervisor)
+
+      val result1 = source.runWith(Sink.seq)
+      val result2 = source.runWith(Sink.seq)
+      Await.result(result1.zip(result2), 3.seconds.dilated) should ===((0 to 18 by 2, 1 to 19 by 2))
+    }
+
+    "unregister a consumer that stopped before it learned that it was registered" in assertAllStagesStopped {
+      new UninformedConsumer {
+        try {
+          val downstream = registerBoth()
+          continue.countDown()
+          var elem = 0
+          awaitAssert {
+            elem += 1
+            upstream.sendNext(elem)
+            downstream.expectNext(100.millis)
+          }
+          downstream.cancel()
+          upstream.sendComplete()
+        } finally continue.countDown()
+      }
+    }
+
+    "complete when a consumer stopped after upstream before it learned that it was registered" in
+    assertAllStagesStopped {
+      new UninformedConsumer {
+        try {
+          val downstream = registerBoth()
+          upstream.sendComplete()
+          downstream.expectComplete()
+        } finally continue.countDown()
+      }
+    }
+
+    "forget a waiting consumer when it cancels" in assertAllStagesStopped {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new PartitionHub[Int](() => (info, _) => info.consumerIdByIdx(0), 1, 8) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
+      val upstream = TestPublisher.probe[Int]()
+      val source = Source.fromPublisher(upstream).runWith(Sink.fromGraph(hub))
+      val downstream = source.runWith(TestSink[Int]()).request(1)
+
+      val logic = materializedLogic.future.futureValue
+      val field = logic.getClass.getDeclaredField("needWakeup")
+      field.setAccessible(true)
+      val wakeups = field.get(logic).asInstanceOf[scala.collection.mutable.LongMap[?]]
+      awaitAssert(wakeups.size should ===(1))
+
+      downstream.cancel()
+      awaitAssert(wakeups.size should ===(0))
+      upstream.sendComplete()
+    }
+
+    "notify consumers when hub materializer is shut down" in {
+      val hubMat = Materializer(system)
+      val upstream = TestPublisher.probe[Int]()
+      val source = Source.fromPublisher(upstream).runWith(
+        PartitionHub.sink((size, elem) => elem % size, startAfterNrOfConsumers = 1, bufferSize = 8))(hubMat)
+
+      val downstream = TestSubscriber.probe[Int]()
+      source.runWith(Sink.fromSubscriber(downstream))
+
+      downstream.request(1)
+      upstream.expectRequest()
+
+      upstream.sendNext(0)
+      downstream.expectNext(0)
+
+      hubMat.shutdown()
+
+      // The consumer must be notified (not left hanging), which is the fix.
+      // The signal is an error because the SubSink output boundary failure
+      // arrives before the postStop completion callback.
+      downstream.expectError()
     }
 
   }

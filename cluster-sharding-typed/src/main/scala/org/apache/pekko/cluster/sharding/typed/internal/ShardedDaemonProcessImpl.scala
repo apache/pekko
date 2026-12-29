@@ -173,13 +173,21 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
         shardingBaseSettings.leaseSettings)
     }
 
+    // Compute the scale-state read policy once per daemon, not on each keep-alive.
+    val startWorker =
+      if (supportsRescale)
+        verifyRevisionBeforeStarting(
+          behaviorFactory,
+          ShardedDaemonProcessCoordinator.readConsistency(system, shardingSettings),
+          DistributedData(system).replicator,
+          stopMessage)
+      else behaviorFactory
+
     val entity = Entity(entityTypeKey) { ctx =>
       val decodedId = decodeEntityId(ctx.entityId, initialNumberOfProcesses = numberOfInstances)
       val sdContext =
         ShardedDaemonProcessContextImpl(decodedId.processNumber, decodedId.totalCount, name, decodedId.revision)
-      if (supportsRescale) verifyRevisionBeforeStarting(behaviorFactory)(sdContext)
-      else
-        behaviorFactory(sdContext)
+      startWorker(sdContext)
     }.withSettings(shardingSettings).withMessageExtractor(new MessageExtractor())
 
     val entityWithStop = stopMessage match {
@@ -213,7 +221,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       numberOfInstances: Int,
-      behaviorFactory: IntFunction[Behavior[T]]): Unit = {
+      behaviorFactory: IntFunction[? <: Behavior[T]]): Unit = {
     implicit val ct: ClassTag[T] = ClassTag(messageClass)
     init(name, numberOfInstances, n => behaviorFactory(n))
   }
@@ -222,7 +230,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       numberOfInstances: Int,
-      behaviorFactory: IntFunction[Behavior[T]],
+      behaviorFactory: IntFunction[? <: Behavior[T]],
       stopMessage: T): Unit = {
     implicit val ct: ClassTag[T] = ClassTag(messageClass)
     init(
@@ -238,7 +246,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       numberOfInstances: Int,
-      behaviorFactory: IntFunction[Behavior[T]],
+      behaviorFactory: IntFunction[? <: Behavior[T]],
       settings: ShardedDaemonProcessSettings,
       stopMessage: Optional[T]): Unit = {
     implicit val ct: ClassTag[T] = ClassTag(messageClass)
@@ -249,7 +257,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       numberOfInstances: Int,
-      behaviorFactory: IntFunction[Behavior[T]],
+      behaviorFactory: IntFunction[? <: Behavior[T]],
       settings: ShardedDaemonProcessSettings,
       stopMessage: Optional[T],
       shardAllocationStrategy: Optional[ShardAllocationStrategy]): Unit = {
@@ -267,7 +275,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       initialNumberOfInstances: Int,
-      behaviorFactory: java.util.function.Function[ShardedDaemonProcessContext, Behavior[T]])
+      behaviorFactory: java.util.function.Function[? >: ShardedDaemonProcessContext, ? <: Behavior[T]])
       : ActorRef[ShardedDaemonProcessCommand] = {
     implicit val classTag: ClassTag[T] = ClassTag[T](messageClass)
     internalInitWithContext[T](name, initialNumberOfInstances, behaviorFactory.apply, None, None, None, true)
@@ -277,7 +285,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       initialNumberOfInstances: Int,
-      behaviorFactory: java.util.function.Function[ShardedDaemonProcessContext, Behavior[T]],
+      behaviorFactory: java.util.function.Function[? >: ShardedDaemonProcessContext, ? <: Behavior[T]],
       settings: ShardedDaemonProcessSettings,
       stopMessage: Optional[T]): ActorRef[ShardedDaemonProcessCommand] =
     initWithContext[T](
@@ -293,7 +301,7 @@ private[pekko] final class ShardedDaemonProcessImpl(system: ActorSystem[?])
       messageClass: Class[T],
       name: String,
       initialNumberOfInstances: Int,
-      behaviorFactory: java.util.function.Function[ShardedDaemonProcessContext, Behavior[T]],
+      behaviorFactory: java.util.function.Function[? >: ShardedDaemonProcessContext, ? <: Behavior[T]],
       settings: ShardedDaemonProcessSettings,
       stopMessage: Optional[T],
       shardAllocationStrategy: Optional[ShardAllocationStrategy]): ActorRef[ShardedDaemonProcessCommand] = {

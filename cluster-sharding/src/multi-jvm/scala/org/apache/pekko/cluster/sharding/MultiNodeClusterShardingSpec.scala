@@ -25,6 +25,7 @@ import pekko.actor.{ Actor, ActorIdentity, ActorLogging, ActorRef, ActorSystem, 
 import pekko.cluster.MultiNodeClusterSpec
 import pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy
 import pekko.persistence.Persistence
+import pekko.persistence.journal.rocksdb.{ SharedRocksDbJournal, SharedRocksDbStore }
 import pekko.persistence.journal.leveldb.{ SharedLeveldbJournal, SharedLeveldbStore }
 import pekko.remote.testconductor.RoleName
 import pekko.serialization.jackson.CborSerializable
@@ -190,11 +191,15 @@ abstract class MultiNodeClusterShardingSpec(val config: MultiNodeClusterSharding
   protected def setStoreIfNeeded(sys: ActorSystem, storeOn: RoleName): Unit =
     if (persistenceIsNeeded) setStore(sys, storeOn)
 
+  /**
+   * Point the journal of `sys` to the shared journal that was started on the `storeOn` node.
+   */
   protected def setStore(sys: ActorSystem, storeOn: RoleName): Unit = {
     val probe = TestProbe()(sys)
     sys.actorSelection(node(storeOn) / "user" / "store").tell(Identify(None), probe.ref)
     val sharedStore = probe.expectMsgType[ActorIdentity](20.seconds).ref.get
-    SharedLeveldbJournal.setStore(sharedStore, sys)
+    if (config.sharedLeveldbJournal) SharedLeveldbJournal.setStore(sharedStore, sys)
+    else SharedRocksDbJournal.setStore(sharedStore, sys)
   }
 
   /**
@@ -202,8 +207,8 @@ abstract class MultiNodeClusterShardingSpec(val config: MultiNodeClusterSharding
    *    startPersistenceIfNeeded(startOn = first, setStoreOn = Seq(first, second, third))
    * }}}
    *
-   * @param startOn the node to start the `SharedLeveldbStore` store on
-   * @param setStoreOn the nodes to `SharedLeveldbJournal.setStore` on
+   * @param startOn the node to start the shared journal on
+   * @param setStoreOn the nodes that use the shared journal
    */
   protected def startPersistenceIfNeeded(startOn: RoleName, setStoreOn: Seq[RoleName]): Unit =
     if (persistenceIsNeeded) startPersistence(startOn, setStoreOn)
@@ -213,8 +218,8 @@ abstract class MultiNodeClusterShardingSpec(val config: MultiNodeClusterSharding
    *    startPersistence(startOn = first, setStoreOn = Seq(first, second, third))
    * }}}
    *
-   * @param startOn the node to start the `SharedLeveldbStore` store on
-   * @param setStoreOn the nodes to `SharedLeveldbJournal.setStore` on
+   * @param startOn the node to start the shared journal on
+   * @param setStoreOn the nodes that use the shared journal
    */
   @nowarn("msg=deprecated")
   protected def startPersistence(startOn: RoleName, setStoreOn: Seq[RoleName]): Unit = {
@@ -222,7 +227,8 @@ abstract class MultiNodeClusterShardingSpec(val config: MultiNodeClusterSharding
 
     Persistence(system)
     runOn(startOn) {
-      system.actorOf(Props[SharedLeveldbStore](), "store")
+      if (config.sharedLeveldbJournal) system.actorOf(Props[SharedLeveldbStore](), "store")
+      else system.actorOf(Props[SharedRocksDbStore](), "store")
     }
     enterBarrier("persistence-started")
 

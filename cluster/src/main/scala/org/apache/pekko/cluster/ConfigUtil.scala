@@ -25,8 +25,10 @@ import com.typesafe.config.{ Config, ConfigValue, ConfigValueFactory, ConfigValu
 @InternalApi
 private[cluster] object ConfigUtil {
 
-  private val PekkoPrefix = "org.apache.pekko"
-  private val AkkaPrefix = "akka"
+  private val PekkoKeyPrefix = "pekko."
+  private val AkkaKeyPrefix = "akka."
+  private val PekkoPackagePrefix = "org.apache.pekko."
+  private val AkkaPackagePrefix = "akka."
 
   def addAkkaConfig(cfg: Config, akkaVersion: String): Config = {
     val newConfig = adaptPekkoToAkkaConfig(cfg)
@@ -36,9 +38,9 @@ private[cluster] object ConfigUtil {
   def adaptPekkoToAkkaConfig(cfg: Config): Config = {
     import scala.jdk.CollectionConverters._
     val innerSet = cfg.entrySet().asScala
-      .filter(e => e.getKey.startsWith("pekko.") && e.getValue.valueType() != ConfigValueType.OBJECT)
+      .filter(e => e.getKey.startsWith(PekkoKeyPrefix) && e.getValue.valueType() != ConfigValueType.OBJECT)
       .map { entry =>
-        entry.getKey.replace("pekko", "akka") -> adjustPackageNameToAkkaIfNecessary(entry.getValue)
+        (AkkaKeyPrefix + entry.getKey.stripPrefix(PekkoKeyPrefix)) -> adjustPackageNameToAkkaIfNecessary(entry.getValue)
       }
     var newConfig = cfg
     innerSet.foreach { case (key, value) =>
@@ -50,9 +52,10 @@ private[cluster] object ConfigUtil {
   def adaptAkkaToPekkoConfig(cfg: Config): Config = {
     import scala.jdk.CollectionConverters._
     val innerSet = cfg.entrySet().asScala
-      .filter(e => e.getKey.startsWith("akka.") && e.getValue.valueType() != ConfigValueType.OBJECT)
+      .filter(e => e.getKey.startsWith(AkkaKeyPrefix) && e.getValue.valueType() != ConfigValueType.OBJECT)
       .map { entry =>
-        entry.getKey.replace("akka", "pekko") -> adjustPackageNameToPekkoIfNecessary(entry.getValue)
+        (PekkoKeyPrefix + entry.getKey.stripPrefix(AkkaKeyPrefix)) -> adjustPackageNameToPekkoIfNecessary(
+          entry.getValue)
       }
     var newConfig = cfg
     innerSet.foreach { case (key, value) =>
@@ -83,8 +86,8 @@ private[cluster] object ConfigUtil {
   private def adjustPackageNameToAkkaIfNecessary(cv: ConfigValue): ConfigValue = {
     if (cv.valueType() == ConfigValueType.STRING) {
       val str = cv.unwrapped().toString
-      if (str.startsWith(PekkoPrefix)) {
-        ConfigValueFactory.fromAnyRef(str.replace(PekkoPrefix, AkkaPrefix))
+      if (str.startsWith(PekkoPackagePrefix)) {
+        ConfigValueFactory.fromAnyRef(AkkaPackagePrefix + str.stripPrefix(PekkoPackagePrefix))
       } else {
         cv
       }
@@ -96,8 +99,8 @@ private[cluster] object ConfigUtil {
   private def adjustPackageNameToPekkoIfNecessary(cv: ConfigValue): ConfigValue = {
     if (cv.valueType() == ConfigValueType.STRING) {
       val str = cv.unwrapped().toString
-      if (str.startsWith(AkkaPrefix)) {
-        ConfigValueFactory.fromAnyRef(str.replace(AkkaPrefix, PekkoPrefix))
+      if (str.startsWith(AkkaPackagePrefix)) {
+        ConfigValueFactory.fromAnyRef(PekkoPackagePrefix + str.stripPrefix(AkkaPackagePrefix))
       } else {
         cv
       }

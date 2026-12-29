@@ -15,8 +15,8 @@ package org.apache.pekko.stream.impl
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.stream._
 import pekko.stream.Attributes._
+import pekko.stream._
 
 /**
  * INTERNAL API
@@ -161,6 +161,7 @@ import pekko.stream.Attributes._
     val publisherSink = name("publisherSink")
     val sourceSink = name("sourceSink")
     val fanoutPublisherSink = name("fanoutPublisherSink")
+    val foreachSink = name("foreachSink")
     val ignoreSink = name("ignoreSink")
     val neverSink = name("neverSink")
     val actorRefSink = name("actorRefSink")

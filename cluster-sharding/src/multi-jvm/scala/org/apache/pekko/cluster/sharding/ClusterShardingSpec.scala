@@ -26,11 +26,10 @@ import pekko.cluster.sharding.ShardRegion.{ CurrentRegions, GetCurrentRegions, P
 import pekko.cluster.sharding.internal.{ DDataRememberEntitiesProvider, EventSourcedRememberEntitiesProvider }
 import pekko.cluster.singleton.{ ClusterSingletonManager, ClusterSingletonManagerSettings }
 import pekko.pattern.BackoffOpts
-import pekko.persistence.{ Persistence, PersistentActor }
-import pekko.persistence.journal.leveldb.{ SharedLeveldbJournal, SharedLeveldbStore }
+import pekko.persistence.PersistentActor
 import pekko.remote.testconductor.RoleName
-import pekko.testkit._
 import pekko.testkit.TestEvent.Mute
+import pekko.testkit._
 
 import com.typesafe.config.ConfigFactory
 
@@ -70,11 +69,11 @@ object ClusterShardingSpec {
     }
 
     override def receiveCommand: Receive = {
-      case Increment      => persist(CounterChanged(+1))(updateState)
-      case Decrement      => persist(CounterChanged(-1))(updateState)
-      case Get(_)         => sender() ! count
-      case ReceiveTimeout => context.parent ! Passivate(stopMessage = Stop)
-      case Stop           => context.stop(self)
+      case Increment         => persist(CounterChanged(+1))(updateState)
+      case Decrement         => persist(CounterChanged(-1))(updateState)
+      case Get(_)            => sender() ! count
+      case _: ReceiveTimeout => context.parent ! Passivate(stopMessage = Stop)
+      case Stop              => context.stop(self)
     }
   }
   // #counter-actor
@@ -150,7 +149,7 @@ abstract class ClusterShardingSpecConfig(
     
     pekko.cluster.roles = ["backend"]
     pekko.cluster.distributed-data.gossip-interval = 1s
-    pekko.persistence.journal.leveldb-shared.timeout = 10s #the original default, base test uses 5s
+    pekko.persistence.journal.rocksdb-test-shared.timeout = 10s #the original default, base test uses 5s
     pekko.cluster.sharding {
       retry-interval = 1 s
       handoff-timeout = 10 s
@@ -414,20 +413,7 @@ abstract class ClusterShardingSpec(multiNodeConfig: ClusterShardingSpecConfig)
 
     // must be done also in ddata mode since Counter is PersistentActor
     "setup shared journal" in {
-      // start the Persistence extension
-      Persistence(system)
-      runOn(controller) {
-        system.actorOf(Props[SharedLeveldbStore](), "store")
-      }
-      enterBarrier("peristence-started")
-
-      runOn(first, second, third, fourth, fifth, sixth) {
-        system.actorSelection(node(controller) / "user" / "store") ! Identify(None)
-        val sharedStore = expectMsgType[ActorIdentity](10.seconds).ref.get
-        SharedLeveldbJournal.setStore(sharedStore, system)
-      }
-
-      enterBarrier("after-1")
+      startPersistence(startOn = controller, setStoreOn = Seq(first, second, third, fourth, fifth, sixth))
     }
 
     "work in single node cluster" in within(20.seconds) {
@@ -499,7 +485,7 @@ abstract class ClusterShardingSpec(multiNodeConfig: ClusterShardingSpecConfig)
       runOn(second) {
         region ! Get(2)
         expectMsg(3)
-        region ! EntityEnvelope(2, ReceiveTimeout)
+        region ! EntityEnvelope(2, ReceiveTimeout(120.seconds))
         // let the Passivate-Stop roundtrip begin to trigger buffering of subsequent messages
         Thread.sleep(200)
         region ! EntityEnvelope(2, Increment)

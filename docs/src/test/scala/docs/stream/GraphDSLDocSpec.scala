@@ -13,12 +13,12 @@
 
 package docs.stream
 
-import org.apache.pekko.NotUsed
-import org.apache.pekko.stream._
-import org.apache.pekko.stream.scaladsl._
-import org.apache.pekko.testkit.PekkoSpec
+import org.apache.pekko
+import pekko.NotUsed
+import pekko.stream._
+import pekko.stream.scaladsl._
+import pekko.testkit.PekkoSpec
 
-import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future }
 import scala.concurrent.ExecutionContext
@@ -50,6 +50,25 @@ class GraphDSLDocSpec extends PekkoSpec {
     // #simple-graph-run
     g.run()
     // #simple-graph-run
+  }
+
+  "wire both outputs of the imported junction" in {
+    // #import-junction
+    val graph = RunnableGraph.fromGraph(
+      GraphDSL.createGraph(Sink.seq[Int], Sink.seq[String])(Keep.both) { implicit builder => (numbers, labels) =>
+        import GraphDSL.Implicits._
+
+        val unzip = builder.add(UnzipWith[Int, Int, String](n => (n * 2, s"item-$n")))
+        Source(List(2, 3)) ~> Flow[Int].map(_ + 1) ~> unzip.in
+        unzip.out0         ~> numbers
+        unzip.out1         ~> labels
+        ClosedShape
+      })
+    val (numbers, labels) = graph.run()
+    // #import-junction
+
+    numbers.futureValue shouldBe Seq(6, 8)
+    labels.futureValue shouldBe Seq("item-3", "item-4")
   }
 
   "flow connection errors" in {
@@ -110,9 +129,9 @@ class GraphDSLDocSpec extends PekkoSpec {
 
       // It is important to provide the list of all input and output
       // ports with a stable order. Duplicates are not allowed.
-      override val inlets: immutable.Seq[Inlet[?]] =
+      override val inlets: Seq[Inlet[?]] =
         jobsIn :: priorityJobsIn :: Nil
-      override val outlets: immutable.Seq[Outlet[?]] =
+      override val outlets: Seq[Outlet[?]] =
         resultsOut :: Nil
 
       // A Shape must be able to create a copy of itself. Basically

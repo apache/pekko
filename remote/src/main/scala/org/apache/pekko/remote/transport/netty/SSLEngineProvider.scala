@@ -37,6 +37,7 @@ import pekko.event.Logging
 import pekko.event.MarkerLoggingAdapter
 import pekko.remote.RemoteTransportException
 import pekko.remote.artery.tcp.SecureRandomFactory
+import pekko.remote.artery.tcp.ssl.NamedGroupsSupport
 import pekko.stream.TLSRole
 
 @deprecated("Classic remoting is deprecated, use Artery", "Akka 2.6.0")
@@ -71,10 +72,22 @@ class ConfigSSLEngineProvider(protected val log: MarkerLoggingAdapter, private v
 
   import settings._
 
+  private val defaultPassword = "changeme"
+  // log default password warning once
+  if (settings.SSLKeyStorePassword == defaultPassword || settings.SSLKeyPassword == defaultPassword ||
+    settings.SSLTrustStorePassword == defaultPassword)
+    log.warning(
+      LogMarker.Security,
+      "TLS/SSL is configured with default passwords. " +
+      "Set pekko.remote.classic.netty.ssl.security.key-store-password, " +
+      "key-password, and trust-store-password to secure values for production.")
+
+  NamedGroupsSupport.validate(SSLNamedGroups, "pekko.remote.classic.netty.ssl.security")
+
   if (SSLHostnameVerification)
     log.debug("TLS/SSL hostname verification is enabled.")
   else
-    log.info(
+    log.warning(
       LogMarker.Security,
       "TLS/SSL hostname verification is disabled. " +
       "Set pekko.remote.classic.netty.ssl.security.hostname-verification=on to enable.")
@@ -163,6 +176,7 @@ class ConfigSSLEngineProvider(protected val log: MarkerLoggingAdapter, private v
     engine.setUseClientMode(role == pekko.stream.Client)
     engine.setEnabledCipherSuites(SSLEnabledAlgorithms.toArray)
     engine.setEnabledProtocols(Array(SSLProtocol))
+    NamedGroupsSupport.configure(engine, SSLNamedGroups)
 
     if ((role != pekko.stream.Client) && SSLRequireMutualAuthentication)
       engine.setNeedClientAuth(true)

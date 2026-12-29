@@ -13,6 +13,8 @@
 
 package org.apache.pekko.cluster.sharding
 
+import java.util.concurrent.CompletionStage
+
 import scala.annotation.nowarn
 import scala.collection.immutable
 import scala.concurrent.ExecutionContext
@@ -21,10 +23,10 @@ import scala.concurrent.duration._
 import scala.util.Success
 
 import org.apache.pekko
-import pekko.actor._
 import pekko.actor.DeadLetterSuppression
-import pekko.annotation.{ InternalApi, InternalStableApi }
+import pekko.actor._
 import pekko.annotation.DoNotInherit
+import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.cluster.Cluster
 import pekko.cluster.ClusterEvent
 import pekko.cluster.ClusterEvent._
@@ -33,17 +35,17 @@ import pekko.cluster.ddata.LWWRegisterKey
 import pekko.cluster.ddata.Replicator._
 import pekko.cluster.ddata.SelfUniqueAddress
 import pekko.cluster.sharding.ShardRegion.ShardId
+import pekko.cluster.sharding.internal.AbstractLeastShardAllocationStrategy
+import pekko.cluster.sharding.internal.ClusterShardAllocationMixin.RegionEntry
+import pekko.cluster.sharding.internal.ClusterShardAllocationMixin.ShardSuitabilityOrdering
+import pekko.cluster.sharding.internal.EventSourcedRememberEntitiesCoordinatorStore.MigrationMarker
 import pekko.cluster.sharding.internal.{
   EventSourcedRememberEntitiesCoordinatorStore,
   RememberEntitiesCoordinatorStore,
   RememberEntitiesProvider
 }
-import pekko.cluster.sharding.internal.AbstractLeastShardAllocationStrategy
-import pekko.cluster.sharding.internal.ClusterShardAllocationMixin.RegionEntry
-import pekko.cluster.sharding.internal.ClusterShardAllocationMixin.ShardSuitabilityOrdering
-import pekko.cluster.sharding.internal.EventSourcedRememberEntitiesCoordinatorStore.MigrationMarker
 import pekko.event.{ BusLogging, Logging }
-import pekko.pattern.{ pipe, AskTimeoutException }
+import pekko.pattern.{ AskTimeoutException, pipe }
 import pekko.persistence._
 import pekko.util.PrettyDuration._
 import pekko.util.Timeout
@@ -206,23 +208,58 @@ object ShardCoordinator {
   /**
    * Java API: Java implementations of custom shard allocation and rebalancing logic used by the [[ShardCoordinator]]
    * should extend this abstract class and implement the two methods.
+   *
+   * Implement [[StartableAllocationStrategy]] as well to receive a `start()` callback on the coordinator node
+   * before any calls to `allocateShard` or `rebalance`. Initialization in `start()` must not block.
+   *
+   * The coordinator supplies read-only snapshots of the current allocations and shards being rebalanced.
+   * Shard ids are iterated in allocation order. Allocation values are `java.util.List`s, so an implementation
+   * can count the shards of a region in constant time without downcasting; the wildcard lets a caller pass a
+   * map whose values use a concrete list type such as `ArrayList<String>`. Java overrides must declare the
+   * parameter with the same wildcard, narrowing it to `java.util.List<String>` is a compile error.
    */
   abstract class AbstractShardAllocationStrategy extends ShardAllocationStrategy {
+    import scala.jdk.CollectionConverters._
+    import scala.jdk.FutureConverters._
+
     override final def allocateShard(
         requester: ActorRef,
         shardId: ShardId,
         currentShardAllocations: Map[ActorRef, immutable.IndexedSeq[ShardId]]): Future[ActorRef] = {
-
-      import scala.jdk.CollectionConverters._
-      allocateShard(requester, shardId, currentShardAllocations.asJava)
+      allocateShard(requester, shardId, asJavaShardAllocations(currentShardAllocations)).asScala
     }
 
     override final def rebalance(
         currentShardAllocations: Map[ActorRef, immutable.IndexedSeq[ShardId]],
         rebalanceInProgress: Set[ShardId]): Future[Set[ShardId]] = {
-      import scala.jdk.CollectionConverters._
       implicit val ec = ExecutionContext.parasitic
-      rebalance(currentShardAllocations.asJava, rebalanceInProgress.asJava).map(_.asScala.toSet)
+      rebalance(asJavaShardAllocations(currentShardAllocations), rebalanceInProgress.asJava)
+        .asScala
+        .map(_.asScala.toSet)
+    }
+
+    private def asJavaShardAllocations(currentShardAllocations: Map[ActorRef, immutable.IndexedSeq[ShardId]])
+        : java.util.Map[ActorRef, java.util.List[ShardId]] = {
+      // Wrap values on access instead of copying every region on each allocation or rebalance.
+      type Entry = java.util.Map.Entry[ActorRef, java.util.List[ShardId]]
+      new java.util.AbstractMap[ActorRef, java.util.List[ShardId]] {
+        override def get(key: AnyRef): java.util.List[ShardId] = key match {
+          case region: ActorRef => currentShardAllocations.get(region).map(_.asJava).orNull
+          case _                => null
+        }
+        override def containsKey(key: AnyRef): Boolean = key match {
+          case region: ActorRef => currentShardAllocations.contains(region)
+          case _                => false
+        }
+        override def size: Int = currentShardAllocations.size
+        override def entrySet(): java.util.Set[Entry] = new java.util.AbstractSet[Entry] {
+          override def size: Int = currentShardAllocations.size
+          override def iterator(): java.util.Iterator[Entry] =
+            currentShardAllocations.iterator.map[Entry] {
+              case (region, shards) => new java.util.AbstractMap.SimpleImmutableEntry(region, shards.asJava)
+            }.asJava
+        }
+      }
     }
 
     /**
@@ -233,13 +270,14 @@ object ShardCoordinator {
      * @param shardId                 the id of the shard to allocate
      * @param currentShardAllocations all actor refs to `ShardRegion` and their current allocated shards,
      *                                in the order they were allocated
-     * @return a `Future` of the actor ref of the `ShardRegion` that is to be responsible for the shard, must be one of
-     *         the references included in the `currentShardAllocations` parameter
+     * @return a `CompletionStage` of the actor ref of the `ShardRegion` that is to be responsible for the shard,
+     *         must be one of the references included in the `currentShardAllocations` parameter
+     *         (in Pekko 1.x, this was a Scala `Future`)
      */
     def allocateShard(
         requester: ActorRef,
         shardId: String,
-        currentShardAllocations: java.util.Map[ActorRef, immutable.IndexedSeq[String]]): Future[ActorRef]
+        currentShardAllocations: java.util.Map[ActorRef, ? <: java.util.List[String]]): CompletionStage[ActorRef]
 
     /**
      * Invoked periodically to decide which shards to rebalance to another location.
@@ -248,11 +286,12 @@ object ShardCoordinator {
      *                                in the order they were allocated
      * @param rebalanceInProgress     set of shards that are currently being rebalanced, i.e.
      *                                you should not include these in the returned set
-     * @return a `Future` of the shards to be migrated, may be empty to skip rebalance in this round
+     * @return a `CompletionStage` of the shards to be migrated, may be empty to skip rebalance in this round
+     *         (in Pekko 1.x, this was a Scala `Future`)
      */
     def rebalance(
-        currentShardAllocations: java.util.Map[ActorRef, immutable.IndexedSeq[String]],
-        rebalanceInProgress: java.util.Set[String]): Future[java.util.Set[String]]
+        currentShardAllocations: java.util.Map[ActorRef, ? <: java.util.List[String]],
+        rebalanceInProgress: java.util.Set[String]): CompletionStage[java.util.Set[String]]
   }
 
   private val emptyRebalanceResult = Future.successful(Set.empty[ShardId])
@@ -378,7 +417,7 @@ object ShardCoordinator {
     /**
      * One or more sent to region directly after registration to speed up new shard startup.
      */
-    final case class ShardHomes(homes: Map[ActorRef, immutable.Seq[ShardId]])
+    final case class ShardHomes(homes: Map[ActorRef, Seq[ShardId]])
         extends CoordinatorMessage
         with DeadLetterSuppression
 
@@ -584,6 +623,7 @@ object ShardCoordinator {
       region ! BeginHandOff(shard)
     }
     var remaining = regions
+    private var ownerTerminated = false
 
     if (isRebalance)
       log.debug("{}: Rebalance [{}] from [{}] regions", typeName, shard, regions.size)
@@ -595,13 +635,15 @@ object ShardCoordinator {
         shardRegionFrom,
         regions.size)
 
-    timers.startSingleTimer("hand-off-timeout", ReceiveTimeout, handOffTimeout)
+    timers.startSingleTimer("hand-off-timeout", ReceiveTimeout(handOffTimeout), handOffTimeout)
 
     def receive: Receive = {
       case BeginHandOffAck(`shard`) =>
         log.debug("{}: BeginHandOffAck for shard [{}] received from [{}].", typeName, shard, sender())
         acked(sender())
       case RebalanceWorker.ShardRegionTerminated(shardRegion) =>
+        if (shardRegion == shardRegionFrom)
+          ownerTerminated = true
         if (remaining.contains(shardRegion)) {
           log.debug(
             "{}: ShardRegion [{}] terminated while waiting for BeginHandOffAck for shard [{}].",
@@ -610,7 +652,7 @@ object ShardCoordinator {
             shard)
           acked(shardRegion)
         }
-      case ReceiveTimeout =>
+      case _: ReceiveTimeout =>
         if (isRebalance)
           log.debug("{}: Rebalance of [{}] from [{}] timed out", typeName, shard, shardRegionFrom)
         else
@@ -622,9 +664,19 @@ object ShardCoordinator {
     private def acked(shardRegion: ActorRef) = {
       remaining -= shardRegion
       if (remaining.isEmpty) {
-        log.debug("{}: All shard regions acked, handing off shard [{}].", typeName, shard)
-        shardRegionFrom ! HandOff(shard)
-        context.become(stoppingShard, discardOld = true)
+        if (ownerTerminated) {
+          // All regions have invalidated their cached location and the old owner is already stopped.
+          log.debug(
+            "{}: All shard regions acked and owner [{}] of shard [{}] already terminated, completing handoff.",
+            typeName,
+            shardRegionFrom,
+            shard)
+          done(ok = true)
+        } else {
+          log.debug("{}: All shard regions acked, handing off shard [{}].", typeName, shard)
+          shardRegionFrom ! HandOff(shard)
+          context.become(stoppingShard, discardOld = true)
+        }
       } else {
         log.debug("{}: Remaining shard regions for shard [{}]: {}", typeName, shard, remaining.size)
       }
@@ -632,7 +684,7 @@ object ShardCoordinator {
 
     def stoppingShard: Receive = {
       case ShardStopped(`shard`)                                    => done(ok = true)
-      case ReceiveTimeout                                           => done(ok = false)
+      case _: ReceiveTimeout                                        => done(ok = false)
       case RebalanceWorker.ShardRegionTerminated(`shardRegionFrom`) =>
         log.debug(
           "{}: ShardRegion [{}] terminated while waiting for ShardStopped for shard [{}].",
@@ -810,18 +862,15 @@ abstract class ShardCoordinator(
         continueGetShardHome(shard, region, getShardHomeSender)
 
       case ShardStarted(shard) =>
-        unAckedHostShards.get(shard) match {
-          case Some(cancel) =>
-            cancel.cancel()
-            unAckedHostShards = unAckedHostShards - shard
-          case _ =>
-        }
+        if (state.shards.get(shard).contains(sender()))
+          cancelUnAckedHostShard(shard)
 
       case ResendShardHost(shard, region) =>
-        state.shards.get(shard) match {
-          case Some(`region`) => sendHostShardMsg(shard, region)
-          case _              => // Reallocated to another region
-        }
+        if (!rebalanceInProgress.contains(shard) &&
+          !gracefulShutdownInProgress.contains(region) &&
+          !regionTerminationInProgress.contains(region) &&
+          state.shards.get(shard).contains(region))
+          sendHostShardMsg(shard, region)
 
       case RebalanceTick =>
         if (state.regions.nonEmpty && !preparingForShutdown) {
@@ -860,6 +909,7 @@ abstract class ShardCoordinator(
           }
 
           // The shard could have been removed by ShardRegionTerminated
+          cancelUnAckedHostShard(shard)
           if (state.shards.contains(shard)) {
             update(ShardHomeDeallocated(shard)) { evt =>
               log.debug("{}: Shard [{}] deallocated after", typeName, shard)
@@ -879,19 +929,21 @@ abstract class ShardCoordinator(
             shard,
             handOffTimeout.pretty)
 
-          // was that due to a graceful region shutdown?
-          // if so, consider the region as still alive and let it retry to gracefully shutdown later
-          state.shards.get(shard).foreach { region =>
-            gracefulShutdownInProgress -= region
-          }
-
+          // Keep any shutting-down owner in gracefulShutdownInProgress so it is not chosen for
+          // new allocations while shutting down; its next GracefulShutdownReq will retry the shard.
           clearRebalanceInProgress(shard)
+          // Re-send HostShard to an active owner so a shard stopped during the timed-out handoff
+          // (or whose HostShard resend timer was cancelled when rebalance started) is re-hosted.
+          state.shards.get(shard).foreach { region =>
+            if (!gracefulShutdownInProgress.contains(region) && !regionTerminationInProgress.contains(region))
+              sendHostShardMsg(shard, region)
+          }
         }
 
       case GracefulShutdownReq(region) =>
-        if (!gracefulShutdownInProgress(region)) {
-          state.regions.get(region) match {
-            case Some(shards) =>
+        state.regions.get(region) match {
+          case Some(shards) =>
+            if (!gracefulShutdownInProgress(region)) {
               if (log.isDebugEnabled) {
                 if (verboseDebug)
                   log.debug(
@@ -907,10 +959,20 @@ abstract class ShardCoordinator(
               }
               gracefulShutdownInProgress += region
               shutdownShards(region, shards.toSet)
+            } else {
+              val shardsToShutdown = shards.filterNot(rebalanceInProgress.contains).toSet
+              if (shardsToShutdown.nonEmpty) {
+                log.debug(
+                  "{}: Retrying graceful shutdown of region [{}] for [{}] remaining shards",
+                  typeName,
+                  region,
+                  shardsToShutdown.size)
+                shutdownShards(region, shardsToShutdown)
+              }
+            }
 
-            case None =>
-              log.debug("{}: Unknown region requested graceful shutdown [{}]", typeName, region)
-          }
+          case None =>
+            log.debug("{}: Unknown region requested graceful shutdown [{}]", typeName, region)
         }
 
       case ShardRegion.GetClusterShardingStats(waitMax) =>
@@ -1226,6 +1288,7 @@ abstract class ShardCoordinator(
       }
       regionTerminationInProgress += ref
       state.regions(ref).foreach { s =>
+        cancelUnAckedHostShard(s)
         self.tell(GetShardHome(s), ignoreRef)
       }
 
@@ -1259,7 +1322,17 @@ abstract class ShardCoordinator(
     case _ => // ignore all
   }
 
+  private def cancelUnAckedHostShard(shard: ShardId): Unit = {
+    unAckedHostShards.get(shard) match {
+      case Some(cancel) =>
+        cancel.cancel()
+        unAckedHostShards = unAckedHostShards - shard
+      case None =>
+    }
+  }
+
   def sendHostShardMsg(shard: ShardId, region: ActorRef): Unit = {
+    cancelUnAckedHostShard(shard)
     region ! HostShard(shard)
     val cancel = context.system.scheduler.scheduleOnce(shardStartTimeout, self, ResendShardHost(shard, region))
     unAckedHostShards = unAckedHostShards.updated(shard, cancel)
@@ -1329,6 +1402,7 @@ abstract class ShardCoordinator(
       handOffTimeout: FiniteDuration,
       isRebalance: Boolean): Unit = {
     if (!rebalanceInProgress.contains(shard)) {
+      cancelUnAckedHostShard(shard)
       rebalanceInProgress = rebalanceInProgress.updated(shard, Set.empty)
       rebalanceWorkers += context.actorOf(
         rebalanceWorkerProps(
@@ -1338,6 +1412,12 @@ abstract class ShardCoordinator(
           handOffTimeout,
           state.regions.keySet.union(state.regionProxies),
           isRebalance = isRebalance).withDispatcher(context.props.dispatcher))
+    } else if (!isRebalance) {
+      log.info(
+        "{}: Shutdown handoff for shard [{}] from [{}] deferred because rebalance is already in progress.",
+        typeName,
+        shard,
+        from)
     }
   }
 
@@ -1419,9 +1499,7 @@ private class PersistentShardCoordinator(
             state = state.updated(evt)
           else {
             log.debug(
-              "{}: ShardRegionTerminated, but region {} was not registered. This inconsistency is due to that " +
-              " some stored ActorRef in Akka v2.3.0 and v2.3.1 did not contain full address information. It will be " +
-              "removed by later watch.",
+              "{}: ShardRegionTerminated, but region {} was not registered. Ignoring it, it will be removed by later watch.",
               typeName,
               region)
           }
@@ -1645,11 +1723,15 @@ private[pekko] class DDataShardCoordinator(
 
     }: Receive).orElse[Any, Unit](receiveTerminated)
 
+  private def mergeRememberedShards(target: State, rememberedShards: Set[ShardId]): State = {
+    val newUnallocatedShards = target.unallocatedShards.union(rememberedShards.diff(target.shards.keySet))
+    target.copy(unallocatedShards = newUnallocatedShards)
+  }
+
   private def onInitialState(loadedState: State, rememberedShards: Set[ShardId]): Unit = {
     state = if (settings.rememberEntities && rememberedShards.nonEmpty) {
       // Note that we don't wait for shards from store so they could also arrive later
-      val newUnallocatedShards = state.unallocatedShards.union(rememberedShards.diff(state.shards.keySet))
-      loadedState.copy(unallocatedShards = newUnallocatedShards)
+      mergeRememberedShards(loadedState, rememberedShards)
     } else loadedState
     if (state.isEmpty) {
       // empty state, activate immediately
@@ -1682,8 +1764,9 @@ private[pekko] class DDataShardCoordinator(
         "{}: Received [{}] remembered shard ids (when waitingForStateInitialized)",
         typeName,
         rememberedShards.size)
-      val newUnallocatedShards = state.unallocatedShards.union(rememberedShards.diff(state.shards.keySet))
-      state.copy(unallocatedShards = newUnallocatedShards)
+      if (rememberedShards.nonEmpty) {
+        state = mergeRememberedShards(state, rememberedShards)
+      }
       timers.cancel(RememberEntitiesTimeoutKey)
 
     case RememberEntitiesLoadTimeout =>
@@ -1876,8 +1959,7 @@ private[pekko] class DDataShardCoordinator(
     case RememberEntitiesCoordinatorStore.RememberedShards(shardIds) =>
       log.debug("{}: Received [{}] remembered shard ids (after state initialized)", typeName, shardIds.size)
       if (shardIds.nonEmpty) {
-        val newUnallocatedShards = state.unallocatedShards.union(shardIds.diff(state.shards.keySet))
-        state = state.copy(unallocatedShards = newUnallocatedShards)
+        state = mergeRememberedShards(state, shardIds)
         allocateShardHomesForRememberEntities()
       }
       timers.cancel(RememberEntitiesTimeoutKey)

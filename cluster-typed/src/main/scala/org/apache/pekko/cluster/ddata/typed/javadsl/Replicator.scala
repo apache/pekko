@@ -25,10 +25,10 @@ import pekko.actor.typed.ActorRef
 import pekko.actor.typed.Behavior
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
-import pekko.cluster.{ ddata => dd }
 import pekko.cluster.ddata.Key
 import pekko.cluster.ddata.ReplicatedData
 import pekko.cluster.ddata.typed.internal.ReplicatorBehavior
+import pekko.cluster.{ ddata => dd }
 
 /**
  * @see [[pekko.cluster.ddata.Replicator]].
@@ -51,7 +51,8 @@ object Replicator {
 
   @DoNotInherit trait Command extends pekko.cluster.ddata.typed.scaladsl.Replicator.Command
 
-  sealed trait ReadConsistency {
+  /** Not for user extension */
+  @DoNotInherit sealed trait ReadConsistency {
     def timeout: Duration
 
     /** INTERNAL API */
@@ -81,7 +82,8 @@ object Replicator {
     @InternalApi private[pekko] override def toClassic = dd.Replicator.ReadAll(timeout.toScala)
   }
 
-  sealed trait WriteConsistency {
+  /** Not for user extension */
+  @DoNotInherit sealed trait WriteConsistency {
     def timeout: Duration
 
     /** INTERNAL API */
@@ -265,8 +267,8 @@ object Replicator {
    *
    * The subscriber will automatically be unregistered if it is terminated.
    *
-   * If the key is deleted the subscriber is notified with a [[Deleted]]
-   * message.
+   * Subscribers can receive [[Deleted]] for a deletion. With `expire-keys-after-inactivity` configured,
+   * an existing subscriber can also receive [[Expired]] when the entry is removed after inactivity.
    */
   final case class Subscribe[A <: ReplicatedData](key: Key[A], subscriber: ActorRef[SubscribeResponse[A]])
       extends Command
@@ -281,8 +283,10 @@ object Replicator {
 
   /**
    * @see [[Replicator.Subscribe]]
+   *
+   * Not for user extension
    */
-  sealed trait SubscribeResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
+  @DoNotInherit sealed trait SubscribeResponse[A <: ReplicatedData] extends NoSerializationVerificationNeeded {
     def key: Key[A]
   }
 
@@ -328,7 +332,8 @@ object Replicator {
       replyTo: ActorRef[DeleteResponse[A]])
       extends Command
 
-  sealed trait DeleteResponse[A <: ReplicatedData] {
+  /** Not for user extension */
+  @DoNotInherit sealed trait DeleteResponse[A <: ReplicatedData] {
     def key: Key[A]
   }
   final case class DeleteSuccess[A <: ReplicatedData](key: Key[A]) extends DeleteResponse[A]

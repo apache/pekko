@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # MergeSequence
 
 Merge a linear sequence partitioned across multiple sources.
@@ -14,6 +23,8 @@ Merge a linear sequence partitioned across multiple sources. Each element from u
 starting from 0. There must be no gaps in the sequence, nor may there be any duplicates. Each upstream source must be
 ordered by the sequence.
 
+![MergeSequence marble diagram](../../images/operators/MergeSequence.svg)
+
 ## Example
 
 `MergeSequence` is most useful when used in combination with `Partition`, to merge the partitioned stream back into
@@ -28,7 +39,11 @@ Scala
 :   @@snip [MergeSequenceDocExample.scala](/docs/src/test/scala/docs/stream/operators/MergeSequenceDocExample.scala) { #merge-sequence }
 
 Java
-:   @@snip [MergeSequenceDocExample.java](/docs/src/test/java/jdocs/stream/operators/MergeSequenceDocExample.java) { #import #merge-sequence }
+:   The Java example processes only `order-` messages. Both branches keep the original index so that
+    `MergeSequence` can restore the input order. For this finite example, `Sink.seq()` collects the messages
+    in the order they would be acknowledged.
+
+    @@snip [MergeSequenceDocExample.java](/docs/src/test/java/jdocs/stream/operators/MergeSequenceDocExample.java) { #import #merge-sequence }
 
 ## Reactive Streams semantics
 

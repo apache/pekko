@@ -14,7 +14,6 @@
 package org.apache.pekko.persistence.testkit
 
 import scala.annotation.nowarn
-import scala.collection.immutable
 import scala.concurrent.Future
 import scala.util.Try
 
@@ -25,8 +24,8 @@ import pekko.persistence._
 import pekko.persistence.journal.AsyncWriteJournal
 import pekko.persistence.journal.Tagged
 import pekko.persistence.snapshot.SnapshotStore
-import pekko.persistence.testkit.internal.{ InMemStorageExtension, SnapshotStorageEmulatorExtension }
 import pekko.persistence.testkit.internal.CurrentTime
+import pekko.persistence.testkit.internal.{ InMemStorageExtension, SnapshotStorageEmulatorExtension }
 
 import com.typesafe.config.{ Config, ConfigFactory }
 
@@ -45,7 +44,7 @@ class PersistenceTestKitPlugin(@nowarn("msg=never used") cfg: Config, cfgPath: S
   }
   private val eventStream = context.system.eventStream
 
-  override def asyncWriteMessages(messages: immutable.Seq[AtomicWrite]): Future[immutable.Seq[Try[Unit]]] = {
+  override def asyncWriteMessages(messages: Seq[AtomicWrite]): Future[Seq[Try[Unit]]] = {
     Future.fromTry(Try(messages.map(aw => {
       val timestamp = CurrentTime.now()
       val data = aw.payload.map(pl =>
@@ -165,7 +164,7 @@ class PersistenceTestKitSnapshotPlugin(
     Future.fromTry(Try(storage.tryDelete(metadata)))
 
   override def deleteAsync(persistenceId: String, criteria: SnapshotSelectionCriteria): Future[Unit] =
-    Future.successful(Try(storage.tryDelete(persistenceId, criteria)))
+    Future.fromTry(Try(storage.tryDelete(persistenceId, criteria)))
 
 }
 

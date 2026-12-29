@@ -75,7 +75,6 @@ abstract class ClusterShardingCustomShardAllocationSpecConfig(mode: String)
       mode,
       additionalConfig = s"""
       pekko.cluster.sharding.rebalance-interval = 1 s
-      pekko.persistence.journal.leveldb-shared.store.native = off
       """) {
 
   val first = role("first")

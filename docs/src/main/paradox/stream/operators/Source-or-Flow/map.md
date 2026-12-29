@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # map
 
 Transform each element in the stream by calling a mapping function with it and passing the returned value downstream.
@@ -12,6 +21,8 @@ Transform each element in the stream by calling a mapping function with it and p
 ## Description
 
 Transform each element in the stream by calling a mapping function with it and passing the returned value downstream.
+
+![map marble diagram](../../../images/operators/map.svg)
 
 ## Examples
 

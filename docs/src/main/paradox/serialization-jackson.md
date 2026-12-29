@@ -1,6 +1,15 @@
 ---
 project.description: Serialization with Jackson for Apache Pekko.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Serialization with Jackson
 
 ## Dependency
@@ -16,6 +25,51 @@ To use Jackson Serialization, you must add the following dependency in your proj
   version=PekkoVersion
 }
 
+### Jackson 3
+
+`pekko-serialization-jackson` uses Jackson 2. If you want to use Jackson 3 instead, add the
+`pekko-serialization-jackson3` dependency in place of `pekko-serialization-jackson`:
+
+@@dependency[sbt,Maven,Gradle] {
+  bomGroup=org.apache.pekko bomArtifact=pekko-bom_$scala.binary.version$ bomVersionSymbols=PekkoVersion
+  symbol1=PekkoVersion
+  value1="$pekko.version$"
+  group="org.apache.pekko"
+  artifact="pekko-serialization-jackson3_$scala.binary.version$"
+  version=PekkoVersion
+}
+
+The rest of this page applies to both modules, with these differences for `pekko-serialization-jackson3`:
+
+* The classes are in the `org.apache.pekko.serialization.jackson3` package, for example `JacksonMigration`
+  and `JacksonObjectMapperProvider`.
+* The configuration is under `pekko.serialization.jackson3` instead of `pekko.serialization.jackson`,
+  see the @ref:[reference configuration](general/configuration-reference.md#config-pekko-serialization-jackson3).
+* Jackson 3 uses the `tools.jackson` packages (for example `tools.jackson.databind.ObjectMapper`). The
+  annotations are still in `com.fasterxml.jackson.annotation`.
+* Jackson 3 has built-in support for Java 8 date/time types, `Optional` and parameter names, so the
+  `JavaTimeModule`, `Jdk8Module` and `ParameterNamesModule` are not registered in `jackson-modules`. Apart from
+  the Pekko modules, only the Jackson Scala module is registered by default. The date/time features such as
+  `WRITE_DATES_AS_TIMESTAMPS` are configured in a `datetime-features` section instead of `serialization-features`.
+
+@@@ warning
+
+Do not use `pekko-serialization-jackson` and `pekko-serialization-jackson3` together. Both modules register
+their serializers with the same names (`jackson-json` and `jackson-cbor`) and the same serializer identifiers,
+so only add one of them to your application. The serializers fail at ActorSystem startup with an
+`IllegalStateException` if both modules are on the classpath.
+
+Do not mix the two modules in a Cluster or Remoting setup either. Jackson 2 and Jackson 3 have different
+default setups, so the same message can be serialized differently, and data written by one module may not be
+read correctly by the other. All Pekko nodes should use the same Jackson serializer module. This matters most
+during a @ref:[rolling update](#rolling-updates), when old and new nodes run side by side, and when reading
+data that was persisted with the other module.
+
+Moving from `pekko-serialization-jackson` to `pekko-serialization-jackson3` needs serious testing of your
+messages and persisted data before you put it into production.
+
+@@@
+
 ## Introduction
 
 You find general concepts for Pekko serialization in the @ref:[Serialization](serialization.md) section.
@@ -30,9 +84,15 @@ annotations are needed to specify how to convert the objects to JSON/bytes.
 
 ## Usage
 
-To enable Jackson serialization for a class you need to configure it or one of its super classes
-in serialization-bindings configuration. Typically you will create a marker @scala[trait]@java[interface]
-for that purpose and let the messages @scala[extend]@java[implement] that.
+To enable Jackson serialization for a class there needs to be a serialization binding for it or one of its
+super classes in serialization-bindings configuration.
+
+The simplest way is to let the messages @scala[extend]@java[implement] one of the two predefined marker
+@scala[traits]@java[interfaces] `org.apache.pekko.serialization.jackson.JsonSerializable` or
+`org.apache.pekko.serialization.jackson.CborSerializable`. They are bound to `jackson-json` and `jackson-cbor`
+respectively in the `reference.conf` of `pekko-serialization-jackson`, so no additional configuration is needed.
+When using `pekko-serialization-jackson3` the corresponding markers are
+`org.apache.pekko.serialization.jackson3.JsonSerializable` and `org.apache.pekko.serialization.jackson3.CborSerializable`.
 
 Scala
 :  @@snip [SerializationDocSpec.scala](/serialization-jackson/src/test/scala/doc/org/apache/pekko/serialization/jackson/SerializationDocSpec.scala) { #marker-interface }
@@ -40,14 +100,12 @@ Scala
 Java
 :  @@snip [MySerializable.java](/serialization-jackson/src/test/java/jdoc/org/apache/pekko/serialization/jackson/MySerializable.java) { #marker-interface }
 
-Then you configure the class name of the marker @scala[trait]@java[interface] in `serialization-bindings` to
+If the predefined markers are not suitable for your project it is also possible to define your own marker
+@scala[trait]@java[interface] and let the messages @scala[extend]@java[implement] that. You then have to
+configure the class name of your marker @scala[trait]@java[interface] in `serialization-bindings` to
 one of the supported Jackson formats: `jackson-json` or `jackson-cbor`
 
 @@snip [config](/serialization-jackson/src/test/scala/doc/org/apache/pekko/serialization/jackson/SerializationDocSpec.scala) { #serialization-bindings }
-
-A good convention would be to name the marker interface `CborSerializable` or `JsonSerializable`.
-In this documentation we have used `MySerializable` to make it clear that the marker interface itself is not
-provided by Pekko.
 
 That is all that is needed for basic classes where Jackson understands the structure. A few cases that requires
 annotations are described below.
@@ -77,8 +135,8 @@ and disallowed for deserialization.
 
 @@@ warning
 
-Don't use @javadoc[@JsonTypeInfo(use = Id.CLASS)](com.fasterxml.jackson.annotation.JsonTypeInfo) or @javadoc[ObjectMapper.enableDefaultTyping](com.fasterxml.jackson.databind.ObjectMapper#enableDefaultTyping--) since that is a security risk
-when using @ref:[polymorphic types](#polymorphic-types).
+Don't use @javadoc[@JsonTypeInfo(use = Id.CLASS)](com.fasterxml.jackson.annotation.JsonTypeInfo), @javadoc[@JsonTypeInfo(use = Id.MINIMAL_CLASS)](com.fasterxml.jackson.annotation.JsonTypeInfo)
+or @javadoc[ObjectMapper.enableDefaultTyping](com.fasterxml.jackson.databind.ObjectMapper#enableDefaultTyping--) since that is a security risk when using @ref:[polymorphic types](#polymorphic-types).
 
 @@@
 
@@ -156,8 +214,8 @@ when deserializing.
 
 @@@ warning
 
-Don't use @javadoc[@JsonTypeInfo(use = Id.CLASS)](com.fasterxml.jackson.annotation.JsonTypeInfo) or @javadoc[ObjectMapper.enableDefaultTyping](com.fasterxml.jackson.databind.ObjectMapper#enableDefaultTyping--) since that is a security risk
-when using polymorphic types.
+Don't use @javadoc[@JsonTypeInfo(use = Id.CLASS)](com.fasterxml.jackson.annotation.JsonTypeInfo), @javadoc[@JsonTypeInfo(use = Id.MINIMAL_CLASS)](com.fasterxml.jackson.annotation.JsonTypeInfo)
+or @javadoc[ObjectMapper.enableDefaultTyping](com.fasterxml.jackson.databind.ObjectMapper#enableDefaultTyping--) since that is a security risk when using @ref:[polymorphic types](#polymorphic-types).
 
 @@@
 
@@ -385,6 +443,10 @@ To complete a no-degradation rolling update, you need to make two deployments. F
 the new schema but still uses the old schema. Then, deploy a second binary which serializes data using the new schema
 and drops the downcasting code from the migration.  
 
+Switching between `pekko-serialization-jackson` and `pekko-serialization-jackson3` is also a serialization
+change: during a rolling update, nodes using different modules may not be able to read each other's messages.
+See the warning in [Jackson 3](#jackson-3).
+
 Let's take, for example, the case above where we [renamed a field](#rename-field).
 
 The starting schema is:
@@ -448,9 +510,23 @@ the `jackson-json` binding the default configuration is:
 
 @@snip [reference.conf](/serialization-jackson/src/main/resources/reference.conf) { #compression }
 
-Supported compression algorithms are: gzip, lz4. Use 'off' to disable compression.
-Gzip is generally slower than lz4.
+Supported compression algorithms are: gzip, lz4, zstd. Use 'off' to disable compression.
+Gzip is generally slower than lz4 and zstd. zstd usually compresses better than lz4 and nearly as well as gzip,
+while being much faster than gzip. Its compression level can be set with the `zstd-level` property (default 3).
 Messages larger than the `compress-larger-than` property are compressed.
+
+zstd compression uses [zstd-jni](https://github.com/luben/zstd-jni), an optional dependency that has to be
+added to use it:
+
+@@dependency[sbt,Maven,Gradle] {
+  group=com.github.luben
+  artifact=zstd-jni
+  version="$zstd_jni_version$"
+}
+
+Every node that may receive zstd compressed messages must be able to decompress them, so when changing the
+`algorithm` to `zstd` in a running cluster, first deploy the zstd-jni dependency (and a Pekko version that
+supports zstd) to all nodes with the old `algorithm`, and then change the `algorithm` in a second rolling update.
 
 Compression can be disabled by setting the `algorithm` property to `off`. It will still be able to decompress
 payloads that were compressed when serialized, e.g. if this configuration is changed.
@@ -459,10 +535,21 @@ For the `jackson-cbor` and custom bindings other than `jackson-json` compression
 but can be enabled in the same way as the configuration shown above but replacing `jackson-json` with
 the binding name (for example `jackson-cbor`).
 
+The `compression.max-decompressed-size` property limits how large a compressed (gzip, lz4 or zstd) payload may
+become when it is decompressed during deserialization, guarding against a small message that expands to an
+excessive size. It applies regardless of the `algorithm` setting. The default is `unlimited`, which applies
+no limit (a negative number also means unlimited). Set a size such as `256 MiB`, larger than any payload the
+system legitimately exchanges, to bound decompression. A payload that exceeds the limit is rejected with an
+`IllegalArgumentException` instead of being deserialized. The property can be set in
+`pekko.serialization.jackson.compression` for all bindings, or per binding, for example in
+`pekko.serialization.jackson.jackson-cbor.compression`. The `pekko.serialization.jackson3` serializers have the
+same property under `pekko.serialization.jackson3`. This limit is separate from
+`pekko.serialization.max-decompressed-size`, which applies to other Pekko serializers but not to the Jackson ones.
+
 ## Using Pekko Serialization for embedded types
 
 For types that already have a Pekko Serializer defined that are embedded in types serialized with Jackson the @apidoc[pekko.serialization.jackson.PekkoSerializationSerializer] and
-@apidoc[pekko.serialization.jackson.PekkoSerializationDeserializer] can be used to Pekko Serialization for individual fields. 
+@apidoc[pekko.serialization.jackson.PekkoSerializationDeserializer] can be used to use Pekko Serialization for individual fields. 
 
 The serializer/deserializer are not enabled automatically. The @javadoc[@JsonSerialize](com.fasterxml.jackson.databind.annotation.JsonSerialize) and @javadoc[@JsonDeserialize](com.fasterxml.jackson.databind.annotation.JsonDeserialize) annotation needs to be added
 to the fields containing the types to be serialized with Pekko Serialization.
@@ -496,8 +583,10 @@ events are small. To address this, a `type-in-manifest` flag can be turned off, 
 in the class name not appearing in the manifest.
 
 When deserializing, the Jackson serializer will use the type defined in `deserialization-type`, if
-present, otherwise it will look for exactly one serialization binding class, and use that. For
-this to be useful, generally that single type must be a 
+present, otherwise it will look for exactly one application serialization binding class, and use that.
+The predefined `JsonSerializable` and `CborSerializable` marker bindings are excluded from this inference
+in both Jackson modules; they do not specify a concrete deserialization type. For
+this to be useful, generally that single type must be a
 @ref:[Polymorphic type](#polymorphic-types), with all type information necessary to deserialize to
 the various sub types contained in the JSON message.
 
@@ -531,4 +620,4 @@ you can change the following configuration for better performance of date/time f
 
 @@snip [config](/serialization-jackson/src/test/scala/doc/org/apache/pekko/serialization/jackson/SerializationDocSpec.scala) { #date-time }
 
-Jackson is still be able to deserialize the other format independent of this setting.
+Jackson is still able to deserialize the other format independent of this setting.

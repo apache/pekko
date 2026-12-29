@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Classic Cluster Sharding
 
 @@include[includes.md](includes.md) { #actor-api }
@@ -167,7 +176,7 @@ for example with @ref:[Event Sourcing](persistence.md).
 
 To make the list of entities in each `Shard` persistent (durable), set 
 the `rememberEntities` flag to true in `ClusterShardingSettings` when calling
-`ClusterSharding.start` and make sure the `shardIdExtractor` handles
+`ClusterSharding.start` and make sure the @scala[`extractShardId` function]@java[`shardId` method of the `messageExtractor`] handles
 `Shard.StartEntity(EntityId)` which implies that a `ShardId` must be possible to
 extract from the `EntityId`.
 
@@ -222,7 +231,7 @@ See @ref:[removal of Internal Cluster Sharding Data](typed/cluster-sharding.md#r
 Two requests to inspect the cluster state are available:
 
 @scala[`ShardRegion.GetShardRegionState`] @java[`ShardRegion.getShardRegionStateInstance`] which will return
-a @scala[`ShardRegion.CurrentShardRegionState`] @java[`ShardRegion.ShardRegionState`] that contains
+a @scala[`ShardRegion.CurrentShardRegionState`] @java[`ShardRegion.CurrentShardRegionState`] that contains
 the identifiers of the shards running in a Region and what entities are alive for each of them. 
 
 `ShardRegion.GetClusterShardingStats` which will query all the regions in the cluster and return
@@ -240,12 +249,16 @@ directly sending messages to the individual entities.
 ## Lease
 
 A lease can be used as an additional safety measure to ensure a shard does not run on two nodes.
+The coordinator singleton can also use a lease. Losing its lease restarts the coordinator without
+stopping the local `ShardRegion`; normal singleton hand-over still drains the local region.
+While no coordinator is available, messages for shards with unknown locations are buffered up to
+`pekko.cluster.sharding.buffer-size`; excess messages are sent to dead letters.
 See @ref:[Lease](typed/cluster-sharding.md#lease) in the documentation of the new APIs.
 
 ## Configuration
 
 `ClusterShardingSettings` is a parameter to the `start` method of
-the `ClusterSharding` extension, i.e. each each entity type can be configured with different settings
+the `ClusterSharding` extension, i.e. each entity type can be configured with different settings
 if needed.
 
 See @ref:[configuration](typed/cluster-sharding.md#configuration) for more information.

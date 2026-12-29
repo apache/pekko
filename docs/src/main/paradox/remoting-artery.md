@@ -1,6 +1,15 @@
 ---
 project.description: Details about the underlying remoting module for Apache Pekko Cluster.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Artery Remoting
 
 @@@ note
@@ -43,9 +52,10 @@ The Aeron dependency needs to be explicitly added if using the `aeron-udp` trans
   version2="$aeron_version$"
 }
 
-@@@ note { title="Java 17" }
+@@@ note
 
-When using Aeron with Java 17 you have to add JVM flag `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED`.
+Aeron requires the JVM flag `--add-opens=java.base/sun.nio.ch=ALL-UNNAMED` on the JDK 17+ runtimes required by
+this Pekko version.
 
 @@@
 
@@ -92,6 +102,14 @@ listening for connections and handling messages as not to interfere with other a
 
 The example above only illustrates the bare minimum of properties you have to add to enable remoting.
 All settings are described in @ref:[Remote Configuration](#remote-configuration-artery).
+
+### Shutdown
+
+Artery first flushes outstanding remote messages and then aborts its streams during `ActorSystem` termination.
+The `pekko.remote.artery.advanced.shutdown-streams-timeout` setting limits how long Artery waits for those streams to
+complete. If the timeout expires, Artery proceeds with transport shutdown so a stalled stream cannot indefinitely
+delay transport-specific shutdown handling. The separate
+`pekko.remote.artery.advanced.shutdown-flush-timeout` setting controls the preceding flush.
 
 ## Introduction
 
@@ -152,6 +170,28 @@ officially supported. If you're on a Big Endian processor, such as Sparc, it is 
 @ref:[Rolling update](additional/rolling-updates.md) is not supported when changing from one transport to another.
 
 @@@
+
+### TCP Magic Header
+
+When using the `tcp` or `tls-tcp` transport, a 4-byte "magic header" is sent at the start of each connection.
+This header is used to detect and reject accidental or invalid connections.
+
+The magic header is configured by `pekko.remote.artery.advanced.tcp-magic`, which is an array of allowed values.
+The first value in the array is used when sending (outbound connections). All values are accepted when
+receiving (inbound connections). The default is `["PEKK", "AKKA"]`.
+
+Each value must produce at least 4 UTF-8 bytes; extra bytes are ignored. Non-ASCII characters may occupy
+multiple UTF-8 bytes (2-4 bytes each).
+
+The magic header has evolved across versions:
+
+ * Akka and Pekko up to 1.6.x only support `"AKKA"` as the magic header.
+ * Pekko 1.7.x sends `"AKKA"` but accepts both `"AKKA"` and `"PEKK"`, enabling future upgrades.
+ * Pekko 2.x (and above) sends `"PEKK"` by default but accepts both `"PEKK"` and `"AKKA"`.
+
+Because Pekko 1.7.x+ and 2.x accept both values by default, rolling upgrades between these versions
+do not require changing the `tcp-magic` configuration. Once all nodes are running Pekko 2.x, you may
+remove `"AKKA"` from the array if desired.
 
 ## Canonical address
 
@@ -313,6 +353,10 @@ partition heals. A cluster member is not quarantined when the failure detector t
  * Overflow of the system message delivery buffer, e.g. because of too many `watch` requests at the same time
 (`system-message-buffer-size` config).
  * Unexpected exception occurs in the control subchannel of the remoting infrastructure.
+ * An outbound control stream stops unexpectedly with undelivered system messages in its send queue or held
+while sending a periodic handshake. Cleanup of these buffers during local transport shutdown does not quarantine the peer.
+Messages retained by the send queue or handshake stage are sent to dead letters when those stages stop; this
+does not guarantee recovery of messages already passed to other stages.
 
 The UID of the @apidoc[actor.ActorSystem] is exchanged in a two-way handshake when the first message is sent to
 a destination. The handshake will be retried until the other system replies and no other messages will
@@ -506,7 +550,7 @@ path patterns that have to be specified in the actor system's configuration on b
 pekko.remote.artery.large-message-destinations = [
    "/user/largeMessageActor",
    "/user/largeMessagesGroup/*",
-   "/user/anotherGroup/*/largeMesssages",
+   "/user/anotherGroup/*/largeMessages",
    "/user/thirdGroup/**",
    "/temp/session-ask-actor*"
 ]
@@ -515,8 +559,8 @@ pekko.remote.artery.large-message-destinations = [
 This means that all messages sent to the following actors will pass through the dedicated, large messages channel:
 
  * `/user/largeMessageActor`
- * `/user/largeMessageActorGroup/actor1`
- * `/user/largeMessageActorGroup/actor2`
+ * `/user/largeMessagesGroup/actor1`
+ * `/user/largeMessagesGroup/actor2`
  * `/user/anotherGroup/actor1/largeMessages`
  * `/user/anotherGroup/actor2/largeMessages`
  * `/user/thirdGroup/actor3/`
@@ -567,10 +611,10 @@ java io.aeron.driver.MediaDriver
 The classpath would be approximately (but you will need to fix up the version numbers):
 
 ```
-agrona-2.4.1.jar:aeron-driver-1.50.4.jar:aeron-client-1.50.4.jar
+agrona-2.6.0.jar:aeron-driver-1.53.1.jar:aeron-client-1.53.1.jar
 ```
 
-You find those jar files on [Maven Central](https://search.maven.org/), or you can create a
+You find those jar files on [Sonatype Central](https://central.sonatype.com/), or you can create a
 package with your preferred build tool.
 
 You can pass [Aeron properties](https://github.com/real-logic/Aeron/wiki/Configuration-Options) as
@@ -603,7 +647,7 @@ aeron.threading.mode=SHARED_NETWORK
 #aeron.sender.idle.strategy=org.agrona.concurrent.BusySpinIdleStrategy
 #aeron.receiver.idle.strategy=org.agrona.concurrent.BusySpinIdleStrategy
 
-# use same director in pekko.remote.artery.advanced.aeron-dir config
+# use same directory in pekko.remote.artery.advanced.aeron.aeron-dir config
 # of the Pekko application
 aeron.dir=/dev/shm/aeron
 ```
@@ -655,6 +699,9 @@ the system might have less latency than at low message rates.
 
 There are lots of configuration properties that are related to remoting in Pekko. We refer to the
 @ref:[reference configuration](general/configuration-reference.md#config-pekko-remote-artery) for more information.
+
+IPv6 literals in Artery's canonical and bind hostnames use brackets in remoting addresses. Pekko adds them when
+needed, including when `<getHostAddress>` or `<getHostName>` returns an IPv6 literal.
 
 @@@ note
 
@@ -724,8 +771,9 @@ Any space used in the mount will count towards your container's memory usage.
 
 ### Flight Recorder
 
-When running on JDK 11 Artery specific flight recording is available through the [Java Flight Recorder (JFR)](https://openjdk.java.net/jeps/328).
-The flight recorder is automatically enabled by detecting JDK 11 but can be disabled if needed by setting `pekko.java-flight-recorder.enabled = false`.
+Artery specific flight recording is available through the [Java Flight Recorder (JFR)](https://openjdk.java.net/jeps/328),
+which is included in all JDK versions supported by Pekko. It is automatically enabled but can be disabled if needed
+by setting `pekko.java-flight-recorder.enabled = false`.
 
 Low overhead Artery specific events are emitted by default when JFR is enabled, higher overhead events needs a custom settings template and are not enabled automatically with the `profiling` JFR template.
 To enable those create a copy of the `profiling` template and enable all `Pekko` sub category events, for example through the JMC GUI. 

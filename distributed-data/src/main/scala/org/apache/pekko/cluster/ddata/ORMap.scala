@@ -16,6 +16,7 @@ package org.apache.pekko.cluster.ddata
 import scala.collection.immutable
 
 import org.apache.pekko
+import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.cluster.UniqueAddress
 import pekko.cluster.ddata.ORMap.ZeroTag
@@ -36,7 +37,9 @@ object ORMap {
    */
   def unapply[A, B <: ReplicatedData](m: ORMap[A, B]): Option[Map[A, B]] = Some(m.entries)
 
-  sealed trait DeltaOp extends ReplicatedDelta with RequiresCausalDeliveryOfDeltas with ReplicatedDataSerialization {
+  /** Not for user extension */
+  @DoNotInherit sealed trait DeltaOp extends ReplicatedDelta with RequiresCausalDeliveryOfDeltas
+      with ReplicatedDataSerialization {
     type T = DeltaOp
     override def zero: DeltaReplicatedData
   }
@@ -530,6 +533,8 @@ final class ORMap[A, B <: ReplicatedData] private[pekko] (
   override def pruningCleanup(removedNode: UniqueAddress): ORMap[A, B] = {
     val pruningCleanupedKeys = keys.pruningCleanup(removedNode)
     val pruningCleanupedValues = values.foldLeft(values) {
+      case (acc, (key, _)) if keys.contains(key) && !pruningCleanupedKeys.contains(key) =>
+        acc - key
       case (acc, (key, data: RemovedNodePruning)) if data.needPruningFrom(removedNode) =>
         acc.updated(key, data.pruningCleanup(removedNode).asInstanceOf[B])
       case (acc, _) => acc

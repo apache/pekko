@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # batchWeighted
 
 Allow for a slower downstream by passing incoming elements and a summary into an aggregate function as long as there is backpressure and a maximum weight batched elements is not yet reached.
@@ -18,6 +27,8 @@ is backpressure and a maximum weight batched elements is not yet reached. The we
 applying `costFn`. When the maximum total weight is reached and downstream still backpressures batch will also
 backpressure.
 
+![batchWeighted marble diagram](../../../images/operators/batchWeighted.svg)
+
 Will eagerly pull elements, this behavior may result in a single pending (i.e. buffered) element which cannot be
 aggregated to the batched value.
 
@@ -30,11 +41,11 @@ element is dropped, the accumulated batch is discarded, and the operator starts 
 
 @@@div { .callout }
 
-**emits** downstream stops backpressuring and there is a batched element available
+**emits** when downstream stops backpressuring and there is a batched element available
 
-**backpressures** batched elements reached the max weight limit of allowed batched elements & downstream backpressures
+**backpressures** when batched elements reached the max weight limit of allowed batched elements & downstream backpressures
 
-**completes** upstream completes and a "possibly pending" element was drained
+**completes** when upstream completes and a "possibly pending" element was drained
 
 @@@
 

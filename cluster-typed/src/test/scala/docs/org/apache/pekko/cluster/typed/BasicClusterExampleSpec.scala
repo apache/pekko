@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2018-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2018-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package docs.org.apache.pekko.cluster.typed
@@ -17,12 +17,12 @@ import org.apache.pekko
 import pekko.actor.testkit.typed.scaladsl.ActorTestKit
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.testkit.SocketUtil
+
 import scala.annotation.nowarn
 import com.typesafe.config.ConfigFactory
 import org.scalatest.wordspec.AnyWordSpec
 import org.scalatest.matchers.should.Matchers
 //#cluster-imports
-import org.apache.pekko
 import pekko.actor.typed._
 import pekko.actor.typed.scaladsl._
 import pekko.cluster.ClusterEvent._
@@ -128,13 +128,22 @@ class BasicClusterConfigSpec extends AnyWordSpec with ScalaFutures with Eventual
   "Cluster API" must {
     "init cluster" in {
       // config is pulled into docs, but we don't want to hardcode ports because that makes for brittle tests
-      val sys1Port = SocketUtil.temporaryLocalPort()
-      val sys2Port = SocketUtil.temporaryLocalPort()
+      val addresses = SocketUtil.temporaryServerAddresses(2, hostname = "127.0.0.1")
+      val sys1Port = addresses.head.getPort
+      val sys2Port = addresses.last.getPort
+      sys1Port should not be sys2Port
+      val arteryEnabled =
+        configSystem1.withFallback(ConfigFactory.defaultReference()).getBoolean("pekko.remote.artery.enabled")
+      val protocol = if (arteryEnabled) "pekko" else "pekko.tcp"
       def config(port: Int) = ConfigFactory.parseString(s"""
+          pekko.remote.classic.netty.tcp.hostname = "127.0.0.1"
           pekko.remote.classic.netty.tcp.port = $port
           pekko.remote.artery.canonical.port = $port
           pekko.cluster.jmx.multi-mbeans-in-same-jvm = on
-          pekko.cluster.seed-nodes = [ "pekko://ClusterSystem@127.0.0.1:$sys1Port", "pekko://ClusterSystem@127.0.0.1:$sys2Port" ]
+          # the default 5s lets the first seed form the cluster just after the other node's
+          # second InitJoin, so the join can take ~10s and race the eventually timeout
+          pekko.cluster.seed-node-timeout = 1s
+          pekko.cluster.seed-nodes = [ "$protocol://ClusterSystem@127.0.0.1:$sys1Port", "$protocol://ClusterSystem@127.0.0.1:$sys2Port" ]
         """)
 
       val system1 =
@@ -142,8 +151,16 @@ class BasicClusterConfigSpec extends AnyWordSpec with ScalaFutures with Eventual
       val system2 =
         ActorSystem[Nothing](Behaviors.empty[Nothing], "ClusterSystem", config(sys2Port).withFallback(configSystem2))
       try {
-        Cluster(system1)
-        Cluster(system2)
+        val clusters = Seq(Cluster(system1), Cluster(system2))
+        eventually {
+          clusters.foreach { cluster =>
+            cluster.state.members.size shouldBe 2
+            cluster.state.members.unsorted.map(_.status) shouldBe Set(MemberStatus.Up)
+            cluster.state.members.unsorted.map(_.address.protocol) shouldBe Set(protocol)
+            cluster.state.members.unsorted.map(_.address.host) shouldBe Set(Some("127.0.0.1"))
+            cluster.state.members.unsorted.map(_.address.port.get) shouldBe Set(sys1Port, sys2Port)
+          }
+        }
       } finally {
         ActorTestKit.shutdown(system1)
         ActorTestKit.shutdown(system2)

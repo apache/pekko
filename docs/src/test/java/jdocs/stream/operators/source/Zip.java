@@ -16,6 +16,7 @@ package jdocs.stream.operators.source;
 import java.util.List;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.japi.Pair;
 import org.apache.pekko.stream.javadsl.Source;
 
 public class Zip {
@@ -77,4 +78,11 @@ public class Zip {
     // Pair(4,default)
     // #zipAll-simple
   }
+
+  // #zipAllMat-keep-both
+  static Source<Pair<Integer, String>, Pair<String, Long>> zipAllKeepingBoth(
+      Source<Integer, String> numbers, Source<String, Long> letters) {
+    return numbers.zipAllMat(letters, -1, "default", Pair::create);
+  }
+  // #zipAllMat-keep-both
 }

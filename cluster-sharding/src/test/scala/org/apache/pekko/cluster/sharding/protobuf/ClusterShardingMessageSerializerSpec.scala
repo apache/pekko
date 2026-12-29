@@ -24,8 +24,12 @@ import pekko.cluster.sharding.ShardCoordinator
 import pekko.cluster.sharding.ShardRegion
 import pekko.cluster.sharding.ShardRegion.ShardId
 import pekko.cluster.sharding.internal.EventSourcedRememberEntitiesShardStore
-import pekko.cluster.sharding.internal.EventSourcedRememberEntitiesShardStore.EntitiesStarted
-import pekko.serialization.SerializationExtension
+import pekko.cluster.sharding.internal.EventSourcedRememberEntitiesShardStore.{
+  EntitiesStarted,
+  EntitiesStopped,
+  StateChange
+}
+import pekko.serialization.{ SerializationExtension, Serializers }
 import pekko.testkit.PekkoSpec
 
 class ClusterShardingMessageSerializerSpec extends PekkoSpec {
@@ -135,6 +139,38 @@ class ClusterShardingMessageSerializerSpec extends PekkoSpec {
         ShardRegion.ClusterShardingStats(Map(
           Address("pekko", "sys", "a", 7355) -> ShardRegion.ShardRegionStats(Map[ShardId, Int]("a" -> 23), Set("b")),
           Address("pekko", "sys", "b", 7355) -> ShardRegion.ShardRegionStats(Map[ShardId, Int]("a" -> 23), Set("b")))))
+    }
+  }
+
+  "Remembered entity events" must {
+    val serialization = SerializationExtension(system)
+    val serializerId = 13
+    val entityIds = Set("订单-7")
+
+    // Captured from Pekko 2.0.0 on Scala 2.13 and 3. A single ID avoids set ordering.
+    // Both events have the same bytes; the manifest distinguishes starting from stopping.
+    def payload: Array[Byte] = Array(0x0A, 0x08, 0xE8, 0xAE, 0xA2, 0xE5, 0x8D, 0x95, 0x2D, 0x37).map(_.toByte)
+
+    val fixtures = List[(StateChange, String, String)](
+      (EntitiesStarted(entityIds), "CE", "CB"),
+      (EntitiesStopped(entityIds), "CF", "CD"))
+
+    fixtures.foreach { case (event, manifest, legacyManifest) =>
+      s"encode $event with the Pekko 2.0.0 manifest $manifest and payload" in {
+        val configured = serialization.findSerializerFor(event)
+        configured.identifier shouldBe serializerId
+        Serializers.manifestFor(configured, event) shouldBe manifest
+        serialization.serialize(event).get shouldBe payload
+      }
+
+      s"decode the Pekko 2.0.0 $manifest fixture as $event" in {
+        serialization.deserialize(payload, serializerId, manifest).get shouldBe event
+      }
+
+      // CB and CD are read-only legacy forms with the same single string field.
+      s"decode the single ID under the legacy manifest $legacyManifest as $event" in {
+        serialization.deserialize(payload, serializerId, legacyManifest).get shouldBe event
+      }
     }
   }
 }

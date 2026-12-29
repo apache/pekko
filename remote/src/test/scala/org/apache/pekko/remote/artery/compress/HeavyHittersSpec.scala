@@ -123,12 +123,19 @@ class HeavyHittersSpec extends AnyWordSpecLike with Matchers {
       hitters.lowestHitterWeight should ===(10)
     }
 
-    "behave when something drops from being a hitter and comes back" in {
+    "report an evicted hitter as new only when it re-enters the top set" in {
       val hitters = new TopHeavyHitters[String](2)
       hitters.update("A", 1) should ===(true)
       hitters.update("B", 2) should ===(true)
-      hitters.update("C", 3) should ===(true) // A was dropped now
-      hitters.update("A", 10) should ===(true) // TODO this is technically unexpected, we have already compressed A...
+      hitters.update("C", 3) should ===(true)
+      hitters.iterator.toSet should ===(Set("B", "C"))
+
+      hitters.update("A", 2) should ===(false)
+      hitters.iterator.toSet should ===(Set("B", "C"))
+
+      hitters.update("A", 10) should ===(true)
+      hitters.iterator.toSet should ===(Set("A", "C"))
+      hitters.update("A", 11) should ===(false)
     }
 
     "allow updating entries that have lower weight than the least known weight if there is capacity anyway" in {

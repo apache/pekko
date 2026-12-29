@@ -32,6 +32,22 @@ class GraphMatValueSpec extends StreamSpec {
 
   val foldSink = Sink.fold[Int, Int](0)(_ + _)
 
+  private def compositeSource(mat: AnyRef): Source[Int, AnyRef] =
+    Source.fromGraph(GraphDSL.createGraph(Source.single(1).mapMaterializedValue(_ => mat)) {
+      implicit builder => first =>
+        val increment = builder.add(Flow[Int].map(_ + 1))
+        first ~> increment
+        SourceShape(increment.out)
+    })
+
+  private def compositeFlow(mat: AnyRef): Flow[Int, Int, AnyRef] =
+    Flow.fromGraph(GraphDSL.createGraph(Flow[Int].map(_ + 1).mapMaterializedValue(_ => mat)) {
+      implicit builder => first =>
+        val double = builder.add(Flow[Int].map(_ * 2))
+        first ~> double
+        FlowShape(first.in, double.out)
+    })
+
   "A Graph with materialized value" must {
 
     "expose the materialized value as source" in {
@@ -272,6 +288,68 @@ class GraphMatValueSpec extends StreamSpec {
       val (mC, m4) = Source.single(8).viaMat(flow3)(Keep.right).to(Sink.ignore).run()
       Await.result(mC, 1.second) should ===(Done) // from Sink.ignore
       m4 should ===(NotUsed) // from Flow[Int]
+    }
+
+    "keep the right value when a composite source is followed by an identity flow" in {
+      val source = compositeSource("source")
+      val identity: Flow[Int, Int, AnyRef] = Flow[Int]
+      val (mat, elements) = source.viaMat(identity)(Keep.right).toMat(Sink.seq)(Keep.both).run()
+
+      elements.futureValue should ===(Seq(2))
+      mat should ===(NotUsed)
+    }
+
+    "pass the composite left value and identity right value to a custom combiner in order" in {
+      val left: AnyRef = "flow"
+      val mappedValues = collection.mutable.ArrayBuffer.empty[AnyRef]
+      val leftFlow = compositeFlow(left).mapMaterializedValue { value =>
+        mappedValues += value
+        value
+      }
+      val identity: Flow[Int, Int, AnyRef] = Flow[Int]
+      val combined = leftFlow.viaMat(identity) { (first, second) =>
+        Vector("left" -> first, "right" -> second)
+      }
+      val (mat, elements) = Source.single(2).viaMat(combined)(Keep.right).toMat(Sink.seq)(Keep.both).run()
+
+      elements.futureValue should ===(Seq(6))
+      mappedValues.toVector should ===(Vector(left))
+      mat should ===(Vector("left" -> left, "right" -> NotUsed))
+    }
+
+    "keep both materialized values in order for a composite flow and an identity flow" in {
+      val left: AnyRef = "flow"
+      val identity: Flow[Int, Int, AnyRef] = Flow[Int]
+      val combined = compositeFlow(left).viaMat(identity)(Keep.both)
+      val (mat, elements) = Source.single(2).viaMat(combined)(Keep.right).toMat(Sink.seq)(Keep.both).run()
+
+      elements.futureValue should ===(Seq(6))
+      mat should ===((left, NotUsed))
+    }
+
+    "keep the left materialized value when the following identity flow is transparent" in {
+      val left: AnyRef = "source"
+      val identity: Flow[Int, Int, AnyRef] = Flow[Int]
+      val (mat, elements) = compositeSource(left).viaMat(identity)(Keep.left).toMat(Sink.seq)(Keep.both).run()
+
+      elements.futureValue should ===(Seq(2))
+      mat should ===(left)
+    }
+
+    "discard composite and identity materialized values without discarding left materialization effects" in {
+      val left: AnyRef = "flow"
+      val seen = collection.mutable.ArrayBuffer.empty[AnyRef]
+      val flow = compositeFlow(left).mapMaterializedValue { value =>
+        seen += value
+        value
+      }
+      val identity: Flow[Int, Int, AnyRef] = Flow[Int]
+      val combined = flow.viaMat(identity)(Keep.none)
+      val (mat, elements) = Source.single(2).viaMat(combined)(Keep.right).toMat(Sink.seq)(Keep.both).run()
+
+      elements.futureValue should ===(Seq(6))
+      mat should ===(NotUsed)
+      seen.toVector should ===(Vector(left))
     }
 
     "provide a new materialized value for each materialization" in {

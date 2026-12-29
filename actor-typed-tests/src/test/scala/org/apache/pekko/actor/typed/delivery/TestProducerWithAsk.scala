@@ -13,8 +13,8 @@
 
 package org.apache.pekko.actor.typed.delivery
 
-import scala.concurrent.duration._
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration._
 import scala.util.Failure
 import scala.util.Success
 
@@ -26,7 +26,7 @@ import pekko.util.Timeout
 
 object TestProducerWithAsk {
 
-  trait Command
+  sealed trait Command
   final case class RequestNext(askTo: ActorRef[ProducerController.MessageWithConfirmation[TestConsumer.Job]])
       extends Command
   private case object Tick extends Command

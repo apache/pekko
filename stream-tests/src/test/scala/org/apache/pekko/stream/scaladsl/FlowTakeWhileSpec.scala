@@ -19,7 +19,7 @@ import org.apache.pekko
 import pekko.stream.ActorAttributes._
 import pekko.stream.Supervision._
 import pekko.stream.testkit._
-import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 
 class FlowTakeWhileSpec extends StreamSpec {
 
@@ -27,6 +27,31 @@ class FlowTakeWhileSpec extends StreamSpec {
 
     "take while predicate is true" in {
       Source(1 to 4).takeWhile(_ < 3).runWith(TestSink[Int]()).request(3).expectNext(1, 2).expectComplete()
+    }
+
+    "distinguish a marker at the start from one after some data" in {
+      def check(input: List[String], before: Seq[String], through: Seq[String]): Unit = {
+        val source = Source(input)
+        source.takeWhile(_ != "DONE").runWith(Sink.seq).futureValue shouldBe before
+        source.takeWhile(_ != "DONE", inclusive = true).runWith(Sink.seq).futureValue shouldBe through
+        source.takeUntil(_ == "DONE").runWith(Sink.seq).futureValue shouldBe through
+      }
+
+      check(List("DONE", "after"), Seq.empty, Seq("DONE"))
+      check(List("data", "DONE", "after"), Seq("data"), Seq("data", "DONE"))
+      check(List("data"), Seq("data"), Seq("data"))
+    }
+
+    "complete after emitting the inclusive boundary without another element" in {
+      val (upstream, downstream) = TestSource[String]()
+        .takeWhile(_ != "DONE", inclusive = true)
+        .toMat(TestSink[String]())(Keep.both)
+        .run()
+
+      downstream.request(1)
+      upstream.sendNext("DONE")
+      downstream.expectNext("DONE").expectComplete()
+      upstream.expectCancellation()
     }
 
     "complete the future for an empty stream" in {

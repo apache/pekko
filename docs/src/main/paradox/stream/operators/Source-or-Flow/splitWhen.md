@@ -1,6 +1,15 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # splitWhen
 
-Split off elements into a new substream whenever a predicate function return `true`.
+Split off elements into a new substream whenever a predicate function returns `true`.
 
 @ref[Nesting and flattening operators](../index.md#nesting-and-flattening-operators)
 
@@ -9,12 +18,20 @@ Split off elements into a new substream whenever a predicate function return `tr
 @apidoc[Source.splitWhen](Source) { scala="#splitWhen(p:Out=&gt;Boolean):org.apache.pekko.stream.scaladsl.SubFlow[Out,Mat,FlowOps.this.Repr,FlowOps.this.Closed]" java="#splitWhen(org.apache.pekko.japi.function.Predicate)" }
 @apidoc[Flow.splitWhen](Flow) { scala="#splitWhen(p:Out=&gt;Boolean):org.apache.pekko.stream.scaladsl.SubFlow[Out,Mat,FlowOps.this.Repr,FlowOps.this.Closed]" java="#splitWhen(org.apache.pekko.japi.function.Predicate)" }
 
-The `splitWhen` operator adheres to the ActorAttributes.SupervisionStrategy attribute with the caveat that
-`Supervision.restart` behaves the same way as `Supervision.resume` since `Supervision.restart` for `SubFlow`s semantically doesn't make sense.
-
 ## Description
 
-Split off elements into a new substream whenever a predicate function return `true`.
+Split off elements into a new substream whenever a predicate function returns `true`.
+
+![splitWhen marble diagram](../../../images/operators/splitWhen.svg)
+
+`splitWhen` uses the configured `ActorAttributes.SupervisionStrategy` in two cases:
+
+* If the predicate throws a non-fatal exception while a substream is active, `Resume` drops the element
+  and continues in the same substream. `Stop` and `Restart` fail both the active substream and the outer
+  stream with that exception.
+* If a consumer cancels the active substream normally while upstream and the outer stream are still open,
+  `Stop` propagates cancellation upstream. With `Resume` or `Restart`, `splitWhen` skips non-matching
+  elements and starts a new substream with the next matching element, if any.
 
 ## Example
 
@@ -34,7 +51,8 @@ An alternative way of implementing this is shown in @ref:[splitAfter example](sp
 
 @@@div { .callout }
 
-**emits** an element for which the provided predicate is true, opening and emitting a new substream for subsequent elements
+**emits** a new substream starting with the first input element, and another substream starting with
+each later element for which the predicate returns `true`
 
 **backpressures** when there is an element pending for the next substream, but the previous is not fully consumed yet, or the substream backpressures
 

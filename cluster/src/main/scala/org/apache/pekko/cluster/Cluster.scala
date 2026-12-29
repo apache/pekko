@@ -19,10 +19,9 @@ import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.annotation.varargs
-import scala.collection.immutable
-import scala.concurrent.{ Await, ExecutionContext }
 import scala.concurrent.Future
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, ExecutionContext }
 import scala.util.Failure
 import scala.util.Success
 import scala.util.control.NonFatal
@@ -33,10 +32,10 @@ import pekko.actor._
 import pekko.annotation.InternalApi
 import pekko.cluster.ClusterSettings.DataCenter
 import pekko.dispatch.MonitorableThreadFactory
-import pekko.event.{ Logging, LoggingAdapter }
 import pekko.event.LogMarker
 import pekko.event.Logging.LogLevel
 import pekko.event.MarkerLoggingAdapter
+import pekko.event.{ Logging, LoggingAdapter }
 import pekko.japi.Util
 import pekko.pattern._
 import pekko.remote.{ UniqueAddress => _, _ }
@@ -155,7 +154,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
       (settings.config.hasPath("auto-down-unreachable-after") && settings.config.getString(
         "auto-down-unreachable-after") != "off"))
       logWarning(
-        "auto-down has been removed in Akka 2.6.0. See " +
+        "auto-down is not supported in Pekko. See " +
         "https://pekko.apache.org/docs/pekko/current/typed/cluster.html#downing for alternatives.")
   }
 
@@ -184,8 +183,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
       system.dynamicAccess
         .createInstanceFor[Scheduler](
           system.settings.SchedulerClass,
-          immutable
-            .Seq(classOf[Config] -> cfg, classOf[LoggingAdapter] -> log, classOf[ThreadFactory] -> threadFactory))
+          Seq(classOf[Config] -> cfg, classOf[LoggingAdapter] -> log, classOf[ThreadFactory] -> threadFactory))
         .get
     } else {
       // delegate to system.scheduler, but don't close over system
@@ -357,7 +355,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    * When it has successfully joined it must be restarted to be able to join another
    * cluster or to join the same cluster again.
    */
-  def joinSeedNodes(seedNodes: immutable.Seq[Address]): Unit = {
+  def joinSeedNodes(seedNodes: Seq[Address]): Unit = {
     seedNodes.foreach(_.checkHostCharacters())
     clusterCore ! InternalClusterAction.JoinSeedNodes(seedNodes.toVector.map(fillLocal))
   }
@@ -439,7 +437,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    * a certain size.
    */
   def registerOnMemberUp[T](code: => T): Unit =
-    registerOnMemberUp(new Runnable { def run() = code })
+    registerOnMemberUp((() => code): Runnable)
 
   /**
    * Java API: The supplied callback will be run, once, when current cluster member is `Up`.
@@ -457,7 +455,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    * is not invoked. It's often better to use [[pekko.actor.CoordinatedShutdown]] for this purpose.
    */
   def registerOnMemberRemoved[T](code: => T): Unit =
-    registerOnMemberRemoved(new Runnable { override def run(): Unit = code })
+    registerOnMemberRemoved((() => code): Runnable)
 
   /**
    * Java API: The supplied thunk will be run, once, when current cluster member is `Removed`.

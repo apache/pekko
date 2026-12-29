@@ -16,8 +16,8 @@ package org.apache.pekko.dispatch
 import java.util.concurrent.{ BlockingQueue, ConcurrentLinkedQueue }
 
 import scala.annotation.nowarn
-import scala.concurrent.{ Await, ExecutionContext, Future }
 import scala.concurrent.duration._
+import scala.concurrent.{ Await, ExecutionContext, Future }
 
 import org.apache.pekko
 import pekko.actor._
@@ -231,6 +231,20 @@ class ControlAwareMailboxSpec extends MailboxSpec {
     case BoundedMailbox(capacity, pushTimeOut) =>
       new BoundedControlAwareMailbox(capacity, pushTimeOut).create(None, None)
     case _ => throw new RuntimeException() // compiler exhaustiveness check pleaser
+  }
+
+  "BoundedControlAwareMailbox" should {
+    "reject a negative capacity" in {
+      intercept[IllegalArgumentException] {
+        BoundedControlAwareMailbox(-1, 10.milliseconds)
+      }.getMessage should include("capacity")
+    }
+
+    "reject a null push time-out" in {
+      intercept[IllegalArgumentException] {
+        BoundedControlAwareMailbox(10, null)
+      }.getMessage should include("push time-out")
+    }
   }
 }
 

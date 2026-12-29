@@ -15,15 +15,15 @@ package org.apache.pekko.stream.scaladsl
 
 import java.util
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.{ AtomicLong, AtomicReference }
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReferenceArray
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicLong, AtomicReference }
 
 import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.collection.immutable.Queue
 import scala.collection.mutable.LongMap
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
+import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
@@ -31,8 +31,8 @@ import pekko.NotUsed
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.dispatch.AbstractNodeQueue
-import pekko.stream._
 import pekko.stream.Attributes.LogLevels
+import pekko.stream._
 import pekko.stream.impl.ActorPublisher
 import pekko.stream.stage._
 import pekko.util.ConstantFun
@@ -50,8 +50,9 @@ object MergeHub {
   /**
    * A DrainingControl object is created during the materialization of a MergeHub and allows to initiate the draining
    * and eventual completion of the Hub from the outside.
+   * Not for user extension
    */
-  sealed trait DrainingControl {
+  @DoNotInherit sealed trait DrainingControl {
 
     /**
      * Set the operation mode of the linked MergeHub to draining. In this mode the Hub will cancel any new producer and
@@ -87,6 +88,27 @@ object MergeHub {
    * Completed or failed [[Sink]]s are simply removed. Once the [[Source]] is cancelled, the Hub is considered closed
    * and any new producers using the [[Sink]] will be cancelled.
    *
+   * @param perProducerBufferSize Buffer space used per producer.
+   * @param maxTotalBufferSize Admission threshold for the total number of elements buffered across all producers.
+   *   New producers are cancelled at registration when the buffered element count meets or exceeds this value.
+   *   Already admitted producers are unaffected and may continue to push up to their per-producer buffer.
+   *   Use 0 for unlimited (default behavior).
+   * @since 2.0.0
+   */
+  def source[T](perProducerBufferSize: Int, maxTotalBufferSize: Int): Source[T, Sink[T, NotUsed]] =
+    Source.fromGraph(new MergeHub[T](perProducerBufferSize, false, maxTotalBufferSize)).mapMaterializedValue(_._1)
+
+  /**
+   * Creates a [[Source]] that emits elements merged from a dynamic set of producers. After the [[Source]] returned
+   * by this method is materialized, it returns a [[Sink]] as a materialized value. This [[Sink]] can be materialized
+   * arbitrary many times and each of the materializations will feed the elements into the original [[Source]].
+   *
+   * Every new materialization of the [[Source]] results in a new, independent hub, which materializes to its own
+   * [[Sink]] for feeding that materialization.
+   *
+   * Completed or failed [[Sink]]s are simply removed. Once the [[Source]] is cancelled, the Hub is considered closed
+   * and any new producers using the [[Sink]] will be cancelled.
+   *
    * The materialized [[DrainingControl]] can be used to drain the Hub: any new producers using the [[Sink]] will be cancelled
    * and the Hub will be closed completing the [[Source]] as soon as all currently connected producers complete.
    *
@@ -94,6 +116,32 @@ object MergeHub {
    */
   def sourceWithDraining[T](perProducerBufferSize: Int): Source[T, (Sink[T, NotUsed], DrainingControl)] =
     Source.fromGraph(new MergeHub[T](perProducerBufferSize, true))
+
+  /**
+   * Creates a [[Source]] that emits elements merged from a dynamic set of producers. After the [[Source]] returned
+   * by this method is materialized, it returns a [[Sink]] as a materialized value. This [[Sink]] can be materialized
+   * arbitrary many times and each of the materializations will feed the elements into the original [[Source]].
+   *
+   * Every new materialization of the [[Source]] results in a new, independent hub, which materializes to its own
+   * [[Sink]] for feeding that materialization.
+   *
+   * Completed or failed [[Sink]]s are simply removed. Once the [[Source]] is cancelled, the Hub is considered closed
+   * and any new producers using the [[Sink]] will be cancelled.
+   *
+   * The materialized [[DrainingControl]] can be used to drain the Hub: any new producers using the [[Sink]] will be cancelled
+   * and the Hub will be closed completing the [[Source]] as soon as all currently connected producers complete.
+   *
+   * @param perProducerBufferSize Buffer space used per producer.
+   * @param maxTotalBufferSize Admission threshold for the total number of elements buffered across all producers.
+   *   New producers are cancelled at registration when the buffered element count meets or exceeds this value.
+   *   Already admitted producers are unaffected and may continue to push up to their per-producer buffer.
+   *   Use 0 for unlimited (default behavior).
+   * @since 2.0.0
+   */
+  def sourceWithDraining[T](
+      perProducerBufferSize: Int,
+      maxTotalBufferSize: Int): Source[T, (Sink[T, NotUsed], DrainingControl)] =
+    Source.fromGraph(new MergeHub[T](perProducerBufferSize, true, maxTotalBufferSize))
 
   /**
    * Creates a [[Source]] that emits elements merged from a dynamic set of producers. After the [[Source]] returned
@@ -138,9 +186,13 @@ private[pekko] final class MergeHubDrainingControlImpl(drainAction: () => Unit) 
   }
 }
 
-private[pekko] class MergeHub[T](perProducerBufferSize: Int, drainingEnabled: Boolean = false)
+private[pekko] class MergeHub[T](
+    perProducerBufferSize: Int,
+    drainingEnabled: Boolean = false,
+    maxTotalBufferSize: Int = 0)
     extends GraphStageWithMaterializedValue[SourceShape[T], (Sink[T, NotUsed], MergeHub.DrainingControl)] {
   require(perProducerBufferSize > 0, "Buffer size must be positive")
+  require(maxTotalBufferSize >= 0, "Max total buffer size must be non-negative (0 means unlimited)")
 
   val out: Outlet[T] = Outlet("MergeHub.out")
   override val shape: SourceShape[T] = SourceShape(out)
@@ -180,6 +232,7 @@ private[pekko] class MergeHub[T](perProducerBufferSize: Int, drainingEnabled: Bo
      * processing of control messages. This causes no issues though, see the explanation in 'tryProcessNext'.
      */
     private val queue = new AbstractNodeQueue[Event] {}
+    private val totalBufferedElements = new AtomicInteger(0)
     @volatile private var needWakeup = false
     @volatile private var shuttingDown = false
     @volatile private var draining = false
@@ -222,6 +275,7 @@ private[pekko] class MergeHub[T](perProducerBufferSize: Int, drainingEnabled: Bo
         needWakeup = false
         nextElem match {
           case Element(id, elem) =>
+            totalBufferedElements.decrementAndGet()
             demands(id).onElement()
             push(out, elem)
           // demand consumed by push — exit and wait for the next onPull
@@ -246,9 +300,14 @@ private[pekko] class MergeHub[T](perProducerBufferSize: Int, drainingEnabled: Bo
 
     def isShuttingDown: Boolean = shuttingDown
     def isDraining: Boolean = drainingEnabled && draining
+    def isBufferFull: Boolean = maxTotalBufferSize > 0 && totalBufferedElements.get() >= maxTotalBufferSize
 
     // External API
     private[MergeHub] def enqueue(ev: Event): Unit = {
+      ev match {
+        case _: Element => totalBufferedElements.incrementAndGet()
+        case _          =>
+      }
       queue.add(ev)
       /*
        * Simple volatile var is enough, there is no need for a CAS here. The first important thing to note
@@ -297,10 +356,13 @@ private[pekko] class MergeHub[T](perProducerBufferSize: Int, drainingEnabled: Bo
         event = queue.poll()
       }
 
-      // Kill everyone else
-      val states = demands.valuesIterator
-      while (states.hasNext) {
-        states.next().close()
+      if (demands.nonEmpty) {
+        val states = demands.valuesIterator
+        while (states.hasNext) {
+          states.next().close()
+        }
+        // The reusable producer sink can outlive this stage. Do not retain the notified producers' callbacks.
+        demands.clear()
       }
     }
   }
@@ -323,7 +385,8 @@ private[pekko] class MergeHub[T](perProducerBufferSize: Int, drainingEnabled: Bo
           private val id = idCounter.getAndIncrement()
 
           override def preStart(): Unit = {
-            if (!logic.isDraining && !logic.isShuttingDown) {
+            // Best-effort admission check: already admitted producers may overshoot the bound.
+            if (!logic.isDraining && !logic.isShuttingDown && !logic.isBufferFull) {
               logic.enqueue(Register(id, getAsyncCallback(onDemand)))
 
               // At this point, we could be in the unfortunate situation that:
@@ -441,9 +504,8 @@ object BroadcastHub {
    * materializations of the [[Source]] will see the same (failure or completion) state. [[Source]]s that are
    * cancelled are simply removed from the dynamic set of consumers.
    *
-   * @param startAfterNrOfConsumers Elements are buffered until this number of consumers have been connected.
-   *                                This is only used initially when the operator is starting up, i.e. it is not honored when consumers have
-   *                                been removed (canceled).
+   * @param startAfterNrOfConsumers The hub starts pulling from upstream once this many consumers are connected.
+   *                                Zero starts without waiting for consumers. This threshold only applies at startup.
    * @param bufferSize              Buffer size used by the producer. Gives an upper bound on how "far" from each other two
    *                                concurrent consumers can be in terms of element. If this buffer is full, the producer
    *                                is backpressured. Must be a power of two and less than 4096.
@@ -652,21 +714,13 @@ private[pekko] class BroadcastHub[T](startAfterNrOfConsumers: Int, bufferSize: I
     override def onUpstreamFailure(ex: Throwable): Unit = {
       val failMessage = HubCompleted(Some(ex))
 
-      // Notify pending consumers and set tombstone
+      // Notify pending consumers and set tombstone.
+      // Registered consumers in the consumerWheel are notified by postStop.
       state.getAndSet(Closed(Some(ex))).asInstanceOf[Open].registrations.foreach { consumer =>
-        consumer.callback.invoke(failMessage)
+        try consumer.callback.invoke(failMessage)
+        catch { case NonFatal(_) => }
       }
 
-      // Notify registered consumers — skip null (empty) slots
-      var idx = 0
-      while (idx < consumerWheel.length) {
-        val bucket = consumerWheel(idx)
-        if (bucket ne null) {
-          val itr = bucket.valuesIterator
-          while (itr.hasNext) itr.next().callback.invoke(failMessage)
-        }
-        idx += 1
-      }
       failStage(ex)
     }
 
@@ -759,17 +813,43 @@ private[pekko] class BroadcastHub[T](startAfterNrOfConsumers: Int, bufferSize: I
     }
 
     override def postStop(): Unit = {
-      // Notify pending consumers and set tombstone
+      // Notify all consumers (pending and registered) when the stage stops.
+      // Registered consumers in the consumerWheel are notified here (not in onUpstreamFailure)
+      // so that materializer shutdown produces the correct signal.
 
       @tailrec def tryClose(): Unit = state.get() match {
-        case Closed(_)  => // Already closed, ignore
+        case Closed(_) => // Already closed by onUpstreamFailure — notify registered consumers directly
+          notifyRegisteredConsumers()
         case open: Open =>
           if (state.compareAndSet(open, Closed(None))) {
             val completedMessage = HubCompleted(None)
             open.registrations.foreach { consumer =>
-              consumer.callback.invoke(completedMessage)
+              try consumer.callback.invoke(completedMessage)
+              catch { case NonFatal(_) => }
             }
+            notifyRegisteredConsumers()
           } else tryClose()
+      }
+
+      def notifyRegisteredConsumers(): Unit = {
+        val message = state.get() match {
+          case Closed(Some(ex)) => HubCompleted(Some(ex))
+          case _                => HubCompleted(None)
+        }
+        var idx = 0
+        while (idx < consumerWheel.length) {
+          val bucket = consumerWheel(idx)
+          if (bucket ne null) {
+            val itr = bucket.valuesIterator
+            while (itr.hasNext) {
+              try itr.next().callback.invoke(message)
+              catch { case NonFatal(_) => }
+            }
+            // The reusable Source can outlive this hub. Do not retain consumers after notifying them.
+            consumerWheel(idx) = null
+          }
+          idx += 1
+        }
       }
 
       tryClose()
@@ -1253,6 +1333,10 @@ object PartitionHub {
         }
     }
 
+    /** For consumers that did not receive the callback of this hub. */
+    def unregister(id: Long): Unit =
+      callbackPromise.future.foreach(_.invoke(UnRegister(id)))(ExecutionContext.parasitic)
+
     override def preStart(): Unit = {
       setKeepGoing(true)
       callbackPromise.success(getAsyncCallback[HubEvent](onEvent))
@@ -1295,6 +1379,8 @@ object PartitionHub {
       if (consumerInfo.consumers.isEmpty)
         completeStage()
       else {
+        // Only registered consumers have assigned elements to drain before their completion marker.
+        closeRegistration()
         consumerInfo.consumers.foreach(c => complete(c.id))
       }
     }
@@ -1313,8 +1399,9 @@ object PartitionHub {
       callbackCount += 1
       ev match {
         case NeedWakeup(consumer) =>
-          // Also check if the consumer is now unblocked since we published an element since it went asleep.
-          if (queue.nonEmpty(consumer.id))
+          // An element may have arrived while the consumer was going to sleep. After completion,
+          // registered queues have a marker and pending consumers were notified without a queue.
+          if (isClosed(in) || queue.nonEmpty(consumer.id))
             consumer.callback.invoke(Wakeup)
           else {
             needWakeup.update(consumer.id, consumer)
@@ -1323,6 +1410,8 @@ object PartitionHub {
 
         case TryPull =>
           tryPull()
+
+        case RegistrationPending if isClosed(in) => // Already handled by closeRegistration.
 
         case RegistrationPending =>
           state.getAndSet(noRegistrationsState).asInstanceOf[Open].registrations.foreach { consumer =>
@@ -1343,10 +1432,13 @@ object PartitionHub {
 
           tryPull()
 
+        case UnRegister(id) if !consumerInfo.consumers.exists(_.id == id) => // It was never registered.
+
         case UnRegister(id) =>
           val newConsumers = consumerInfo.consumers.filterNot(_.id == id)
           consumerInfo = new ConsumerInfoImpl(newConsumers)
           queue.remove(id)
+          needWakeup -= id
           if (newConsumers.isEmpty) {
             if (isClosed(in)) completeStage()
           } else
@@ -1357,33 +1449,44 @@ object PartitionHub {
     override def onUpstreamFailure(ex: Throwable): Unit = {
       val failMessage = HubCompleted(Some(ex))
 
-      // Notify pending consumers and set tombstone
+      // Notify pending consumers and set tombstone.
+      // Registered consumers are notified by postStop.
       state.getAndSet(Closed(Some(ex))).asInstanceOf[Open].registrations.foreach { consumer =>
-        consumer.callback.invoke(failMessage)
+        try consumer.callback.invoke(failMessage)
+        catch { case NonFatal(_) => }
       }
 
-      // Notify registered consumers
-      consumerInfo.consumers.foreach { consumer =>
-        consumer.callback.invoke(failMessage)
-      }
       failStage(ex)
     }
 
-    override def postStop(): Unit = {
-      // Notify pending consumers and set tombstone
+    @tailrec private def closeRegistration(): Unit = state.get() match {
+      case Closed(_)  => // Already closed on upstream finish or failure.
+      case open: Open =>
+        if (state.compareAndSet(open, Closed(None))) {
+          val completedMessage = HubCompleted(None)
+          open.registrations.foreach { consumer =>
+            try consumer.callback.invoke(completedMessage)
+            catch { case NonFatal(_) => }
+          }
+        } else closeRegistration()
+    }
 
-      @tailrec def tryClose(): Unit = state.get() match {
-        case Closed(_)  => // Already closed, ignore
-        case open: Open =>
-          if (state.compareAndSet(open, Closed(None))) {
-            val completedMessage = HubCompleted(None)
-            open.registrations.foreach { consumer =>
-              consumer.callback.invoke(completedMessage)
-            }
-          } else tryClose()
+    override def postStop(): Unit = {
+      closeRegistration()
+
+      // Notify remaining registered consumers here so materializer shutdown produces the correct signal.
+      val message = state.get() match {
+        case Closed(Some(ex)) => HubCompleted(Some(ex))
+        case _                => HubCompleted(None)
+      }
+      consumerInfo.consumers.foreach { consumer =>
+        try consumer.callback.invoke(message)
+        catch { case NonFatal(_) => }
       }
 
-      tryClose()
+      // The reusable Source keeps this logic alive to report the terminal state to late consumers.
+      if (consumerInfo.consumers.nonEmpty) consumerInfo = new ConsumerInfoImpl(Vector.empty)
+      if (needWakeup.nonEmpty) needWakeup.clear()
     }
 
     // Consumer API
@@ -1459,10 +1562,23 @@ object PartitionHub {
             }
           }
 
-          override def postStop(): Unit = {
+          override def postStop(): Unit =
             if (hubCallback ne null)
               hubCallback.invoke(UnRegister(id))
-          }
+            else
+              withdrawRegistration()
+
+          // Stopped before the hub callback arrived, so no `RegistrationPending` was sent for this consumer.
+          @tailrec private def withdrawRegistration(): Unit =
+            logic.state.get() match {
+              case previousState @ Open(callbackFuture, registrations) if registrations.exists(_ eq consumer) =>
+                val newRegistrations = registrations.filterNot(_ eq consumer)
+                if (!logic.state.compareAndSet(previousState, Open(callbackFuture, newRegistrations)))
+                  withdrawRegistration()
+              case _ =>
+                // The hub may have registered it while handling the `RegistrationPending` of another consumer.
+                logic.unregister(id)
+            }
 
           private def onCommand(cmd: ConsumerEvent): Unit = {
             callbackCount += 1

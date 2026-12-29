@@ -30,10 +30,10 @@ import pekko.NotUsed
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.event.Logging
-import pekko.stream._
 import pekko.stream.ActorAttributes.StreamSubscriptionTimeout
 import pekko.stream.Attributes.InputBuffer
 import pekko.stream.Attributes.SourceLocation
+import pekko.stream._
 import pekko.stream.impl.QueueSink.Output
 import pekko.stream.impl.QueueSink.Pull
 import pekko.stream.impl.Stages.DefaultAttributes
@@ -139,7 +139,7 @@ import org.reactivestreams.Subscriber
  * INTERNAL API
  */
 @InternalApi private[pekko] final class TakeLastStage[T](n: Int)
-    extends GraphStageWithMaterializedValue[SinkShape[T], Future[immutable.Seq[T]]] {
+    extends GraphStageWithMaterializedValue[SinkShape[T], Future[Seq[T]]] {
   if (n <= 0)
     throw new IllegalArgumentException("requirement failed: n must be greater than 0")
 
@@ -148,7 +148,7 @@ import org.reactivestreams.Subscriber
   override val shape: SinkShape[T] = SinkShape.of(in)
 
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
-    val p: Promise[immutable.Seq[T]] = Promise()
+    val p: Promise[Seq[T]] = Promise()
     (new GraphStageLogic(shape) with InHandler {
         private val buffer = mutable.Queue.empty[T]
         private var count = 0
@@ -174,6 +174,10 @@ import org.reactivestreams.Subscriber
         override def onUpstreamFailure(ex: Throwable): Unit = {
           p.tryFailure(ex)
           failStage(ex)
+        }
+
+        override def postStop(): Unit = {
+          if (!p.isCompleted) p.failure(new AbruptStageTerminationException(this))
         }
 
         setHandler(in, this)
@@ -588,7 +592,7 @@ import org.reactivestreams.Subscriber
           }
         }
 
-        // The stage must not be shut down automatically; it is completed when maybeCompleteStage decides
+        // Upstream can finish before the substream has requested the cached first element.
         setKeepGoing(true)
 
         setHandler(
@@ -633,7 +637,8 @@ import org.reactivestreams.Subscriber
 
           override def onDownstreamFinish(cause: Throwable): Unit = {
             if (!isClosed(in)) cancel(in, cause)
-            maybeCompleteStage()
+            // The substream has stopped; let the inlet close even if its cancellation is delayed.
+            setKeepGoing(false)
           }
         })
 
@@ -645,6 +650,14 @@ import org.reactivestreams.Subscriber
   }
 }
 
+/** INTERNAL API */
+@InternalApi private[stream] object EagerFutureSink {
+  def prefetchFirstElement(prefetch: Int): Boolean = {
+    require(prefetch == 0 || prefetch == 1, "prefetch must be 0 or 1")
+    prefetch == 1
+  }
+}
+
 /**
  * INTERNAL API
  *
@@ -652,8 +665,11 @@ import org.reactivestreams.Subscriber
  * when the future completes rather than waiting for the first element. Unlike [[LazySink]], this
  * correctly handles empty streams by materializing the inner sink and completing it normally.
  */
-@InternalApi final private[stream] class EagerFutureSink[T, M](future: Future[Sink[T, M]])
+@InternalApi final private[stream] class EagerFutureSink[T, M](future: Future[Sink[T, M]],
+    prefetchFirstElement: Boolean)
     extends GraphStageWithMaterializedValue[SinkShape[T], Future[M]] {
+  def this(future: Future[Sink[T, M]]) = this(future, true)
+
   val in = Inlet[T]("eagerFutureSink.in")
   override def initialAttributes = DefaultAttributes.eagerFutureSink
   override val shape: SinkShape[T] = SinkShape.of(in)
@@ -668,7 +684,7 @@ import org.reactivestreams.Subscriber
       private var upstreamClosed = false
 
       override def preStart(): Unit = {
-        pull(in)
+        if (prefetchFirstElement) pull(in)
         val cb = getAsyncCallback[Try[Sink[T, M]]] {
           case Success(sink) => onSinkReady(sink)
           case Failure(e)    =>
@@ -694,6 +710,7 @@ import org.reactivestreams.Subscriber
       }
 
       override def onUpstreamFailure(ex: Throwable): Unit = {
+        bufferedElement = OptionVal.none
         upstreamFailed = OptionVal.Some(ex)
         upstreamClosed = true
       }
@@ -709,12 +726,21 @@ import org.reactivestreams.Subscriber
           setHandler(
             in,
             new InHandler {
-              override def onPush(): Unit = subOutlet.push(grab(in))
+              override def onPush(): Unit = {
+                val elem = grab(in)
+                // The initial pull may be fulfilled before the newly materialized sink requests an element.
+                if (subOutlet.isAvailable) subOutlet.push(elem)
+                else bufferedElement = OptionVal.Some(elem)
+              }
               override def onUpstreamFinish(): Unit = {
-                subOutlet.complete()
-                completeStage()
+                upstreamClosed = true
+                if (bufferedElement.isEmpty) {
+                  subOutlet.complete()
+                  completeStage()
+                }
               }
               override def onUpstreamFailure(ex: Throwable): Unit = {
+                bufferedElement = OptionVal.none
                 subOutlet.fail(ex)
                 failStage(ex)
               }
@@ -734,14 +760,16 @@ import org.reactivestreams.Subscriber
                   if (upstreamClosed) {
                     subOutlet.complete()
                     completeStage()
-                  } else if (!isClosed(in)) {
+                  } else if (!isClosed(in) && !hasBeenPulled(in)) {
                     pull(in)
                   }
               }
             }
             override def onDownstreamFinish(cause: Throwable): Unit = {
+              bufferedElement = OptionVal.none
               if (!isClosed(in)) cancel(in, cause)
-              completeStage()
+              // The sub-outlet is already closed; completeStage would overwrite the inlet cancellation cause.
+              setKeepGoing(false)
             }
           })
 
@@ -763,6 +791,7 @@ import org.reactivestreams.Subscriber
       }
 
       override def postStop(): Unit = {
+        bufferedElement = OptionVal.none
         if (!promise.isCompleted) promise.failure(new AbruptStageTerminationException(this))
       }
 

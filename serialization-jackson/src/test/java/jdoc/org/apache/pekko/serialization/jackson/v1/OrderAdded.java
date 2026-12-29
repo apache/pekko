@@ -8,16 +8,16 @@
  */
 
 /*
- * Copyright (C) 2019-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2019-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package jdoc.org.apache.pekko.serialization.jackson.v1;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
-import jdoc.org.apache.pekko.serialization.jackson.MySerializable;
+import org.apache.pekko.serialization.jackson.JsonSerializable;
 
 // #rename-class
-public class OrderAdded implements MySerializable {
+public class OrderAdded implements JsonSerializable {
   public final String shoppingCartId;
 
   @JsonCreator

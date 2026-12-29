@@ -8,19 +8,18 @@
  */
 
 /*
- * Copyright (C) 2015-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2015-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.cluster.sharding
 
-import scala.collection.immutable
 import scala.concurrent.duration._
 import scala.jdk.DurationConverters._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.actor.NoSerializationVerificationNeeded
-import pekko.annotation.InternalApi
+import pekko.annotation.{ DoNotInherit, InternalApi }
 import pekko.cluster.Cluster
 import pekko.cluster.singleton.ClusterSingletonManagerSettings
 import pekko.coordination.lease.LeaseUsageSettings
@@ -102,6 +101,10 @@ object ClusterShardingSettings {
     val coordinatorSingletonSettings = ClusterSingletonManagerSettings(config.getConfig("coordinator-singleton"))
 
     val passivationStrategySettings = PassivationStrategySettings(config.getConfig("passivation"))
+
+    if (config.hasPath("passivation.stop-timeout")) {
+      Shard.parsePassivationStopTimeout(config, "passivation.stop-timeout")
+    }
 
     val lease = config.getString("use-lease") match {
       case s if s.isEmpty => None
@@ -258,7 +261,8 @@ object ClusterShardingSettings {
         }
     }
 
-    sealed trait PolicySettings
+    /** Not for user extension */
+    @DoNotInherit sealed trait PolicySettings
 
     object LeastRecentlyUsedSettings {
       val defaults: LeastRecentlyUsedSettings = new LeastRecentlyUsedSettings(segmentedSettings = None)
@@ -283,16 +287,16 @@ object ClusterShardingSettings {
         }
       }
 
-      final class SegmentedSettings(val levels: Int, val proportions: immutable.Seq[Double]) {
+      final class SegmentedSettings(val levels: Int, val proportions: Seq[Double]) {
 
         def withLevels(levels: Int): SegmentedSettings = copy(levels = levels)
 
-        def withProportions(proportions: immutable.Seq[Double]): SegmentedSettings = copy(proportions = proportions)
+        def withProportions(proportions: Seq[Double]): SegmentedSettings = copy(proportions = proportions)
 
         def withProportions(proportions: java.util.List[java.lang.Double]): SegmentedSettings =
           copy(proportions = immutableSeq(proportions).map(_.toDouble))
 
-        private def copy(levels: Int = levels, proportions: immutable.Seq[Double] = proportions): SegmentedSettings =
+        private def copy(levels: Int = levels, proportions: Seq[Double] = proportions): SegmentedSettings =
           new SegmentedSettings(levels, proportions)
       }
     }
@@ -304,7 +308,7 @@ object ClusterShardingSettings {
       def withSegmented(levels: Int): LeastRecentlyUsedSettings =
         copy(segmentedSettings = Some(new SegmentedSettings(levels, Nil)))
 
-      def withSegmented(proportions: immutable.Seq[Double]): LeastRecentlyUsedSettings =
+      def withSegmented(proportions: Seq[Double]): LeastRecentlyUsedSettings =
         copy(segmentedSettings = Some(new SegmentedSettings(proportions.size, proportions)))
 
       def withSegmentedProportions(proportions: java.util.List[java.lang.Double]): LeastRecentlyUsedSettings =
@@ -356,7 +360,8 @@ object ClusterShardingSettings {
           }
       }
 
-      sealed trait FilterSettings
+      /** Not for user extension */
+      @DoNotInherit sealed trait FilterSettings
 
       object FrequencySketchSettings {
         val defaults =
@@ -463,7 +468,8 @@ object ClusterShardingSettings {
           }
       }
 
-      sealed trait OptimizerSettings
+      /** Not for user extension */
+      @DoNotInherit sealed trait OptimizerSettings
 
       object HillClimbingSettings {
         val defaults: HillClimbingSettings = new HillClimbingSettings(
@@ -611,7 +617,7 @@ object ClusterShardingSettings {
   @InternalApi
   private[pekko] case class LeastRecentlyUsedPassivationStrategy(
       limit: Int,
-      segmented: immutable.Seq[Double],
+      segmented: Seq[Double],
       idle: Option[IdlePassivationStrategy])
       extends PassivationStrategy
 
@@ -880,6 +886,8 @@ object ClusterShardingSettings {
     require(
       entityRecoveryStrategy == "all" || entityRecoveryStrategy == "constant",
       s"Unknown 'entity-recovery-strategy' [$entityRecoveryStrategy], valid values are 'all' or 'constant'")
+    require(bufferSize > 0, s"'buffer-size' must be greater than 0, was [$bufferSize]")
+    require(snapshotAfter > 0, s"'snapshot-after' must be greater than 0, was [$snapshotAfter]")
   }
 }
 
@@ -972,6 +980,11 @@ final class ClusterShardingSettings(
   def withShardRegionQueryTimeout(duration: java.time.Duration): ClusterShardingSettings =
     copy(shardRegionQueryTimeout = duration.toScala)
 
+  /**
+   * Note that if you define a custom lease name and have several sharding entity types each one must have a unique
+   * lease name. If the lease name is undefined it will be derived from ActorSystem name and shard name,
+   * but that may result in too long lease names.
+   */
   def withLeaseSettings(leaseSettings: LeaseUsageSettings): ClusterShardingSettings =
     copy(leaseSettings = Some(leaseSettings))
 

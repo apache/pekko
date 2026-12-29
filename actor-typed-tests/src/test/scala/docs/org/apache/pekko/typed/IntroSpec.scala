@@ -102,8 +102,6 @@ object IntroSpec {
   }
   //#hello-world-main
 
-  // Entry point for the execution
-  HelloWorldMain.main(Array.empty)
   //format: ON
 
   object CustomDispatchersExample {

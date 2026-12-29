@@ -13,15 +13,15 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import java.util.concurrent.{ CountDownLatch, ThreadLocalRandom }
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.{ CountDownLatch, ThreadLocalRandom }
 
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.stream.QueueOfferResult
-import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
 import pekko.testkit.TestDuration
 import pekko.testkit.WithLogCapturing
 
@@ -208,7 +208,7 @@ class BoundedSourceQueueSpec extends StreamSpec("""pekko.loglevel = debug
           if (sendQueue.offer(round * 1000 + n) != QueueOfferResult.Enqueued)
             fail(s"offer failed at round $round message $n")
         }
-        downstream.expectNext(30.seconds.dilated, (1 to burstSize).map(_ + round * 1000).toList)
+        downstream.expectNext(30.seconds, (1 to burstSize).map(_ + round * 1000).toList)
         downstream.request(1)
       }
 

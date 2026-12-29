@@ -96,6 +96,74 @@ class WildcardIndexSpec extends AnyWordSpec with Matchers {
       tree.find(Array("a", "x", "y", "c")) shouldBe None
       tree.find(Array("a", "x", "y")) shouldBe None
     }
+
+    "not report empty when containing only root wildcard suffix patterns" in {
+      val tree = emptyIndex.insert(Array("a*"), 1)
+      tree.isEmpty shouldBe false
+      tree.find(Array("a")) shouldBe Some(1)
+      tree.find(Array("abc")) shouldBe Some(1)
+      tree.find(Array("b")) shouldBe None
+    }
+
+    "preserve existing suffix subtree when inserting another pattern with the same suffix" in {
+      val tree = emptyIndex
+        .insert(Array("a*", "x"), 1)
+        .insert(Array("a*", "y"), 2)
+      tree.find(Array("aa", "x")) shouldBe Some(1)
+      tree.find(Array("aa", "y")) shouldBe Some(2)
+      tree.find(Array("aa", "z")) shouldBe None
+    }
+
+    "backtrack across overlapping wildcard suffix branches and prefer longest prefix" in {
+      val tree = emptyIndex
+        .insert(Array("a*", "x"), 1)
+        .insert(Array("ab*", "y"), 2)
+      tree.find(Array("abc", "x")) shouldBe Some(1)
+      tree.find(Array("abc", "y")) shouldBe Some(2)
+      tree.find(Array("abc", "z")) shouldBe None
+
+      val singleSeg = emptyIndex
+        .insert(Array("a*"), 1)
+        .insert(Array("ab*"), 2)
+        .insert(Array("abc*"), 3)
+      singleSeg.find(Array("abcd")) shouldBe Some(3)
+      singleSeg.find(Array("abx")) shouldBe Some(2)
+      singleSeg.find(Array("ax")) shouldBe Some(1)
+    }
+
+    "match wildcard suffix combined with terminal double wildcard" in {
+      val tree = emptyIndex
+        .insert(Array("**"), 9)
+        .insert(Array("ab*", "b", "**"), 2)
+        .insert(Array("a*", "x", "**"), 3)
+      tree.isEmpty shouldBe false
+      tree.find(Array("abc", "b", "c")) shouldBe Some(2)
+      tree.find(Array("abc", "x", "y")) shouldBe Some(3)
+      tree.find(Array("abc", "z", "y")) shouldBe Some(9)
+
+      val nested = emptyIndex
+        .insert(Array("**"), 9)
+        .insert(Array("a*", "**"), 1)
+        .insert(Array("a*", "b", "**"), 2)
+      nested.find(Array("aa", "b")) shouldBe Some(1)
+      nested.find(Array("aa", "b", "c")) shouldBe Some(2)
+      nested.find(Array("aa")) shouldBe Some(9)
+
+      val overlappingNested = emptyIndex
+        .insert(Array("a*", "**"), 3)
+        .insert(Array("ab*", "**"), 1)
+        .insert(Array("ab*", "b", "**"), 2)
+      overlappingNested.find(Array("abc", "b")) shouldBe Some(1)
+      overlappingNested.find(Array("abc", "b", "c")) shouldBe Some(2)
+    }
+
+    "fall back to double wildcard when single wildcard reaches an intermediate node without data" in {
+      val tree = emptyIndex
+        .insert(Array("a*", "b"), 1)
+        .insert(Array("**"), 2)
+      tree.find(Array("aa", "b")) shouldBe Some(1)
+      tree.find(Array("aa")) shouldBe Some(2)
+    }
   }
 
   private val emptyIndex = WildcardIndex[Int]()

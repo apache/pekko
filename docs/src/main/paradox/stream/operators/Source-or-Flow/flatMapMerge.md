@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # flatMapMerge
 
 Transform each input element into a `Source` whose elements are then flattened into the output stream through merging.
@@ -15,6 +24,18 @@ merging. The maximum number of merged sources has to be specified. When this is 
 request any more elements meaning that it back pressures until one of the existing `Source`s completes. 
 Order of the elements for each `Source` is preserved but there is no deterministic order between elements from
 different active `Source`s.
+
+![flatMapMerge marble diagram](../../../images/operators/flatMapMerge.svg)
+
+If the mapping function throws a non-fatal exception before returning a `Source`, the
+@ref:[supervision strategy](../../stream-error.md#supervision-strategies) applies. The default `Stop` fails
+the stream. With `Resume`, the operator skips that input and continues.
+
+In the example below, configuring `Resume` would skip a customer if `lookupCustomerEvents` throws.
+If the returned `Source` instead signals a failure to `flatMapMerge`, the stream fails even with `Resume`.
+
+To keep processing other customers, handle expected failures inside the returned `Source`.
+This does not undo events already delivered.
 
 See also: @ref:[flatMapConcat](flatMapConcat.md), @ref:[mapConcat](mapConcat.md)
 

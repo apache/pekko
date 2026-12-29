@@ -14,7 +14,9 @@
 package org.apache.pekko.pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
+import com.typesafe.config.ConfigFactory;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -33,7 +35,15 @@ public class CircuitBreakerTest {
 
   @RegisterExtension
   static PekkoJUnitJupiterActorSystemResource actorSystemResource =
-      new PekkoJUnitJupiterActorSystemResource("JavaAPI", PekkoSpec.testConf());
+      new PekkoJUnitJupiterActorSystemResource(
+          "JavaAPI",
+          ConfigFactory.parseString(
+                  "pekko.circuit-breaker.identified {\n"
+                      + "  max-failures = 1\n"
+                      + "  call-timeout = 100 ms\n"
+                      + "  reset-timeout = 200 ms\n"
+                      + "}\n")
+              .withFallback(PekkoSpec.testConf()));
 
   private final ActorSystem system = actorSystemResource.getSystem();
 
@@ -71,5 +81,20 @@ public class CircuitBreakerTest {
         "hello",
         Await.result(FutureConverters.asScala(res), DurationConverters.toScala(fiveSeconds)));
     assertEquals(1, breaker.currentFailureCount());
+  }
+
+  @Test
+  public void lookupNamedCircuitBreakerWithClassicProviderAndExtendedSystem() {
+    final ClassicActorSystemProvider provider = system;
+    final ExtendedActorSystem extendedSystem = (ExtendedActorSystem) system;
+
+    final CircuitBreaker fromClassic = CircuitBreaker.lookup("identified", system);
+    final CircuitBreaker fromProvider = CircuitBreaker.lookup("identified", provider);
+    @SuppressWarnings("deprecation")
+    final CircuitBreaker fromExtended = CircuitBreaker.lookup("identified", extendedSystem);
+
+    assertSame(fromClassic, fromProvider);
+    assertSame(fromClassic, fromExtended);
+    assertEquals(Duration.ofMillis(200), DurationConverters.toJava(fromClassic.resetTimeout()));
   }
 }

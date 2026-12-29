@@ -15,8 +15,6 @@ package org.apache.pekko.persistence.typed.state.scaladsl
 
 import scala.annotation.tailrec
 
-import com.typesafe.config.Config
-
 import org.apache.pekko
 import pekko.actor.typed.BackoffSupervisorStrategy
 import pekko.actor.typed.Behavior
@@ -30,6 +28,8 @@ import pekko.annotation.DoNotInherit
 import pekko.persistence.typed.PersistenceId
 import pekko.persistence.typed.SnapshotAdapter
 import pekko.persistence.typed.state.internal._
+
+import com.typesafe.config.Config
 
 /**
  * API May Change
@@ -186,4 +186,17 @@ object DurableStateBehavior {
    * @since 1.3.0
    */
   def withStashCapacity(size: Int): DurableStateBehavior[Command, State]
+
+  /**
+   * API May Change: Store additional change event when the state is updated or deleted.
+   * The event can be used in Projections.
+   *
+   * The `DurableStateStore` plugin must implement
+   * [[pekko.persistence.state.scaladsl.DurableStateUpdateWithChangeEventStore]].
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def withChangeEventHandler[ChangeEvent](
+      handler: ChangeEventHandler[Command, State, ChangeEvent]): DurableStateBehavior[Command, State]
 }

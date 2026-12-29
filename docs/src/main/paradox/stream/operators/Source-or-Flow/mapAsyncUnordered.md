@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # mapAsyncUnordered
 
 Like `mapAsync` but @scala[`Future`] @java[`CompletionStage`] results are passed downstream as they arrive regardless of the order of the elements that triggered them.
@@ -15,8 +24,13 @@ Like `mapAsync` but @scala[`Future`] @java[`CompletionStage`] results are passed
 Like `mapAsync` but @scala[`Future`] @java[`CompletionStage`] results are passed downstream as they arrive regardless of the order of the elements
 that triggered them.
 
+![mapAsyncUnordered marble diagram](../../../images/operators/mapAsyncUnordered.svg)
+
 If a @scala[`Future`] @java[`CompletionStage`] completes with `null`, element is not passed downstream.
-If a @scala[`Future`] @java[`CompletionStage`] fails, the stream also fails (unless a different supervision strategy is applied)
+If the function returns `null` instead of a @scala[`Future`] @java[`CompletionStage`], the invocation
+fails with `NullPointerException` and the supervision strategy applies. This is distinct from a
+future that completes successfully with a `null` value.
+If a @scala[`Future`] @java[`CompletionStage`] fails, the stream also fails (unless a different supervision strategy is applied).
 
 ## Examples
 
@@ -60,7 +74,7 @@ See @ref[mapAsync](mapAsync.md#examples) for a variant with ordering guarantees.
 
 **backpressures** when the number of @scala[`Future` s] @java[`CompletionStage` s] reaches the configured parallelism and the downstream backpressures
 
-**completes** upstream completes and all @scala[`Future` s] @java[`CompletionStage` s] has been completed  and all elements has been emitted
+**completes** when upstream completes and all @scala[`Future` s] @java[`CompletionStage` s] have been completed and all elements have been emitted
 
 @@@
 

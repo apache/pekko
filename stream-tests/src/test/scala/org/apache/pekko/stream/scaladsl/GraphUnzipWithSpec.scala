@@ -22,9 +22,9 @@ import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
 import pekko.stream._
-import pekko.stream.testkit._
 import pekko.stream.testkit.TestSubscriber.Probe
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit._
 import pekko.testkit.EventFilter
 import pekko.testkit.TestProbe
 
@@ -205,6 +205,33 @@ class GraphUnzipWithSpec extends StreamSpec("""
 
       leftProbe.expectNoMessage(100.millis)
       rightProbe.expectNoMessage(100.millis)
+    }
+
+    "propagate the right cancellation cause after the left output cancels without demand" in {
+      val upstream = TestPublisher.probe[Int]()
+      val (left, right) = setup(upstream)
+
+      left.cancel(SubscriptionWithCancelException.NoMoreElementsNeeded)
+      right.request(1)
+      upstream.sendNext(3)
+      // The left output never requested, so this element can only arrive after its cancellation.
+      right.expectNext("3 + 3")
+
+      right.cancel(SubscriptionWithCancelException.StageWasCompleted)
+      upstream.expectCancellationWithCause(SubscriptionWithCancelException.StageWasCompleted)
+    }
+
+    "propagate the left cancellation cause after the right output cancels without demand" in {
+      val upstream = TestPublisher.probe[Int]()
+      val (left, right) = setup(upstream)
+
+      right.cancel(SubscriptionWithCancelException.StageWasCompleted)
+      left.request(1)
+      upstream.sendNext(3)
+      left.expectNext(6)
+
+      left.cancel(SubscriptionWithCancelException.NoMoreElementsNeeded)
+      upstream.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
     }
 
     "propagate last downstream cancellation cause once all downstreams have cancelled" in {

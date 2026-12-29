@@ -14,12 +14,12 @@
 package org.apache.pekko.remote.transport
 
 import scala.collection.immutable
-import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 
 import org.apache.pekko
-import pekko.actor._
 import pekko.actor.DeadLetterSuppression
+import pekko.actor._
 import pekko.dispatch.{ RequiresMessageQueue, UnboundedMessageQueueSemantics }
 import pekko.pattern.{ ask, gracefulStop, pipe }
 import pekko.remote.RARP
@@ -44,7 +44,7 @@ class TransportAdapters(system: ExtendedActorSystem) extends Extension {
   private val adaptersTable: Map[String, TransportAdapterProvider] = for ((name, fqn) <- settings.Adapters) yield {
     name ->
     system.dynamicAccess
-      .createInstanceFor[TransportAdapterProvider](fqn, immutable.Seq.empty)
+      .createInstanceFor[TransportAdapterProvider](fqn, Seq.empty)
       .recover {
         case e => throw new IllegalArgumentException(s"Cannot instantiate transport adapter [$fqn]", e)
       }

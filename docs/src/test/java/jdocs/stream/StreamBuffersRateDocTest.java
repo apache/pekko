@@ -13,8 +13,13 @@
 
 package jdocs.stream;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import jdocs.AbstractJavaTest;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
@@ -72,25 +77,33 @@ public class StreamBuffersRateDocTest extends AbstractJavaTest {
   }
 
   @Test
-  @SuppressWarnings("unused")
   public void demonstrateBufferSizes() {
     // #section-buffer
+    // The first map keeps its local buffer size of 1 in both graphs.
     final Flow<Integer, Integer, NotUsed> flow1 =
         Flow.of(Integer.class)
             .map(elem -> elem * 2)
             .async()
-            .addAttributes(Attributes.inputBuffer(1, 1)); // the buffer size of this map is 1
+            .addAttributes(Attributes.inputBuffer(1, 1));
+    // The second map inherits the input buffer size from the surrounding graph.
     final Flow<Integer, Integer, NotUsed> flow2 =
-        flow1
-            .via(Flow.of(Integer.class).map(elem -> elem / 2))
-            .async(); // the buffer size of this map is the value from the surrounding graph it is
-    // used in
-    final RunnableGraph<NotUsed> runnableGraph =
-        Source.range(1, 10).via(flow1).to(Sink.foreach(elem -> System.out.println(elem)));
+        flow1.via(Flow.of(Integer.class).map(elem -> elem / 2)).async();
+    final RunnableGraph<CompletionStage<List<Integer>>> runnableGraph =
+        Source.range(1, 10).via(flow2).toMat(Sink.seq(), Keep.right());
 
-    final RunnableGraph<NotUsed> withOverridenDefaults =
+    final RunnableGraph<CompletionStage<List<Integer>>> withOverriddenDefaults =
         runnableGraph.withAttributes(Attributes.inputBuffer(64, 64));
     // #section-buffer
+
+    final List<Integer> expected = List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    assertAll(
+        () ->
+            assertEquals(
+                expected, runnableGraph.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS)),
+        () ->
+            assertEquals(
+                expected,
+                withOverriddenDefaults.run(system).toCompletableFuture().get(3, TimeUnit.SECONDS)));
   }
 
   @Test

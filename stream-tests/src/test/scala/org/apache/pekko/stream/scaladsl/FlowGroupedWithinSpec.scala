@@ -13,17 +13,20 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.time.{ Duration => JavaDuration }
+import java.util.Collections
 import java.util.concurrent.ThreadLocalRandom.{ current => random }
 
-import scala.collection.immutable
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.stream.ActorAttributes
 import pekko.stream.Supervision
 import pekko.stream.ThrottleMode
 import pekko.stream.testkit._
-import pekko.testkit.TimingTest
+import pekko.stream.testkit.scaladsl.TestSink
+import pekko.testkit.{ ExplicitlyTriggeredScheduler, TimingTest }
 import pekko.util.ConstantFun
 
 class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
@@ -33,7 +36,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     "group elements within the duration" taggedAs TimingTest in {
       val input = Iterator.from(1)
       val p = TestPublisher.manualProbe[Int]()
-      val c = TestSubscriber.manualProbe[immutable.Seq[Int]]()
+      val c = TestSubscriber.manualProbe[Seq[Int]]()
       Source.fromPublisher(p).groupedWithin(1000, 1.second).to(Sink.fromSubscriber(c)).run()
       val pSub = p.expectSubscription()
       val cSub = c.expectSubscription()
@@ -64,7 +67,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     }
 
     "deliver buffered elements onComplete before the timeout" taggedAs TimingTest in {
-      val c = TestSubscriber.manualProbe[immutable.Seq[Int]]()
+      val c = TestSubscriber.manualProbe[Seq[Int]]()
       Source(1 to 3).groupedWithin(1000, 10.second).to(Sink.fromSubscriber(c)).run()
       val cSub = c.expectSubscription()
       cSub.request(100)
@@ -76,7 +79,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     "buffer groups until requested from downstream" taggedAs TimingTest in {
       val input = Iterator.from(1)
       val p = TestPublisher.manualProbe[Int]()
-      val c = TestSubscriber.manualProbe[immutable.Seq[Int]]()
+      val c = TestSubscriber.manualProbe[Seq[Int]]()
       Source.fromPublisher(p).groupedWithin(1000, 1.second).to(Sink.fromSubscriber(c)).run()
       val pSub = p.expectSubscription()
       val cSub = c.expectSubscription()
@@ -100,7 +103,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
 
     "drop empty groups" taggedAs TimingTest in {
       val p = TestPublisher.manualProbe[Int]()
-      val c = TestSubscriber.manualProbe[immutable.Seq[Int]]()
+      val c = TestSubscriber.manualProbe[Seq[Int]]()
       Source.fromPublisher(p).groupedWithin(1000, 500.millis).to(Sink.fromSubscriber(c)).run()
       val pSub = p.expectSubscription()
       val cSub = c.expectSubscription()
@@ -120,7 +123,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
 
     "not emit empty group when finished while not being pushed" taggedAs TimingTest in {
       val p = TestPublisher.manualProbe[Int]()
-      val c = TestSubscriber.manualProbe[immutable.Seq[Int]]()
+      val c = TestSubscriber.manualProbe[Seq[Int]]()
       Source.fromPublisher(p).groupedWithin(1000, 50.millis).to(Sink.fromSubscriber(c)).run()
       val pSub = p.expectSubscription()
       val cSub = c.expectSubscription()
@@ -132,7 +135,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
 
     "reset time window when max elements reached" taggedAs TimingTest in {
       val upstream = TestPublisher.probe[Int]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Int]]()
+      val downstream = TestSubscriber.probe[Seq[Int]]()
       Source.fromPublisher(upstream).groupedWithin(3, 2.second).to(Sink.fromSubscriber(downstream)).run()
 
       downstream.request(2)
@@ -156,7 +159,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
 
     "reset time window when exact max elements reached" taggedAs TimingTest in {
       val upstream = TestPublisher.probe[Int]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Int]]()
+      val downstream = TestSubscriber.probe[Seq[Int]]()
       Source.fromPublisher(upstream).groupedWithin(3, 1.second).to(Sink.fromSubscriber(downstream)).run()
 
       downstream.request(2)
@@ -173,7 +176,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     "group evenly" taggedAs TimingTest in {
       def script =
         Script(TestConfig.RandomTestRange.map { _ =>
-          val x, y, z = random.nextInt(); Seq(x, y, z) -> Seq(immutable.Seq(x, y, z))
+          val x, y, z = random.nextInt(); Seq(x, y, z) -> Seq(Seq(x, y, z))
         }: _*)
       TestConfig.RandomTestRange.foreach(_ => runScript(script)(_.groupedWithin(3, 10.minutes)))
     }
@@ -181,9 +184,9 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     "group with rest" taggedAs TimingTest in {
       def script =
         Script((TestConfig.RandomTestRange.map { _ =>
-          val x, y, z = random.nextInt(); Seq(x, y, z) -> Seq(immutable.Seq(x, y, z))
+          val x, y, z = random.nextInt(); Seq(x, y, z) -> Seq(Seq(x, y, z))
         }
-        :+ { val x = random.nextInt(); Seq(x) -> Seq(immutable.Seq(x)) }): _*)
+        :+ { val x = random.nextInt(); Seq(x) -> Seq(Seq(x)) }): _*)
       TestConfig.RandomTestRange.foreach(_ => runScript(script)(_.groupedWithin(3, 10.minutes)))
     }
 
@@ -199,7 +202,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
 
   "A GroupedWeightedWithin" must {
     "handle elements larger than the limit" taggedAs TimingTest in {
-      val downstream = TestSubscriber.probe[immutable.Seq[Int]]()
+      val downstream = TestSubscriber.probe[Seq[Int]]()
       Source(List(1, 2, 3, 101, 4, 5, 6))
         .groupedWeightedWithin(100, 100.millis)(_.toLong)
         .to(Sink.fromSubscriber(downstream))
@@ -216,7 +219,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
 
     "not drop a pending last element on upstream finish" taggedAs TimingTest in {
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(5, 50.millis)(identity)
@@ -230,17 +233,17 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendNext(3)
       upstream.sendComplete()
       downstream.request(1)
-      downstream.expectNext(Vector(1, 2): immutable.Seq[Long])
+      downstream.expectNext(Vector(1, 2): Seq[Long])
       downstream.expectNoMessage(100.millis)
       downstream.request(1)
-      downstream.expectNext(Vector(3): immutable.Seq[Long])
+      downstream.expectNext(Vector(3): Seq[Long])
       downstream.expectComplete()
     }
 
     "append zero weighted elements to a full group before timeout received, if downstream hasn't pulled yet" taggedAs
     TimingTest in {
       val upstream = TestPublisher.probe[String]()
-      val downstream = TestSubscriber.probe[immutable.Seq[String]]()
+      val downstream = TestSubscriber.probe[Seq[String]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(5, 50.millis)(_.length.toLong)
@@ -254,18 +257,18 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendNext("")
       upstream.sendNext("")
       downstream.request(1)
-      downstream.expectNext(Vector("333", "22", "", "", ""): immutable.Seq[String])
+      downstream.expectNext(Vector("333", "22", "", "", ""): Seq[String])
       upstream.sendNext("")
       upstream.sendNext("")
       upstream.sendComplete()
       downstream.request(1)
-      downstream.expectNext(Vector("", ""): immutable.Seq[String])
+      downstream.expectNext(Vector("", ""): Seq[String])
       downstream.expectComplete()
     }
 
     "not emit an empty group if first element is heavier than maxWeight" taggedAs TimingTest in {
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(10, 50.millis)(identity)
@@ -275,14 +278,37 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       downstream.ensureSubscription()
       downstream.request(1)
       upstream.sendNext(11)
-      downstream.expectNext(Vector(11): immutable.Seq[Long])
+      downstream.expectNext(Vector(11): Seq[Long])
       upstream.sendComplete()
       downstream.expectComplete()
     }
 
+    "not group an element with others when the total weight overflows" in {
+      // 1 + Long.MaxValue overflows to a negative total
+      Source(List(1L, Long.MaxValue, 2L))
+        .groupedWeightedWithin(10L, 1.minute)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(1L))
+        .expectNext(Seq(Long.MaxValue))
+        .expectNext(Seq(2L))
+        .expectComplete()
+    }
+
+    "start a new group when elements within maxWeight overflow the total weight" in {
+      Source(List(Long.MaxValue - 1, 2L, Long.MaxValue - 2, 1L, 1L, 1L))
+        .groupedWeightedWithin(Long.MaxValue, 1.minute)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(Long.MaxValue - 1))
+        .expectNext(Seq(2L, Long.MaxValue - 2))
+        .expectNext(Seq(1L, 1L, 1L))
+        .expectComplete()
+    }
+
     "handle zero cost function to get only timed based grouping without limit" taggedAs TimingTest in {
       val upstream = TestPublisher.probe[String]()
-      val downstream = TestSubscriber.probe[immutable.Seq[String]]()
+      val downstream = TestSubscriber.probe[Seq[String]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(1, 100.millis)(ConstantFun.zeroLong)
@@ -296,14 +322,14 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendNext("333")
       upstream.sendNext("22")
       downstream.expectNoMessage(50.millis)
-      downstream.expectNext(Vector("333", "22", "333", "22"): immutable.Seq[String])
+      downstream.expectNext(Vector("333", "22", "333", "22"): Seq[String])
       upstream.sendComplete()
       downstream.expectComplete()
     }
 
     "group by max weight and max number of elements reached" taggedAs TimingTest in {
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(10, 3, 30.seconds)(identity)
@@ -323,19 +349,19 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendComplete()
       downstream.request(1)
       // split because of maxNumber: 3 element
-      downstream.expectNext(Vector(1, 2, 3): immutable.Seq[Long])
+      downstream.expectNext(Vector(1, 2, 3): Seq[Long])
       downstream.request(1)
       // split because of maxWeight: 9=4+5, one more element did not fit
-      downstream.expectNext(Vector(4, 5): immutable.Seq[Long])
+      downstream.expectNext(Vector(4, 5): Seq[Long])
       downstream.request(1)
       // split because of maxWeight: 6, one more element did not fit
-      downstream.expectNext(Vector(6): immutable.Seq[Long])
+      downstream.expectNext(Vector(6): Seq[Long])
       downstream.request(1)
       // split because of maxWeight: 11
-      downstream.expectNext(Vector(11): immutable.Seq[Long])
+      downstream.expectNext(Vector(11): Seq[Long])
       downstream.request(1)
       // no split
-      downstream.expectNext(Vector(7, 2): immutable.Seq[Long])
+      downstream.expectNext(Vector(7, 2): Seq[Long])
       downstream.expectComplete()
     }
 
@@ -344,7 +370,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     "stop when cost function throws and supervision is Stop" in {
       val ex = new RuntimeException("cost function boom")
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(100, 3, 30.seconds) { elem =>
@@ -377,7 +403,7 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
     "resume when cost function throws and keep current group" in {
       val ex = new RuntimeException("cost function boom")
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(100, 3, 30.seconds) { elem =>
@@ -398,16 +424,16 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendComplete()
 
       downstream.request(1)
-      downstream.expectNext(Vector(1L, 2L, 3L): immutable.Seq[Long])
+      downstream.expectNext(Vector(1L, 2L, 3L): Seq[Long])
       downstream.request(1)
-      downstream.expectNext(Vector(4L, 5L): immutable.Seq[Long])
+      downstream.expectNext(Vector(4L, 5L): Seq[Long])
       downstream.expectComplete()
     }
 
     "resume keeps weight accounting when cost function throws" in {
       val ex = new RuntimeException("cost function boom")
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         // maxWeight=5, large maxNumber so grouping is weight-driven; identity cost
@@ -427,16 +453,16 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendComplete()
 
       downstream.request(1)
-      downstream.expectNext(Vector(2L, 2L): immutable.Seq[Long])
+      downstream.expectNext(Vector(2L, 2L): Seq[Long])
       downstream.request(1)
-      downstream.expectNext(Vector(3L): immutable.Seq[Long])
+      downstream.expectNext(Vector(3L): Seq[Long])
       downstream.expectComplete()
     }
 
     "restart when cost function throws and drop current group" in {
       val ex = new RuntimeException("cost function boom")
       val upstream = TestPublisher.probe[Long]()
-      val downstream = TestSubscriber.probe[immutable.Seq[Long]]()
+      val downstream = TestSubscriber.probe[Seq[Long]]()
       Source
         .fromPublisher(upstream)
         .groupedWeightedWithin(100, 3, 30.seconds) { elem =>
@@ -458,9 +484,109 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       upstream.sendComplete()
 
       downstream.request(1)
-      downstream.expectNext(Vector(3L, 4L, 5L): immutable.Seq[Long])
+      downstream.expectNext(Vector(3L, 4L, 5L): Seq[Long])
       downstream.request(1)
-      downstream.expectNext(Vector(6L): immutable.Seq[Long])
+      downstream.expectNext(Vector(6L): Seq[Long])
+      downstream.expectComplete()
+    }
+  }
+}
+
+class FlowGroupedWithinEagerSpec
+    extends StreamSpec(s"""
+    pekko.scheduler.implementation = "${classOf[ExplicitlyTriggeredScheduler].getName}"
+    pekko.stream.materializer.initial-input-buffer-size = 1
+    pekko.stream.materializer.max-input-buffer-size = 1
+  """) {
+
+  private val window = 1.second
+
+  private def startScala(group: Source[Long, NotUsed] => Source[Seq[Long], NotUsed])
+      : (TestPublisher.Probe[Long], TestSubscriber.Probe[Seq[Long]]) = {
+    val upstream = TestPublisher.probe[Long]()
+    val downstream = TestSubscriber.probe[Seq[Long]]()
+    group(Source.fromPublisher(upstream)).runWith(Sink.fromSubscriber(downstream))
+    upstream.expectRequest() shouldBe 1L
+    downstream.ensureSubscription()
+    (upstream, downstream)
+  }
+
+  private def send(upstream: TestPublisher.Probe[Long], element: Long): Unit = {
+    upstream.sendNext(element)
+    // The replacement request acknowledges this element leaving the one-slot input boundary.
+    upstream.expectRequest() shouldBe 1L
+  }
+
+  "groupedWithin" must {
+    "emit the promoted single-element group on demand before the timer" in {
+      val (upstream, downstream) = startScala(_.groupedWithin(1, window))
+      send(upstream, 1L)
+      send(upstream, 2L)
+
+      downstream.request(1).expectNext(Vector(1L))
+      downstream.request(1).expectNext(Vector(2L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+  }
+
+  "groupedWeightedWithin" must {
+    "emit a promoted group at the weight limit on demand before the timer" in {
+      val (upstream, downstream) = startScala(_.groupedWeightedWithin(10L, window)(identity))
+      send(upstream, 6L)
+      send(upstream, 10L)
+
+      downstream.request(1).expectNext(Vector(6L))
+      downstream.request(1).expectNext(Vector(10L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+
+    "emit an overweight promoted group on demand before the timer through the Java DSL" in {
+      val upstream = TestPublisher.probe[Long]()
+      val downstream = TestSubscriber.probe[java.util.List[Long]]()
+      pekko.stream.javadsl.Source
+        .fromPublisher(upstream)
+        .groupedWeightedWithin(10L, 10, (value: Long) => java.lang.Long.valueOf(value), JavaDuration.ofSeconds(1))
+        .runWith(pekko.stream.javadsl.Sink.fromSubscriber(downstream), system)
+      upstream.expectRequest() shouldBe 1L
+      downstream.ensureSubscription()
+      send(upstream, 6L)
+      send(upstream, 15L)
+
+      downstream.request(1).expectNext(Collections.singletonList(6L))
+      downstream.request(1).expectNext(Collections.singletonList(15L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+
+    "append zero-weight elements to a promoted full group while backpressured" in {
+      val (upstream, downstream) = startScala(_.groupedWeightedWithin(10L, 3, window)(identity))
+      send(upstream, 6L)
+      send(upstream, 10L)
+      downstream.request(1).expectNext(Vector(6L))
+
+      send(upstream, 0L)
+      downstream.request(1).expectNext(Vector(10L, 0L))
+
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+
+    "still wait for the timer if a promoted group is below both limits" in {
+      val (upstream, downstream) = startScala(_.groupedWeightedWithin(10L, 3, window)(identity))
+      send(upstream, 6L)
+      send(upstream, 5L)
+      downstream.request(1).expectNext(Vector(6L))
+
+      downstream.request(1).expectNoMessage(50.millis)
+      system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler].timePasses(window)
+      downstream.expectNext(Vector(5L))
+
+      upstream.sendComplete()
       downstream.expectComplete()
     }
   }

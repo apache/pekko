@@ -44,13 +44,12 @@ object RememberEntitiesShardIdExtractorChangeSpec {
         state-store-mode = "ddata"
        }
        pekko.cluster.sharding.fail-on-invalid-entity-state-transition = on
-       pekko.persistence.journal.plugin = "pekko.persistence.journal.leveldb"
+       pekko.persistence.journal.plugin = "pekko.persistence.journal.rocksdb-test"
        pekko.persistence.snapshot-store.plugin = "pekko.persistence.snapshot-store.local"
        pekko.persistence.snapshot-store.local.dir = "target/RememberEntitiesShardIdExtractorChangeSpec-${UUID
       .randomUUID()
       .toString}"
-       pekko.persistence.journal.leveldb {
-         native = off
+       pekko.persistence.journal.rocksdb-test {
           dir = "target/journal-PersistentShardingMigrationSpec-${UUID.randomUUID()}"
       }
       """)

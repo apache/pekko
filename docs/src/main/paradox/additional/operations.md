@@ -1,6 +1,15 @@
 ---
 project.description: Operating, managing and monitoring Apache Pekko and Apache Pekko Cluster applications.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Operating a Cluster
 
 This documentation discusses how to operate a cluster. For related, more specific guides
@@ -43,12 +52,12 @@ See documentation of @extref:[Pekko Management](pekko-management:).
 <a id="cluster-jmx"></a>
 ### JMX
 
-Information and management of the cluster is available as JMX MBeans with the root name `org.apache.pekko.Cluster`.
+Information and management of the cluster is available as JMX MBeans with the root name `pekko:type=Cluster` (or `pekko:type=Cluster,port=<port>` when `pekko.cluster.jmx.multi-mbeans-in-same-jvm` is enabled).
 The JMX information can be displayed with an ordinary JMX console such as JConsole or JVisualVM.
 
 From JMX you can:
 
- * see what members that are part of the cluster
+ * see which members are part of the cluster
  * see status of this node
  * see roles of each member
  * join this node to another node in cluster

@@ -34,8 +34,8 @@ import pekko.actor.{
 import pekko.japi._
 import pekko.stream._
 import pekko.stream.impl._
-import pekko.testkit.{ TestActor, TestProbe }
 import pekko.testkit.TestActor.AutoPilot
+import pekko.testkit.{ TestActor, TestProbe }
 
 import org.reactivestreams.{ Publisher, Subscriber, Subscription }
 
@@ -173,8 +173,8 @@ object TestPublisher {
     }
 
     /**
-     * Expect no messages.
-     * Waits for the default period configured as `pekko.actor.testkit.expect-no-message-default`.
+     * Expect no messages for the default duration configured by `pekko.test.expect-no-message-default`,
+     * scaled by `pekko.test.timefactor`. The separate wait for subscription setup is not part of this duration.
      */
     def expectNoMessage(): this.type = {
       executeAfterSubscription {
@@ -184,7 +184,8 @@ object TestPublisher {
     }
 
     /**
-     * Expect no messages for a given duration.
+     * Expect no messages for `max` without scaling it by `pekko.test.timefactor`.
+     * The separate wait for subscription setup is not part of `max`.
      */
     def expectNoMessage(max: FiniteDuration): this.type = {
       executeAfterSubscription {
@@ -196,7 +197,8 @@ object TestPublisher {
     /**
      * JAVA API
      *
-     * Expect no messages for a given duration.
+     * Expect no messages for `max` without scaling it by `pekko.test.timefactor`.
+     * The separate wait for subscription setup is not part of `max`.
      * @since 1.1.0
      */
     def expectNoMessage(max: java.time.Duration): this.type = expectNoMessage(max.toScala)
@@ -206,7 +208,7 @@ object TestPublisher {
      */
     def receiveWhile[T](max: Duration = Duration.Undefined,
         idle: Duration = Duration.Inf,
-        messages: Int = Int.MaxValue)(f: PartialFunction[PublisherEvent, T]): immutable.Seq[T] =
+        messages: Int = Int.MaxValue)(f: PartialFunction[PublisherEvent, T]): Seq[T] =
       executeAfterSubscription {
         probe.receiveWhile(max, idle, messages)(f.asInstanceOf[PartialFunction[AnyRef, T]])
       }
@@ -418,7 +420,8 @@ object TestSubscriber {
   /**
    * Implementation of [[org.reactivestreams.Subscriber]] that allows various assertions.
    *
-   * All timeouts are dilated automatically, for more details about time dilation refer to [[pekko.testkit.TestKit]].
+   * Timeout scaling depends on the overload. For example, `expectNext(d, element)` scales its timeout
+   * using [[pekko.testkit.TestKit]], while `expectNext(d)` does not.
    */
   class ManualProbe[I] private[TestSubscriber] ()(implicit system: ActorSystem) extends Subscriber[I] {
     import pekko.testkit._
@@ -466,14 +469,16 @@ object TestSubscriber {
     }
 
     /**
-     * Expect and return a stream element.
+     * Expect and return the next element within the time remaining in this probe's `within` block,
+     * or `pekko.test.single-expect-default` scaled by `pekko.test.timefactor` outside a block.
      */
     def expectNext(): I = {
       expectNext(probe.testKitSettings.SingleExpectDefaultTimeout.dilated)
     }
 
     /**
-     * Expect and return a stream element during specified time or timeout.
+     * Expect and return the next element. Outside this probe's `within` block, `d` is not scaled.
+     * Inside the block the remaining time replaces `d`.
      */
     def expectNext(d: FiniteDuration): I = {
       val t = probe.remainingOr(d)
@@ -487,7 +492,8 @@ object TestSubscriber {
     /**
      * JAVA API
      *
-     * Expect and return a stream element during specified time or timeout.
+     * Expect and return the next element. Outside this probe's `within` block, `d` is not scaled.
+     * Inside the block the remaining time replaces `d`.
      * @since 1.1.0
      */
     def expectNext(d: java.time.Duration): I = expectNext(d.toScala)
@@ -505,7 +511,7 @@ object TestSubscriber {
     /**
      * Fluent DSL
      *
-     * Expect a stream element during specified time or timeout.
+     * Expect the given element. Unlike `expectNext(d)`, this overload scales `d` by `pekko.test.timefactor`.
      */
     def expectNext(d: FiniteDuration, element: I): this.type = {
       probe.expectMsg(d, OnNext(element))
@@ -517,7 +523,7 @@ object TestSubscriber {
      *
      * Fluent DSL
      *
-     * Expect a stream element during specified time or timeout.
+     * Expect the given element. Unlike `expectNext(d)`, this overload scales `d` by `pekko.test.timefactor`.
      * @since 1.1.0
      */
     def expectNext(d: java.time.Duration, element: I): this.type = expectNext(d.toScala, element)
@@ -543,8 +549,8 @@ object TestSubscriber {
     /**
      * Expect and return the next `n` stream elements.
      */
-    def expectNextN(n: Long): immutable.Seq[I] = {
-      val b = immutable.Seq.newBuilder[I]
+    def expectNextN(n: Long): Seq[I] = {
+      val b = Seq.newBuilder[I]
       var i = 0
       while (i < n) {
         val next = probe.expectMsgType[OnNext[I]]
@@ -559,7 +565,7 @@ object TestSubscriber {
      * Fluent DSL
      * Expect the given elements to be signalled in order.
      */
-    def expectNextN(all: immutable.Seq[I]): this.type = {
+    def expectNextN(all: Seq[I]): this.type = {
       all.foreach(e => probe.expectMsg(OnNext(e)))
       this
     }
@@ -578,9 +584,9 @@ object TestSubscriber {
      * Fluent DSL
      * Expect the given elements to be signalled in any order.
      */
-    def expectNextUnorderedN(all: immutable.Seq[I]): this.type = {
+    def expectNextUnorderedN(all: Seq[I]): this.type = {
       @annotation.tailrec
-      def expectOneOf(all: immutable.Seq[I]): Unit = all match {
+      def expectOneOf(all: Seq[I]): Unit = all match {
         case Nil =>
         case _   =>
           val next = expectNext()
@@ -767,7 +773,7 @@ object TestSubscriber {
     /**
      * Fluent DSL
      *
-     * Assert that no message is received for the specified time.
+     * Assert that no message is received for the specified time. The duration is not scaled.
      */
     def expectNoMessage(remaining: FiniteDuration): this.type = {
       probe.expectNoMessage(remaining)
@@ -787,7 +793,7 @@ object TestSubscriber {
     }
 
     /**
-     * Java API: Assert that no message is received for the specified time.
+     * Java API: Assert that no message is received for the specified time. The duration is not scaled.
      */
     def expectNoMessage(remaining: java.time.Duration): this.type = {
       probe.expectNoMessage(remaining.toScala)
@@ -815,13 +821,14 @@ object TestSubscriber {
     /**
      * JAVA API
      *
-     * Expect a stream element and test it with partial function.
+     * Apply the partial function to the next element, not to the enclosing OnNext event.
+     * To match the event instead, use expectEventWithTimeoutPF.
      *
      * @param max wait no more than max time, otherwise throw AssertionError
      * @since 1.1.0
      */
     def expectNextWithTimeoutPF[T](max: java.time.Duration, f: PartialFunction[Any, T]): T =
-      expectEventWithTimeoutPF(max.toScala, f)
+      expectNextWithTimeoutPF(max.toScala, f)
 
     /**
      * Expect a stream element during specified time or timeout and test it with partial function.
@@ -875,7 +882,7 @@ object TestSubscriber {
     def receiveWhile[T](
         max: Duration = Duration.Undefined,
         idle: Duration = Duration.Inf,
-        messages: Int = Int.MaxValue)(f: PartialFunction[SubscriberEvent, T]): immutable.Seq[T] =
+        messages: Int = Int.MaxValue)(f: PartialFunction[SubscriberEvent, T]): Seq[T] =
       probe.receiveWhile(max, idle, messages)(f.asInstanceOf[PartialFunction[AnyRef, T]])
 
     /**
@@ -894,7 +901,7 @@ object TestSubscriber {
     /**
      * Drains a given number of messages
      */
-    def receiveWithin(max: FiniteDuration, messages: Int = Int.MaxValue): immutable.Seq[I] =
+    def receiveWithin(max: FiniteDuration, messages: Int = Int.MaxValue): Seq[I] =
       probe
         .receiveWhile(max, max, messages) {
           case OnNext(i) => Some(i.asInstanceOf[I])
@@ -916,11 +923,11 @@ object TestSubscriber {
      *
      * '''Use with caution: Be warned that this may not be a good idea if the stream is infinite or its elements are very large!'''
      */
-    def toStrict(atMost: FiniteDuration): immutable.Seq[I] = {
+    def toStrict(atMost: FiniteDuration): Seq[I] = {
       val deadline = Deadline.now + atMost
-      val b = immutable.Seq.newBuilder[I]
+      val b = Seq.newBuilder[I]
 
-      @tailrec def drain(): immutable.Seq[I] =
+      @tailrec def drain(): Seq[I] =
         this.expectEvent(deadline.timeLeft) match {
           case OnError(ex) =>
             throw new AssertionError(
@@ -1026,14 +1033,28 @@ object TestSubscriber {
 
   /**
    * Single subscription tracking for [[ManualProbe]].
+   * The request and cancellation helpers reuse a subscription observed with `expectSubscription()`.
+   * Each explicit `expectSubscription()` still expects an event.
    */
   class Probe[T] private[TestSubscriber] ()(implicit system: ActorSystem) extends ManualProbe[T] {
 
-    private lazy val subscription = expectSubscription()
+    private var firstSubscription: Subscription = _
+
+    override def expectSubscription(): Subscription = {
+      val observed = super.expectSubscription()
+      if (firstSubscription eq null) firstSubscription = observed
+      observed
+    }
+
+    private def subscription: Subscription = {
+      // Keep the first result even when a subclass overrides expectSubscription().
+      if (firstSubscription eq null) firstSubscription = expectSubscription()
+      firstSubscription
+    }
 
     /** Asserts that a subscription has been received or will be received */
     def ensureSubscription(): this.type = {
-      subscription // initializes lazy val
+      subscription
       this
     }
 

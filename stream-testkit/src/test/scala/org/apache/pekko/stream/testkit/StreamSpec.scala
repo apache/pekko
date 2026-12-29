@@ -16,16 +16,18 @@ package org.apache.pekko.stream.testkit
 import java.util.concurrent.TimeUnit
 
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
-import pekko.stream.Materializer
+import pekko.stream.SystemMaterializer
 import pekko.stream.impl.PhasedFusingActorMaterializer
 import pekko.stream.testkit.scaladsl.StreamTestKit.{ assertNoChildren, printDebugDump, stopAllChildren }
 import pekko.testkit.PekkoSpec
 import pekko.testkit.TestKitUtils
 
-import org.scalatest.Failed
+import org.scalatest.{ Failed, Outcome }
 
 import com.typesafe.config.{ Config, ConfigFactory }
 
@@ -43,32 +45,49 @@ abstract class StreamSpec(_system: ActorSystem) extends PekkoSpec(_system) with 
 
   def this() = this(ActorSystem(TestKitUtils.testNameFromCallStack(classOf[StreamSpec], "".r), PekkoSpec.testConf))
 
-  override def withFixture(test: NoArgTest) = {
-    super.withFixture(test) match {
-      case failed: Failed =>
-        Materializer(_system) match {
-          case impl: PhasedFusingActorMaterializer =>
+  /**
+   * Opt in for suites whose tests close all their streams on the system materializer.
+   * Some suites deliberately leave probes running until suite teardown.
+   */
+  protected def checkAllStagesStoppedAfterTest: Boolean = false
+
+  override def withFixture(test: NoArgTest): Outcome = {
+    val outcome = super.withFixture(test)
+    // Pending and canceled tests must not stop streams owned by the suite.
+    val checkStages = outcome.isSucceeded && checkAllStagesStoppedAfterTest
+    if (!outcome.isFailed && !checkStages) outcome
+    else Try(SystemMaterializer(_system).materializer) match {
+      case Success(impl: PhasedFusingActorMaterializer) =>
+        // Never replace a test failure (or a failed stage check) with a failure in diagnostics or cleanup.
+        def bestEffort(action: => Unit): Unit =
+          try action
+          catch {
+            case NonFatal(ex) => log.warning("Stream fixture cleanup failed: {}", ex.toString)
+          }
+
+        if (checkStages) {
+          // Check for natural termination first. Stopping the children here would hide a leaked stage.
+          try {
+            assertNoChildren(impl.system, impl.supervisor,
+              Some(FiniteDuration(streamConfig.allStagesStoppedTimeout.millisPart, TimeUnit.MILLISECONDS)))
+            outcome
+          } catch {
+            case NonFatal(ex) =>
+              bestEffort(stopAllChildren(impl.system, impl.supervisor))
+              Failed(ex)
+          }
+        } else {
+          bestEffort {
             implicit val ec = impl.system.dispatcher
             println("--- Stream actors debug dump (only works for tests using system materializer) ---")
             printDebugDump(impl.supervisor)
             println("--- Stream actors debug dump end ---")
-            stopAllChildren(impl.system, impl.supervisor)
-          case _ =>
+          }
+          bestEffort(stopAllChildren(impl.system, impl.supervisor))
+          outcome
         }
-        failed
-      case other =>
-        Materializer(_system) match {
-          case impl: PhasedFusingActorMaterializer =>
-            // Note that this is different from assertAllStages stopped since it tries to
-            // *kill* all streams first, before checking if any is stuck. It also does not
-            // work for tests starting their own materializers.
-            stopAllChildren(impl.system, impl.supervisor)
-            val result = test.apply()
-            assertNoChildren(impl.system, impl.supervisor,
-              Some(FiniteDuration(streamConfig.allStagesStoppedTimeout.millisPart, TimeUnit.MILLISECONDS)))
-            result
-          case _ => other
-        }
+      case Failure(ex) if checkStages => Failed(ex)
+      case _                          => outcome
     }
   }
 }

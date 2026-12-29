@@ -17,7 +17,7 @@ import scala.concurrent.Future
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import org.apache.pekko.Done
+import pekko.Done
 import pekko.actor._
 import pekko.cluster.sharding.ShardCoordinator.ShardAllocationStrategy
 import pekko.cluster.sharding.ShardRegion.{ CurrentRegions, GracefulShutdown }
@@ -30,7 +30,6 @@ abstract class ClusterShardingGracefulShutdownSpecConfig(mode: String)
       additionalConfig =
         """
         pekko.loglevel = info
-        pekko.persistence.journal.leveldb-shared.store.native = off
         # We set this high to allow pausing coordinated shutdown make sure the handoff completes 'immediately' and not
         # relies on the member removal, which could make things take longer then necessary
         pekko.coordinated-shutdown.phases.cluster-sharding-shutdown-region.timeout = 60s

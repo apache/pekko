@@ -1,6 +1,15 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.cycle
 
-Stream iterator in cycled manner.
+Emit the elements of successive iterators in order.
 
 @ref[Source operators](../index.md#source-operators)
 
@@ -11,10 +20,15 @@ Stream iterator in cycled manner.
 
 ## Description
 
-Stream iterator in cycled manner. Internally a new iterator is being created to cycle the one provided via argument meaning
-when the original iterator runs out of elements to process it will start all over again from the beginning of the iterator
-provided by the evaluation of provided parameter. If the method argument provides an empty iterator the stream will be 
-terminated with an exception.
+Each materialization starts independently. Supply a fresh, non-empty iterator on every
+call. The source calls the factory on its first pull and again when the current iterator
+runs out. It can check for exhaustion immediately after emitting an element, so the
+next iterator may be created before another downstream request arrives.
+
+![Source.cycle marble diagram](../../../images/operators/Source/cycle.svg)
+
+With the default supervision strategy, an empty iterator fails the stream with
+`IllegalArgumentException`, even after a successful cycle.
 
 ## Examples
 
@@ -25,7 +39,7 @@ Java
 :  @@snip [cycle.java](/stream-tests/src/test/java/org/apache/pekko/stream/javadsl/SourceTest.java) { #cycle }
 
 
-When iterator is empty the stream will be terminated with _IllegalArgumentException_
+Example of an empty iterator:
 
 Scala
 :  @@snip [cycleError.scala](/stream-tests/src/test/scala/org/apache/pekko/stream/scaladsl/SourceSpec.scala) { #cycle-error }
@@ -37,7 +51,7 @@ Java
 
 @@@div { .callout }
 
-**emits** the next value returned from cycled iterator
+**emits** the next element of the current iterator
 
 **completes** never
 

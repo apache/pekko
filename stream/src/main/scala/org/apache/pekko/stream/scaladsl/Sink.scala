@@ -21,14 +21,14 @@ import scala.concurrent.Future
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
-import pekko.{ util, Done, NotUsed }
 import pekko.actor.ActorRef
 import pekko.annotation.InternalApi
 import pekko.stream._
-import pekko.stream.impl._
 import pekko.stream.impl.Stages.DefaultAttributes
+import pekko.stream.impl._
 import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink }
 import pekko.stream.stage._
+import pekko.{ Done, NotUsed, util }
 
 import org.reactivestreams.{ Publisher, Subscriber }
 
@@ -237,13 +237,13 @@ object Sink {
   }
 
   /**
-   * A `Sink` that materializes into a `Future` of `immutable.Seq[T]` containing the last `n` collected elements.
+   * A `Sink` that collects the last `n` elements in stream order, or all elements if fewer than `n` arrive.
    *
-   * If the stream completes before signaling at least n elements, the `Future` will complete with all elements seen so far.
-   * If the stream never completes, the `Future` will never complete.
-   * If there is a failure signaled in the stream the `Future` will be completed with failure.
+   * The materialized `Future` remains pending while the stream runs and yields a `Seq[T]` on normal completion.
+   * If upstream fails, the result fails with the same cause. If the stage stops abruptly before receiving
+   * an upstream completion or failure, the result fails with `AbruptStageTerminationException`.
    */
-  def takeLast[T](n: Int): Sink[T, Future[immutable.Seq[T]]] =
+  def takeLast[T](n: Int): Sink[T, Future[Seq[T]]] =
     Sink.fromGraph(new TakeLastStage[T](n)).withAttributes(DefaultAttributes.takeLastSink)
 
   /**
@@ -256,7 +256,7 @@ object Sink {
    *
    * See also [[Flow.limit]], [[Flow.limitWeighted]], [[Flow.take]], [[Flow.takeWithin]], `Flow.takeWhile`
    */
-  def seq[T]: Sink[T, Future[immutable.Seq[T]]] = Sink.fromGraph(new SeqStage[T, Vector[T]])
+  def seq[T]: Sink[T, Future[Seq[T]]] = Sink.fromGraph(new SeqStage[T, Vector[T]])
 
   /**
    * A `Sink` that counts all incoming elements until upstream terminates.
@@ -283,7 +283,7 @@ object Sink {
    * As upstream may be unbounded, `Flow[T].take` or the stricter `Flow[T].limit` (and their variants)
    * may be used to ensure boundedness.
    * Materializes into a `Future` of `That[T]` containing all the collected elements.
-   * `That[T]` is limited to the limitations of the CanBuildFrom associated with it. For example, `Seq` is limited to
+   * `That[T]` is limited to the limitations of the `Factory` associated with it. For example, `Seq` is limited to
    * `Int.MaxValue` elements. See [The Architecture of Scala 2.13's Collections](https://docs.scala-lang.org/overviews/core/architecture-of-scala-213-collections.html) for more info.
    * This Sink will cancel the stream after having received that many elements.
    *
@@ -341,7 +341,7 @@ object Sink {
    * the stream.
    */
   def foreach[T](f: T => Unit): Sink[T, Future[Done]] =
-    Flow[T].map(f).toMat(Sink.ignore)(Keep.right).named("foreachSink")
+    fromGraph(new ForeachSink(f))
 
   /**
    * A `Sink` that will invoke the given procedure asynchronously for each received element. The sink is materialized
@@ -353,7 +353,7 @@ object Sink {
     Flow[T].mapAsyncUnordered(parallelism)(f).toMat(Sink.ignore)(Keep.right).named("foreachAsyncSink")
 
   /**
-   * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
+   * Combines two or more sinks using the given fan-out strategy and discards their materialized values.
    */
   def combine[T, U](first: Sink[U, ?], second: Sink[U, ?], rest: Sink[U, ?]*)(
       fanOutStrategy: Int => Graph[UniformFanOutShape[T, U], NotUsed]): Sink[T, NotUsed] =
@@ -373,7 +373,9 @@ object Sink {
     })
 
   /**
-   * Combine two sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink` with 2 outlets.
+   * Connects the two outlets of the fan-out junction to `first` and `second`.
+   * The combined sink has one inlet and no outlets. At materialization, `matF` receives
+   * the two sinks' materialized values in argument order. Use `Keep.both` to keep both.
    * @since 1.1.0
    */
   def combineMat[T, U, M1, M2, M](first: Sink[U, M1], second: Sink[U, M2])(
@@ -388,15 +390,15 @@ object Sink {
   }
 
   /**
-   * Combine several sinks with fan-out strategy like `Broadcast` or `Balance` and returns `Sink`.
-   * The fanoutGraph's outlets size must match the provides sinks'.
+   * Combines sinks and keeps their materialized values in input order.
+   * The fan-out junction must have one outlet per sink.
    * @since 1.1.0
    */
-  def combine[T, U, M](sinks: immutable.Seq[Graph[SinkShape[U], M]])(
-      fanOutStrategy: Int => Graph[UniformFanOutShape[T, U], NotUsed]): Sink[T, immutable.Seq[M]] =
+  def combine[T, U, M](sinks: Seq[Graph[SinkShape[U], M]])(
+      fanOutStrategy: Int => Graph[UniformFanOutShape[T, U], NotUsed]): Sink[T, Seq[M]] =
     sinks match {
-      case immutable.Seq()     => Sink.cancelled.mapMaterializedValue(_ => Nil)
-      case immutable.Seq(sink) =>
+      case Seq()     => Sink.cancelled.mapMaterializedValue(_ => Nil)
+      case Seq(sink) =>
         // Single-sink optimization: bypass the fan-out strategy if and only if the strategy
         // is type-preserving (T == U), marked by the TypePreservingFanOut trait.
         // For type-transforming strategies, we MUST route through the strategy even for a
@@ -571,19 +573,22 @@ object Sink {
 
             var completionSignalled = false
 
-            override def onPush(): Unit = pull(in)
+            override def onPush(): Unit = {
+              val _ = grab(in)
+              pull(in)
+            }
 
             override def onPull(): Unit = pull(in)
 
             override def onUpstreamFailure(cause: Throwable): Unit = {
-              callback(Failure(cause))
               completionSignalled = true
+              callback(Failure(cause))
               failStage(cause)
             }
 
             override def onUpstreamFinish(): Unit = {
-              callback(Success(Done))
               completionSignalled = true
+              callback(Success(Done))
               completeStage()
             }
 
@@ -753,7 +758,8 @@ object Sink {
    *
    * Unlike [[futureSink]] and [[lazyFutureSink]], this operator materializes the inner sink as soon as the future
    * completes, even if no elements have arrived yet. This means empty streams complete normally rather than failing
-   * with [[NeverMaterializedException]]. At most one element that arrives before the future completes is buffered.
+   * with [[NeverMaterializedException]]. At most one element is prefetched before the inner sink requests it.
+   * If upstream completes with an element buffered, that element is delivered on demand before completion.
    *
    * The materialized future value is completed with the materialized value of the inner sink once it has been
    * materialized, or failed if the future itself fails or if materialization of the inner sink fails. Upstream
@@ -766,25 +772,40 @@ object Sink {
     Sink.fromGraph(new EagerFutureSink(future))
 
   /**
-   * Defers invoking the `create` function to create a sink until there is a first element passed from upstream.
+   * Materializes the inner sink as soon as the future completes, without waiting for an element from upstream.
+   * With `prefetch = 0`, this operator requests its first element only when the inner sink requests it.
+   * With `prefetch = 1`, it requests one element at startup, as in the one-argument overload.
+   * No other values are supported. The prefetch setting does not affect buffering in other operators.
    *
-   * The materialized future value is completed with the materialized value of the created sink when that has successfully
-   * been materialized.
+   * @since 2.1.0
+   */
+  def eagerFutureSink[T, M](future: Future[Sink[T, M]], prefetch: Int): Sink[T, Future[M]] =
+    Sink.fromGraph(new EagerFutureSink(future, EagerFutureSink.prefetchFirstElement(prefetch)))
+
+  /**
+   * Calls `create` when the first element arrives. If the nested sink is materialized, the outer
+   * `Future[M]` supplies its materialized value `M`, without waiting for the nested sink to complete.
    *
-   * If the `create` function throws or returns or the stream fails to materialize, in this
-   * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
+   * If upstream ends before the first element, `create` is not called. The outer future fails with
+   * [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
+   *
+   * If `create` throws a non-fatal exception, the outer future fails with that exception.
+   * Even after `create` returns a sink, an upstream failure can prevent it from being materialized.
+   * In that case, the outer future fails with the upstream error.
    */
   def lazySink[T, M](create: () => Sink[T, M]): Sink[T, Future[M]] =
     lazyFutureSink(() => Future.successful(create()))
 
   /**
-   * Defers invoking the `create` function to create a future sink until there is a first element passed from upstream.
+   * Calls `create` when the first element arrives. If the nested sink is materialized, the outer
+   * `Future[M]` supplies its materialized value `M`, without waiting for the nested sink to complete.
    *
-   * The materialized future value is completed with the materialized value of the created sink when that has successfully
-   * been materialized.
+   * If upstream ends before the first element, `create` is not called. The outer future fails with
+   * [[NeverMaterializedException]] on normal completion, or with the upstream error on failure.
    *
-   * If the `create` function throws or returns a future that is failed, or the stream fails to materialize, in this
-   * case the materialized future value is failed with a [[pekko.stream.NeverMaterializedException]].
+   * If `create` throws a non-fatal exception or returns a failed future,
+   * the outer future reports the factory error unless it has already failed. An upstream failure
+   * can still fail the outer future before the factory result is processed.
    */
   def lazyFutureSink[T, M](create: () => Future[Sink[T, M]]): Sink[T, Future[M]] =
     Sink.fromGraph(new LazySink(_ => create()))

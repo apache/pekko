@@ -13,10 +13,12 @@
 
 package org.apache.pekko.persistence.typed.scaladsl
 
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.annotation.nowarn
 import scala.concurrent.duration._
+import scala.jdk.CollectionConverters._
 import scala.util.Success
 import scala.util.Try
 
@@ -28,6 +30,8 @@ import pekko.actor.typed.scaladsl.ActorContext
 import pekko.actor.typed.scaladsl.Behaviors
 import pekko.persistence.testkit.PersistenceTestKitPlugin
 import pekko.persistence.testkit.PersistenceTestKitSnapshotPlugin
+import pekko.persistence.testkit.scaladsl.PersistenceTestKit
+import pekko.persistence.testkit.scaladsl.SnapshotTestKit
 import pekko.persistence.typed.DeleteEventsCompleted
 import pekko.persistence.typed.DeleteSnapshotsCompleted
 import pekko.persistence.typed.DeleteSnapshotsFailed
@@ -238,11 +242,13 @@ class EventSourcedBehaviorRetentionSpec
       replyProbe.expectMessage(State(2, Vector(0, 1)))
     }
 
-    "check all events for snapshot in PersistAll" in {
+    "check each resulting state until a match and snapshot the final state in PersistAll" in {
       val pid = nextPid()
       val snapshotSignalProbe = TestProbe[WrappedSignal]()
+      val checks = new ConcurrentLinkedQueue[(Int, Event, Long)]
       val snapshotAtTwo = Behaviors.setup[Command](ctx =>
-        counter(ctx, pid, snapshotSignalProbe = Some(snapshotSignalProbe.ref)).snapshotWhen { (s, _, _) =>
+        counter(ctx, pid, snapshotSignalProbe = Some(snapshotSignalProbe.ref)).snapshotWhen { (s, event, seqNr) =>
+          checks.add((s.value, event, seqNr))
           s.value == 2
         })
       val c: ActorRef[Command] = spawn(snapshotAtTwo)
@@ -258,6 +264,7 @@ class EventSourcedBehaviorRetentionSpec
       c ! StopIt
       val watchProbe = TestProbe()
       watchProbe.expectTerminated(c)
+      checks.asScala.toList shouldBe List((1, Incremented(1), 1L), (2, Incremented(1), 2L))
 
       val probeC2 = TestProbe[(State, Event)]()
       val c2 = spawn(Behaviors.setup[Command](ctx => counter(ctx, pid, Some(probeC2.ref))))
@@ -265,6 +272,44 @@ class EventSourcedBehaviorRetentionSpec
       probeC2.expectNoMessage()
       c2 ! GetValue(replyProbe.ref)
       replyProbe.expectMessage(State(3, Vector(0, 1, 2)))
+    }
+
+    "recover from a batch snapshot at the event deletion cutoff" in {
+      val pid = nextPid()
+      val snapshots = TestProbe[WrappedSignal]()
+      val deletions = TestProbe[Try[EventSourcedSignal]]()
+      val writer = spawn(Behaviors.setup[Command](ctx =>
+        counter(ctx, pid, snapshotSignalProbe = Some(snapshots.ref), eventSignalProbe = Some(deletions.ref))
+          .snapshotWhen((state, _, _) => state.value == 5)
+          .withRetention(
+            RetentionCriteria.snapshotEvery(numberOfEvents = 3, keepNSnapshots = 1).withDeleteEventsOnSnapshot)))
+
+      writer ! IncrementWithPersistAll(3)
+      snapshots.expectSnapshotCompleted(3)
+      writer ! IncrementWithPersistAll(3)
+      // The predicate matches at 5, so the snapshot at 6 does not initiate retention.
+      snapshots.expectSnapshotCompleted(6)
+      writer ! IncrementWithPersistAll(3)
+      deletions.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldBe 6L
+      snapshots.expectSnapshotCompleted(9)
+      snapshots.expectDeleteSnapshotCompleted(5L)
+      testKit.stop(writer)
+
+      PersistenceTestKit(system).persistedInStorage(pid.id) shouldBe List.fill(3)(Incremented(1))
+      SnapshotTestKit(system).persistedInStorage(pid.id).map(_._1.sequenceNr).sorted shouldBe List(6L, 9L)
+
+      // Exclude snapshot 9 so recovery must use snapshot 6 and replay events 7 to 9.
+      val replayed = TestProbe[(State, Event)]()
+      val recovered = TestProbe[(State, Long)]()
+      val reader = spawn(Behaviors.setup[Command](ctx =>
+        counter(ctx, pid, Some(replayed.ref))
+          .withRecovery(Recovery.withSnapshotSelectionCriteria(SnapshotSelectionCriteria.latest.withMaxSequenceNr(6L)))
+          .receiveSignal {
+            case (state, RecoveryCompleted) => recovered.ref ! ((state, EventSourcedBehavior.lastSequenceNumber(ctx)))
+          }))
+      recovered.expectMessage((State(9, (0 until 9).toVector), 9L))
+      replayed.receiveMessages(3).map(_._1.value) shouldBe List(6, 7, 8)
+      testKit.stop(reader)
     }
 
     "delete snapshots automatically, based on criteria" in {
@@ -342,7 +387,6 @@ class EventSourcedBehaviorRetentionSpec
 
       persistentActor ! Increment // 13
       persistentActor ! Increment // 14
-      persistentActor ! Increment // 11
       persistentActor ! Increment // 15
       snapshotSignalProbe.expectSnapshotCompleted(15)
       eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 9
@@ -579,6 +623,41 @@ class EventSourcedBehaviorRetentionSpec
       snapshotSignalProbe.expectSnapshotCompleted(10)
       eventProbe.expectMessageType[Success[DeleteEventsCompleted]].value.toSequenceNr shouldEqual 7
       snapshotSignalProbe.expectDeleteSnapshotCompleted(6)
+    }
+
+    "expose the recovered sequence number while saving a missing snapshot" in {
+      val pid = nextPid()
+      val probe = TestProbe[(String, Long)]()
+      val seed = spawn(EventSourcedBehavior[List[String], String, String](pid, "",
+        (_, events) => Effect.persist[String, String](events).thenStop(), _ + _))
+      seed ! List("a", "b", "c", "d", "e")
+      probe.expectTerminated(seed)
+
+      val recovered = spawn(Behaviors.setup[List[String]] { ctx =>
+        def record(label: String): Unit = probe.ref ! ((label, EventSourcedBehavior.lastSequenceNumber(ctx)))
+
+        EventSourcedBehavior[List[String], String, String](pid, "",
+          (_, events) => Effect.persist[String, String](events).thenRun(state => record(state)),
+          (state, event) => {
+            record(event)
+            state + event
+          }).withRetention(RetentionCriteria.snapshotEvery(5, 1)).receiveSignal {
+          case (_, RecoveryCompleted) =>
+            record("recovered")
+            // Enqueue a write before the snapshot is requested so it is unstashed on completion.
+            ctx.self ! List("f", "g")
+          case (_, SnapshotCompleted(metadata)) =>
+            record(s"snapshot-${metadata.sequenceNr}")
+        }
+      })
+
+      probe.receiveMessages(5) shouldBe Seq("a" -> 1L, "b" -> 2L, "c" -> 3L, "d" -> 4L, "e" -> 5L)
+      probe.expectMessage("recovered" -> 5L)
+      probe.expectMessage("snapshot-5" -> 5L)
+      probe.expectMessage("f" -> 6L)
+      probe.expectMessage("g" -> 7L)
+      probe.expectMessage("abcdefg" -> 7L)
+      testKit.stop(recovered)
     }
 
     "snapshot on recovery if expected snapshot is missing" in {

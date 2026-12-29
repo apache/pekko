@@ -13,12 +13,13 @@
 
 package docs.stream
 
-import org.apache.pekko.NotUsed
-import org.apache.pekko.stream._
-import org.apache.pekko.stream.scaladsl.Tcp.OutgoingConnection
-import org.apache.pekko.stream.scaladsl._
-import org.apache.pekko.testkit.PekkoSpec
-import org.apache.pekko.util.ByteString
+import org.apache.pekko
+import pekko.NotUsed
+import pekko.stream._
+import pekko.stream.scaladsl.Tcp.OutgoingConnection
+import pekko.stream.scaladsl._
+import pekko.testkit.PekkoSpec
+import pekko.util.ByteString
 
 import scala.concurrent.{ Future, Promise }
 import scala.concurrent.ExecutionContext
@@ -84,6 +85,26 @@ class CompositionDocSpec extends PekkoSpec {
     // Usage is uniform, no matter if modules are composite or atomic
     val runnableGraph2 = Source.single(0).to(Sink.fold(0)(_ + _))
     // #reuse
+  }
+
+  "transform a flow before running it" in {
+    // #flow-helper
+    def nonEmptyLengths[M](words: Flow[String, String, M]): Flow[String, Int, M] =
+      words.via(Flow[String].filter(_.nonEmpty).map(_.length))
+    // #flow-helper
+
+    // #flow-helper-use
+    val trimmed = Flow[String].map(_.trim)
+    val lengths = nonEmptyLengths(trimmed)
+    val result = Source(List(" red ", "  ", "blue")).via(lengths).runWith(Sink.seq)
+    // #flow-helper-use
+    result.futureValue shouldBe Seq(3, 4)
+
+    val marker = new Object
+    val marked = nonEmptyLengths(trimmed.mapMaterializedValue(_ => marker))
+    val (kept, values) = Source.single(" green ").viaMat(marked)(Keep.right).toMat(Sink.seq)(Keep.both).run()
+    assert(kept eq marker)
+    values.futureValue shouldBe Seq(5)
   }
 
   "complex graph" in {

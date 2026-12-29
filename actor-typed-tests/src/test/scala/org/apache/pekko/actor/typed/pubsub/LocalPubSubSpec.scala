@@ -93,6 +93,39 @@ class LocalPubSubSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike wit
       }
     }
 
+    "deliver messages published to a new topic instance before its first listing to other instances" in {
+      val fruitTopic1 = testKit.spawn(Topic[String]("fruit5"))
+
+      try {
+        val probe1 = testKit.createTestProbe[String]()
+        fruitTopic1 ! Topic.Subscribe(probe1.ref)
+
+        // the receptionist knows about the subscribed instance
+        val statsProbe = testKit.createTestProbe[Topic.TopicStats]()
+        statsProbe.awaitAssert {
+          fruitTopic1 ! Topic.GetTopicStats(statsProbe.ref)
+          statsProbe.receiveMessage().topicInstanceCount should ===(1)
+        }
+
+        // published right after spawning, before the new instance has seen the receptionist listing
+        val fruitTopic2 = testKit.spawn(Topic[String]("fruit5"))
+        try {
+          fruitTopic2 ! Topic.Publish("cherry")
+          fruitTopic2 ! Topic.Publish("plum")
+          probe1.expectMessage("cherry")
+          probe1.expectMessage("plum")
+
+          // and messages published after the listing is seen still arrive, in order
+          fruitTopic2 ! Topic.Publish("kiwi")
+          probe1.expectMessage("kiwi")
+        } finally {
+          testKit.stop(fruitTopic2)
+        }
+      } finally {
+        testKit.stop(fruitTopic1)
+      }
+    }
+
     "doesn't publish across topics unsubscribe" in {
       val fruitTopic =
         testKit.spawn(Topic[String]("fruit3"))
@@ -150,6 +183,68 @@ class LocalPubSubSpec extends ScalaTestWithActorTestKit with AnyWordSpecLike wit
 
       } finally {
         testKit.stop(fruitTopic)
+      }
+    }
+
+    "same topic name different message types are different topics" in {
+      val fruitTopic = testKit.spawn(Topic[String]("fruit5"))
+      val numberTopic = testKit.spawn(Topic[Int]("fruit5"))
+
+      try {
+        val probe1 = testKit.createTestProbe[String]()
+
+        fruitTopic ! Topic.Subscribe(probe1.ref)
+        // the subscriber registration of completed
+        val statsProbe = testKit.createTestProbe[Any]()
+        statsProbe.awaitAssert {
+          fruitTopic ! Topic.GetTopicStats(statsProbe.ref)
+          statsProbe.expectMessageType[Topic.TopicStats].localSubscriberCount should ===(1)
+        }
+
+        val probe2 = testKit.createTestProbe[Int]()
+        numberTopic ! Topic.Subscribe(probe2.ref)
+        statsProbe.awaitAssert {
+          numberTopic ! Topic.GetTopicStats(statsProbe.ref)
+          statsProbe.expectMessageType[Topic.TopicStats].localSubscriberCount should ===(1)
+        }
+
+        // both subscribed, and the topics know about each other because they share the topic name
+        statsProbe.awaitAssert {
+          fruitTopic ! Topic.GetTopicStats(statsProbe.ref)
+          statsProbe.expectMessageType[Topic.TopicStats].topicInstanceCount should ===(2)
+        }
+
+        fruitTopic ! Topic.Publish("dragonfruit")
+        probe1.expectMessage("dragonfruit")
+        probe2.expectNoMessage(200.millis)
+
+      } finally {
+        testKit.stop(fruitTopic)
+        testKit.stop(numberTopic)
+      }
+    }
+
+    "publish across several instances of a topic for a primitive message type" in {
+      val numberTopic1 = testKit.spawn(Topic[Int]("numbers1"))
+      val numberTopic2 = testKit.spawn(Topic[Int]("numbers1"))
+
+      try {
+        val probe = testKit.createTestProbe[Int]()
+        numberTopic2 ! Topic.Subscribe(probe.ref)
+
+        // the other topic instance knows about the one with the subscriber
+        val statsProbe = testKit.createTestProbe[Any]()
+        statsProbe.awaitAssert {
+          numberTopic1 ! Topic.GetTopicStats(statsProbe.ref)
+          statsProbe.expectMessageType[Topic.TopicStats].topicInstanceCount should ===(1)
+        }
+
+        numberTopic1 ! Topic.Publish(17)
+        probe.expectMessage(17)
+
+      } finally {
+        testKit.stop(numberTopic1)
+        testKit.stop(numberTopic2)
       }
     }
 

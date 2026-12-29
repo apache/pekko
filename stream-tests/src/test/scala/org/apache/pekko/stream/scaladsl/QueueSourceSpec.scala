@@ -32,6 +32,7 @@ import pekko.testkit.TestProbe
 
 import org.scalatest.time.Span
 
+@nowarn("msg=deprecated")
 class QueueSourceSpec extends StreamSpec {
   implicit val ec: ExecutionContextExecutor = system.dispatcher
   val pause = 300.millis
@@ -226,6 +227,24 @@ class QueueSourceSpec extends StreamSpec {
       expectMsgClass(classOf[Status.Failure])
     }
 
+    "detach pending offers on abrupt materializer shutdown" in {
+      val mat = Materializer(system)
+      try {
+        val (queue, _) =
+          Source.queue[Int](0, OverflowStrategy.backpressure, 2).toMat(TestSink())(Keep.both).run()(mat)
+        val first = queue.offer(1)
+        val second = queue.offer(2)
+        // The rejected third offer confirms both earlier offers reached the stage before shutdown.
+        queue.offer(3).failed.futureValue shouldBe an[IllegalStateException]
+
+        mat.shutdown()
+        val cause = queue.watchCompletion().failed.futureValue
+        cause shouldBe a[StreamDetachedException]
+        first.failed.futureValue should ===(cause)
+        second.failed.futureValue should ===(cause)
+      } finally mat.shutdown()
+    }
+
     "complete watching future with failure if materializer shut down" in {
       val tempMap = Materializer(system)
       val s = TestSubscriber.manualProbe[Int]()
@@ -328,6 +347,22 @@ class QueueSourceSpec extends StreamSpec {
         source.watchCompletion().futureValue should ===(Done)
       }
 
+      "no buffer is used and multiple offers are pending" in {
+        val (source, probe) =
+          Source.queue[Int](0, OverflowStrategy.backpressure, 2).toMat(TestSink())(Keep.both).run()
+        val first = source.offer(1)
+        val second = source.offer(2)
+        source.complete()
+        // Completion has reached the stage before downstream signals demand.
+        source.offer(3).futureValue should ===(QueueOfferResult.Dropped)
+
+        probe.requestNext(1)
+        assertSuccess(first)
+        probe.requestNext(2).expectComplete()
+        assertSuccess(second)
+        source.watchCompletion().futureValue should ===(Done)
+      }
+
       "some elements not yet delivered to stage" in {
         val (queue, _) =
           Source.queue[Unit](10, OverflowStrategy.fail).toMat(TestSink())(Keep.both).run()
@@ -357,10 +392,11 @@ class QueueSourceSpec extends StreamSpec {
 
       "buffer is full and element is pending" in {
         val (source, probe) = Source.queue[Int](1, OverflowStrategy.backpressure).toMat(TestSink())(Keep.both).run()
-        source.offer(1)
-        source.offer(2)
+        assertSuccess(source.offer(1))
+        val pending = source.offer(2)
         source.fail(ex)
         source.watchCompletion().failed.futureValue should ===(ex)
+        pending.futureValue should ===(QueueOfferResult.Failure(ex))
         probe.ensureSubscription().expectError(ex)
       }
 
@@ -373,10 +409,22 @@ class QueueSourceSpec extends StreamSpec {
 
       "no buffer is used and element is pending" in {
         val (source, probe) = Source.queue[Int](0, OverflowStrategy.fail).toMat(TestSink())(Keep.both).run()
-        source.offer(1)
+        val pending = source.offer(1)
         source.fail(ex)
         source.watchCompletion().failed.futureValue should ===(ex)
+        pending.futureValue should ===(QueueOfferResult.Failure(ex))
         probe.ensureSubscription().expectError(ex)
+      }
+
+      "a zero-buffer queue overflows with other offers pending" in {
+        val (source, probe) = Source.queue[Int](0, OverflowStrategy.fail, 2).toMat(TestSink())(Keep.both).run()
+        val first = source.offer(1)
+        val second = source.offer(2)
+        val overflowing = source.offer(3)
+        val cause = source.watchCompletion().failed.futureValue
+        cause shouldBe a[BufferOverflowException]
+        Seq(first, second, overflowing).foreach(_.futureValue should ===(QueueOfferResult.Failure(cause)))
+        probe.ensureSubscription().expectError(cause)
       }
     }
 

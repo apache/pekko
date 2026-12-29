@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Sink.actorRefWithBackpressure
 
 Send the elements from the stream to an `ActorRef` (of the classic actors API) which must then acknowledge reception after completing a message, to provide back pressure onto the sink.
@@ -13,6 +22,12 @@ Send the elements from the stream to an `ActorRef` (of the classic actors API) w
 Send the elements from the stream to an `ActorRef` which must then acknowledge reception after completing a message,
 to provide back pressure onto the sink.
 There is also a variant without a concrete acknowledge message accepting any message as such.
+
+![Sink.actorRefWithBackpressure marble diagram](../../../images/operators/Sink/actorRefWithBackpressure.svg)
+
+When upstream completes successfully, the sink waits for acknowledgements of the initialization
+message and all elements before sending the completion message. The initialization message
+also needs to be acknowledged if the stream is empty. An upstream failure does not wait for an acknowledgement.
 
 See also:
 
@@ -43,7 +58,7 @@ Java
 
 @@@div { .callout }
 
-**cancels** when the actor terminates
+**cancels** when the actor terminates, without invoking the failure message function
 
 **backpressures** when the actor acknowledgement has not arrived
 

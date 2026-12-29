@@ -16,10 +16,7 @@ package org.apache.pekko.persistence.query.typed.scaladsl
 import java.time.Instant
 
 import scala.annotation.nowarn
-import scala.collection.immutable
 import scala.concurrent.Future
-
-import com.typesafe.config.Config
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -31,6 +28,8 @@ import pekko.persistence.query.scaladsl._
 import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.query.typed.internal.EventsBySliceFirehose
 import pekko.stream.scaladsl.Source
+
+import com.typesafe.config.Config
 
 object EventsBySliceFirehoseQuery {
   val Identifier = "pekko.persistence.query.events-by-slice-firehose"
@@ -89,7 +88,7 @@ final class EventsBySliceFirehoseQuery(system: ExtendedActorSystem, config: Conf
   override def sliceForPersistenceId(persistenceId: String): Int =
     persistenceExt.sliceForPersistenceId(persistenceId)
 
-  override def sliceRanges(numberOfRanges: Int): immutable.Seq[Range] =
+  override def sliceRanges(numberOfRanges: Int): Seq[Range] =
     persistenceExt.sliceRanges(numberOfRanges)
 
   override def timestampOf(persistenceId: String, sequenceNr: Long): Future[Option[Instant]] = {

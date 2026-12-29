@@ -1,11 +1,20 @@
 ---
 project.description: How to deploy an Apache Pekko Cluster to Kubernetes and Docker.
 ---
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Deploying
 
 ## Deploying to Kubernetes
 
-Deploy to Kubernetes according to the guide and example project for [Deploying a Pekko Cluster to Kubernetes]($pekko.doc.dns$/docs/pekko-management/current/kubernetes-deployment/index.html), but that requires more expertise of Kubernetes.
+For a step-by-step guide and example project, see [Deploying a Pekko Cluster to Kubernetes]($pekko.doc.dns$/docs/pekko-management/current/kubernetes-deployment/index.html).
 
 ### Cluster bootstrap
 
@@ -18,6 +27,13 @@ You can look at the
 @scala[[Cluster with Kubernetes example project](https://github.com/apache/pekko-samples/tree/main/pekko-sample-cluster-kubernetes-scala)]
 to see what this looks like in practice.
  
+### Rolling updates
+
+For Cluster Sharding, Pekko Management can derive the
+@extref:[app-version from the Deployment revision](pekko-management:rolling-updates.html#app-version-from-deployment).
+Its @extref:[Pod Deletion Cost extension](pekko-management:rolling-updates.html#kubernetes-rolling-updates)
+helps retain older cluster members when a ReplicaSet scales down. Deletion order is not guaranteed.
+
 ### Resource limits
 
 To avoid CFS scheduler limits, it is best not to use `resources.limits.cpu` limits, but use `resources.requests.cpu` configuration instead.
@@ -41,7 +57,8 @@ Docker allows [constraining each containers' resource usage](https://docs.docker
 
 #### Memory
 
-You may want to look into using `-XX:+UnlockExperimentalVMOptions -XX:+UseCGroupMemoryLimitForHeap` options for your JVM later than 8u131, which makes it understand c-group memory limits. On JVM 10 and later, the `-XX:+UnlockExperimentalVMOptions` option is no longer needed.
+Modern JVMs are container aware: container support (`-XX:+UseContainerSupport`) is enabled by default, so the JVM respects the c-group memory limits of the container.
+By default the maximum heap size is only a fraction of the container memory limit, so you may want to tune it with `-XX:MaxRAMPercentage`.
 
 #### CPU
 

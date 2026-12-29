@@ -501,12 +501,10 @@ object Patterns {
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries without a delay.
    *
-   * If all additional attempts are exhausted the returned completion operator is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries
    * and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -536,8 +534,7 @@ object Patterns {
    * Note that the attempt function will be invoked on the given execution context for subsequent tries and
    * therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
-   * @param minBackoff   minimum (initial) duration until the child actor will
-   *                     started again, if it is terminated
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
    * @param maxBackoff   the exponential back-off is capped to this duration
    * @param randomFactor after calculation of the exponential back-off an additional
    *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
@@ -562,20 +559,17 @@ object Patterns {
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the configured backoff.
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries and
    * therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
    * @param attempt       the function to be attempted
    * @param shouldRetry   the predicate to determine if the attempt should be retried
    * @param attempts      the maximum number of retry attempts after the initial attempt
-   * @param minBackoff   minimum (initial) duration until the child actor will
-   *                     started again, if it is terminated
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
    * @param maxBackoff   the exponential back-off is capped to this duration
    * @param randomFactor after calculation of the exponential back-off an additional
    *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
@@ -612,8 +606,7 @@ object Patterns {
    * Note that the attempt function will be invoked on the given execution context for subsequent tries and
    * therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
-   * @param minBackoff   minimum (initial) duration until the child actor will
-   *                     started again, if it is terminated
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
    * @param maxBackoff   the exponential back-off is capped to this duration
    * @param randomFactor after calculation of the exponential back-off an additional
    *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
@@ -638,20 +631,17 @@ object Patterns {
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the configured backoff.
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries and
    * therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
    * @param attempt       the function to be attempted
    * @param shouldRetry   the predicate to determine if the attempt should be retried
    * @param attempts      the maximum number of retry attempts after the initial attempt
-   * @param minBackoff   minimum (initial) duration until the child actor will
-   *                     started again, if it is terminated
+   * @param minBackoff   base duration used to calculate the exponential delay between retries
    * @param maxBackoff   the exponential back-off is capped to this duration
    * @param randomFactor after calculation of the exponential back-off an additional
    *                     random delay based on this factor is added, e.g. `0.2` adds up to `20%` delay.
@@ -720,12 +710,10 @@ object Patterns {
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the specified `delay`.
    *
-   * If all additional attempts are exhausted the returned completion operator is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries
    * and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -768,12 +756,10 @@ object Patterns {
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome; returning `true` retries using the specified `delay`.
    *
-   * If all additional attempts are exhausted the returned completion operator is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries
    * and therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
@@ -801,12 +787,9 @@ object Patterns {
 
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
-   * The first attempt will be made immediately, each subsequent attempt will be made after
-   * the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * The first attempt is made immediately. Before each retry, `delayFunction` receives the retry number
+   * (starting at 1). It must return a non-null `Optional` containing the delay, or `Optional.empty()` for no delay.
    * A scheduler (eg context.system.scheduler) must be provided to delay each retry.
-   * You could provide a function to generate the next delay duration after first attempt,
-   * this function should never return `null`, otherwise a [[java.lang.IllegalArgumentException]] will be through.
    *
    * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries and
@@ -829,23 +812,21 @@ object Patterns {
   /**
    * Returns an internally retrying [[java.util.concurrent.CompletionStage]].
    *
-   * When the future is completed, the `shouldRetry` predicate is always been invoked with the result (or `null` if none)
-   * and the exception (or `null` if none). If the `shouldRetry` predicate returns true, then a new attempt is made,
-   * each subsequent attempt will be made after the 'delay' return by `delayFunction` (the input next attempt count start from 1).
-   * Return an empty `Optional` instance for no delay.
+   * While retries remain, `shouldRetry` receives `(result, null)` on success or `(null, error)` on a non-fatal
+   * failure. Returning `false` keeps that outcome. If `shouldRetry` returns `true`, `delayFunction` receives the
+   * retry number (starting at 1). It must return a non-null `Optional` containing the delay, or `Optional.empty()`
+   * for no delay.
    *
    * A scheduler (eg context.system.scheduler) must be provided to delay each retry.
-   * You could provide a function to generate the next delay duration after first attempt,
-   * this function should never return `null`, otherwise a [[java.lang.IllegalArgumentException]] will be through.
    *
-   * If all additional attempts are exhausted the returned future is simply the result of the last invoke attempt.
+   * If no retries remain, the attempt's outcome is returned without calling `shouldRetry`.
    * Note that the attempt function will be invoked on the given execution context for subsequent tries and
    * therefore must be thread safe (i.e. not touch unsafe mutable state).
    *
    * @param attempt       the function to be attempted
    * @param shouldRetry   the predicate to determine if the attempt should be retried
    * @param attempts      the maximum number of retry attempts after the initial attempt
-   * @param delayFunction the function to generate the next delay duration, `None` for no delay
+   * @param delayFunction the function to generate the next delay duration, `Optional.empty()` for no delay
    * @param scheduler     the scheduler for scheduling a delay
    * @param context       the execution context
    * @return the result [[java.util.concurrent.CompletionStage]] which maybe retried

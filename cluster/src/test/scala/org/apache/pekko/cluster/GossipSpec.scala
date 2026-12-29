@@ -183,6 +183,18 @@ class GossipSpec extends AnyWordSpec with Matchers {
       state(g1, c2).leader should ===(Some(c2.uniqueAddress))
     }
 
+    "have the same leader on all nodes when only a Down member has observed the first member as unreachable" in {
+      val r1 = Reachability.empty.unreachable(e3.uniqueAddress, a1.uniqueAddress)
+      val g1 = Gossip(members = SortedSet(a1, b1, e3), overview = GossipOverview(reachability = r1))
+        .seen(a1.uniqueAddress)
+        .seen(b1.uniqueAddress)
+      // the observation of the Down member doesn't prevent convergence, so it must not change the leader either
+      state(g1, a1).convergence(Set.empty) should ===(true)
+      state(g1, b1).convergence(Set.empty) should ===(true)
+      state(g1, a1).leader should ===(Some(a1.uniqueAddress))
+      state(g1, b1).leader should ===(Some(a1.uniqueAddress))
+    }
+
     "not have Down member as leader" in {
       state(Gossip(members = SortedSet(e3)), e3).leader should ===(None)
     }

@@ -13,17 +13,16 @@
 
 package org.apache.pekko.osgi
 
-import scala.collection.immutable
 import scala.concurrent.Await
 import scala.concurrent.duration._
 
-import PojoSRTestSupport.bundle
 import de.kalpatec.pojosr.framework.launch.BundleDescriptor
-import test.{ PingPongActorSystemActivator, RuntimeNameActorSystemActivator, TestActivators }
-import test.PingPong._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
+import PojoSRTestSupport.bundle
+import test.PingPong._
+import test.{ PingPongActorSystemActivator, RuntimeNameActorSystemActivator, TestActivators }
 import pekko.pattern.ask
 import pekko.util.Timeout
 
@@ -45,7 +44,7 @@ class PingPongActorSystemActivatorTest extends AnyWordSpec with Matchers with Po
 
   import ActorSystemActivatorTest._
 
-  val testBundles: immutable.Seq[BundleDescriptor] = buildTestBundles(
+  val testBundles: Seq[BundleDescriptor] = buildTestBundles(
     List(bundle(TEST_BUNDLE_NAME).withActivator(classOf[PingPongActorSystemActivator])))
 
   "PingPongActorSystemActivator" must {
@@ -78,7 +77,7 @@ class RuntimeNameActorSystemActivatorTest extends AnyWordSpec with Matchers with
 
   import ActorSystemActivatorTest._
 
-  val testBundles: immutable.Seq[BundleDescriptor] =
+  val testBundles: Seq[BundleDescriptor] =
     buildTestBundles(List(bundle(TEST_BUNDLE_NAME).withActivator(classOf[RuntimeNameActorSystemActivator])))
 
   "RuntimeNameActorSystemActivator" must {

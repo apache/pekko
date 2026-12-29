@@ -13,15 +13,14 @@
 
 package org.apache.pekko.stream.scaladsl
 
-import scala.collection.immutable
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.Attributes
 import pekko.stream.Attributes.Attribute
-import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
 import pekko.stream.testkit.TestSubscriber.ManualProbe
+import pekko.stream.testkit.{ StreamSpec, TestSubscriber }
 
 class GraphMergePrioritizedNSpec extends StreamSpec {
 
@@ -138,7 +137,7 @@ class GraphMergePrioritizedNSpec extends StreamSpec {
   }
 
   private def threeSourceMerge[T](
-      sourceAndPriorities: immutable.Seq[(Source[T, NotUsed], Int)],
+      sourceAndPriorities: Seq[(Source[T, NotUsed], Int)],
       probe: ManualProbe[T]) = {
 
     Source

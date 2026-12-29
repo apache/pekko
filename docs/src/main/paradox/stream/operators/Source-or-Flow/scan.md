@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # scan
 
 Emit its current value, which starts at `zero`, and then apply the current and next value to the given function, emitting the next current value.
@@ -15,6 +24,11 @@ Emit its current value, which starts at `zero`, and then apply the current and n
 Emit its current value, which starts at `zero`, and then apply the current and next value to the given function,
 emitting the next current value. This means that `scan` emits one element downstream before, and upstream elements
 will not be requested until, the second element is required from downstream.
+
+![scan marble diagram](../../../images/operators/scan.svg)
+
+If the function throws or returns `null` and supervision resumes, the element is dropped.
+The next element is processed with the last successfully emitted accumulator.
 
 @@@ warning
 

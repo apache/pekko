@@ -14,6 +14,7 @@
 package org.apache.pekko.stream.impl
 
 import scala.concurrent.ExecutionContext
+import scala.concurrent.Promise
 import scala.util.Failure
 import scala.util.Success
 
@@ -21,11 +22,14 @@ import org.apache.pekko
 import pekko.Done
 import pekko.NotUsed
 import pekko.stream.Attributes
+import pekko.stream.ClosedShape
 import pekko.stream.FlowShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
 import pekko.stream.SinkShape
 import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
+import pekko.stream.scaladsl.Keep
+import pekko.stream.scaladsl.RunnableGraph
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.GraphStage
@@ -107,6 +111,31 @@ class SubInletOutletSpec extends StreamSpec {
       val passAlong = new PassAlongSubInStage(Source.fromPublisher(sidechannel))
       Source.fromPublisher(upstream).via(passAlong).runWith(Sink.fromSubscriber(downstream))
 
+    }
+
+    "keep the first cause when a pull and two cancellations precede child materialization" in {
+      val first = TE("first")
+      val stopped = Promise[Done]()
+      val owner = new GraphStage[ClosedShape] {
+        override val shape = ClosedShape
+
+        override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          override def preStart(): Unit = {
+            val child = new SubSinkInlet[String]("child")
+            child.setHandler(eagerTerminateInput)
+            child.pull()
+            child.cancel(first)
+            child.cancel(TE("later"))
+
+            val watched = Source.never[String].watchTermination(Keep.right)
+            stopped.completeWith(watched.to(child.sink).run()(subFusingMaterializer))
+            completeStage()
+          }
+        }
+      }
+
+      RunnableGraph.fromGraph(owner).run()
+      stopped.future.failed.futureValue shouldBe theSameInstanceAs(first)
     }
 
     "complete automatically when parent stage completes" in new TestSetup {

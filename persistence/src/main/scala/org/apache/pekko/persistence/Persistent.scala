@@ -13,8 +13,6 @@
 
 package org.apache.pekko.persistence
 
-import scala.collection.immutable
-
 import org.apache.pekko
 import pekko.actor.{ ActorRef, NoSerializationVerificationNeeded }
 import pekko.annotation.DoNotInherit
@@ -46,7 +44,7 @@ object AtomicWrite {
   def apply(event: PersistentRepr): AtomicWrite = apply(List(event))
 }
 
-final case class AtomicWrite(payload: immutable.Seq[PersistentRepr]) extends PersistentEnvelope with Message {
+final case class AtomicWrite(payload: Seq[PersistentRepr]) extends PersistentEnvelope with Message {
   require(payload.nonEmpty, "payload of AtomicWrite must not be empty!")
   private var _highestSequenceNr: Long = payload.head.sequenceNr
 
@@ -233,7 +231,8 @@ private[persistence] final case class PersistentImpl(
     result = HashCode.hash(result, persistenceId)
     result = HashCode.hash(result, manifest)
     result = HashCode.hash(result, deleted)
-    result = HashCode.hash(result, sender)
+    // sender is null for ActorRef.noSender, which HashCode.hash rejects; same hash as before for other senders
+    result = HashCode.hash(result, if (sender eq null) 0 else sender.hashCode)
     result = HashCode.hash(result, writerUuid)
     // timestamp not included in equals for backwards compatibility
     // meta not included in equals for backwards compatibility

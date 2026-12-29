@@ -34,7 +34,7 @@ object ReplicatedEventPublishingSpec {
   val EntityType = "EventPublishingSpec"
 
   object MyReplicatedBehavior {
-    trait Command
+    sealed trait Command
     case class Add(text: String, replyTo: ActorRef[Done]) extends Command
     case class Get(replyTo: ActorRef[Set[String]]) extends Command
     case object Stop extends Command
@@ -212,7 +212,7 @@ class ReplicatedEventPublishingSpec
       probe.expectMessage(Set("one", "two", "three"))
     }
 
-    "ignore a published event from an unknown replica" in {
+    "accept a published event from an unknown replica" in {
       val id = nextEntityId()
       val actor = spawn(MyReplicatedBehavior(id, DCA, Set(DCA, DCB)))
       val probe = createTestProbe[Any]()
@@ -231,7 +231,7 @@ class ReplicatedEventPublishingSpec
       probe.expectMessage(Done)
 
       actor ! MyReplicatedBehavior.Get(probe.ref)
-      probe.expectMessage(Set("one", "three"))
+      probe.expectMessage(Set("one", "two", "three"))
     }
 
     "ignore an already seen event from a replica" in {

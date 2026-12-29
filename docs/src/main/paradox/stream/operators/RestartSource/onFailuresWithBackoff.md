@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # RestartSource.onFailuresWithBackoff
 
 Wrap the given @apidoc[Source] with a @apidoc[Source] that will restart it when it fails using an exponential backoff. Notice that this @apidoc[Source] will not restart on completion of the wrapped flow.
@@ -39,8 +48,11 @@ Scala
 Java
 :  @@snip [Restart.java](/docs/src/test/java/jdocs/stream/operators/source/Restart.java) { #restart-failure-inner-complete }
 
-If the inner source instead fails, it will be restarted with an increasing backoff. The source emits 1, 2, 3, and then throws an exception.
-The first time the exception is thrown the source is restarted after 1s, then 2s etc, until the `maxBackoff` of 10s.
+Here each function stands for a read. The fourth read throws when the `map` inside the source returned by the restart factory invokes it.
+With the default stopping supervision, that source fails and `onFailuresWithBackoff` starts another attempt after a backoff.
+The sink only logs integers. Moving the read to the sink or to a `map` after `onFailuresWithBackoff` would put the failure outside the restart boundary.
+In `runExample`, the sink receives 1, 2 and 3 before the fourth read throws.
+If you add a buffer or an asynchronous boundary after `map` inside the wrapped source, a failure can overtake elements still in transit.
 
 Scala
 :  @@snip [Restart.scala](/docs/src/test/scala/docs/stream/operators/source/Restart.scala) { #restart-failure-inner-failure }
@@ -48,9 +60,9 @@ Scala
 Java
 :  @@snip [Restart.java](/docs/src/test/java/jdocs/stream/operators/source/Restart.java) { #restart-failure-inner-failure }
 
-Finally, to be able to stop the restarting, a kill switch can be used. The kill switch is inserted right after the restart
-source. The inner source is the same as above so emits 3 elements and then fails. A killswitch is used to be able to stop the source
-being restarted: 
+To stop the stream from outside, use `runWithKillSwitch` instead of `runExample`. Both use the same restarting source.
+Keep the returned kill switch and call `shutdown()` when you want to stop. This cancels the restarting source upstream
+and signals normal completion downstream. You do not need to wait for a restart.
 
 Scala
 :  @@snip [Restart.scala](/docs/src/test/scala/docs/stream/operators/source/Restart.scala) { #restart-failure-inner-complete-kill-switch }

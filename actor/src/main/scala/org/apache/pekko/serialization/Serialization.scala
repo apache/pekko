@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (C) 2009-2022 Lightbend Inc. <https://www.lightbend.com>
+ * Copyright (C) 2009-2023 Lightbend Inc. <https://www.lightbend.com>
  */
 
 package org.apache.pekko.serialization
@@ -20,11 +20,10 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.tailrec
-import scala.collection.immutable
 import scala.collection.mutable.ArrayBuffer
-import scala.util.{ DynamicVariable, Failure, Try }
 import scala.util.Success
 import scala.util.control.NonFatal
+import scala.util.{ DynamicVariable, Failure, Try }
 
 import org.apache.pekko
 import pekko.actor._
@@ -154,6 +153,13 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
   val log: LoggingAdapter = _log
   private val manifestCache = new AtomicReference[Map[String, Option[Class[?]]]](Map.empty[String, Option[Class[?]]])
 
+  /**
+   * INTERNAL API: maximum nesting depth for a payload that encloses another serialized payload.
+   */
+  @InternalApi
+  private[pekko] val maxNestingDepth: Int =
+    system.settings.config.getInt("pekko.actor.serialization-max-nesting-depth")
+
   /** INTERNAL API */
   @InternalApi private[pekko] def serializationInformation: Serialization.Information =
     system.provider.serializationInformation
@@ -203,27 +209,39 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
     }
 
     withTransportInformation { () =>
-      serializer match {
-        case s2: SerializerWithStringManifest => s2.fromBinary(bytes, manifest)
-        case s1                               =>
-          if (manifest == "")
-            s1.fromBinary(bytes, None)
-          else {
-            val cache = manifestCache.get
-            cache.get(manifest) match {
-              case Some(cachedClassManifest) => s1.fromBinary(bytes, cachedClassManifest)
-              case None                      =>
-                system.dynamicAccess.getClassFor[AnyRef](manifest) match {
-                  case Success(classManifest) =>
-                    val classManifestOption: Option[Class[?]] = Some(classManifest)
-                    updateCache(cache, manifest, classManifestOption)
-                    s1.fromBinary(bytes, classManifestOption)
-                  case Failure(_) =>
-                    throw new NotSerializableException(
-                      s"Cannot find manifest class [$manifest] for serializer with id [${serializer.identifier}].")
-                }
+      NestedDeserialization.atNextLevel(maxNestingDepth) {
+        serializer match {
+          case s2: SerializerWithStringManifest    => s2.fromBinary(bytes, manifest)
+          case _: NullSerializer if manifest != "" =>
+            // A serialized null never has a manifest (see `Serializers.manifestFor`), so this is not
+            // a null, for example a corrupt stored record with a missing serializer id that defaulted
+            // to 0. It is rejected without resolving the manifest, which must not reach class loading.
+            throw new NotSerializableException(
+              s"Unexpected manifest [$manifest] for serializer with id [${serializer.identifier}].")
+          case s1 =>
+            if (manifest == "" || !s1.includeManifest)
+              // A conforming peer only sends a manifest for a serializer that asks for one
+              // (see `Serializers.manifestFor`), and a serializer with `includeManifest = false`
+              // ignores the type hint anyway. Resolving a class named by the wire that will not
+              // be used only exposes class loading to whoever wrote the message.
+              s1.fromBinary(bytes, None)
+            else {
+              val cache = manifestCache.get
+              cache.get(manifest) match {
+                case Some(cachedClassManifest) => s1.fromBinary(bytes, cachedClassManifest)
+                case None                      =>
+                  system.dynamicAccess.getClassFor[AnyRef](manifest) match {
+                    case Success(classManifest) =>
+                      val classManifestOption: Option[Class[?]] = Some(classManifest)
+                      updateCache(cache, manifest, classManifestOption)
+                      s1.fromBinary(bytes, classManifestOption)
+                    case Failure(_) =>
+                      throw new NotSerializableException(
+                        s"Cannot find manifest class [$manifest] for serializer with id [${serializer.identifier}].")
+                  }
+              }
             }
-          }
+        }
       }
     }
   }
@@ -294,7 +312,7 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
   def serializerFor(clazz: Class[?]): Serializer =
     serializerMap.get(clazz) match {
       case null => // bindings are ordered from most specific to least specific
-        def unique(possibilities: immutable.Seq[(Class[?], Serializer)]): Boolean =
+        def unique(possibilities: Seq[(Class[?], Serializer)]): Boolean =
           possibilities.size == 1 || {
             val possibility = possibilities.head
             possibilities.forall(_._1.isAssignableFrom(possibility._1)) ||
@@ -305,7 +323,7 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
           bindings.filter {
             case (c, _) => c.isAssignableFrom(clazz)
           } match {
-            case immutable.Seq() =>
+            case Seq() =>
               throw new NotSerializableException(s"No configured serialization-bindings for class [${clazz.getName}]")
             case possibilities =>
               if (unique(possibilities))
@@ -419,7 +437,7 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
   /**
    * Programmatically defined serializers
    */
-  private val serializerDetails: immutable.Seq[SerializerDetails] =
+  private val serializerDetails: Seq[SerializerDetails] =
     (system.settings.setup.get[SerializationSetup] match {
       case None          => Vector.empty
       case Some(setting) => setting.createSerializers(system)
@@ -447,10 +465,10 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
    *  bindings is a Seq of tuple representing the mapping from Class to Serializer.
    *  It is primarily ordered by the most specific classes first, and secondly in the configured order.
    */
-  private[pekko] val bindings: immutable.Seq[ClassSerializer] = {
+  private[pekko] val bindings: Seq[ClassSerializer] = {
     val fromConfig = for {
       (className: String, alias: String) <- settings.SerializationBindings
-      if alias != "none" && checkGoogleProtobuf(className)
+      if alias != "none" && checkGoogleProtobuf(className) && checkScalaPb(className)
     } yield (system.dynamicAccess.getClassFor[Any](className).get, serializers(alias))
 
     val fromSettings = serializerDetails.flatMap { detail =>
@@ -488,6 +506,9 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
   // include "com.google.protobuf.GeneratedMessage" = proto in configured serialization-bindings.
   private def checkGoogleProtobuf(className: String): Boolean = checkClass("com.google.protobuf", className)
 
+  // for convenience scalapb.GeneratedMessage is defined in reference.conf, but might not be included in classpath
+  private def checkScalaPb(className: String): Boolean = checkClass("scalapb.GeneratedMessage", className)
+
   private def checkClass(prefix: String, className: String): Boolean =
     !className.startsWith(prefix) || system.dynamicAccess.getClassFor[Any](className).isSuccess
 
@@ -495,7 +516,7 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
    * Sort so that subtypes always precede their supertypes, but without
    * obeying any order between unrelated subtypes (insert sort).
    */
-  private def sort(in: Iterable[ClassSerializer]): immutable.Seq[ClassSerializer] =
+  private def sort(in: Iterable[ClassSerializer]): Seq[ClassSerializer] =
     in
       .foldLeft(new ArrayBuffer[ClassSerializer](in.size)) { (buf, ca) =>
         buf.indexWhere(_._1.isAssignableFrom(ca._1)) match {
@@ -504,7 +525,7 @@ class Serialization(val system: ExtendedActorSystem) extends Extension {
         }
         buf
       }
-      .to(immutable.Seq)
+      .to(Seq)
 
   /**
    * serializerMap is a Map whose keys is the class that is serializable and values is the serializer

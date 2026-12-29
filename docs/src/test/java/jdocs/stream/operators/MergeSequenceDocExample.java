@@ -13,85 +13,73 @@
 
 package jdocs.stream.operators;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.util.concurrent.TimeUnit;
+import jdocs.AbstractJavaTest;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.testkit.javadsl.TestKit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 
 // #import
+import java.util.List;
+import java.util.concurrent.CompletionStage;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.japi.Pair;
-import org.apache.pekko.stream.ClosedShape;
+import org.apache.pekko.stream.FlowShape;
 import org.apache.pekko.stream.UniformFanInShape;
 import org.apache.pekko.stream.UniformFanOutShape;
 import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.GraphDSL;
 import org.apache.pekko.stream.javadsl.MergeSequence;
 import org.apache.pekko.stream.javadsl.Partition;
-import org.apache.pekko.stream.javadsl.RunnableGraph;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 
 // #import
 
-public class MergeSequenceDocExample {
+public class MergeSequenceDocExample extends AbstractJavaTest {
 
   private final ActorSystem system = ActorSystem.create("MergeSequenceDocExample");
 
-  interface Message {}
-
-  boolean shouldProcess(Message message) {
-    return true;
+  @AfterEach
+  public void tearDown() {
+    TestKit.shutdownActorSystem(system);
   }
 
-  Source<Message, NotUsed> createSubscription() {
-    return null;
-  }
-
-  Flow<Pair<Message, Long>, Pair<Message, Long>, NotUsed> createMessageProcessor() {
-    return null;
-  }
-
-  Sink<Message, NotUsed> createMessageAcknowledger() {
-    return null;
-  }
-
-  void mergeSequenceExample() {
-
+  @Test
+  public void mergeSequenceExample() throws Exception {
     // #merge-sequence
+    Flow<Pair<String, Long>, Pair<String, Long>, NotUsed> processOrder =
+        Flow.<Pair<String, Long>>create()
+            .map(message -> Pair.create("processed:" + message.first(), message.second()));
 
-    Source<Message, NotUsed> subscription = createSubscription();
-    Flow<Pair<Message, Long>, Pair<Message, Long>, NotUsed> messageProcessor =
-        createMessageProcessor();
-    Sink<Message, NotUsed> messageAcknowledger = createMessageAcknowledger();
-
-    RunnableGraph.fromGraph(
+    Flow<Pair<String, Long>, Pair<String, Long>, NotUsed> route =
+        Flow.fromGraph(
             GraphDSL.create(
                 builder -> {
-                  // Partitions stream into messages that should or should not be processed
-                  UniformFanOutShape<Pair<Message, Long>, Pair<Message, Long>> partition =
+                  UniformFanOutShape<Pair<String, Long>, Pair<String, Long>> partition =
                       builder.add(
-                          Partition.create(2, element -> shouldProcess(element.first()) ? 0 : 1));
-                  // Merges stream by the index produced by zipWithIndex
-                  UniformFanInShape<Pair<Message, Long>, Pair<Message, Long>> merge =
+                          Partition.create(
+                              2, message -> message.first().startsWith("order-") ? 0 : 1));
+                  UniformFanInShape<Pair<String, Long>, Pair<String, Long>> merge =
                       builder.add(MergeSequence.create(2, Pair::second));
 
-                  builder.from(builder.add(subscription.zipWithIndex())).viaFanOut(partition);
-                  // First goes through message processor
-                  builder.from(partition.out(0)).via(builder.add(messageProcessor)).viaFanIn(merge);
-                  // Second partition bypasses message processor
+                  builder.from(partition.out(0)).via(builder.add(processOrder)).viaFanIn(merge);
                   builder.from(partition.out(1)).viaFanIn(merge);
+                  return FlowShape.of(partition.in(), merge.out());
+                }));
 
-                  // Unwrap message index pairs and send to acknowledger
-                  builder
-                      .from(merge.out())
-                      .to(
-                          builder.add(
-                              Flow.<Pair<Message, Long>>create()
-                                  .map(Pair::first)
-                                  .to(messageAcknowledger)));
-
-                  return ClosedShape.getInstance();
-                }))
-        .run(system);
-
+    CompletionStage<List<String>> toAcknowledge =
+        Source.from(List.of("order-7", "info-3", "order-2", "info-9"))
+            .zipWithIndex()
+            .via(route)
+            .map(Pair::first)
+            .runWith(Sink.seq(), system);
     // #merge-sequence
+    assertEquals(
+        List.of("processed:order-7", "info-3", "processed:order-2", "info-9"),
+        toAcknowledge.toCompletableFuture().get(5, TimeUnit.SECONDS));
   }
 }

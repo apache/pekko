@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Shopping cart example
 
 The provided CRDT data structures can be used as the root state of a replicated `EventSourcedBehavior` but they can
@@ -9,10 +18,10 @@ add or remove of items in any data center will eventually lead to all data cente
 each product. 
  
 Scala
-:   @@snip [AuctionExample](/persistence-typed-tests/src/test/scala/docs/org/apache/pekko/persistence/typed/ReplicatedShoppingCartExampleSpec.scala) { #shopping-cart }
+:   @@snip [ShoppingCartExample](/persistence-typed-tests/src/test/scala/docs/org/apache/pekko/persistence/typed/ReplicatedShoppingCartExampleSpec.scala) { #shopping-cart }
 
 Java
-:   @@snip [AuctionExample](/persistence-typed-tests/src/test/java/jdocs/org/apache/pekko/persistence/typed/ReplicatedShoppingCartExample.java) { #shopping-cart }
+:   @@snip [ShoppingCartExample](/persistence-typed-tests/src/test/java/jdocs/org/apache/pekko/persistence/typed/ReplicatedShoppingCartExample.java) { #shopping-cart }
 
 With this model we cannot have a `ClearCart` command as that could give different states in different data centers.
 It is quite easy to imagine such a scenario: commands arriving in the order `ClearCart`, `AddItem('a', 5)` in one

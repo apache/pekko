@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # DNS Extension
 
 @@@ warning
@@ -22,12 +31,12 @@ The `async-dns` API is marked as `ApiMayChange` as more information is expected 
 
 @@@ warning
 
-The ability to plugin in a custom DNS implementation is expected to be removed in future versions of Pekko.
+The ability to plug in a custom DNS implementation is expected to be removed in future versions of Pekko.
 Users should pick one of the built in extensions.
 
 @@@
 
-Pekko DNS is a pluggable way to interact with DNS. Implementations much implement `org.apache.pekko.io.DnsProvider` and provide a configuration
+Pekko DNS is a pluggable way to interact with DNS. Implementations must implement `org.apache.pekko.io.DnsProvider` and provide a configuration
 block that specifies the implementation via `provider-object`.
 
 @@@ note { title="DNS via Pekko Discovery" }
@@ -43,7 +52,13 @@ There are currently two implementations:
 * `inet-address` - Based on the JDK's `InetAddress`. Using this will be subject to both the JVM's DNS cache and its built in one.
 * `async-dns` - A native implementation of the DNS protocol that does not use any JDK classes or caches.
 
-`inet-address` is the default implementation as it pre-dates `async-dns`, `async-dns` will likely become the default in the next major release.
+`inet-address` is the default implementation as it pre-dates `async-dns`, `async-dns` may become the default in a future release.
+
+For both `/etc/resolv.conf` and `pekko.io.dns.async-dns.search-domains`, `async-dns` removes a single
+leading dot from search suffixes: `.example.org` is treated as `example.org`. The root marker `.`
+is ignored both before and after removing a leading dot. Identical entries after normalization
+are used once, in first-occurrence order. Explicitly empty entries and trailing dots in the
+remaining suffixes are preserved. The `ndots` setting is unchanged.
 
 DNS lookups can be done via the `DNS` extension:
 
@@ -68,6 +83,11 @@ The Async DNS provider has the following advantages:
 * No JVM DNS caching. It is expected that future versions will expose more caching related information.
 * No blocking. `InetAddress` resolving is a blocking operation.
 * Exposes `SRV`, `A` and `AAAA` records.
+
+Async DNS starts each lookup over UDP and falls back to TCP when a matching response is truncated.
+A matching non-truncated UDP response can still complete the lookup and drop the pending TCP request.
+If the TCP connection closes or fails before answering, that lookup fails immediately instead of waiting
+for the resolve timeout. Switching to TCP does not reset the original timeout for that name server.
 
 
 ## SRV Records

@@ -18,9 +18,9 @@
 package org.apache.pekko.stream.scaladsl
 
 import org.apache.pekko
-import pekko.stream.{ ActorAttributes, Supervision }
-import pekko.stream.testkit.{ ScriptedTest, StreamSpec }
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.{ ScriptedTest, StreamSpec }
+import pekko.stream.{ ActorAttributes, Supervision }
 
 class FlowGroupedAdjacentByWeightedSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
@@ -93,6 +93,29 @@ class FlowGroupedAdjacentByWeightedSpec extends StreamSpec("""
         .expectNext(Seq("Hi", "Hi"))
         .expectNext(Seq("Greetings"))
         .expectNext(Seq("Hey"))
+        .expectComplete()
+    }
+
+    "not group an element with others when the total weight overflows" in {
+      // 1 + Long.MaxValue overflows to a negative total
+      Source(List(1L, Long.MaxValue, 2L))
+        .groupedAdjacentByWeighted(_ => 1, 10L)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(1L))
+        .expectNext(Seq(Long.MaxValue))
+        .expectNext(Seq(2L))
+        .expectComplete()
+    }
+
+    "start a new group when elements within maxWeight overflow the total weight" in {
+      Source(List(Long.MaxValue - 1, 2L, Long.MaxValue - 2, 1L, 1L, 1L))
+        .groupedAdjacentByWeighted(_ => 1, Long.MaxValue)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(Long.MaxValue - 1))
+        .expectNext(Seq(2L, Long.MaxValue - 2))
+        .expectNext(Seq(1L, 1L, 1L))
         .expectComplete()
     }
 

@@ -1,3 +1,20 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  contributor license agreements. See the NOTICE file distributed with
+  this work for additional information regarding copyright ownership.
+  The ASF licenses this file to You under the Apache License, Version 2.0
+  (the "License"); you may not use this file except in compliance with
+  the License. You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+
 # Sink.foldWhile
 
 Fold over emitted elements with a function, where each invocation will get the new element and the result from the previous fold invocation.
@@ -12,6 +29,8 @@ Fold over emitted elements with a function, where each invocation will get the n
 
 A Sink that will invoke the given function for every received element, giving it its previous output (or the given zero value) 
 and the element as input. 
+
+![Sink.foldWhile marble diagram](../../../images/operators/Sink/foldWhile.svg)
 
 Materializes into a @scala[`Future`] @java[`CompletionStage`] that will complete with the last state when the stream has completed, 
 predicate p returns false, or completed with Failure if there is a failure signaled in the stream.

@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Source.range
 
 Emit each integer in a range, with an option to take bigger steps than 1.
@@ -19,6 +28,8 @@ Emit each integer in a range, with an option to take bigger steps than 1.
 ## Description
 
 Emit each integer in a range, with an option to take bigger steps than 1. @scala[In Scala, use the `apply` method to generate a sequence of integers.]
+
+![Source.range marble diagram](../../../images/operators/Source/range.svg)
 
 ## Examples
 

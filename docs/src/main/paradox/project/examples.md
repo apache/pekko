@@ -1,3 +1,12 @@
+<!--
+  Licensed to the Apache Software Foundation (ASF) under one or more
+  license agreements; and to You under the Apache License, version 2.0:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+  This file is part of the Apache Pekko project, which was derived from Akka.
+-->
+
 # Example projects
 
 The following example projects can be downloaded. They contain build files and have instructions
@@ -77,6 +86,12 @@ This sample illustrates how to form a Pekko Cluster with Pekko Bootstrap when ru
 @extref[Distributed workers example project](samples:pekko-sample-distributed-workers-scala)
 
 This project demonstrates the work pulling pattern using Pekko Cluster.
+
+## gRPC on Kubernetes
+
+@extref[gRPC on Kubernetes example project](samples:pekko-sample-grpc-kubernetes-scala)
+
+This project demonstrates how to build services using gRPC module running on Kubernetes.
 
 ## Kafka to Cluster Sharding 
 
