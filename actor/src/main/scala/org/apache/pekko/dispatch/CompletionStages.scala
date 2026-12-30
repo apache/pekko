@@ -94,8 +94,10 @@ object CompletionStages {
 
   // What a dependent stage sees after one of the composing methods of CompletableFuture: a CompletionException
   // is kept, anything else becomes the cause of a new one.
-  private def completionException(ex: Throwable): Throwable =
-    if (ex.isInstanceOf[CompletionException]) ex else new CompletionException(ex)
+  private def completionException(ex: Throwable): Throwable = ex match {
+    case _: CompletionException => ex
+    case _                      => new CompletionException(ex)
+  }
 
   // A stage as something whose value can be read once it is known. A stage need not be a CompletableFuture, and
   // one that is may still refuse to be read, like the one behind minimalCompletionStage: toCompletableFuture
