@@ -177,8 +177,18 @@ private[cluster] final case class Gossip(
    */
   def merge(that: Gossip): Gossip = {
 
-    // 1. merge sets of tombstones
-    val mergedTombstones = tombstones ++ that.tombstones
+    // 1. merge sets of tombstones commutatively by retaining the maximum removal timestamp per node
+    val mergedTombstones =
+      if (tombstones.isEmpty) that.tombstones
+      else if (that.tombstones.isEmpty) tombstones
+      else
+        that.tombstones.foldLeft(tombstones) {
+          case (acc, (node, ts)) =>
+            acc.get(node) match {
+              case Some(existing) if existing >= ts => acc
+              case _                                => acc.updated(node, ts)
+            }
+        }
 
     // 2. merge vector clocks (but remove entries for tombstoned nodes)
     val mergedVClock = mergedTombstones.keys.foldLeft(this.version.merge(that.version)) { (vclock, node) =>

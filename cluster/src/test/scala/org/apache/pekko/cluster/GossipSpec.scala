@@ -169,6 +169,35 @@ class GossipSpec extends AnyWordSpec with Matchers {
       merged2.members should ===(merged1.members)
     }
 
+    "merge tombstones commutatively by keeping the maximum timestamp" in {
+      val g1 = Gossip(members = SortedSet(a1, b1, c1)).remove(c1.uniqueAddress, 100L)
+      val g2 = Gossip(members = SortedSet(a1, b1, c1)).remove(c1.uniqueAddress, 200L)
+
+      val merged12 = g1.merge(g2)
+      val merged21 = g2.merge(g1)
+      merged12.tombstones should ===(merged21.tombstones)
+      merged12.tombstones(c1.uniqueAddress) should ===(200L)
+    }
+
+    "drop tombstoned members even when present on both sides and merge tombstoned removals associatively" in {
+      // Tombstone must dominate even when member is present in both sets
+      val picked = Member.pickHighestPriority(Set(a1, c1), Set(a1, c2), Map(c1.uniqueAddress -> 100L))
+      picked should ===(Set(a1))
+
+      // Associativity when a member is Up, Down, and removed with a tombstone
+      val cUp = TestMember(c2.address, Up)
+      val cDown = TestMember(c2.address, Down)
+      val gUp = Gossip(members = SortedSet(a1, b1, cUp))
+      val gDown = Gossip(members = SortedSet(a1, b1, cDown))
+      val gRemoved = gDown.remove(c2.uniqueAddress, 100L)
+
+      val leftAssoc = gUp.merge(gDown).merge(gRemoved)
+      val rightAssoc = gUp.merge(gDown.merge(gRemoved))
+      leftAssoc.members should ===(SortedSet(a1, b1))
+      rightAssoc.members should ===(SortedSet(a1, b1))
+      leftAssoc.tombstones should ===(rightAssoc.tombstones)
+    }
+
     "have leader as first member based on ordering, except Exiting status" in {
       state(Gossip(members = SortedSet(c2, e2)), c2).leader should ===(Some(c2.uniqueAddress))
       state(Gossip(members = SortedSet(c3, e2)), c3).leader should ===(Some(e2.uniqueAddress))
