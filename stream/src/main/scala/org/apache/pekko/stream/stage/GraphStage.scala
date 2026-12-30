@@ -1751,7 +1751,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
     /**
      * Returns the current handler for this dynamic input port, or `null` if none has been set.
      *
-     * @since 2.1.0
+     * @since 2.2.0
      */
     def currentHandler: InHandler = handler
 
@@ -1788,7 +1788,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
      * Requests an element unless this inlet is closed. Like `pull()`, this throws an
      * `IllegalArgumentException` if the inlet is open and a pull is already pending.
      *
-     * @since 2.1.0
+     * @since 2.2.0
      */
     def pullIfOpen(): Unit = if (!isClosed) pull()
 
@@ -1864,7 +1864,7 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
     /**
      * Returns the current handler for this dynamic output port, or `null` if none has been set.
      *
-     * @since 2.1.0
+     * @since 2.2.0
      */
     def currentHandler: OutHandler = handler
 
