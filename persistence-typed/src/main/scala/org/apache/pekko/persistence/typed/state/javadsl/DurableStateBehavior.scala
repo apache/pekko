@@ -212,7 +212,7 @@ abstract class DurableStateBehavior[Command, State] private[pekko] (
   /**
    * Override to define a custom stash capacity per entity.
    * If not defined, the default `pekko.persistence.typed.stash-capacity` will be used.
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def stashCapacity: Optional[java.lang.Integer] = Optional.empty()
 
