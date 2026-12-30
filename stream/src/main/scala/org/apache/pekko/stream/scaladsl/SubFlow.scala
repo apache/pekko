@@ -98,7 +98,7 @@ trait SubFlow[+Out, +Mat, +F[+_], C] extends FlowOps[Out, Mat] {
    *
    * When `parallelism == 1`, this is equivalent to `concatSubstreams`.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def concatSubstreams(parallelism: Int): F[Out] =
     throw new UnsupportedOperationException("concatSubstreams(parallelism) is not implemented by this SubFlow")

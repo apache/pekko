@@ -119,7 +119,7 @@ final class SubFlow[In, Out, Mat](
    *
    * When `parallelism == 1`, this is equivalent to `concatSubstreams()`.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def concatSubstreams(parallelism: Int): Flow[In, Out, Mat] =
     new Flow(delegate.concatSubstreams(parallelism))
