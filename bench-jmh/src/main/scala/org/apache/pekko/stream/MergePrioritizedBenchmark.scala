@@ -55,6 +55,7 @@ class MergePrioritizedBenchmark {
   implicit private var system: ActorSystem = _
   private var priorities: immutable.Seq[Int] = _
   private var drainGraph: RunnableGraph[Future[Done]] = _
+  private var oneElementPerInletGraph: RunnableGraph[Future[Done]] = _
 
   @Setup(Level.Trial)
   def setup(): Unit = {
@@ -66,28 +67,32 @@ class MergePrioritizedBenchmark {
         if (seqKind == "vector") weights.toVector
         else weights.toList
 
-      val perInlet = OperationsPerInvocation / inletCount
-      val elem = Integer.valueOf(1)
-      val inputs: immutable.IndexedSeq[Graph[SourceShape[java.lang.Integer], NotUsed]] =
-        Vector.fill(inletCount)(new BenchTestSourceSameElement(perInlet, elem))
-
-      drainGraph = RunnableGraph.fromGraph(GraphDSL.createGraph(Sink.ignore) { implicit b => sink =>
-        import GraphDSL.Implicits._
-        val merge = b.add(MergePrioritized[java.lang.Integer](priorities))
-        var i = 0
-        while (i < inletCount) {
-          Source.fromGraph(inputs(i)) ~> merge.in(i)
-          i += 1
-        }
-        merge.out ~> sink
-        ClosedShape
-      })
+      drainGraph = mergeGraph(OperationsPerInvocation / inletCount)
+      oneElementPerInletGraph = mergeGraph(1)
     } catch {
       case NonFatal(ex) =>
         try tearDown()
         catch { case NonFatal(cleanup) => ex.addSuppressed(cleanup) }
         throw ex
     }
+  }
+
+  private def mergeGraph(elementsPerInlet: Int): RunnableGraph[Future[Done]] = {
+    val elem = Integer.valueOf(1)
+    val inputs: immutable.IndexedSeq[Graph[SourceShape[java.lang.Integer], NotUsed]] =
+      Vector.fill(inletCount)(new BenchTestSourceSameElement(elementsPerInlet, elem))
+
+    RunnableGraph.fromGraph(GraphDSL.createGraph(Sink.ignore) { implicit b => sink =>
+      import GraphDSL.Implicits._
+      val merge = b.add(MergePrioritized[java.lang.Integer](priorities))
+      var i = 0
+      while (i < inletCount) {
+        Source.fromGraph(inputs(i)) ~> merge.in(i)
+        i += 1
+      }
+      merge.out ~> sink
+      ClosedShape
+    })
   }
 
   @TearDown(Level.Trial)
@@ -100,6 +105,10 @@ class MergePrioritizedBenchmark {
   @Benchmark
   def constructStage(): GraphStage[UniformFanInShape[java.lang.Integer, java.lang.Integer]] =
     MergePrioritized[java.lang.Integer](priorities)
+
+  @Benchmark
+  def materialize(): Done =
+    Await.result(oneElementPerInletGraph.run(), 30.seconds)
 
   @Benchmark
   @OperationsPerInvocation(OperationsPerInvocation)
