@@ -21,7 +21,7 @@ import java.util.{ Spliterator, Spliterators }
 
 import scala.collection.immutable
 import scala.util.control.NonFatal
-import scala.util.{ Success, Try }
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
@@ -168,6 +168,12 @@ private[fusing] object InflightSources {
     case _          => false
   }
 
+  // Not `result.failed.toOption`: for a Success, `failed` creates an exception that `toOption` then drops.
+  private def futureFailure[T](result: Try[T]): Option[Throwable] = result match {
+    case Failure(ex) => Some(ex)
+    case _           => None
+  }
+
   private[fusing] final class InflightCompletedFutureSource[T](result: Try[T]) extends InflightSource[T] {
     private var _hasNext = hasFutureElement(result)
     override def hasNext: Boolean = _hasNext
@@ -177,7 +183,7 @@ private[fusing] object InflightSources {
         result.get
       } else throw new NoSuchElementException("next called after completion")
     override def hasFailed: Boolean = result.isFailure
-    override def failure: Option[Throwable] = result.failed.toOption
+    override def failure: Option[Throwable] = futureFailure(result)
     // The future has already produced its value (or failure); the source is
     // fundamentally one-shot and reports as closed even before consumption.
     override def isClosed: Boolean = true
@@ -206,7 +212,7 @@ private[fusing] object InflightSources {
     }
     override def failure: Option[Throwable] = {
       val current = result
-      if (current eq MapAsync.NotYetThere) None else current.failed.toOption
+      if (current eq MapAsync.NotYetThere) None else futureFailure(current)
     }
     override def isClosed: Boolean =
       if (consumed) true
