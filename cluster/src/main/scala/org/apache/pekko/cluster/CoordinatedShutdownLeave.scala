@@ -37,28 +37,40 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
   import CoordinatedShutdownLeave.LeaveReq
 
   val cluster = Cluster(context.system)
+  private var pendingReplyTo: Option[ActorRef] = None
 
   override def postStop(): Unit = {
     cluster.unsubscribe(self)
+    // When this node is downed, the cluster daemons, and this actor with them, can be stopped before
+    // MemberDowned or MemberRemoved reaches this actor. Don't leave the requester waiting for its timeout.
+    if (cluster.isTerminated)
+      pendingReplyTo.foreach(_ ! Done)
   }
 
   def receive = {
     case LeaveReq =>
-      // MemberRemoved is needed in case it was downed instead
+      // MemberDowned and MemberRemoved are needed in case it was downed instead
       cluster.leave(cluster.selfAddress)
-      cluster.subscribe(self, classOf[MemberLeft], classOf[MemberRemoved])
-      context.become(waitingLeaveCompleted(sender()))
+      cluster.subscribe(self, classOf[MemberLeft], classOf[MemberDowned], classOf[MemberRemoved])
+      val replyTo = sender()
+      pendingReplyTo = Some(replyTo)
+      context.become(waitingLeaveCompleted(replyTo))
   }
 
   def waitingLeaveCompleted(replyTo: ActorRef): Receive = {
     case s: CurrentClusterState =>
-      if (s.members.isEmpty) {
-        // not joined yet
-        done(replyTo)
-      } else if (s.members.exists(m =>
-          m.uniqueAddress == cluster.selfUniqueAddress &&
-          (m.status == Leaving || m.status == Exiting || m.status == Down))) {
-        done(replyTo)
+      s.members.find(_.uniqueAddress == cluster.selfUniqueAddress) match {
+        case None =>
+          // not joined yet, or already removed
+          done(replyTo)
+        case Some(m) =>
+          if (m.status == Leaving || m.status == Exiting || m.status == Down)
+            done(replyTo)
+          else
+            // The Leave was sent before the subscription, so the member would be Leaving by now if the
+            // ClusterCoreDaemon had handled it. It was dropped because the node had not joined yet, and
+            // the Welcome arrived before this snapshot was taken. Try again.
+            cluster.leave(cluster.selfAddress)
       }
     case MemberLeft(m) =>
       if (m.uniqueAddress == cluster.selfUniqueAddress)
@@ -74,6 +86,7 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
   }
 
   private def done(replyTo: ActorRef): Unit = {
+    pendingReplyTo = None
     replyTo ! Done
     context.stop(self)
   }

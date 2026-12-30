@@ -56,6 +56,11 @@ private[pekko] class RequestingRecoveryPermit[C, S](override val setup: Behavior
           case InternalProtocol.RecoveryPermitGranted =>
             becomeRecovering(receivedPoisonPill)
 
+          case _: InternalProtocol.GetSuccess[?] | _: InternalProtocol.GetFailure | InternalProtocol.UpsertSuccess |
+              _: InternalProtocol.UpsertFailure | InternalProtocol.DeleteSuccess | _: InternalProtocol.DeleteFailure |
+              InternalProtocol.RecoveryTimeout =>
+            Behaviors.unhandled
+
           case other =>
             if (receivedPoisonPill) {
               if (setup.settings.logOnStashing)

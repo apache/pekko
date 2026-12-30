@@ -21,7 +21,7 @@ import org.apache.pekko
 import pekko.actor.typed.internal.PoisonPill
 import pekko.actor.typed.internal.UnstashException
 import pekko.actor.typed.scaladsl.{ AbstractBehavior, ActorContext, Behaviors, LoggerOps }
-import pekko.actor.typed.{ Behavior, Signal }
+import pekko.actor.typed.{ Behavior, PostStop, PreRestart, Signal }
 import pekko.annotation.{ InternalApi, InternalStableApi }
 import pekko.event.Logging
 import pekko.persistence.JournalProtocol._
@@ -117,8 +117,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
       case evt: ReplicatedEventEnvelope[E @unchecked] => onInternalCommand(evt)
       case pe: PublishedEventImpl                     => onInternalCommand(pe)
       case cmd: IncomingCommand[C @unchecked]         => onInternalCommand(cmd)
-      case get: GetState[S @unchecked]                => stashInternal(get)
-      case get: GetSeenSequenceNr                     => stashInternal(get)
+      case get: GetState[S @unchecked]                => onInternalCommand(get)
+      case get: GetSeenSequenceNr                     => onInternalCommand(get)
       case RecoveryPermitGranted                      => Behaviors.unhandled // should not happen, we already have the permit
     }
   }
@@ -127,6 +127,16 @@ private[pekko] final class ReplayingEvents[C, E, S](
     case PoisonPill =>
       state = state.copy(receivedPoisonPill = true)
       this
+    case PostStop =>
+      setup.journal.tell(ReplayMessagesCancel, setup.selfClassic)
+      tryReturnRecoveryPermit("PostStop")
+      setup.onSignal(state.state, PostStop, catchAndLog = true)
+      Behaviors.stopped
+    case PreRestart =>
+      setup.journal.tell(ReplayMessagesCancel, setup.selfClassic)
+      tryReturnRecoveryPermit("PreRestart")
+      setup.onSignal(state.state, PreRestart, catchAndLog = true)
+      Behaviors.stopped
     case signal =>
       if (setup.onSignal(state.state, signal, catchAndLog = true)) this
       else Behaviors.unhandled
@@ -181,9 +191,9 @@ private[pekko] final class ReplayingEvents[C, E, S](
                     version = meta.version,
                     seenSeqNrPerReplica = state.seenSeqNrPerReplica + (meta.originReplica -> meta.originSequenceNr))
                   replication.clearContext()
-                case Some((_, _, replication)) =>
+                case Some((meta, _, replication)) =>
                   replication.clearContext()
-                  state = state.copy(state = newState, eventSeenInInterval = true)
+                  state = state.copy(state = newState, eventSeenInInterval = true, version = meta.version)
                 case _ =>
                   state = state.copy(state = newState, eventSeenInInterval = true)
               }
@@ -317,7 +327,8 @@ private[pekko] final class ReplayingEvents[C, E, S](
           receivedPoisonPill = state.receivedPoisonPill,
           state.version,
           seenPerReplica = state.seenSeqNrPerReplica,
-          replicationControl = Map.empty)
+          replicationControl = Map.empty,
+          journalSeqNrPerReplica = state.seenSeqNrPerReplica)
         val running = new Running(setup.setMdcPhase(PersistenceMdc.RunningCmds))
         val initialRunningState = setup.replication match {
           case Some(replication)

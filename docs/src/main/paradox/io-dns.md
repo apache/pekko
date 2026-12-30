@@ -84,6 +84,11 @@ The Async DNS provider has the following advantages:
 * No blocking. `InetAddress` resolving is a blocking operation.
 * Exposes `SRV`, `A` and `AAAA` records.
 
+Async DNS starts each lookup over UDP and falls back to TCP when a matching response is truncated.
+A matching non-truncated UDP response can still complete the lookup and drop the pending TCP request.
+If the TCP connection closes or fails before answering, that lookup fails immediately instead of waiting
+for the resolve timeout. Switching to TCP does not reset the original timeout for that name server.
+
 
 ## SRV Records
 

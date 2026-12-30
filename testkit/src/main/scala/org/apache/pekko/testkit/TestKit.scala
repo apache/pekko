@@ -633,8 +633,10 @@ trait TestKitBase {
   /**
    * Receive a number of messages from the test actor matching the given
    * number of objects and assert that for each given object one is received
-   * which equals it and vice versa. This construct is useful when the order in
-   * which the objects are received is not fixed. Wait time is bounded by the
+   * which equals it and vice versa. Duplicates are counted: each object must be
+   * received exactly as many times as it is given. This construct is useful
+   * when the order in which the objects are received is not fixed. The received
+   * messages are returned in the order received. Wait time is bounded by the
    * given duration, with an AssertionFailure being thrown in case of timeout.
    *
    * <pre>
@@ -656,11 +658,23 @@ trait TestKitBase {
       (if (unexpected.isEmpty) "" else unexpected.mkString(unexpectedMessage + " [", ", ", "]")))
   }
 
+  private def checkExactMatches[T](expected: Seq[T], received: Seq[AnyRef], unexpectedMessage: String)(
+      matches: (T, AnyRef) => Boolean): Unit = {
+    val remaining = scala.collection.mutable.ArrayBuffer.from(expected)
+    val unexpected = received.filter { message =>
+      remaining.indexWhere(matches(_, message)) match {
+        case -1    => true
+        case index =>
+          remaining.remove(index)
+          false
+      }
+    }
+    checkMissingAndUnexpected(remaining.toList, unexpected, "not found", unexpectedMessage)
+  }
+
   private def expectMsgAllOf_internal[T](max: FiniteDuration, obj: T*): Seq[T] = {
     val recv = receiveN_internal(obj.size, max)
-    val missing = obj.filterNot(x => recv.exists(x == _))
-    val unexpected = recv.filterNot(x => obj.exists(x == _))
-    checkMissingAndUnexpected(missing, unexpected, "not found", "found unexpected")
+    checkExactMatches(obj, recv, "found unexpected")(_ == _)
     recv.asInstanceOf[Seq[T]]
   }
 
@@ -673,8 +687,10 @@ trait TestKitBase {
   /**
    * Receive a number of messages from the test actor matching the given
    * number of classes and assert that for each given class one is received
-   * which is of that class (equality, not conformance). This construct is
-   * useful when the order in which the objects are received is not fixed.
+   * which is of that class (equality, not conformance). Duplicates are counted:
+   * each class must be received exactly as many times as it is given. This
+   * construct is useful when the order in which the objects are received is
+   * not fixed. The received messages are returned in the order received.
    * Wait time is bounded by the given duration, with an AssertionFailure
    * being thrown in case of timeout.
    */
@@ -683,9 +699,9 @@ trait TestKitBase {
 
   private def internalExpectMsgAllClassOf[T](max: FiniteDuration, obj: Class[? <: T]*): Seq[T] = {
     val recv = receiveN_internal(obj.size, max)
-    val missing = obj.filterNot(x => recv.exists(_.getClass eq BoxedType(x)))
-    val unexpected = recv.filterNot(x => obj.exists(c => BoxedType(c) eq x.getClass))
-    checkMissingAndUnexpected(missing, unexpected, "not found", "found non-matching object(s)")
+    checkExactMatches(obj, recv, "found non-matching object(s)") { (expected, message) =>
+      BoxedType(expected) eq message.getClass
+    }
     recv.asInstanceOf[Seq[T]]
   }
 

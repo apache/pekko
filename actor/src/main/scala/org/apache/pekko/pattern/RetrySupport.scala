@@ -346,7 +346,11 @@ object RetrySupport extends RetrySupport {
       attempted: Int)(implicit ec: ExecutionContext, scheduler: Scheduler): Future[T] = {
     def tryAttempt(): Future[T] = {
       try {
-        attempt()
+        val result = attempt()
+        if (result eq null)
+          Future.failed(new NullPointerException("attempt returned null"))
+        else
+          result
       } catch {
         case NonFatal(exc) => Future.failed(exc) // in case the `attempt` function throws
       }
@@ -373,16 +377,11 @@ object RetrySupport extends RetrySupport {
 
     if (maxAttempts - attempted > 0) {
       val result = tryAttempt()
-      if (result eq null)
-        result
-      else {
-        result.transformWith {
-          case Success(value) if shouldRetry(value, null)                        => doRetry(attempted + 1)
-          case Failure(e) if NonFatal(e) && shouldRetry(null.asInstanceOf[T], e) => doRetry(attempted + 1)
-          case _                                                                 => result
-        }
+      result.transformWith {
+        case Success(value) if shouldRetry(value, null)                        => doRetry(attempted + 1)
+        case Failure(e) if NonFatal(e) && shouldRetry(null.asInstanceOf[T], e) => doRetry(attempted + 1)
+        case _                                                                 => result
       }
-
     } else {
       tryAttempt()
     }

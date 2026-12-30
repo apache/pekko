@@ -102,6 +102,10 @@ object ClusterShardingSettings {
 
     val passivationStrategySettings = PassivationStrategySettings(config.getConfig("passivation"))
 
+    if (config.hasPath("passivation.stop-timeout")) {
+      Shard.parsePassivationStopTimeout(config, "passivation.stop-timeout")
+    }
+
     val lease = config.getString("use-lease") match {
       case s if s.isEmpty => None
       case other          => Some(new LeaseUsageSettings(other, config.getDuration("lease-retry-interval").toScala))
@@ -882,6 +886,8 @@ object ClusterShardingSettings {
     require(
       entityRecoveryStrategy == "all" || entityRecoveryStrategy == "constant",
       s"Unknown 'entity-recovery-strategy' [$entityRecoveryStrategy], valid values are 'all' or 'constant'")
+    require(bufferSize > 0, s"'buffer-size' must be greater than 0, was [$bufferSize]")
+    require(snapshotAfter > 0, s"'snapshot-after' must be greater than 0, was [$snapshotAfter]")
   }
 }
 

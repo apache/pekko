@@ -90,6 +90,17 @@ public class SubstreamDocTest extends AbstractJavaTest {
     // #groupBy4
   }
 
+  // #lineLengths
+  private static Source<Integer, ?> lineLengths(String text) {
+    return Source.fromIterator(() -> text.chars().iterator())
+        .splitAfter(ch -> ch == '\n')
+        .filter(ch -> ch != '\n')
+        .fold(0, (count, ch) -> count + 1)
+        .concatSubstreams();
+  }
+
+  // #lineLengths
+
   @Test
   public void demonstrateSplitWhenAfter() throws Exception {
     // #splitWhenAfter
@@ -106,16 +117,23 @@ public class SubstreamDocTest extends AbstractJavaTest {
         There is also the 3rd line
         """;
 
-    Source.from(List.of(text.split("")))
-        .map(x -> x.charAt(0))
-        .splitAfter(x -> x == '\n')
-        .filter(x -> x != '\n')
-        .map(x -> 1)
-        .reduce((x, y) -> x + y)
-        .to(Sink.foreach(x -> System.out.println(x)))
-        .run(system);
+    var counts = lineLengths(text).runWith(Sink.seq(), system);
     // #wordCount
-    Thread.sleep(1000);
+
+    var seconds = java.util.concurrent.TimeUnit.SECONDS;
+    Assertions.assertEquals(List.of(23, 16, 26), counts.toCompletableFuture().get(3, seconds));
+    Assertions.assertEquals(
+        List.of(0, 2),
+        lineLengths("\nbc").runWith(Sink.seq(), system).toCompletableFuture().get(3, seconds));
+    Assertions.assertEquals(
+        List.of(1, 0, 2),
+        lineLengths("a\n\nbc").runWith(Sink.seq(), system).toCompletableFuture().get(3, seconds));
+    Assertions.assertEquals(
+        List.of(1, 0),
+        lineLengths("a\n\n").runWith(Sink.seq(), system).toCompletableFuture().get(3, seconds));
+    Assertions.assertEquals(
+        List.of(),
+        lineLengths("").runWith(Sink.seq(), system).toCompletableFuture().get(3, seconds));
   }
 
   // #segmentSink

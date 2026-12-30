@@ -61,19 +61,26 @@ class SubstreamDocSpec extends PekkoSpec {
     // #splitWhenAfter
 
     // #wordCount
+    def lineLengths(text: String) =
+      Source(text.toList)
+        .splitAfter(_ == '\n')
+        .filter(_ != '\n')
+        .fold(0)((count, _) => count + 1)
+        .concatSubstreams
+
     val text =
       "This is the first line.\n" +
       "The second line.\n" +
       "There is also the 3rd line\n"
 
-    val charCount = Source(text.toList)
-      .splitAfter { _ == '\n' }
-      .filter(_ != '\n')
-      .map(_ => 1)
-      .reduce(_ + _)
-      .to(Sink.foreach(println))
-      .run()
+    val counts = lineLengths(text).runWith(Sink.seq)
     // #wordCount
+
+    counts.futureValue shouldBe Seq(23, 16, 26)
+    lineLengths("\nbc").runWith(Sink.seq).futureValue shouldBe Seq(0, 2)
+    lineLengths("a\n\nbc").runWith(Sink.seq).futureValue shouldBe Seq(1, 0, 2)
+    lineLengths("a\n\n").runWith(Sink.seq).futureValue shouldBe Seq(1, 0)
+    lineLengths("").runWith(Sink.seq).futureValue shouldBe empty
   }
 
   // #segmentSink

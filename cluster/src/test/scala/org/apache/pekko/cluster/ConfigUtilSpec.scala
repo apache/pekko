@@ -61,5 +61,44 @@ class ConfigUtilSpec extends PekkoSpec {
       pekkoConfig.getString("akka.cluster.split-brain-resolver.active-strategy") should ===("keep-majority")
       pekkoConfig.getString("akka.version") should ===("2.6.21")
     }
+    "replace only the leading segment in keys and preserve round-trip" in {
+      val cfg = ConfigFactory.parseString("""
+        pekko.my.pekkosetting = 1
+        pekko.my.akkafoo = 2
+        """)
+      val toAkka = ConfigUtil.adaptPekkoToAkkaConfig(cfg)
+      toAkka.hasPath("akka.my.pekkosetting") should ===(true)
+      toAkka.hasPath("akka.my.akkasetting") should ===(false)
+      toAkka.getInt("akka.my.pekkosetting") should ===(1)
+      toAkka.getInt("akka.my.akkafoo") should ===(2)
+
+      val roundTripped = ConfigUtil.adaptAkkaToPekkoConfig(toAkka.withoutPath("pekko"))
+      roundTripped.hasPath("pekko.my.pekkosetting") should ===(true)
+      roundTripped.hasPath("pekko.my.akkafoo") should ===(true)
+      roundTripped.hasPath("pekko.my.pekkofoo") should ===(false)
+      roundTripped.getInt("pekko.my.pekkosetting") should ===(1)
+      roundTripped.getInt("pekko.my.akkafoo") should ===(2)
+    }
+    "replace only the leading package prefix in string values" in {
+      val pekkoCfg = ConfigFactory.parseString("""
+        pekko.custom.nested = "org.apache.pekko.my.org.apache.pekko.Provider"
+        pekko.custom.other-pkg = "org.apache.pekkoutils.Provider"
+        pekko.remote.protocol-name = "akka"
+        """)
+      val toAkka = ConfigUtil.adaptPekkoToAkkaConfig(pekkoCfg)
+      toAkka.getString("akka.custom.nested") should ===("akka.my.org.apache.pekko.Provider")
+      toAkka.getString("akka.custom.other-pkg") should ===("org.apache.pekkoutils.Provider")
+      toAkka.getString("akka.remote.protocol-name") should ===("akka")
+
+      val akkaCfg = ConfigFactory.parseString("""
+        akka.custom.nested = "akka.my.akka.Provider"
+        akka.custom.other-pkg = "akkalike.Provider"
+        akka.remote.protocol-name = "akka"
+        """)
+      val toPekko = ConfigUtil.adaptAkkaToPekkoConfig(akkaCfg)
+      toPekko.getString("pekko.custom.nested") should ===("org.apache.pekko.my.akka.Provider")
+      toPekko.getString("pekko.custom.other-pkg") should ===("akkalike.Provider")
+      toPekko.getString("pekko.remote.protocol-name") should ===("akka")
+    }
   }
 }

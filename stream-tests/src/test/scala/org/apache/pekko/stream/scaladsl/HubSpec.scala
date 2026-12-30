@@ -13,6 +13,8 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
+
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 
@@ -20,7 +22,7 @@ import org.apache.pekko
 import pekko.Done
 import pekko.stream.ThrottleMode
 import pekko.stream.impl.ActorPublisher
-import pekko.stream.stage.GraphStageLogic
+import pekko.stream.stage.{ GraphStage, GraphStageLogic }
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
@@ -28,7 +30,7 @@ import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
-import pekko.stream.{ Attributes, KillSwitches, Materializer }
+import pekko.stream.{ Attributes, Inlet, KillSwitches, Materializer, SinkShape }
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
 
@@ -1245,6 +1247,115 @@ class HubSpec extends StreamSpec {
       } finally {
         if (!hubMat.isShutdown) hubMat.shutdown()
       }
+    }
+
+    // The first consumer is blocked while the hub registers it, and stops before it processes the hub's callback.
+    abstract class UninformedConsumer {
+      val upstream = TestPublisher.probe[Int]()
+      private val bothRegistered = Promise[Done]()
+      private val source = Source.fromPublisher(upstream).runWith(PartitionHub.statefulSink(
+        () =>
+          (info, _) =>
+            if (info.size == 1) info.consumerIdByIdx(0)
+            else {
+              // Drop elements until there is only one consumer.
+              bothRegistered.trySuccess(Done)
+              -1L
+            },
+        startAfterNrOfConsumers = 2, bufferSize = 8))
+
+      private val started = Promise[Done]()
+      val continue = new CountDownLatch(1)
+      source.runWith(Sink.fromGraph(new GraphStage[SinkShape[Int]] {
+        private val in = Inlet[Int]("BlockedSink.in")
+        override val shape: SinkShape[Int] = SinkShape(in)
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          setHandler(in, GraphStageLogic.IgnoreTerminateInput)
+          // Runs after `preStart` of the whole stream but before the hub's callback, which arrives later.
+          private val block = getAsyncCallback[Unit] { _ =>
+            started.success(Done)
+            continue.await(10.seconds.dilated.toMillis, TimeUnit.MILLISECONDS)
+            cancel(in)
+          }
+          override def preStart(): Unit = block.invoke(())
+        }
+      }))
+
+      def registerBoth(): TestSubscriber.Probe[Int] = {
+        Await.result(started.future, 3.seconds.dilated)
+        val downstream = source.runWith(TestSink[Int]()).request(1)
+        upstream.sendNext(0)
+        // The hub registers both consumers when it handles the registration of the second one.
+        Await.result(bothRegistered.future, 3.seconds.dilated)
+        downstream
+      }
+    }
+
+    "not count a consumer that stopped before it was registered" in assertAllStagesStopped {
+      val source = Source(0 until 20)
+        .runWith(PartitionHub.sink((size, elem) => elem % size, startAfterNrOfConsumers = 2, bufferSize = 4))
+
+      val cancelledMat = Materializer(system)
+      val cancelledSupervisor = watch(cancelledMat.supervisor)
+      source.runWith(Sink.cancelled)(cancelledMat)
+      cancelledMat.shutdown()
+      expectTerminated(cancelledSupervisor)
+
+      val result1 = source.runWith(Sink.seq)
+      val result2 = source.runWith(Sink.seq)
+      Await.result(result1.zip(result2), 3.seconds.dilated) should ===((0 to 18 by 2, 1 to 19 by 2))
+    }
+
+    "unregister a consumer that stopped before it learned that it was registered" in assertAllStagesStopped {
+      new UninformedConsumer {
+        try {
+          val downstream = registerBoth()
+          continue.countDown()
+          var elem = 0
+          awaitAssert {
+            elem += 1
+            upstream.sendNext(elem)
+            downstream.expectNext(100.millis)
+          }
+          downstream.cancel()
+          upstream.sendComplete()
+        } finally continue.countDown()
+      }
+    }
+
+    "complete when a consumer stopped after upstream before it learned that it was registered" in
+    assertAllStagesStopped {
+      new UninformedConsumer {
+        try {
+          val downstream = registerBoth()
+          upstream.sendComplete()
+          downstream.expectComplete()
+        } finally continue.countDown()
+      }
+    }
+
+    "forget a waiting consumer when it cancels" in assertAllStagesStopped {
+      val materializedLogic = Promise[GraphStageLogic]()
+      val hub = new PartitionHub[Int](() => (info, _) => info.consumerIdByIdx(0), 1, 8) {
+        override def createLogicAndMaterializedValue(inheritedAttributes: Attributes) = {
+          val materialized = super.createLogicAndMaterializedValue(inheritedAttributes)
+          materializedLogic.success(materialized._1)
+          materialized
+        }
+      }
+      val upstream = TestPublisher.probe[Int]()
+      val source = Source.fromPublisher(upstream).runWith(Sink.fromGraph(hub))
+      val downstream = source.runWith(TestSink[Int]()).request(1)
+
+      val logic = materializedLogic.future.futureValue
+      val field = logic.getClass.getDeclaredField("needWakeup")
+      field.setAccessible(true)
+      val wakeups = field.get(logic).asInstanceOf[scala.collection.mutable.LongMap[?]]
+      awaitAssert(wakeups.size should ===(1))
+
+      downstream.cancel()
+      awaitAssert(wakeups.size should ===(0))
+      upstream.sendComplete()
     }
 
     "notify consumers when hub materializer is shut down" in {

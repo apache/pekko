@@ -32,7 +32,7 @@ import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.PekkoException
-import pekko.actor.{ ExtendedActorSystem, Scheduler }
+import pekko.actor.{ ClassicActorSystemProvider, ExtendedActorSystem, Scheduler }
 import pekko.annotation.InternalApi
 import pekko.pattern.internal.{ CircuitBreakerNoopTelemetry, CircuitBreakerTelemetry }
 
@@ -64,10 +64,22 @@ object CircuitBreaker {
    * Create or find a CircuitBreaker in registry.
    *
    * @param id Circuit Breaker identifier
+   * @param system `ClassicActorSystemProvider` (such as classic or typed `ActorSystem`) that is storing this [[CircuitBreaker]]
+   */
+  def apply(id: String)(implicit system: ClassicActorSystemProvider): CircuitBreaker =
+    CircuitBreakersRegistry(system).get(id)
+
+  /**
+   * Binary compatibility bridge for callers compiled against Pekko 2.0.x.
+   *
+   * @param id Circuit Breaker identifier
    * @param system `ExtendedActorSystem` that is storing this [[CircuitBreaker]]
    */
-  def apply(id: String)(implicit system: ExtendedActorSystem): CircuitBreaker =
-    CircuitBreakersRegistry(system).get(id)
+  @deprecated(
+    "Use apply(String)(ClassicActorSystemProvider) (or lookup(String, ClassicActorSystemProvider) from Java) instead.",
+    "2.1.0")
+  def apply(id: String, system: ExtendedActorSystem): CircuitBreaker =
+    apply(id)(system)
 
   /**
    * Java API: Create a new CircuitBreaker.
@@ -92,8 +104,19 @@ object CircuitBreaker {
    * Java API: Lookup a CircuitBreaker in registry.
    *
    * @param id Circuit Breaker identifier
+   * @param system `ClassicActorSystemProvider` (such as classic or typed `ActorSystem`) that is storing this [[CircuitBreaker]]
+   * @since 2.1.0
+   */
+  def lookup(id: String, system: ClassicActorSystemProvider): CircuitBreaker =
+    apply(id)(system)
+
+  /**
+   * Java API: Lookup a CircuitBreaker in registry.
+   *
+   * @param id Circuit Breaker identifier
    * @param system `ExtendedActorSystem` that is storing this [[CircuitBreaker]]
    */
+  @deprecated("Use lookup(String, ClassicActorSystemProvider) instead.", "2.1.0")
   def lookup(id: String, system: ExtendedActorSystem): CircuitBreaker =
     apply(id)(system)
 

@@ -533,6 +533,8 @@ final class ORMap[A, B <: ReplicatedData] private[pekko] (
   override def pruningCleanup(removedNode: UniqueAddress): ORMap[A, B] = {
     val pruningCleanupedKeys = keys.pruningCleanup(removedNode)
     val pruningCleanupedValues = values.foldLeft(values) {
+      case (acc, (key, _)) if keys.contains(key) && !pruningCleanupedKeys.contains(key) =>
+        acc - key
       case (acc, (key, data: RemovedNodePruning)) if data.needPruningFrom(removedNode) =>
         acc.updated(key, data.pruningCleanup(removedNode).asInstanceOf[B])
       case (acc, _) => acc

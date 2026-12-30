@@ -223,6 +223,24 @@ class ReplicatorKnownNodeSpec
       }
     }
 
+    "ignore gossip status with malformed chunk counts" in new TestSetup {
+      run {
+        // A local entry is needed to reach the chunk filtering that used to
+        // divide by totChunks.
+        writeAndReadFrom(cluster.selfMember, "malformed-status")
+        Seq((0, 0), (0, -1), (-1, 1), (1, 1)).foreach {
+          case (chunk, totChunks) =>
+            probe.send(replicator, Internal.Status(Map.empty, chunk, totChunks, None, None))
+        }
+        // The actor must neither crash/restart (losing the entry) nor reply
+        // to the malformed status messages.
+        val key = GCounterKey("malformed-status")
+        probe.send(replicator, Replicator.Get(key, Replicator.ReadLocal))
+        probe.expectMsgType[Replicator.GetSuccess[GCounter]].get(key) shouldEqual
+        GCounter.empty.increment(cluster.selfMember.uniqueAddress, 1)
+      }
+    }
+
     "reject unknown members" in new TestSetup {
       run {
         rejectReplicationFrom(memberOn(12354), "unknown-member")

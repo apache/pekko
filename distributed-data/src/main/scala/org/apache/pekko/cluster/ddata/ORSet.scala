@@ -543,8 +543,10 @@ final class ORSet[A] private[pekko] (
   override def pruningCleanup(removedNode: UniqueAddress): ORSet[A] = {
     val updated = elementsMap.foldLeft(elementsMap) {
       case (acc, (elem, dot)) =>
-        if (dot.needPruningFrom(removedNode)) acc.updated(elem, dot.pruningCleanup(removedNode))
-        else acc
+        if (dot.needPruningFrom(removedNode)) {
+          val newDot = dot.pruningCleanup(removedNode)
+          if (newDot.isEmpty) acc - elem else acc.updated(elem, newDot)
+        } else acc
     }
     new ORSet(updated, vvector.pruningCleanup(removedNode))
   }

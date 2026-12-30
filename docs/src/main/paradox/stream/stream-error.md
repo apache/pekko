@@ -174,6 +174,10 @@ Scala
 Java
 :   @@snip [RestartDocTest.java](/docs/src/test/java/jdocs/stream/RestartDocTest.java) { #with-kill-switch }
 
+A @apidoc[SourceWithContext] can be supervised in the same way with @apidoc[stream.*.RestartSourceWithContext$], which
+keeps the context of each element, see @ref[RestartSourceWithContext.withBackoff](operators/RestartSourceWithContext/withBackoff.md)
+and @ref[RestartSourceWithContext.onFailuresWithBackoff](operators/RestartSourceWithContext/onFailuresWithBackoff.md).
+
 Sinks and flows can also be supervised, using @apidoc[stream.*.RestartSink$] and @apidoc[stream.*.RestartFlow$]. The `RestartSink` is restarted when
 it cancels, while the `RestartFlow` is restarted when either the in port cancels, the out port completes, or the out
  port sends an error.

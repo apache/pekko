@@ -159,6 +159,46 @@ class TestProbeSpec extends PekkoSpec with DefaultTimeout with Eventually {
       expectMsgAllClassOf(5.seconds, classOf[Int]) should ===(Seq(42))
     }
 
+    "reject mismatched duplicate counts in expectMsgAllOf" in {
+      val probe = TestProbe()
+      probe.ref ! "a"
+      probe.ref ! "b"
+      probe.ref ! "b"
+
+      assertFailureMessageContains("not found [a]") {
+        probe.expectMsgAllOf("a", "a", "b")
+      }
+    }
+
+    "return messages in arrival order when duplicate values match in expectMsgAllOf" in {
+      val probe = TestProbe()
+      probe.ref ! "b"
+      probe.ref ! "a"
+      probe.ref ! "a"
+
+      probe.expectMsgAllOf("a", "a", "b") should ===(Seq("b", "a", "a"))
+    }
+
+    "reject mismatched duplicate counts in expectMsgAllClassOf" in {
+      val probe = TestProbe()
+      probe.ref ! "a"
+      probe.ref ! 1
+      probe.ref ! 2
+
+      assertFailureMessageContains(s"not found [${classOf[String]}]") {
+        probe.expectMsgAllClassOf(classOf[String], classOf[String], classOf[Int])
+      }
+    }
+
+    "return messages in arrival order when duplicate classes match in expectMsgAllClassOf" in {
+      val probe = TestProbe()
+      probe.ref ! 1
+      probe.ref ! "a"
+      probe.ref ! "b"
+
+      probe.expectMsgAllClassOf(classOf[String], classOf[String], classOf[Int]) should ===(Seq[Any](1, "a", "b"))
+    }
+
     "be able to fish for messages" in {
       val probe = TestProbe()
       probe.ref ! "hallo"

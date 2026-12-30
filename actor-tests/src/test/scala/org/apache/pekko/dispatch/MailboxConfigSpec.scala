@@ -232,6 +232,35 @@ class ControlAwareMailboxSpec extends MailboxSpec {
       new BoundedControlAwareMailbox(capacity, pushTimeOut).create(None, None)
     case _ => throw new RuntimeException() // compiler exhaustiveness check pleaser
   }
+
+  "BoundedControlAwareMailbox" should {
+    "reject a negative capacity" in {
+      intercept[IllegalArgumentException] {
+        BoundedControlAwareMailbox(-1, 10.milliseconds)
+      }.getMessage should include("capacity")
+    }
+
+    "reject a null push time-out" in {
+      intercept[IllegalArgumentException] {
+        BoundedControlAwareMailbox(10, null)
+      }.getMessage should include("push time-out")
+    }
+
+    "wait for free capacity if the push time-out is negative" in {
+      val q = factory(BoundedMailbox(1, -1.millisecond))
+      val first = createMessageInvocation("first")
+      val second = createMessageInvocation("second")
+      q.enqueue(testActor, first)
+
+      val sender = new Thread(() => q.enqueue(testActor, second))
+      sender.start()
+      awaitAssert(sender.getState should ===(Thread.State.WAITING))
+
+      q.dequeue() should ===(first)
+      sender.join(remainingOrDefault.toMillis)
+      q.dequeue() should ===(second)
+    }
+  }
 }
 
 object CustomMailboxSpec {
