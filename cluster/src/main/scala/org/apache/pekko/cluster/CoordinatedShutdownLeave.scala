@@ -49,9 +49,14 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
 
   def receive = {
     case LeaveReq =>
-      // MemberDowned and MemberRemoved are needed in case it was downed instead
+      // MemberDowned and MemberRemoved are needed in case it was downed or removed instead
       cluster.leave(cluster.selfAddress)
-      cluster.subscribe(self, classOf[MemberLeft], classOf[MemberDowned], classOf[MemberRemoved])
+      cluster.subscribe(
+        self,
+        classOf[MemberLeft],
+        classOf[MemberDowned],
+        classOf[MemberRemoved],
+        classOf[ClusterShuttingDown.type])
       val replyTo = sender()
       pendingReplyTo = Some(replyTo)
       context.become(waitingLeaveCompleted(replyTo))
@@ -61,8 +66,10 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
     case s: CurrentClusterState =>
       s.members.find(_.uniqueAddress == cluster.selfUniqueAddress) match {
         case None =>
-          // not joined yet, or already removed
-          done(replyTo)
+          // Wait if a remote Join is already in flight so Welcome can transition this node to Leaving
+          // instead of stopping early and stranding this incarnation as Joining on the seed node.
+          if (!cluster.hasInFlightJoin)
+            done(replyTo)
         case Some(m) =>
           if (m.status == Leaving || m.status == Exiting || m.status == Down)
             done(replyTo)
@@ -83,6 +90,8 @@ private[pekko] class CoordinatedShutdownLeave extends Actor {
       // final safety fallback
       if (m.uniqueAddress == cluster.selfUniqueAddress)
         done(replyTo)
+    case ClusterShuttingDown =>
+      done(replyTo)
   }
 
   private def done(replyTo: ActorRef): Unit = {
