@@ -13,10 +13,13 @@
 
 package org.apache.pekko.persistence.testkit.state.scaladsl
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.actor.ExtendedActorSystem
 import pekko.actor.testkit.typed.scaladsl.LogCapturing
 import pekko.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
+import pekko.persistence.query.typed.EventEnvelope
 import pekko.persistence.query.{ DeletedDurableState, DurableStateChange, NoOffset, Sequence, UpdatedDurableState }
 import pekko.persistence.testkit.PersistenceTestKitDurableStateStorePlugin
 import pekko.stream.scaladsl.Sink
@@ -309,6 +312,124 @@ class PersistenceTestKitDurableStateStoreSpec
       page3 should have size 2
 
       (page1 ++ page2 ++ page3) should contain allElementsOf ids
+    }
+
+    "not drop records in changes under backpressure bursts larger than 512" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val tag = "burst-tag"
+      val otherTag = "other-tag"
+      val burstSize = 600
+
+      val liveSink = stateStore.changes(tag, NoOffset).runWith(TestSink[DurableStateChange[Record]]())
+      val nonMatchingSink = stateStore.changes(otherTag, NoOffset).runWith(TestSink[DurableStateChange[Record]]())
+      nonMatchingSink.request(1)
+
+      for (i <- 1 to burstSize) {
+        stateStore.upsertObject(s"pid-$i", 1L, Record(i, s"name-$i"), tag).futureValue
+      }
+
+      liveSink.request(burstSize.toLong)
+      val received = (1 to burstSize).map(_ => liveSink.expectNext())
+      received.map(_.persistenceId) shouldBe (1 to burstSize).map(i => s"pid-$i")
+      liveSink.cancel()
+
+      stateStore.upsertObject("other-pid", 1L, Record(0, "other"), otherTag).futureValue
+      nonMatchingSink.expectNext().persistenceId shouldBe "other-pid"
+      nonMatchingSink.cancel()
+    }
+
+    "not drop records in changesBySlices under backpressure bursts larger than 512" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val maxSlice = stateStore.sliceRanges(1).head.max
+      val burstSize = 600
+
+      val liveSink = stateStore
+        .changesBySlices("Burst", 0, maxSlice, NoOffset)
+        .runWith(TestSink[DurableStateChange[Record]]())
+      val nonMatchingSink = stateStore
+        .changesBySlices("Other", 0, maxSlice, NoOffset)
+        .runWith(TestSink[DurableStateChange[Record]]())
+      nonMatchingSink.request(1)
+
+      for (i <- 1 to burstSize) {
+        stateStore.upsertObject(s"Burst|pid-$i", 1L, Record(i, s"name-$i"), "").futureValue
+      }
+
+      liveSink.request(burstSize.toLong)
+      val received = (1 to burstSize).map(_ => liveSink.expectNext())
+      received.map(_.persistenceId) shouldBe (1 to burstSize).map(i => s"Burst|pid-$i")
+      liveSink.cancel()
+
+      stateStore.upsertObject("Other|after", 1L, Record(0, "other"), "").futureValue
+      nonMatchingSink.expectNext().persistenceId shouldBe "Other|after"
+      nonMatchingSink.cancel()
+    }
+
+    "take a fresh view on each materialization of changes and isolate clears" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val maxSlice = stateStore.sliceRanges(1).head.max
+      val changesSource = stateStore.changes("blue", NoOffset)
+      val changesBySlicesSource = stateStore.changesBySlices("Test", 0, maxSlice, NoOffset)
+      val eventsBySlicesSource = stateStore.eventsBySlices[String]("Test", 0, maxSlice, NoOffset)
+
+      stateStore.upsertObject("Test|p1", 1L, Record(1, "v1"), "blue", "evt-1").futureValue
+      stateStore.upsertObject("Test|p2", 1L, Record(2, "v2"), "blue", "evt-2").futureValue
+
+      val probe1 = changesSource.runWith(TestSink[DurableStateChange[Record]]())
+      probe1.request(2)
+      probe1.expectNext().persistenceId shouldBe "Test|p1"
+      probe1.expectNext().persistenceId shouldBe "Test|p2"
+      probe1.cancel()
+
+      stateStore.clearByPersistenceId("Test|p1")
+      val probe2 = changesBySlicesSource.runWith(TestSink[DurableStateChange[Record]]())
+      probe2.request(1).expectNext().persistenceId shouldBe "Test|p2"
+      probe2.cancel()
+
+      val evtProbe1 = eventsBySlicesSource.runWith(TestSink[EventEnvelope[String]]())
+      evtProbe1.request(1).expectNext().event shouldBe "evt-2"
+      evtProbe1.cancel()
+
+      stateStore.clearAll()
+      stateStore.upsertObject("Test|p3", 1L, Record(3, "v3"), "blue", "evt-3").futureValue
+
+      val probe3 = changesSource.runWith(TestSink[DurableStateChange[Record]]())
+      probe3.request(1).expectNext().persistenceId shouldBe "Test|p3"
+      probe3.cancel()
+
+      val evtProbe2 = eventsBySlicesSource.runWith(TestSink[EventEnvelope[String]]())
+      evtProbe2.request(1).expectNext().event shouldBe "evt-3"
+      evtProbe2.cancel()
+    }
+
+    "handle Long.MaxValue offset without overflow" in {
+      val stateStore = new PersistenceTestKitDurableStateStore[Record](classic.asInstanceOf[ExtendedActorSystem])
+      val maxSlice = stateStore.sliceRanges(1).head.max
+      stateStore.upsertObject("Test|p1", 1L, Record(1, "v1"), "tag-1", "evt-1").futureValue
+
+      val maxOffset = Sequence(Long.MaxValue)
+      stateStore.currentChanges("tag-1", maxOffset).runWith(Sink.seq).futureValue shouldBe empty
+      stateStore.currentChangesBySlices("Test", 0, maxSlice, maxOffset).runWith(Sink.seq).futureValue shouldBe empty
+      stateStore
+        .currentEventsBySlices[String]("Test", 0, maxSlice, maxOffset)
+        .runWith(Sink.seq)
+        .futureValue shouldBe empty
+
+      val liveChanges = stateStore.changes("tag-1", maxOffset).runWith(TestSink[DurableStateChange[Record]]())
+      liveChanges.request(1).expectNoMessage(100.millis)
+      liveChanges.cancel()
+
+      val liveChangesBySlices = stateStore
+        .changesBySlices("Test", 0, maxSlice, maxOffset)
+        .runWith(TestSink[DurableStateChange[Record]]())
+      liveChangesBySlices.request(1).expectNoMessage(100.millis)
+      liveChangesBySlices.cancel()
+
+      val liveEvents = stateStore
+        .eventsBySlices[String]("Test", 0, maxSlice, maxOffset)
+        .runWith(TestSink[EventEnvelope[String]]())
+      liveEvents.request(1).expectNoMessage(100.millis)
+      liveEvents.cancel()
     }
   }
 }

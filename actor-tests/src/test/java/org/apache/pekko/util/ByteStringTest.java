@@ -14,6 +14,8 @@
 package org.apache.pekko.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
@@ -32,5 +34,12 @@ public class ByteStringTest {
     sb.append(ByteString.fromString(" "));
     sb.append(ByteString.fromString("World"));
     assertEquals(ByteString.fromString("Hello World"), sb.result());
+  }
+
+  @Test
+  public void testContainsSliceWithByteArray() {
+    final ByteString bs = ByteString.fromString("Hello ").concat(ByteString.fromString("World"));
+    assertTrue(bs.containsSlice(new byte[] {'o', ' ', 'W'}));
+    assertFalse(bs.containsSlice(new byte[] {'o', 'W'}));
   }
 }

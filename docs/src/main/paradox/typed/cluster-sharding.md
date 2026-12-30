@@ -347,7 +347,8 @@ message if the entity needs to perform some asynchronous cleanup or interactions
 If a passivating entity has not stopped within `pekko.cluster.sharding.passivation.stop-timeout` (default 60 seconds)
 after it was sent the stop message, it is stopped forcefully. This prevents an entity that never stops itself, for
 example because it does not handle the stop message, from being stuck in passivation with messages for it buffered
-indefinitely. Set the timeout to `off` to wait indefinitely for the entity to stop itself.
+indefinitely. The timeout must be greater than zero, or set to `off` or `none` to wait indefinitely for the entity to
+stop itself.
 
 The stop message is only sent locally, from the shard to the entity so does not require an entity id to end up in the right actor. When using a custom @apidoc[typed.ShardingMessageExtractor] without envelopes, the extractor will still have to handle the stop message type to please the compiler, even though it will never actually be passed to the extractor.
 
@@ -374,8 +375,11 @@ automatically if @ref:[Remembering Entities](#remembering-entities) is enabled.
 
 @@@ note
 
-Only messages sent through Cluster Sharding are counted as entity activity for automatic passivation. Messages sent
-directly to the @apidoc[typed.ActorRef], including messages that the actor sends to itself, are not counted as entity activity.
+Only messages sent through Cluster Sharding (including `ShardRegion.StartEntity` when `remember-entities` is disabled)
+are counted as entity activity for automatic passivation. Starting an entity with `StartEntity` registers it with the
+active passivation strategy (so it can be passivated when idle or when active entity limits are exceeded), and a
+repeated `StartEntity` resets its idle time. Messages sent directly to the @apidoc[typed.ActorRef], including messages
+that the actor sends to itself, are not counted as entity activity.
 
 @@@
 

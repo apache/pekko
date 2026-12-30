@@ -116,6 +116,10 @@ Java
 The input buffer size of the operator controls how far apart the slowest subscriber can be from the fastest subscriber
 before slowing down the stream.
 
+For fan-out publishers created with @scala[`Sink.asPublisher(fanout = true)` or `JavaFlowSupport.Sink.asPublisher(fanout = true)`]@java[`Sink.asPublisher(AsPublisher.WITH_FANOUT)` or `JavaFlowSupport.Sink.asPublisher(AsPublisher.WITH_FANOUT)`],
+subscribing an already active subscriber again (matched by `equals`, per Reactive Streams rule 2.12) retires its existing subscription and signals `onError`
+with an `IllegalStateException`. Other active subscribers keep their subscriptions.
+
 To make the picture complete, it is also possible to expose a `Sink` as a `Subscriber`
 by using the Subscriber-`Source`:
 

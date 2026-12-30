@@ -730,7 +730,10 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   /**
    * Requests an element on the given port. Calling this method twice before an element arrived will fail.
    * There can only be one outstanding request at any given time. The method [[hasBeenPulled]] can be used
-   * query whether pull is allowed to be called or not. This method will also fail if the port is already closed.
+   * to query whether pull is allowed to be called or not. This method will also fail if the port is already closed.
+   *
+   * Note that calling `pull` while an element is still available (`isAvailable(in)` is `true`) drops the ungrabbed
+   * element instead of buffering multiple elements; call [[grab]] first if the element must not be discarded.
    */
   final protected def pull[T](in: Inlet[T]): Unit = {
     val connection = conn(in)
@@ -755,7 +758,10 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * Requests an element on the given port unless the port is already closed.
    * Calling this method twice before an element arrived will fail.
    * There can only be one outstanding request at any given time. The method [[hasBeenPulled]] can be used
-   * query whether pull is allowed to be called or not.
+   * to query whether pull is allowed to be called or not.
+   *
+   * Note that calling `tryPull` while an element is still available (`isAvailable(in)` is `true`) drops the ungrabbed
+   * element instead of buffering multiple elements; call [[grab]] first if the element must not be discarded.
    */
   final protected def tryPull[T](in: Inlet[T]): Unit = if (!isClosed(in)) pull(in)
 
@@ -770,21 +776,23 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
   /**
    * Requests to stop receiving events from a given input port. Cancelling clears any ungrabbed elements from the port.
    * Once cancellation has closed the inlet, a later cancellation does not replace the cause sent upstream.
-   * With a delayed cancellation strategy, calling this method does not close the inlet immediately.
+   * With a delayed cancellation strategy, the first successfully scheduled request starts the delay and determines the cancellation cause.
+   * The upstream can still finish or fail before the delay expires.
    */
   final protected def cancel[T](in: Inlet[T], cause: Throwable): Unit = cancel(conn(in), cause)
 
   private def cancel[T](connection: Connection, cause: Throwable): Unit =
     attributes.mandatoryAttribute[Attributes.CancellationStrategy].strategy match {
       case Attributes.CancellationStrategy.AfterDelay(delay, _) =>
-        // since the port is not actually cancelled, we install a handler to ignore upcoming
-        // ignore pushs now, since the stage wanted it cancelled already
-        // do not ignore termination signals
-        connection.inHandler = EagerTerminateInput
-        val callback = getAsyncCallback[(Connection, Throwable)] {
-          case (connection, cause) => doCancel(connection, cause)
+        if ((connection.portState & (InClosed | InCancelScheduled)) == 0) {
+          val callback = getAsyncCallback[Unit] { _ =>
+            if ((connection.portState & InClosed) == 0) doCancel(connection, cause)
+          }
+          materializer.scheduleOnce(delay, () => callback.invoke(()))
+          // Only a successful registration takes ownership; leave the original handler in place on rejection.
+          connection.inHandler = EagerTerminateInput
+          connection.portState |= InCancelScheduled
         }
-        materializer.scheduleOnce(delay, () => callback.invoke((connection, cause)))
       case _ =>
         doCancel(connection, cause)
     }
@@ -1754,6 +1762,14 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
       ret
     }
 
+    /**
+     * Requests the next element from the substream. Calling this method twice before an element arrives, or on a
+     * closed port, will fail.
+     *
+     * Note that `SubSinkInlet` only buffers a single element: calling `pull()` while an element is still available
+     * (`isAvailable` is `true`) does not buffer another element and the ungrabbed element will be overwritten when
+     * the next element arrives; call `grab()` first (or check `!isAvailable`) if the element must not be lost.
+     */
     def pull(): Unit = {
       if (pulled) throw new IllegalArgumentException(s"cannot pull port ($this) twice")
       if (closed) throw new IllegalArgumentException(s"cannot pull closed port ($this)")

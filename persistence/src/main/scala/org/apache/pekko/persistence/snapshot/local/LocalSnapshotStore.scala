@@ -98,10 +98,10 @@ private[persistence] class LocalSnapshotStore(config: Config) extends SnapshotSt
   }
 
   override def receivePluginInternal: Receive = {
-    case SaveSnapshotSuccess(metadata) => saving -= metadata
-    case _: SaveSnapshotFailure        => // ignore
-    case _: DeleteSnapshotsSuccess     => // ignore
-    case _: DeleteSnapshotsFailure     => // ignore
+    case SaveSnapshotSuccess(metadata)    => saving -= metadata
+    case SaveSnapshotFailure(metadata, _) => saving -= metadata
+    case _: DeleteSnapshotsSuccess        => // ignore
+    case _: DeleteSnapshotsFailure        => // ignore
   }
 
   private def snapshotFiles(metadata: SnapshotMetadata): Seq[File] = {

@@ -592,7 +592,7 @@ import org.reactivestreams.Subscriber
           }
         }
 
-        // The stage must not be shut down automatically; it is completed when maybeCompleteStage decides
+        // Upstream can finish before the substream has requested the cached first element.
         setKeepGoing(true)
 
         setHandler(
@@ -637,7 +637,8 @@ import org.reactivestreams.Subscriber
 
           override def onDownstreamFinish(cause: Throwable): Unit = {
             if (!isClosed(in)) cancel(in, cause)
-            maybeCompleteStage()
+            // The substream has stopped; let the inlet close even if its cancellation is delayed.
+            setKeepGoing(false)
           }
         })
 
@@ -649,6 +650,14 @@ import org.reactivestreams.Subscriber
   }
 }
 
+/** INTERNAL API */
+@InternalApi private[stream] object EagerFutureSink {
+  def prefetchFirstElement(prefetch: Int): Boolean = {
+    require(prefetch == 0 || prefetch == 1, "prefetch must be 0 or 1")
+    prefetch == 1
+  }
+}
+
 /**
  * INTERNAL API
  *
@@ -656,8 +665,11 @@ import org.reactivestreams.Subscriber
  * when the future completes rather than waiting for the first element. Unlike [[LazySink]], this
  * correctly handles empty streams by materializing the inner sink and completing it normally.
  */
-@InternalApi final private[stream] class EagerFutureSink[T, M](future: Future[Sink[T, M]])
+@InternalApi final private[stream] class EagerFutureSink[T, M](future: Future[Sink[T, M]],
+    prefetchFirstElement: Boolean)
     extends GraphStageWithMaterializedValue[SinkShape[T], Future[M]] {
+  def this(future: Future[Sink[T, M]]) = this(future, true)
+
   val in = Inlet[T]("eagerFutureSink.in")
   override def initialAttributes = DefaultAttributes.eagerFutureSink
   override val shape: SinkShape[T] = SinkShape.of(in)
@@ -672,7 +684,7 @@ import org.reactivestreams.Subscriber
       private var upstreamClosed = false
 
       override def preStart(): Unit = {
-        pull(in)
+        if (prefetchFirstElement) pull(in)
         val cb = getAsyncCallback[Try[Sink[T, M]]] {
           case Success(sink) => onSinkReady(sink)
           case Failure(e)    =>

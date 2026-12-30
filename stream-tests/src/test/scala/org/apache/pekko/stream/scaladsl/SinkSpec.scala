@@ -399,6 +399,58 @@ class SinkSpec extends StreamSpec with DefaultTimeout with ScalaFutures {
       // #foreach
       done shouldBe Done
     }
+
+    "use a single stage" in {
+      val sink = Sink.foreach[Int](_ => ())
+      sink.traversalBuilder.inSlots shouldBe 1
+      sink.getAttributes.get[Attributes.Name] shouldBe Some(Attributes.Name("foreachSink"))
+      sink.getAttributes.get[Attributes.SourceLocation] shouldBe defined
+    }
+
+    "propagate the callback failure to upstream and the materialized future on Stop" in {
+      val error = new RuntimeException("callback")
+      val sink = Sink.foreach[Int](_ => throw error)
+      val (upstream, result) = TestSource[Int]().toMat(sink)(Keep.both).run()
+
+      upstream.sendNext(1)
+      upstream.expectCancellationWithCause(error)
+      (result.failed.futureValue should be).theSameInstanceAs(error)
+    }
+
+    "propagate a throwing decider's failure to upstream and the materialized future" in {
+      val error = new RuntimeException("decider")
+      val sink = Sink.foreach[Int](_ => throw new RuntimeException("callback"))
+        .withAttributes(supervisionStrategy(_ => throw error))
+      val (upstream, result) = TestSource[Int]().toMat(sink)(Keep.both).run()
+
+      upstream.sendNext(1)
+      upstream.expectCancellationWithCause(error)
+      (result.failed.futureValue should be).theSameInstanceAs(error)
+    }
+
+    Seq(Supervision.Resume, Supervision.Restart).foreach { directive =>
+      s"skip only the failing element with $directive" in {
+        val seen = Vector.newBuilder[Int]
+        val sink = Sink.foreach[Int] { n =>
+          if (n == 2) throw new RuntimeException("callback")
+          seen += n
+        }.withAttributes(supervisionStrategy(_ => directive))
+        Source(1 to 3).runWith(sink).futureValue shouldBe Done
+        seen.result() shouldBe Vector(1, 3)
+      }
+    }
+
+    "fail the result on abrupt termination" in {
+      val mat = Materializer(system)
+      val started = scala.concurrent.Promise[Unit]()
+      val result = try {
+        val future =
+          Source.single(1).concat(Source.maybe[Int]).runWith(Sink.foreach[Int](_ => started.success(())))(mat)
+        started.future.futureValue
+        future
+      } finally mat.shutdown()
+      result.failed.futureValue shouldBe an[AbruptStageTerminationException]
+    }
   }
 
   "The forall sink" must {

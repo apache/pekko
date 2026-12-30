@@ -964,8 +964,8 @@ object Replicator {
             }
           }
 
-          // cleanup and merge deltaVersions
-          val removedNodes = filteredMergedPruning.keys
+          // cleanup and merge deltaVersions against all merged pruning entries before dropping obsolete markers
+          val removedNodes = mergedPruning.keys
           val cleanedDV = removedNodes.foldLeft(deltaVersions) { (acc, node) =>
             acc.pruningCleanup(node)
           }
@@ -974,36 +974,161 @@ object Replicator {
           }
           val mergedDeltaVersions = cleanedDV.merge(cleanedOtherDV)
 
-          // cleanup both sides before merging, `merge(otherData: ReplicatedData)` will cleanup other.data
+          // cleanup both sides against mergedPruning (including newly-obsolete markers) before dropping obsolete markers
           copy(
-            data = cleaned(data, filteredMergedPruning),
+            data = cleaned(data, mergedPruning),
             deltaVersions = mergedDeltaVersions,
-            pruning = filteredMergedPruning).merge(other.data)
+            pruning = filteredMergedPruning).mergeCleaned(cleaned(other.data, mergedPruning))
         }
 
-      def merge(otherData: ReplicatedData): DataEnvelope = {
+      def merge(otherData: ReplicatedData): DataEnvelope =
         if (otherData == DeletedData) DeletedEnvelope
-        else {
-          val mergedData =
-            cleaned(otherData, pruning) match {
-              case d: ReplicatedDelta =>
-                data match {
-                  case drd: DeltaReplicatedData => drd.mergeDelta(d.asInstanceOf[drd.D])
-                  case _                        => throw new IllegalArgumentException("Expected DeltaReplicatedData")
-                }
-              case c => data.merge(c.asInstanceOf[data.T])
-            }
-          if (data.getClass != mergedData.getClass)
-            throw new IllegalArgumentException(
-              s"Wrong type, existing type [${data.getClass.getName}], got [${mergedData.getClass.getName}]")
-          copy(data = mergedData)
-        }
+        else mergeCleaned(cleaned(otherData, pruning))
+
+      private def mergeCleaned(cleanedOtherData: ReplicatedData): DataEnvelope = {
+        val mergedData =
+          cleanedOtherData match {
+            case d: ReplicatedDelta =>
+              data match {
+                case drd: DeltaReplicatedData => drd.mergeDelta(d.asInstanceOf[drd.D])
+                case _                        => throw new IllegalArgumentException("Expected DeltaReplicatedData")
+              }
+            case c => data.merge(c.asInstanceOf[data.T])
+          }
+        if (data.getClass != mergedData.getClass)
+          throw new IllegalArgumentException(
+            s"Wrong type, existing type [${data.getClass.getName}], got [${mergedData.getClass.getName}]")
+        copy(data = mergedData)
       }
 
+      private[ddata] def hasPruningPerformed: Boolean =
+        pruning.nonEmpty && pruning.valuesIterator.exists(_.isInstanceOf[PruningPerformed])
+
+      private[ddata] def cleanDelta(d: ReplicatedDelta): ReplicatedDelta =
+        if (pruning.isEmpty) d
+        else cleaned(d, pruning).asInstanceOf[ReplicatedDelta]
+
+      private[ddata] def cleanedIfNeeded: DataEnvelope =
+        if (pruning.isEmpty || data == DeletedData) this
+        else {
+          val currentTime = System.currentTimeMillis()
+          val filteredPruning = pruning.filter {
+            case (_, p: PruningPerformed) => !p.isObsolete(currentTime)
+            case _                        => true
+          }
+          val cleanedDV = pruning.keys.foldLeft(deltaVersions) { (acc, node) =>
+            if (acc.needPruningFrom(node)) acc.pruningCleanup(node) else acc
+          }
+          val cleanedData = cleaned(data, pruning)
+          if ((cleanedData eq data) && (cleanedDV eq deltaVersions) && filteredPruning.size == pruning.size)
+            this
+          else
+            copy(data = cleanedData, pruning = filteredPruning, deltaVersions = cleanedDV)
+        }
+
       private def cleaned(c: ReplicatedData, p: Map[UniqueAddress, PruningState]): ReplicatedData = p.foldLeft(c) {
-        case (c: RemovedNodePruning, (removed, _: PruningPerformed)) =>
-          if (c.needPruningFrom(removed)) c.pruningCleanup(removed) else c
-        case (c, _) => c
+        case (acc, (removed, _: PruningPerformed)) =>
+          cleanRemovedNode(acc, removed)
+        case (acc, _) => acc
+      }
+
+      private def cleanRemovedNode(c: ReplicatedData, removed: UniqueAddress): ReplicatedData = c match {
+        case r: RemovedNodePruning =>
+          if (r.needPruningFrom(removed)) r.pruningCleanup(removed) else r
+        case d: ORSet.DeltaOp =>
+          cleanORSetDelta(d, removed)
+        case d: ORMap.DeltaOp =>
+          cleanORMapDelta(d, removed)
+        case other =>
+          other
+      }
+
+      private def cleanORSetDelta(delta: ORSet.DeltaOp, removed: UniqueAddress): ORSet.DeltaOp = delta match {
+        case op: ORSet.AddDeltaOp[?] =>
+          if (op.underlying.needPruningFrom(removed)) ORSet.AddDeltaOp(op.underlying.pruningCleanup(removed))
+          else op
+        case op: ORSet.RemoveDeltaOp[?] =>
+          // RemoveDeltaOp requires underlying.size == 1, so clean the single dot in-place
+          // rather than calling ORSet.pruningCleanup (which drops empty dots). Also check
+          // dot directly because remove() on a node without prior add records a 0L dot
+          // even when underlying.vvector does not contain removed.
+          def cleanRemove[A](removeOp: ORSet.RemoveDeltaOp[A]): ORSet.RemoveDeltaOp[A] = {
+            val (elem, dot) = removeOp.underlying.elementsMap.head
+            if (removeOp.underlying.needPruningFrom(removed) || dot.needPruningFrom(removed)) {
+              ORSet.RemoveDeltaOp(
+                new ORSet(Map(elem -> dot.pruningCleanup(removed)),
+                  removeOp.underlying.vvector.pruningCleanup(removed)))
+            } else removeOp
+          }
+          cleanRemove(op)
+        case op: ORSet.FullStateDeltaOp[?] =>
+          if (op.underlying.needPruningFrom(removed)) ORSet.FullStateDeltaOp(op.underlying.pruningCleanup(removed))
+          else op
+        case op: ORSet.DeltaGroup[?] =>
+          var changed = false
+          val cleanedOps = op.ops.map { elem =>
+            val cleanedElem = cleanORSetDelta(elem, removed)
+            if (cleanedElem ne elem) changed = true
+            cleanedElem
+          }
+          if (changed) ORSet.DeltaGroup(cleanedOps) else op
+      }
+
+      private def orSetDeltaContains(delta: ORSet.DeltaOp, key: Any): Boolean = delta match {
+        case op: ORSet.AddDeltaOp[?]       => op.underlying.elementsMap.asInstanceOf[Map[Any, ORSet.Dot]].contains(key)
+        case op: ORSet.FullStateDeltaOp[?] => op.underlying.elementsMap.asInstanceOf[Map[Any, ORSet.Dot]].contains(key)
+        case op: ORSet.DeltaGroup[?]       => op.ops.exists(orSetDeltaContains(_, key))
+        case _: ORSet.RemoveDeltaOp[?]     => false
+      }
+
+      private def cleanORMapDelta(delta: ORMap.DeltaOp, removed: UniqueAddress): ORMap.DeltaOp = delta match {
+        case op: ORMap.PutDeltaOp[?, ?] =>
+          val cleanedUnderlying = cleanORSetDelta(op.underlying, removed)
+          val (k, v) = op.value
+          if ((cleanedUnderlying ne op.underlying) &&
+            orSetDeltaContains(op.underlying, k) && !orSetDeltaContains(cleanedUnderlying, k)) {
+            ORMap.UpdateDeltaOp(cleanedUnderlying, Map.empty[Any, ReplicatedData], op.zeroTag)
+          } else {
+            val cleanedValue = cleanRemovedNode(v, removed)
+            if ((cleanedUnderlying eq op.underlying) && (cleanedValue eq v)) op
+            else ORMap.PutDeltaOp(cleanedUnderlying, k -> cleanedValue, op.zeroTag)
+          }
+        case op: ORMap.UpdateDeltaOp[?, ?] =>
+          val cleanedUnderlying = cleanORSetDelta(op.underlying, removed)
+          val underlyingChanged = cleanedUnderlying ne op.underlying
+          var valueChanged = false
+          val cleanedValues = op.values.foldLeft(op.values.asInstanceOf[Map[Any, ReplicatedData]]) {
+            case (acc, (k, v)) =>
+              if (underlyingChanged && orSetDeltaContains(op.underlying, k) &&
+                !orSetDeltaContains(cleanedUnderlying, k)) {
+                valueChanged = true
+                acc - k
+              } else {
+                val cv = cleanRemovedNode(v, removed)
+                if (cv ne v) {
+                  valueChanged = true
+                  acc.updated(k, cv)
+                } else acc
+              }
+          }
+          if (!underlyingChanged && !valueChanged) op
+          else ORMap.UpdateDeltaOp(cleanedUnderlying, cleanedValues, op.zeroTag)
+        case op: ORMap.RemoveDeltaOp[?, ?] =>
+          val cleanedUnderlying = cleanORSetDelta(op.underlying, removed)
+          if (cleanedUnderlying eq op.underlying) op
+          else ORMap.RemoveDeltaOp(cleanedUnderlying, op.zeroTag)
+        case op: ORMap.RemoveKeyDeltaOp[?, ?] =>
+          val cleanedUnderlying = cleanORSetDelta(op.underlying, removed)
+          if (cleanedUnderlying eq op.underlying) op
+          else ORMap.RemoveKeyDeltaOp(cleanedUnderlying, op.removedKey, op.zeroTag)
+        case op: ORMap.DeltaGroup[?, ?] =>
+          var changed = false
+          val cleanedOps = op.ops.map { elem =>
+            val cleanedElem = cleanORMapDelta(elem, removed)
+            if (cleanedElem ne elem) changed = true
+            cleanedElem
+          }
+          if (changed) ORMap.DeltaGroup(cleanedOps) else op
       }
 
       def addSeen(node: Address): DataEnvelope = {
@@ -1364,8 +1489,16 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         deltas.iterator.collect {
           case (key, (d, fromSeqNr, toSeqNr)) if d != NoDeltaPlaceholder =>
             getData(key) match {
-              case Some(envelope) => key -> Delta(envelope.copy(data = d), fromSeqNr, toSeqNr)
-              case None           => key -> Delta(DataEnvelope(d), fromSeqNr, toSeqNr)
+              case Some(envelope) =>
+                val propagated =
+                  if (!d.isInstanceOf[RequiresCausalDeliveryOfDeltas] &&
+                    envelope.data.isInstanceOf[RemovedNodePruning] &&
+                    envelope.hasPruningPerformed)
+                    envelope
+                  else
+                    envelope.copy(data = d)
+                key -> Delta(propagated, fromSeqNr, toSeqNr)
+              case None => key -> Delta(DataEnvelope(d), fromSeqNr, toSeqNr)
             }
         }.toMap)
     }
@@ -1534,7 +1667,7 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
           case (key, d) =>
             write(key, d.dataEnvelope) match {
               case Some(newEnvelope) =>
-                if (newEnvelope ne d.dataEnvelope)
+                if ((newEnvelope.data ne d.dataEnvelope.data) || newEnvelope.pruning != d.dataEnvelope.pruning)
                   durableStore ! Store(key, new DurableDataEnvelope(newEnvelope), None)
               case None =>
             }
@@ -1693,7 +1826,11 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         case Some(envelope @ DataEnvelope(existing, _, _)) =>
           modify(Some(existing.asInstanceOf[A])) match {
             case d: DeltaReplicatedData if deltaCrdtEnabled =>
-              (envelope.merge(d.resetDelta.asInstanceOf[existing.T]), deltaOrPlaceholder(d))
+              val cleanedDelta = deltaOrPlaceholder(d).map {
+                case NoDeltaPlaceholder => NoDeltaPlaceholder
+                case rawDelta           => envelope.cleanDelta(rawDelta)
+              }
+              (envelope.merge(d.resetDelta.asInstanceOf[existing.T]), cleanedDelta)
             case d =>
               (envelope.merge(d.asInstanceOf[existing.T]), None)
           }
@@ -1738,6 +1875,10 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
             case Some(d: RequiresCausalDeliveryOfDeltas) =>
               val v = deltaPropagationSelector.currentVersion(key.id)
               (newEnvelope, Some(Delta(newEnvelope.copy(data = d), v, v)))
+            case Some(_)
+                if newEnvelope.data.isInstanceOf[RemovedNodePruning] &&
+                newEnvelope.hasPruningPerformed =>
+              (newEnvelope, None)
             case Some(d) => (newEnvelope.copy(data = d), None)
             case None    => (newEnvelope, None)
           }
@@ -1824,8 +1965,9 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
         val writeEnvelope2 =
           writeEnvelope.data match {
             case d: ReplicatedDelta =>
-              val z = d.zero
-              writeEnvelope.copy(data = z.mergeDelta(d.asInstanceOf[z.D]))
+              DataEnvelope(d.zero).merge(writeEnvelope)
+            case _ if writeEnvelope.pruning.nonEmpty =>
+              writeEnvelope.cleanedIfNeeded
             case _ =>
               writeEnvelope
           }
@@ -1898,9 +2040,20 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
     }
   }
 
+  private def hasNewPruningPerformed(oldEnvelope: Option[DataEnvelope], newEnvelope: DataEnvelope): Boolean =
+    newEnvelope.pruning.exists {
+      case (node, _: PruningPerformed) =>
+        !oldEnvelope.exists(_.pruning.get(node).exists(_.isInstanceOf[PruningPerformed]))
+      case _ => false
+    }
+
   def setData(key: KeyId, envelope: DataEnvelope): DataEnvelope = {
     val newEnvelope = {
       if (deltaCrdtEnabled) {
+        if (envelope.pruning.nonEmpty && envelope.data.isInstanceOf[DeltaReplicatedData] &&
+          hasNewPruningPerformed(getData(key), envelope)) {
+          deltaPropagationSelector.update(key, NoDeltaPlaceholder)
+        }
         val deltaVersions = envelope.deltaVersions
         val currVersion = deltaPropagationSelector.currentVersion(key)
         if (currVersion == 0L || currVersion == deltaVersions.versionAt(selfUniqueAddress))
@@ -2194,6 +2347,22 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
     context.actorSelection(self.path.toStringWithAddress(node.address))
 
   def receiveStatus(
+      otherDigests: Map[KeyId, (Digest, Timestamp)],
+      chunk: Int,
+      totChunks: Int,
+      fromSystemUid: Option[Long]): Unit =
+    if (totChunks < 1 || chunk < 0 || chunk >= totChunks) {
+      // totChunks and chunk are supplied by the sending peer; a malformed
+      // value must not crash this actor (e.g. modulo by zero in
+      // receiveWellFormedStatus) or be echoed back in a reply Status.
+      log.warning(
+        "Ignoring gossip status from [{}] with malformed chunk [{}] of [{}].",
+        replyTo.path.address,
+        chunk,
+        totChunks)
+    } else receiveWellFormedStatus(otherDigests, chunk, totChunks, fromSystemUid)
+
+  private def receiveWellFormedStatus(
       otherDigests: Map[KeyId, (Digest, Timestamp)],
       chunk: Int,
       totChunks: Int,
@@ -2591,9 +2760,9 @@ final class Replicator(settings: ReplicatorSettings) extends Actor with ActorLog
               && (all.isEmpty || all.forall(n => seen(n.address))) =>
             val newEnvelope = envelope.prune(removed, if (isDurable(key)) durablePruningPerformed else pruningPerformed)
             log.debug("Perform pruning of [{}] from [{}] to [{}]", key, removed, selfUniqueAddress)
-            setData(key, newEnvelope)
-            if ((newEnvelope.data ne data) && isDurable(key))
-              durableStore ! Store(key, new DurableDataEnvelope(newEnvelope), None)
+            val updatedEnvelope = setData(key, newEnvelope)
+            if ((updatedEnvelope.data ne data) && isDurable(key))
+              durableStore ! Store(key, new DurableDataEnvelope(updatedEnvelope), None)
           case _ =>
         }
       case _ => // deleted, or pruning not needed

@@ -821,5 +821,30 @@ class ClusterShardingSettingsSpec extends AnyWordSpec with Matchers {
         .passivationStrategy shouldBe ClusterShardingSettings.NoPassivationStrategy
     }
 
+    "reject a buffer-size that is not positive" in {
+      Seq(0, -1).foreach { size =>
+        val config = ConfigFactory
+          .parseString(s"pekko.cluster.sharding.buffer-size = $size")
+          .withFallback(ConfigFactory.load())
+        intercept[IllegalArgumentException] {
+          ClusterShardingSettings(config.getConfig("pekko.cluster.sharding"))
+        }.getMessage should include("buffer-size")
+      }
+    }
+
+    "reject a snapshot-after that is not positive" in {
+      val baseConfig = ConfigFactory.load().getConfig("pekko.cluster.sharding")
+      ClusterShardingSettings(
+        ConfigFactory.parseString("snapshot-after = 1").withFallback(baseConfig)
+      ).tuningParameters.snapshotAfter shouldBe 1
+
+      Seq(0, -1).foreach { value =>
+        intercept[IllegalArgumentException] {
+          ClusterShardingSettings(
+            ConfigFactory.parseString(s"snapshot-after = $value").withFallback(baseConfig))
+        }.getMessage should include("snapshot-after")
+      }
+    }
+
   }
 }

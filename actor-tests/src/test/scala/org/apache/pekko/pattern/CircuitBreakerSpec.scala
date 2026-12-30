@@ -13,6 +13,7 @@
 
 package org.apache.pekko.pattern
 
+import scala.annotation.nowarn
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
 import scala.concurrent.ExecutionContextExecutor
@@ -24,7 +25,7 @@ import scala.util.Success
 import scala.util.Try
 
 import org.apache.pekko
-import pekko.actor.{ ActorSystem, ExtendedActorSystem }
+import pekko.actor.{ ActorSystem, ClassicActorSystemProvider, ExtendedActorSystem }
 import pekko.testkit._
 
 object CircuitBreakerSpec {
@@ -90,6 +91,12 @@ object CircuitBreakerSpec {
     case Success(_) => false
     case _          => true
   }
+
+  def lookupWithImplicitExtended(id: String)(implicit ext: ExtendedActorSystem): CircuitBreaker =
+    CircuitBreaker(id)
+
+  def lookupWithImplicitProvider(id: String)(implicit provider: ClassicActorSystemProvider): CircuitBreaker =
+    CircuitBreaker(id)
 }
 
 class CircuitBreakerSpec extends PekkoSpec("""
@@ -761,8 +768,43 @@ class CircuitBreakerSpec extends PekkoSpec("""
 
   "An identified asynchronous circuit breaker" must {
 
-    val breaker = new Breaker(CircuitBreaker("identified")(system.asInstanceOf[ExtendedActorSystem]))
+    val breaker = new Breaker(CircuitBreaker("identified"))
     val cb = breaker()
+
+    "be looked up with classic, extended, and ClassicActorSystemProvider systems" in {
+      val provider: ClassicActorSystemProvider = system
+      val extendedSystem: ExtendedActorSystem = system.asInstanceOf[ExtendedActorSystem]
+
+      val fromImplicitClassic = CircuitBreaker("identified")
+      val fromExplicitClassic = CircuitBreaker("identified")(system)
+      val fromImplicitProvider = lookupWithImplicitProvider("identified")(provider)
+      val fromExplicitProvider = CircuitBreaker("identified")(provider)
+      val fromImplicitExtended = lookupWithImplicitExtended("identified")(extendedSystem)
+      val fromExplicitExtended = CircuitBreaker("identified")(extendedSystem)
+      val fromBothImplicits = {
+        implicit val ext: ExtendedActorSystem = extendedSystem
+        CircuitBreaker("identified")
+      }
+      val fromJavaClassic = CircuitBreaker.lookup("identified", system)
+      val fromJavaProvider = CircuitBreaker.lookup("identified", provider)
+      @nowarn("msg=deprecated")
+      val fromJavaExtended = CircuitBreaker.lookup("identified", extendedSystem)
+      @nowarn("msg=deprecated")
+      val fromBridgeApply = CircuitBreaker.apply("identified", extendedSystem)
+
+      cb.resetTimeout should ===(200.millis)
+      fromImplicitClassic shouldBe theSameInstanceAs(cb)
+      fromExplicitClassic shouldBe theSameInstanceAs(cb)
+      fromImplicitProvider shouldBe theSameInstanceAs(cb)
+      fromExplicitProvider shouldBe theSameInstanceAs(cb)
+      fromImplicitExtended shouldBe theSameInstanceAs(cb)
+      fromExplicitExtended shouldBe theSameInstanceAs(cb)
+      fromBothImplicits shouldBe theSameInstanceAs(cb)
+      fromJavaClassic shouldBe theSameInstanceAs(cb)
+      fromJavaProvider shouldBe theSameInstanceAs(cb)
+      fromJavaExtended shouldBe theSameInstanceAs(cb)
+      fromBridgeApply shouldBe theSameInstanceAs(cb)
+    }
 
     "be closed after success result" taggedAs TimingTest in {
       breaker.resetAll()

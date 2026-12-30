@@ -144,6 +144,8 @@ The following operations are available for *input* ports:
 
  * `pull(in)` requests a new element from an input port. This is only possible if the port is not closed and has not already been pulled
 (i.e. after a previous element has been pushed by upstream, or initially before any element has been requested).
+Calling `pull(in)` while an ungrabbed element is still available (`isAvailable(in)` is `true`) drops/overwrites that
+buffered element rather than buffering multiple elements; call `grab(in)` first if the element must not be discarded.
  * `grab(in)` acquires the element that has been received during an `onPush()`. It cannot be called again until the
 port is pushed again by the upstream.
  * `cancel(in)` closes the input port.

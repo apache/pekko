@@ -17,6 +17,7 @@
 
 package org.apache.pekko.remote.artery
 
+import java.util.Queue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -36,6 +37,7 @@ import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.PekkoSpec
+import pekko.testkit.TestDuration
 import pekko.testkit.TestException
 import pekko.util.OptionVal
 
@@ -56,6 +58,30 @@ object AssociationQueueWrapperSpec {
       if (envelope eq null) emptyPolls.incrementAndGet()
       envelope
     }
+  }
+
+  /**
+   * Stands in for the materialized value of a stage that has found the queue empty and only polls it when it is
+   * woken up. The wakeup of the hand over polls the queue, and a wakeup by the sender is only recorded.
+   */
+  private final class IdleStage(queue: ManyToOneConcurrentArrayQueue[OutboundEnvelope], handOverThread: Thread)
+      extends SendQueue.QueueValue[OutboundEnvelope] {
+    // only accessed by the hand over thread
+    var foundByHandOver = false
+    @volatile var wokenUpBySender = false
+
+    override def wakeup(): Unit =
+      if (Thread.currentThread() eq handOverThread) foundByHandOver = queue.poll() ne null
+      else wokenUpBySender = true
+
+    override def offer(message: OutboundEnvelope): Boolean = {
+      // the sender has seen the hand over before it offered the message
+      wokenUpBySender = true
+      queue.offer(message)
+    }
+
+    override def inject(queue: Queue[OutboundEnvelope]): Unit = throw new UnsupportedOperationException
+    override def isEnabled: Boolean = true
   }
 }
 
@@ -124,6 +150,67 @@ class AssociationQueueWrapperSpec extends PekkoSpec {
           downstream.cancel()
         }
       }
+    }
+
+    "not strand a message that is offered to the wrapper while it is replaced or handed over" in {
+      // Either the wakeup of the hand over finds the message in the queue or the sender sees the hand over and
+      // wakes up the stage. When both miss, the message stays in the queue until the next one is offered.
+      val queue = new ManyToOneConcurrentArrayQueue[OutboundEnvelope](16)
+      val message = envelope("a")
+      val timeout = 10.seconds.dilated
+      @volatile var current: PendingQueueWrapper = null
+      @volatile var offered = 0
+      @volatile var stopped = false
+
+      val sender = new Thread(() => {
+          var previous: PendingQueueWrapper = null
+          while (!stopped) {
+            val wrapper = current
+            if (wrapper eq previous) Thread.onSpinWait()
+            else {
+              wrapper.offer(message)
+              previous = wrapper
+              offered += 1
+            }
+          }
+        }, "AssociationQueueWrapperSpec-sender")
+      sender.setDaemon(true)
+      sender.start()
+
+      try {
+        // The time is limited because the rounds are slow when the threads don't run in parallel. The offer and
+        // the hand over don't overlap then, so the test can only fail when there is more than one processor.
+        val end = 5.seconds.fromNow
+        var round = 1
+        while (round <= 500000 && end.hasTimeLeft()) {
+          val stage = new IdleStage(queue, Thread.currentThread())
+          val wrapper = QueueWrapperImpl(queue)
+          current = wrapper
+          // vary when the wrapper is replaced or handed over, relative to the offer
+          var spin = round & 31
+          while (spin > 0) {
+            Thread.onSpinWait()
+            spin -= 1
+          }
+          if ((round & 32) == 0) wrapper.handOver(stage)
+          else {
+            // as when the restart failed and the retried stream is handed over
+            val next = QueueWrapperImpl(queue)
+            wrapper.forwardTo(next)
+            next.handOver(stage)
+          }
+
+          val deadline = timeout.fromNow
+          while (offered != round) {
+            if (deadline.isOverdue()) fail(s"message of round $round was not offered within $timeout")
+            Thread.onSpinWait()
+          }
+          if (!stage.foundByHandOver && !stage.wokenUpBySender)
+            fail(s"message of round $round is stranded in the queue")
+          queue.clear()
+          round += 1
+        }
+      } finally stopped = true
     }
   }
 

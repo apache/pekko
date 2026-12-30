@@ -16,6 +16,7 @@ package org.apache.pekko.cluster
 import scala.annotation.nowarn
 import scala.collection.immutable
 import scala.concurrent.duration.{ Deadline, _ }
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.actor.{ Actor, ActorRef, Address, CoordinatedShutdown, ReceiveTimeout }
@@ -67,11 +68,12 @@ private[cluster] abstract class SeedNodeProcess(joinConfigCompatChecker: JoinCon
    * @param seedNodes the remaining (if first seed process) otherwise the other seed nodes to send `InitJoin` commands to
    */
   final def receiveJoinSeedNode(seedNodes: Set[Address]): Unit = {
-    val requiredNonSensitiveKeys =
-      JoinConfigCompatChecker.removeSensitiveKeys(joinConfigCompatChecker.requiredKeys, cluster.settings)
-    // configToValidate only contains the keys that are required according to JoinConfigCompatChecker on this node
+    // configToValidate only contains the non-sensitive keys that are required according to JoinConfigCompatChecker
     val configToValidate =
-      JoinConfigCompatChecker.filterWithKeys(requiredNonSensitiveKeys, context.system.settings.config)
+      JoinConfigCompatChecker.filterRequiredKeys(
+        joinConfigCompatChecker.requiredKeys,
+        context.system.settings.config,
+        cluster.settings)
 
     val adjustedConfig = if (supportsAkkaConfig)
       ConfigUtil.addAkkaConfig(configToValidate, akkaVersion)
@@ -124,19 +126,28 @@ private[cluster] abstract class SeedNodeProcess(joinConfigCompatChecker: JoinCon
     logInitJoinAckReceived(origin)
 
     // validates config coming from cluster against this node config
-    val toCheck = if (supportsAkkaConfig) {
-      if (configCheck.clusterConfig.hasPath("pekko")) {
-        if (strictAkkaConfig)
-          ConfigUtil.adaptAkkaToPekkoConfig(configCheck.clusterConfig.withoutPath("pekko"))
-        else
+    val checkResult =
+      try {
+        val toCheck = if (supportsAkkaConfig) {
+          if (configCheck.clusterConfig.hasPath("pekko")) {
+            if (strictAkkaConfig)
+              ConfigUtil.adaptAkkaToPekkoConfig(configCheck.clusterConfig.withoutPath("pekko"))
+            else
+              configCheck.clusterConfig
+          } else {
+            ConfigUtil.adaptAkkaToPekkoConfig(configCheck.clusterConfig)
+          }
+        } else {
           configCheck.clusterConfig
-      } else {
-        ConfigUtil.adaptAkkaToPekkoConfig(configCheck.clusterConfig)
+        }
+        joinConfigCompatChecker.check(toCheck, context.system.settings.config)
+      } catch {
+        case NonFatal(ex) =>
+          Invalid(
+            immutable.Seq(
+              s"Configuration compatibility check failed with ${ex.getClass.getName}: ${ex.getMessage}"))
       }
-    } else {
-      configCheck.clusterConfig
-    }
-    joinConfigCompatChecker.check(toCheck, context.system.settings.config) match {
+    checkResult match {
       case Valid =>
         // first InitJoinAck reply
         context.parent ! JoinTo(joinTo)

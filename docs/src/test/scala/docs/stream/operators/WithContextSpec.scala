@@ -128,4 +128,95 @@ class WithContextSpec extends PekkoSpec {
     result.futureValue should contain theSameElementsInOrderAs Seq("EINS" -> 1, "DREI" -> 4)
     // #withContextOperators
   }
+
+  "use RestartSourceWithContext.withBackoff" in {
+    // #restartSourceWithContextWithBackoff
+    import java.util.concurrent.atomic.AtomicLong
+
+    import scala.concurrent.duration._
+
+    import org.apache.pekko
+    import pekko.NotUsed
+    import pekko.stream.RestartSettings
+    import pekko.stream.scaladsl.RestartSourceWithContext
+    import pekko.stream.scaladsl.Sink
+    import pekko.stream.scaladsl.Source
+    import pekko.stream.scaladsl.SourceWithContext
+
+    case class Offset(value: Long)
+
+    val nextOffset = new AtomicLong(1)
+
+    // each attempt reads the next two records, with their offsets as context, and then completes
+    def readBatch(): SourceWithContext[String, Offset, NotUsed] = {
+      val first = nextOffset.getAndAdd(2)
+      SourceWithContext.fromTuples(
+        Source(List(s"record-$first" -> Offset(first), s"record-${first + 1}" -> Offset(first + 1))))
+    }
+
+    val settings = RestartSettings(minBackoff = 100.millis, maxBackoff = 1.second, randomFactor = 0.1)
+
+    // the factory is called for the first attempt and again each time the wrapped source completes or fails
+    val records: SourceWithContext[String, Offset, NotUsed] =
+      RestartSourceWithContext.withBackoff(settings)(() => readBatch())
+
+    val result = records.take(5).runWith(Sink.seq)
+    // #restartSourceWithContextWithBackoff
+
+    result.futureValue shouldBe Seq(
+      "record-1" -> Offset(1),
+      "record-2" -> Offset(2),
+      "record-3" -> Offset(3),
+      "record-4" -> Offset(4),
+      "record-5" -> Offset(5))
+  }
+
+  "use RestartSourceWithContext.onFailuresWithBackoff" in {
+    // #restartSourceWithContextOnFailuresWithBackoff
+    import java.util.concurrent.atomic.AtomicInteger
+
+    import scala.concurrent.duration._
+
+    import org.apache.pekko
+    import pekko.NotUsed
+    import pekko.stream.RestartSettings
+    import pekko.stream.scaladsl.RestartSourceWithContext
+    import pekko.stream.scaladsl.Sink
+    import pekko.stream.scaladsl.Source
+    import pekko.stream.scaladsl.SourceWithContext
+
+    case class Offset(value: Long)
+
+    val attempts = new AtomicInteger()
+
+    // each attempt reads the records "a", "b" and "c" with their offsets as context,
+    // the first attempt loses its connection when it reads "c"
+    def readRecords(): SourceWithContext[String, Offset, NotUsed] = {
+      val attempt = attempts.incrementAndGet()
+      SourceWithContext
+        .fromTuples(Source(List("a" -> Offset(1), "b" -> Offset(2), "c" -> Offset(3))))
+        .map { elem =>
+          if (attempt == 1 && elem == "c") throw new RuntimeException("Connection lost")
+          else elem
+        }
+    }
+
+    val settings = RestartSettings(minBackoff = 100.millis, maxBackoff = 1.second, randomFactor = 0.1)
+
+    // the factory is called for the first attempt and again each time the wrapped source fails
+    val records: SourceWithContext[String, Offset, NotUsed] =
+      RestartSourceWithContext.onFailuresWithBackoff(settings)(() => readRecords())
+
+    // regular operators apply to the record without seeing its offset
+    val result = records.map(_.toUpperCase).runWith(Sink.seq)
+    // #restartSourceWithContextOnFailuresWithBackoff
+
+    // the second attempt reads from the start again, and the stream completes when it completes
+    result.futureValue shouldBe Seq(
+      "A" -> Offset(1),
+      "B" -> Offset(2),
+      "A" -> Offset(1),
+      "B" -> Offset(2),
+      "C" -> Offset(3))
+  }
 }

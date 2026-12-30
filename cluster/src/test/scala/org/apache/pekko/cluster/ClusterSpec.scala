@@ -14,6 +14,7 @@
 package org.apache.pekko.cluster
 
 import java.lang.management.ManagementFactory
+import java.util.concurrent.atomic.AtomicInteger
 import javax.management.ObjectName
 
 import scala.concurrent.{ Await, Future, Promise }
@@ -219,6 +220,246 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       }
     }
 
+    "wait for Exiting in CoordinatedShutdown when a Welcome is queued ahead of the wait-exiting check" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecWaitExiting",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.terminate-actor-system = off
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+
+        val core = c2.clusterCore.asInstanceOf[LocalActorRef]
+        val selfUp = Member(c2.selfUniqueAddress, c2.selfRoles, c2.settings.AppVersion).copyUp(1)
+
+        // Queue a Welcome for the not yet joined node and then start CoordinatedShutdown at cluster-exiting,
+        // while the core is suspended. The wait-exiting task must not decide that the node has not joined
+        // by looking at the core's state from outside, before the core has handled the Welcome.
+        core.suspend()
+        val runFuture =
+          try {
+            awaitCond(core.underlying.mailbox.isSuspended)
+            core ! Welcome(c2.selfUniqueAddress, Gossip(Gossip.emptyMembers + selfUp))
+            val f = CoordinatedShutdown(sys2)
+              .run(CoordinatedShutdown.UnknownReason, Some(CoordinatedShutdown.PhaseClusterExiting))
+            awaitCond(core.underlying.mailbox.numberOfMessages >= 2)
+            f
+          } finally core.resume(causedByFailure = null)
+
+        // The node is now Up and the wait-exiting task waits for Exiting.
+        probe.expectMsgType[MemberUp].member.uniqueAddress should ===(c2.selfUniqueAddress)
+        c2.leave(c2.selfAddress)
+        probe.expectMsgType[MemberLeft]
+        runFuture.isCompleted should ===(false)
+        c2.clusterCore ! LeaderActionsTick
+        probe.expectMsgType[MemberExited]
+        probe.expectMsgType[MemberRemoved].previousStatus should ===(MemberStatus.Exiting)
+        Await.result(runFuture, remainingOrDefault) should ===(Done)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
+    "complete CoordinatedShutdownLeave when the cluster state does not contain this node" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecLeaveNotMember",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+
+        // This node has not joined. Give the publisher a state that has another member but not this node.
+        val publisher = sys2.actorSelection(c2.clusterCore.path.parent / "publisher").resolveOne(5.seconds).futureValue
+        val otherNode = UniqueAddress(c2.selfAddress.copy(system = "other"), 42L)
+        val otherUp = Member(otherNode, c2.selfRoles, c2.settings.AppVersion).copyUp(1)
+        publisher ! PublishChanges(
+          MembershipState(Gossip(Gossip.emptyMembers + otherUp), c2.selfUniqueAddress, c2.selfDataCenter, 1))
+        probe.expectMsgType[MemberUp].member.uniqueAddress should ===(otherNode)
+
+        val leaveProbe = TestProbe()(sys2)
+        val leaveActor = sys2.actorOf(CoordinatedShutdownLeave.props())
+        leaveProbe.watch(leaveActor)
+        leaveActor.tell(CoordinatedShutdownLeave.LeaveReq, leaveProbe.ref)
+        leaveProbe.expectMsg(Done)
+        leaveProbe.expectTerminated(leaveActor)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
+    "complete CoordinatedShutdownLeave when this node is downed" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecLeaveDowned",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+
+        // Give the publisher a state where this node is Up while the cluster core has not joined,
+        // so the Leave sent by CoordinatedShutdownLeave is ignored and only a later event can complete it.
+        val publisher = sys2.actorSelection(c2.clusterCore.path.parent / "publisher").resolveOne(5.seconds).futureValue
+        val selfUp = Member(c2.selfUniqueAddress, c2.selfRoles, c2.settings.AppVersion).copyUp(1)
+        publisher ! PublishChanges(
+          MembershipState(Gossip(Gossip.emptyMembers + selfUp), c2.selfUniqueAddress, c2.selfDataCenter, 1))
+        probe.expectMsgType[MemberUp].member.uniqueAddress should ===(c2.selfUniqueAddress)
+
+        val leaveProbe = TestProbe()(sys2)
+        val leaveActor = sys2.actorOf(CoordinatedShutdownLeave.props())
+        leaveProbe.watch(leaveActor)
+        leaveActor.tell(CoordinatedShutdownLeave.LeaveReq, leaveProbe.ref)
+
+        // The subscription goes leaveActor -> clusterCore -> publisher, and the snapshot comes back to leaveActor.
+        // Wait for each step so that the snapshot (this node Up) has been handled before MemberDowned is published.
+        val barrierProbe = TestProbe()(sys2)
+        List(leaveActor, c2.clusterCore, publisher, leaveActor).foreach { ref =>
+          barrierProbe.send(ref, Identify(None))
+          barrierProbe.expectMsg(ActorIdentity(None, Some(ref)))
+        }
+        leaveProbe.expectNoMessage(100.millis)
+
+        sys2.eventStream.publish(MemberDowned(selfUp.copy(MemberStatus.Down)))
+        leaveProbe.expectMsg(Done)
+        leaveProbe.expectTerminated(leaveActor)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
+    "send Leave again from CoordinatedShutdownLeave when the first one was dropped before the Welcome" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecLeaveRetry",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+
+        // The publisher already has this node as Up, as it would after a Welcome,
+        // while the cluster core has not handled that Welcome yet.
+        val publisher = sys2
+          .actorSelection(c2.clusterCore.path.parent / "publisher")
+          .resolveOne(5.seconds)
+          .futureValue
+          .asInstanceOf[LocalActorRef]
+        val selfUp = Member(c2.selfUniqueAddress, c2.selfRoles, c2.settings.AppVersion).copyUp(1)
+        val gossip = Gossip(Gossip.emptyMembers + selfUp)
+        publisher ! PublishChanges(MembershipState(gossip, c2.selfUniqueAddress, c2.selfDataCenter, 1))
+        probe.expectMsgType[MemberUp].member.uniqueAddress should ===(c2.selfUniqueAddress)
+
+        val leaveProbe = TestProbe()(sys2)
+        val leaveActor = sys2.actorOf(CoordinatedShutdownLeave.props())
+        val barrierProbe = TestProbe()(sys2)
+        def barrier(ref: pekko.actor.ActorRef): Unit = {
+          barrierProbe.send(ref, Identify(None))
+          barrierProbe.expectMsg(ActorIdentity(None, Some(ref)))
+        }
+
+        // Hold back the snapshot until the core has dropped the first Leave and then handled the Welcome.
+        publisher.suspend()
+        try {
+          awaitCond(publisher.underlying.mailbox.isSuspended)
+          leaveActor.tell(CoordinatedShutdownLeave.LeaveReq, leaveProbe.ref)
+          barrier(leaveActor)
+          barrier(c2.clusterCore)
+          c2.clusterCore ! Welcome(c2.selfUniqueAddress, gossip)
+          barrier(c2.clusterCore)
+        } finally publisher.resume(causedByFailure = null)
+
+        // The snapshot has this node as Up, so the Leave is sent again and is handled this time.
+        probe.expectMsgType[MemberLeft].member.uniqueAddress should ===(c2.selfUniqueAddress)
+        leaveProbe.expectMsg(Done)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
+    "reply from CoordinatedShutdownLeave when it is stopped after the Cluster has been shut down" in {
+      val sys2 = ActorSystem(
+        "ClusterSpecLeaveStopped",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = "cluster"
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        # otherwise c2.shutdown() runs CoordinatedShutdown, which terminates sys2 and stops the actor too early
+        pekko.cluster.run-coordinated-shutdown-when-down = off
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c2 = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        c2.subscribe(probe.ref, classOf[MemberEvent])
+        probe.expectMsgType[CurrentClusterState]
+
+        // This node is Up for the publisher while the cluster core has not joined, so the Leave is ignored.
+        val publisher = sys2.actorSelection(c2.clusterCore.path.parent / "publisher").resolveOne(5.seconds).futureValue
+        val selfUp = Member(c2.selfUniqueAddress, c2.selfRoles, c2.settings.AppVersion).copyUp(1)
+        publisher ! PublishChanges(
+          MembershipState(Gossip(Gossip.emptyMembers + selfUp), c2.selfUniqueAddress, c2.selfDataCenter, 1))
+        probe.expectMsgType[MemberUp].member.uniqueAddress should ===(c2.selfUniqueAddress)
+
+        val leaveProbe = TestProbe()(sys2)
+        val leaveActor = sys2.actorOf(CoordinatedShutdownLeave.props())
+        leaveActor.tell(CoordinatedShutdownLeave.LeaveReq, leaveProbe.ref)
+        val barrierProbe = TestProbe()(sys2)
+        def barrier(refs: pekko.actor.ActorRef*): Unit = refs.foreach { ref =>
+          barrierProbe.send(ref, Identify(None))
+          barrierProbe.expectMsg(ActorIdentity(None, Some(ref)))
+        }
+        barrier(leaveActor, c2.clusterCore, publisher, leaveActor)
+
+        // In a real shutdown after downing, the actor is stopped together with the cluster daemons and
+        // that can happen before MemberDowned or MemberRemoved reaches it. Take the events away here, so
+        // that the stop is the only thing left that can complete the request.
+        c2.unsubscribe(leaveActor)
+        barrier(c2.clusterCore, publisher)
+        c2.shutdown()
+        awaitCond(c2.isTerminated)
+        leaveProbe.expectNoMessage(100.millis)
+
+        sys2.stop(leaveActor)
+        leaveProbe.expectMsg(Done)
+      } finally {
+        shutdown(sys2)
+      }
+    }
+
     "terminate ActorSystem via CoordinatedShutdown.run when a stream involving StreamRefs is running" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
@@ -333,6 +574,55 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         core.receiveGossip(GossipEnvelope(peer, me, core.latestGossip))
         events.expectMsgType[PublishChanges]
         core.exitingTasksInProgress should ===(false)
+      } finally shutdown(sys2)
+    }
+
+    "run the OnMemberStatusChangedListener Removed callback only once when MemberRemoved arrives" in {
+      val sys2 = ActorSystem(
+        "OnMemberRemovedListener",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val probe = TestProbe()(sys2)
+        val calls = new AtomicInteger(0)
+        val listener = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => calls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener)
+        val selfRemoved = Member(c.selfUniqueAddress, c.selfRoles, Version.Zero).copy(MemberStatus.Removed)
+        listener ! MemberRemoved(selfRemoved, MemberStatus.Exiting)
+        // the callback stops the listener, and postStop must not run the callback again
+        probe.expectTerminated(listener)
+        calls.get() should ===(1)
+      } finally shutdown(sys2)
+    }
+
+    "run the OnMemberStatusChangedListener Removed callback once when stopped before MemberRemoved arrives" in {
+      val sys2 = ActorSystem(
+        "OnMemberRemovedListenerStopped",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val probe = TestProbe()(sys2)
+        val calls = new AtomicInteger(0)
+        val listener = sys2.actorOf(
+          Props(new OnMemberStatusChangedListener(() => calls.incrementAndGet(), MemberStatus.Removed)))
+        probe.watch(listener)
+        sys2.stop(listener)
+        probe.expectTerminated(listener)
+        calls.get() should ===(1)
       } finally shutdown(sys2)
     }
 

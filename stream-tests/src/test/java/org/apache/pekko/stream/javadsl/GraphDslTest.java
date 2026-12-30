@@ -251,6 +251,29 @@ public class GraphDslTest extends StreamTestJupiter {
     assertEquals(List.of(1, 3, 5, 7, 9), result);
   }
 
+  // Keep the lambda in Java so FlowWireTapSpec can verify its source location.
+  public static Flow<Integer, Integer, NotUsed> wireTapFlow() {
+    return Flow.<Integer>create().wireTap(n -> {});
+  }
+
+  @Test
+  public void wireTapProcedureShouldStopOnFailureAndForwardEveryElement() throws Exception {
+    final List<Integer> seen = new ArrayList<>();
+    final List<Integer> result =
+        Source.from(List.of(1, 2, 3))
+            .wireTap(
+                n -> {
+                  seen.add(n);
+                  if (n == 2) throw new IllegalStateException("Boom!");
+                })
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(1, 2, 3), result);
+    assertEquals(List.of(1, 2), seen);
+  }
+
   @Test
   public void beAbleToUseWireTapWithGraphDSL() throws Exception {
     final Source<Integer, NotUsed> sourceA = Source.from(List.of(1, 2, 3, 4, 5));

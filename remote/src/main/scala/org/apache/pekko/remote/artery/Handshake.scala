@@ -101,6 +101,7 @@ private[remote] class OutboundHandshake(
       private var pendingMessage: OptionVal[OutboundEnvelope] = OptionVal.None
       private var pendingMessageUid: Option[Long] = None
       private var injectHandshakeTickScheduled = false
+      private var retryHandshakeOnPull = false
 
       private val uniqueRemoteAddressAsyncCallback = getAsyncCallback[UniqueAddress] { _ =>
         if (handshakeState != Completed) {
@@ -194,11 +195,16 @@ private[remote] class OutboundHandshake(
             // always push a HandshakeReq as the first message
             pushHandshakeReq()
 
-          case ReqInProgress => // will pull when handshake reply is received
+          case ReqInProgress =>
+            // Push immediately if a HandshakeRetryTick fired while downstream was backpressuring
+            // (e.g. during TCP RestartFlow backoff), otherwise wait for handshake reply or next tick.
+            if (retryHandshakeOnPull)
+              pushHandshakeReq()
         }
       }
 
       private def pushHandshakeReq(): Unit = {
+        retryHandshakeOnPull = false
         injectHandshakeTickScheduled = true
         scheduleOnce(InjectHandshakeTick, injectHandshakeInterval)
         outboundContext.associationState.lastUsedTimestamp.set(System.nanoTime())
@@ -233,6 +239,7 @@ private[remote] class OutboundHandshake(
 
       private def handshakeCompleted(): Unit = {
         handshakeState = Completed
+        retryHandshakeOnPull = false
         cancelTimer(HandshakeRetryTick)
         cancelTimer(HandshakeTimeout)
       }
@@ -245,8 +252,12 @@ private[remote] class OutboundHandshake(
           case LivenessProbeTick =>
             pushLivenessProbeReq()
           case HandshakeRetryTick =>
-            if (isAvailable(out))
-              pushHandshakeReq()
+            if (handshakeState == ReqInProgress) {
+              if (isAvailable(out))
+                pushHandshakeReq()
+              else
+                retryHandshakeOnPull = true
+            }
           case HandshakeTimeout =>
             failStage(
               new HandshakeTimeoutException(

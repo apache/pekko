@@ -31,7 +31,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.{ Pair, function }
 import pekko.stream._
 import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.util.ConstantFun
 
 object SubFlow {
@@ -64,6 +64,12 @@ final class SubFlow[In, Out, Mat](
    * without parallelism limit (i.e. having an unbounded number of sub-flows
    * active concurrently).
    *
+   * Elements from concurrent substreams are emitted as they become available;
+   * ordering across substreams is not preserved. When flattening substreams
+   * produced by `splitWhen` or `splitAfter` whose output order matters
+   * (especially with async boundaries or custom dispatchers inside the
+   * substream), use [[#concatSubstreams]] instead.
+   *
    * This is identical in effect to `mergeSubstreamsWithParallelism(Integer.MAX_VALUE)`.
    */
   def mergeSubstreams(): Flow[In, Out, Mat] =
@@ -76,6 +82,12 @@ final class SubFlow[In, Out, Mat](
    * yet executed are also not materialized, meaning that back-pressure will
    * be exerted at the operator that creates the substreams when the parallelism
    * limit is reached.
+   *
+   * Elements from concurrent substreams are emitted as they become available;
+   * ordering across substreams is not preserved when `parallelism > 1`. When
+   * flattening substreams produced by `splitWhen` or `splitAfter` whose output
+   * order matters (especially with async boundaries or custom dispatchers inside
+   * the substream), use [[#concatSubstreams]] instead.
    */
   def mergeSubstreamsWithParallelism(parallelism: Int): Flow[In, Out, Mat] =
     new Flow(delegate.mergeSubstreamsWithParallelism(parallelism))
@@ -175,9 +187,9 @@ final class SubFlow[In, Out, Mat](
     }.addAttributes(DefaultAttributes.mapOption))
 
   /**
-   * Uses `Sink.foreach(f)` as a tap without letting it backpressure the main stream.
-   * When the tap outlet has no demand, the junction keeps only the latest element for a later pull.
-   * The stream can end without delivering it. Do not rely on `f` being called for every element.
+   * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
+   * If `f` throws a non-fatal exception, the element is still forwarded. The default supervision
+   * strategy disables the tap for subsequent elements. Resume and Restart keep the tap active.
    *
    * Use this to inspect elements without changing them, for example to record metrics.
    * Use [[#alsoTo]] if the side sink should backpressure the main stream.
@@ -194,7 +206,7 @@ final class SubFlow[In, Out, Mat](
    * '''Cancels when''' downstream cancels
    */
   def wireTap(f: function.Procedure[Out]): SubFlow[In, Out, Mat] =
-    new SubFlow(delegate.wireTap(f(_)))
+    new SubFlow(delegate.via(WireTapFunction(f)))
 
   /**
    * Transform each input element into an `Iterable` of output elements that is

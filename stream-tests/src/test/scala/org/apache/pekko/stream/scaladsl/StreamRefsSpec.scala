@@ -481,6 +481,56 @@ class StreamRefsSpec extends PekkoSpec(StreamRefsSpec.config()) {
       expectTerminated(sinkRefStageActorRef)
     }
 
+    "reject CumulativeDemand, RemoteStreamCompleted, and RemoteStreamFailure from a non-partner sender" in {
+      import pekko.stream.impl.streamref.StreamRefsProtocol._
+
+      val sourceRefImpl =
+        Source(List("a", "b", "c", "d")).runWith(StreamRefs.sourceRef()).asInstanceOf[SourceRefImpl[String]]
+
+      val legitProbe = TestProbe("legitPartner")
+      val strangerProbe = TestProbe("stranger")
+
+      // Legitimate partner subscribes and requests 2 elements
+      legitProbe.send(sourceRefImpl.initialPartnerRef, CumulativeDemand(2))
+      val handshake = legitProbe.expectMsgType[OnSubscribeHandshake]
+      val sinkRefStageActorRef = watch(handshake.targetRef)
+
+      legitProbe.expectMsg(SequencedOnNext(0, "a"))
+      legitProbe.expectMsg(SequencedOnNext(1, "b"))
+
+      // A second sender attempts to push demand
+      strangerProbe.send(sinkRefStageActorRef, CumulativeDemand(100))
+      val demandFailure = strangerProbe.expectMsgType[RemoteStreamFailure]
+      demandFailure.msg should include("Illegal sender for CumulativeDemand")
+      demandFailure.msg should include(s"expected: ${legitProbe.ref}")
+      demandFailure.msg should include(s"got: ${strangerProbe.ref}")
+
+      // Legitimate partner must not receive elements beyond its demand of 2
+      legitProbe.expectNoMessage(200.millis)
+
+      // Stranger sending RemoteStreamCompleted or RemoteStreamFailure must be rejected without cancelling the stage
+      strangerProbe.send(sinkRefStageActorRef, RemoteStreamCompleted(2))
+      val completedFailure = strangerProbe.expectMsgType[RemoteStreamFailure]
+      completedFailure.msg should include("Illegal sender for RemoteStreamCompleted")
+      completedFailure.msg should include(s"expected: ${legitProbe.ref}")
+      completedFailure.msg should include(s"got: ${strangerProbe.ref}")
+
+      strangerProbe.send(sinkRefStageActorRef, RemoteStreamFailure("stranger boom"))
+      val failedFailure = strangerProbe.expectMsgType[RemoteStreamFailure]
+      failedFailure.msg should include("Illegal sender for RemoteStreamFailure")
+      failedFailure.msg should include(s"expected: ${legitProbe.ref}")
+      failedFailure.msg should include(s"got: ${strangerProbe.ref}")
+
+      // Legitimate partner can still demand the remaining elements and complete normally
+      legitProbe.send(sinkRefStageActorRef, CumulativeDemand(4))
+      legitProbe.expectMsg(SequencedOnNext(2, "c"))
+      legitProbe.expectMsg(SequencedOnNext(3, "d"))
+      legitProbe.expectMsg(RemoteStreamCompleted(4))
+
+      system.stop(legitProbe.ref)
+      expectTerminated(sinkRefStageActorRef)
+    }
+
     "not allow materializing multiple times" in {
       val remoteProbe = TestProbe()(remoteSystem)
       remoteActor.tell("give", remoteProbe.ref)

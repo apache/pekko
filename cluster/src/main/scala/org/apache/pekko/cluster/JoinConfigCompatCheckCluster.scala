@@ -38,13 +38,8 @@ final class JoinConfigCompatCheckCluster extends JoinConfigCompatChecker {
   override def requiredKeys: im.Seq[String] = List(DowningProviderPath, SbrStrategyPath)
 
   override def check(toCheck: Config, actualConfig: Config): ConfigValidation = {
-    val toCheckDowningProvider = toCheck.getString(DowningProviderPath)
-    val actualDowningProvider = actualConfig.getString(DowningProviderPath)
     val downingProviderResult =
-      if (toCheckDowningProvider == actualDowningProvider)
-        Valid
-      else
-        JoinConfigCompatChecker.checkEquality(List(DowningProviderPath), toCheck, actualConfig)
+      JoinConfigCompatChecker.fullMatch(List(DowningProviderPath), toCheck, actualConfig)
 
     val sbrStrategyResult =
       if (toCheck.hasPath(SbrStrategyPath) && actualConfig.hasPath(SbrStrategyPath))

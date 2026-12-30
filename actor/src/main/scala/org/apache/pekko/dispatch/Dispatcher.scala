@@ -17,8 +17,8 @@ import java.util.concurrent.atomic.AtomicReferenceFieldUpdater
 import java.util.concurrent.{ ExecutorService, RejectedExecutionException }
 
 import scala.annotation.nowarn
-import scala.concurrent.duration.Duration
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.ActorCell
@@ -159,16 +159,67 @@ class Dispatcher(
               true
             } catch { // Retry once
               case e: RejectedExecutionException =>
-                mbox.setAsIdle()
+                // Arrange the retry before reporting, since a subscriber to the report may throw
+                val willRetry = scheduleMailboxRetry(mbox, attempt = 1)
+                if (!willRetry) mbox.setAsIdle()
                 DispatchFailureReporting.report(
                   eventStream,
                   Error(e, getClass.getName, getClass, "registerForExecution was rejected twice!"))
-                throw e
+                if (willRetry) true else throw e
             }
         }
       } else false
     } else false
   }
+
+  /**
+   * Resubmits a mailbox that the executor rejected. Its messages are already enqueued, and nothing else
+   * would run the mailbox until another message happens to be sent to the same actor.
+   *
+   * The mailbox must stay `Scheduled` until the executor accepts it. That makes this retry its only pending
+   * submission: concurrent sends enqueue and return, instead of each starting a retry of their own.
+   *
+   * The retry runs on the timer thread, so it does not depend on the executor that is rejecting.
+   *
+   * @return false if the scheduler has been shut down, in which case the caller still owns the `Scheduled` status
+   */
+  private def scheduleMailboxRetry(mbox: Mailbox, attempt: Int): Boolean =
+    try {
+      // 10, 20, 40, 80, 160 and then every 200 milliseconds
+      val delay = math.min(10L << math.min(attempt - 1, 5), 200L).millis
+      scheduler.scheduleOnce(delay, new MailboxRetry(mbox, attempt))(timerThreadExecutionContext)
+      true
+    } catch {
+      case _: IllegalStateException => false // the scheduler has been shut down
+    }
+
+  /** Runs a scheduled mailbox retry on the timer thread itself, rather than on the executor that rejected it. */
+  private val timerThreadExecutionContext: ExecutionContext = new ExecutionContext {
+    override def execute(runnable: Runnable): Unit = runnable.run()
+    override def reportFailure(t: Throwable): Unit = Dispatcher.this.reportFailure(t)
+  }
+
+  /** The scheduled resubmission of a mailbox that the executor rejected. */
+  private final class MailboxRetry(mbox: Mailbox, attempt: Int) extends Runnable {
+    override def run(): Unit = retryMailbox(mbox, attempt)
+  }
+
+  private def retryMailbox(mbox: Mailbox, attempt: Int): Unit =
+    if (!mbox.isClosed) {
+      try executorService.execute(mbox)
+      catch {
+        case e: RejectedExecutionException =>
+          val willRetry = scheduleMailboxRetry(mbox, attempt + 1)
+          if (!willRetry) mbox.setAsIdle()
+          // Report ever more rarely (8, 16, 32, ... attempts), as this can go on for as long as the system runs
+          if (!willRetry || (attempt >= 8 && Integer.bitCount(attempt) == 1))
+            DispatchFailureReporting.report(
+              eventStream,
+              Error(e, getClass.getName, getClass,
+                s"mailbox of [${mbox.actor.self}] was rejected by the executor, " +
+                s"${if (willRetry) "still retrying" else "giving up"} after $attempt retries"))
+      }
+    }
 
   override val toString: String = Logging.simpleName(this) + "[" + id + "]"
 }

@@ -15,8 +15,11 @@ package org.apache.pekko.remote.artery
 package tcp
 
 import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
+import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
@@ -26,6 +29,7 @@ import scala.concurrent.duration.Duration
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
+import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.ConfigurationException
@@ -65,6 +69,14 @@ import pekko.util.{ ByteString, OptionVal }
 private[remote] object ArteryTcpTransport {
 
   private val successUnit = Success(())
+
+  private object PostHandshakeRestartsExhausted extends RuntimeException with NoStackTrace
+
+  private final case class PostHandshakeBudgetState(
+      restarts: Int = 0,
+      resetDeadlineNanos: Long = Long.MaxValue,
+      lastDecidedAttempt: Int = 0,
+      lastAttemptDecision: Boolean = true)
 
   def optionToTry(opt: Option[Throwable]): Try[Unit] = opt match {
     case None    => successUnit
@@ -155,6 +167,42 @@ private[remote] class ArteryTcpTransport(
 
     def connectionFlowWithRestart: Flow[ByteString, ByteString, NotUsed] = {
       val restartCount = new AtomicInteger(0)
+      val maxRestartsWithinNanos = settings.Advanced.OutboundRestartBackoff.toNanos
+      val postHandshakeMaxRestarts = 3
+      val budgetState = new AtomicReference(PostHandshakeBudgetState())
+
+      @tailrec
+      def recordAttemptConnected(attemptId: Int): Unit = {
+        val cur = budgetState.get()
+        if (cur.lastDecidedAttempt < attemptId && restartCount.get() == attemptId) {
+          val next = cur.copy(resetDeadlineNanos = System.nanoTime() + maxRestartsWithinNanos)
+          if (!budgetState.compareAndSet(cur, next)) recordAttemptConnected(attemptId)
+        }
+      }
+
+      @tailrec
+      def allowAttemptRestart(attemptId: Int): Boolean = {
+        val cur = budgetState.get()
+        if (cur.lastDecidedAttempt == attemptId) cur.lastAttemptDecision
+        else if (cur.lastDecidedAttempt > attemptId) false
+        else {
+          val (nextRestarts, allowed) =
+            if (outboundContext.associationState.uniqueRemoteAddress().isEmpty) (cur.restarts, true)
+            else {
+              val baseRestarts =
+                if (cur.resetDeadlineNanos != Long.MaxValue && System.nanoTime() - cur.resetDeadlineNanos >= 0L) 0
+                else cur.restarts
+              (baseRestarts + 1, baseRestarts < postHandshakeMaxRestarts)
+            }
+          val next = PostHandshakeBudgetState(
+            restarts = nextRestarts,
+            resetDeadlineNanos = Long.MaxValue,
+            lastDecidedAttempt = attemptId,
+            lastAttemptDecision = allowed)
+          if (budgetState.compareAndSet(cur, next)) allowed
+          else allowAttemptRestart(attemptId)
+        }
+      }
 
       def logConnect(): Unit = {
         if (log.isDebugEnabled)
@@ -177,10 +225,12 @@ private[remote] class ArteryTcpTransport(
       }
 
       val flowFactory = () => {
-        val onFailureLogLevel = if (restartCount.incrementAndGet() == 1) Logging.WarningLevel else Logging.DebugLevel
+        val attemptId = restartCount.incrementAndGet()
+        val onFailureLogLevel = if (attemptId == 1) Logging.WarningLevel else Logging.DebugLevel
+        val shutdownSignalSeen = new AtomicBoolean(false)
 
-        def flow(controlIdleKillSwitch: OptionVal[SharedKillSwitch]) =
-          Flow[ByteString]
+        def flow(controlIdleKillSwitch: OptionVal[SharedKillSwitch]) = {
+          val base = Flow[ByteString]
             .via(Flow.lazyFlow(() => {
               // only open the actual connection if any new messages are sent
               logConnect()
@@ -188,18 +238,37 @@ private[remote] class ArteryTcpTransport(
               if (controlIdleKillSwitch.isDefined)
                 outboundContext.asInstanceOf[Association].setControlIdleKillSwitch(controlIdleKillSwitch)
 
-              Flow[ByteString].prepend(Source.single(TcpFraming.encodeConnectionHeader(settings.Advanced.TcpMagic,
-                streamId))).via(connectionFlow)
+              Flow[ByteString]
+                .prepend(Source.single(TcpFraming.encodeConnectionHeader(settings.Advanced.TcpMagic, streamId)))
+                .via(connectionFlow.mapMaterializedValue { connected =>
+                  if (streamId != ControlStreamId) {
+                    connected.foreach(_ => recordAttemptConnected(attemptId))(ExecutionContext.parasitic)
+                  }
+                  NotUsed
+                })
             }))
             .mapError {
-              case ArteryTransport.ShutdownSignal => ArteryTransport.ShutdownSignal
-              case e                              =>
+              case ArteryTransport.ShutdownSignal =>
+                shutdownSignalSeen.set(true)
+                ArteryTransport.ShutdownSignal
+              case e =>
                 logDisconnected()
                 e
             }
             .recoverWithRetries(1, { case ArteryTransport.ShutdownSignal => Source.empty })
             .log(name = s"outbound connection to [${outboundContext.remoteAddress}], ${streamName(streamId)} stream")
             .addAttributes(Attributes.logLevels(onElement = LogLevels.Off, onFailure = onFailureLogLevel))
+
+          if (streamId == ControlStreamId) base
+          else
+            // RestartFlow.onUpstreamFinish does not consult settings.restartOn, and TLS-TCP with IgnoreComplete
+            // can turn ConnectException into clean stream completion. Enforce the same post-handshake restart budget.
+            // Use concatLazy (non-detached) so the lazySource runs only after `base` completes, never eagerly in preStart.
+            base.concatLazy(Source.lazySource { () =>
+              if (shutdownSignalSeen.get() || allowAttemptRestart(attemptId)) Source.empty
+              else Source.failed(PostHandshakeRestartsExhausted)
+            })
+        }
 
         if (streamId == ControlStreamId) {
           // must replace the KillSwitch when restarted
@@ -210,16 +279,28 @@ private[remote] class ArteryTcpTransport(
         }
       }
 
-      val maxRestarts = if (streamId == ControlStreamId) Int.MaxValue else 3
       // Restart of inner connection part important in control stream, since system messages
       // are buffered and resent from the outer SystemMessageDelivery stage. No maxRestarts limit for control
-      // stream. For message stream it's best effort retry a few times.
-      RestartFlow
-        .withBackoff[ByteString, ByteString](
-          RestartSettings(settings.Advanced.OutboundRestartBackoff, settings.Advanced.OutboundRestartBackoff * 5, 0.1)
-            .withMaxRestarts(maxRestarts, settings.Advanced.OutboundRestartBackoff))(flowFactory)
+      // stream. For message streams, keep retrying while the initial handshake is still in progress
+      // (bounded by OutboundHandshake's handshake-timeout) so buffered pre-startup messages are not lost
+      // prematurely; once handshake has completed, enforce best-effort retry of 3 times within backoff.
+      val baseRestartSettings =
+        RestartSettings(settings.Advanced.OutboundRestartBackoff, settings.Advanced.OutboundRestartBackoff * 5, 0.1)
+          .withMaxRestarts(Int.MaxValue, settings.Advanced.OutboundRestartBackoff)
+      val restartSettings =
+        if (streamId == ControlStreamId) baseRestartSettings
+        else
+          baseRestartSettings.withRestartOn {
+            case ArteryTransport.ShutdownSignal | PostHandshakeRestartsExhausted => false
+            case _                                                               => allowAttemptRestart(restartCount.get())
+          }
+      val restarted = RestartFlow
+        .withBackoff[ByteString, ByteString](restartSettings)(flowFactory)
         // silence "Restarting graph due to failure" logging by RestartFlow
         .addAttributes(Attributes.logLevels(onFailure = LogLevels.Off))
+
+      if (streamId == ControlStreamId) restarted
+      else restarted.recoverWithRetries(1, { case PostHandshakeRestartsExhausted => Source.empty })
 
     }
 
