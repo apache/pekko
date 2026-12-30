@@ -708,7 +708,7 @@ final class Sink[In, Mat](delegate: scaladsl.Sink[In, Mat]) extends Graph[SinkSh
    *
    * Use `Keep.right` for termination alone or `Keep.both` to retain the sink's result as well.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def watchTermination[M](
       matF: function.Function2[? >: Mat, ? >: CompletionStage[Done], ? <: M]): Sink[In, M] =

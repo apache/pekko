@@ -109,7 +109,7 @@ final class Sink[-In, +Mat](override val traversalBuilder: LinearTraversalBuilde
    *
    * Use `Keep.right` for termination alone or `Keep.both` to retain the sink's result as well.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def watchTermination[Mat2](matF: (Mat, Future[Done]) => Mat2): Sink[In, Mat2] =
     WatchedSink(this, matF)
