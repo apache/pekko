@@ -418,6 +418,8 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
     @volatile var preFinishPlaintextBeforeOverflow = 0
     private var requireApplicationRoomOnFinish = false
     @volatile var closeInboundOnNextUnwrap = false
+    // Like Bouncy Castle JSSE after a local handshake failure: CLOSED with the failure left for the next wrap.
+    @volatile var needWrapOnCloseInbound = false
     @volatile var handshakeRecordSize = Int.MaxValue
     @volatile var replayedInput: ByteString = _
     // Keep the scripted session's initial requirements independent of the JDK provider.
@@ -543,6 +545,7 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
         src.position(src.limit())
         inboundDone = true
         unwrapCount += 1
+        if (needWrapOnCloseInbound) handshakeStatus = NEED_WRAP
         return new SSLEngineResult(CLOSED, handshakeStatus, consumed, 0)
       }
       if (preFinishPlaintextBeforeOverflow > 0) {
@@ -747,62 +750,79 @@ abstract class TlsGraphStageBufferTestBase(config: Config) extends StreamSpec(co
 
 class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGraphStageDeferredCloseSpec.config) {
 
+  private def expectInputsCancelled(harness: DeferredCloseHarness, failure: Throwable, useLegacyActor: Boolean): Unit =
+    if (useLegacyActor) {
+      // The actor cancels its inputs without a cause.
+      harness.plainIn.expectCancellation()
+      harness.cipherIn.expectCancellation()
+    } else {
+      harness.plainIn.expectCancellationWithCause(failure)
+      harness.cipherIn.expectCancellationWithCause(failure)
+    }
+
   "TlsGraphStage deferred close handling" must {
 
-    "reset the delegated task budget between pumps" in {
-      assertAllStagesStopped {
-        val harness = newHarness(requestWrapOnSubsequentUnwrap = false)
-        harness.engine.pendingDelegatedTasks = 1024
-        finishInitialHandshake(harness)
-        harness.engine.delegatedTasksRun shouldBe 1024
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"reset the delegated task budget between pumps ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(requestWrapOnSubsequentUnwrap = false, useLegacyActor = useLegacyActor)
+          harness.engine.pendingDelegatedTasks = 1024
+          finishInitialHandshake(harness)
+          harness.engine.delegatedTasksRun shouldBe 1024
 
-        harness.engine.pendingDelegatedTasks = 1024
-        harness.cipherIn.sendNext(TlsRecord)
-        awaitAssert(harness.engine.delegatedTasksRun shouldBe 2048)
-        harness.engine.unwrapCount shouldBe 2
+          harness.engine.pendingDelegatedTasks = 1024
+          harness.cipherIn.sendNext(TlsRecord)
+          awaitAssert(harness.engine.delegatedTasksRun shouldBe 2048)
+          harness.engine.unwrapCount shouldBe 2
 
-        harness.plainOut.cancel()
-        harness.plainIn.expectCancellation()
-        harness.cipherIn.expectCancellation()
-        harness.cipherOut.expectComplete()
+          harness.plainOut.cancel()
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+          harness.cipherOut.expectComplete()
+        }
       }
     }
 
-    "fail without executing a delegated task beyond the pump limit" in {
-      assertAllStagesStopped {
-        val harness = newHarness()
-        harness.engine.pendingDelegatedTasks = 1025
-        harness.plainOut.request(1)
-        harness.cipherIn.sendNext(TlsRecord)
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"fail without executing a delegated task beyond the pump limit ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(useLegacyActor = useLegacyActor)
+          harness.engine.pendingDelegatedTasks = 1025
+          harness.plainOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
 
-        val failure = harness.plainOut.expectError()
-        failure shouldBe a[IllegalStateException]
-        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.plainIn.expectCancellationWithCause(failure)
-        harness.cipherIn.expectCancellationWithCause(failure)
-        harness.engine.delegatedTasksRun shouldBe 1024
-        harness.engine.wrapCalls shouldBe 0
+          val failure = harness.plainOut.expectError()
+          failure shouldBe a[IllegalStateException]
+          failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          expectInputsCancelled(harness, failure, useLegacyActor)
+          harness.engine.delegatedTasksRun shouldBe 1024
+          harness.engine.wrapCalls shouldBe 0
+        }
       }
     }
 
-    "count delegated tasks across consecutive engine operations in the same pump" in {
-      assertAllStagesStopped {
-        val harness = newHarness()
-        harness.engine.handshakeRecordSize = TlsRecord.size
-        harness.engine.delegatedTasksPerUnwrap = 600
-        harness.plainOut.request(1)
-        // One upstream element, replayed within the same pump after the first unwrap finishes the handshake.
-        harness.cipherIn.sendNext(TlsRecord ++ TlsRecord)
+    for (useLegacyActor <- List(false, true)) {
+      val engine = if (useLegacyActor) "legacy actor" else "graph stage"
+      s"count delegated tasks across consecutive engine operations in the same pump ($engine)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(useLegacyActor = useLegacyActor)
+          harness.engine.handshakeRecordSize = TlsRecord.size
+          harness.engine.delegatedTasksPerUnwrap = 600
+          harness.plainOut.request(1)
+          // One upstream element, replayed within the same pump after the first unwrap finishes the handshake.
+          harness.cipherIn.sendNext(TlsRecord ++ TlsRecord)
 
-        val failure = harness.plainOut.expectError()
-        failure shouldBe a[IllegalStateException]
-        failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
-        (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
-        harness.plainIn.expectCancellationWithCause(failure)
-        harness.cipherIn.expectCancellationWithCause(failure)
-        harness.engine.unwrapCount shouldBe 2
-        harness.engine.delegatedTasksRun shouldBe 1024
+          val failure = harness.plainOut.expectError()
+          failure shouldBe a[IllegalStateException]
+          failure.getMessage shouldBe "SSLEngine returned too many delegated tasks in one pump"
+          (harness.cipherOut.expectError() should be).theSameInstanceAs(failure)
+          expectInputsCancelled(harness, failure, useLegacyActor)
+          harness.engine.unwrapCount shouldBe 2
+          harness.engine.delegatedTasksRun shouldBe 1024
+        }
       }
     }
 
@@ -1318,6 +1338,123 @@ class TlsGraphStageDeferredCloseSpec extends TlsGraphStageBufferTestBase(TlsGrap
         harness.cipherOut.expectNext(CloseCiphertext)
         harness.cipherOut.expectComplete()
         harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+      }
+    }
+
+    for (alertOnFailure <- Seq(true, false)) {
+      s"fail plaintext output when a handshake failure is deferred from a CLOSED unwrap to the next wrap " +
+      s"(alertOnFailure=$alertOnFailure)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(wrapOnCloseInbound = alertOnFailure, sessionProtocol = "TLSv1.3")
+          val failure = new SSLException("certificate_unknown")
+          harness.engine.closeInboundOnNextUnwrap = true
+          harness.engine.needWrapOnCloseInbound = true
+          harness.engine.nextWrapFailure = failure
+
+          harness.plainOut.request(1)
+          harness.cipherOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
+
+          (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+          // An engine failure does not fail the transport, and a terminal alert is handed off to it.
+          if (alertOnFailure) harness.cipherOut.expectNext(CloseCiphertext)
+          harness.cipherOut.expectComplete()
+          (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+          harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          harness.engine.closeOutboundCalls shouldBe 0
+          harness.sessionVerified.isCompleted shouldBe false
+        }
+      }
+    }
+
+    "wait for ciphertext demand before reporting a handshake failure deferred from a CLOSED unwrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(sessionProtocol = "TLSv1.3")
+        val failure = new SSLException("certificate_unknown")
+        harness.engine.closeInboundOnNextUnwrap = true
+        harness.engine.needWrapOnCloseInbound = true
+        harness.engine.nextWrapFailure = failure
+
+        harness.plainOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+        awaitAssert(harness.engine.unwrapCount shouldBe 1)
+        // The outcome of the handshake is not known until the engine has wrapped, so neither
+        // plaintext side is settled yet.
+        harness.plainOut.expectNoMessage(100.millis)
+        harness.plainIn.expectNoMessage(100.millis)
+
+        harness.cipherOut.request(1)
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectComplete()
+        (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+      }
+    }
+
+    for (deferredFailure <- Seq(true, false)) {
+      s"settle a CLOSED unwrap during the handshake after plaintext output cancellation " +
+      s"(deferredFailure=$deferredFailure)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(sessionProtocol = "TLSv1.3")
+          val failure = new SSLException("certificate_unknown")
+          harness.engine.closeInboundOnNextUnwrap = true
+          harness.engine.needWrapOnCloseInbound = true
+          if (deferredFailure) harness.engine.nextWrapFailure = failure
+
+          harness.plainOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
+          awaitAssert(harness.engine.unwrapCount shouldBe 1)
+          // Cancelled while the wrap that settles the handshake waits for ciphertext demand.
+          harness.plainOut.cancel()
+          harness.cipherOut.request(1)
+
+          // Still an engine failure, or an orderly close: neither fails the transport nor stalls.
+          harness.cipherOut.expectComplete()
+          if (deferredFailure)
+            (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+          else harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        }
+      }
+    }
+
+    "fail plaintext output when a renegotiation failure is deferred from a CLOSED unwrap to the next wrap" in {
+      assertAllStagesStopped {
+        val harness = newHarness(requestWrapOnSubsequentUnwrap = false)
+        finishInitialHandshake(harness)
+        harness.cipherOut.request(1)
+        harness.plainIn.sendNext(NegotiateNewSession)
+        awaitAssert(harness.engine.handshakesStarted shouldBe 2)
+
+        val failure = new SSLException("handshake_failure")
+        harness.engine.closeInboundOnNextUnwrap = true
+        harness.engine.needWrapOnCloseInbound = true
+        harness.engine.nextWrapFailure = failure
+        harness.plainOut.request(1)
+        harness.cipherIn.sendNext(TlsRecord)
+
+        (harness.plainOut.expectError() should be).theSameInstanceAs(failure)
+        harness.cipherOut.expectComplete()
+        (harness.plainIn.expectCancellationWithCause[SSLException]() should be).theSameInstanceAs(failure)
+      }
+    }
+
+    for (wrapClose <- Seq(true, false)) {
+      s"complete when the peer closes during the initial handshake (wrapClose=$wrapClose)" in {
+        assertAllStagesStopped {
+          val harness = newHarness(wrapOnCloseInbound = wrapClose, sessionProtocol = "TLSv1.3")
+          harness.engine.closeInboundOnNextUnwrap = true
+          harness.engine.needWrapOnCloseInbound = true
+
+          harness.plainOut.request(1)
+          harness.cipherOut.request(1)
+          harness.cipherIn.sendNext(TlsRecord)
+
+          if (wrapClose) harness.cipherOut.expectNext(CloseCiphertext)
+          harness.cipherOut.expectComplete()
+          harness.plainOut.expectComplete()
+          harness.plainIn.expectCancellation()
+          harness.cipherIn.expectCancellation()
+        }
       }
     }
 
