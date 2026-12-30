@@ -381,6 +381,8 @@ import pekko.util.OptionVal
 
 /**
  * INTERNAL API
+ *
+ * @param maxSubstreams maximum number of active and remembered closed keys combined, or `-1` for no limit
  */
 @InternalApi private[pekko] final class GroupBy[T, K](
     val maxSubstreams: Int,
@@ -520,7 +522,7 @@ import pekko.util.OptionVal
           } else if (closedSubstreams.contains(key)) {
             // Skip an element for a substream that cannot be reopened.
             pull(in)
-          } else if (activeSubstreamsMap.size + closedSubstreams.size == maxSubstreams) {
+          } else if (maxSubstreams >= 0 && activeSubstreamsMap.size + closedSubstreams.size == maxSubstreams) {
             throw tooManySubstreamsOpenException
           } else runSubstream(key, elem)
         } catch {

@@ -2727,6 +2727,8 @@ trait FlowOps[+Out, +Mat] {
    *        With recreation enabled, only active keys count. If a new substream would exceed the limit,
    *        the supervision decider receives `TooManySubstreamsOpenException`. The default `Stop` fails
    *        the stream and active substreams. `Resume` drops that element and keeps the existing groups.
+   *        Pass `-1` for no limit. Memory use then grows with the number of keys: close substreams that are
+   *        no longer needed and enable recreation, so that the operator doesn't remember their keys.
    * @param f computes the key for each element
    * @param allowClosedSubstreamRecreation enables recreation of already closed substreams if elements with their
    *        corresponding keys arrive after completion
@@ -2735,6 +2737,7 @@ trait FlowOps[+Out, +Mat] {
       maxSubstreams: Int,
       f: Out => K,
       allowClosedSubstreamRecreation: Boolean): SubFlow[Out, Mat, Repr, Closed] = {
+    require(maxSubstreams >= -1, "maxSubstreams must not be negative, except for -1 (no limit)")
     val merge = new SubFlowImpl.MergeBack[Out, Repr] {
       override def apply[T](flow: Flow[Out, T, NotUsed], breadth: Int): Repr[T] =
         via(new GroupBy(maxSubstreams, f, allowClosedSubstreamRecreation))
@@ -2761,6 +2764,7 @@ trait FlowOps[+Out, +Mat] {
    *        If a new substream would exceed the limit, the supervision decider receives
    *        `TooManySubstreamsOpenException`. The default `Stop` fails the stream and active substreams.
    *        `Resume` drops that element and keeps the existing groups.
+   *        Pass `-1` for no limit. Memory use then grows with the number of keys, even if substreams close.
    * @see `groupBy`
    */
   def groupBy[K](maxSubstreams: Int, f: Out => K): SubFlow[Out, Mat, Repr, Closed] = groupBy(maxSubstreams, f, false)
