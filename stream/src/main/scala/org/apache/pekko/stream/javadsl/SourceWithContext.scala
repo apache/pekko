@@ -374,13 +374,13 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
    *
    * @since 2.0.0
    */
-  @deprecated("Use limit(long) instead.", since = "2.1.0")
+  @deprecated("Use limit(long) instead.", since = "2.2.0")
   def limit(max: Int): SourceWithContext[Out, Ctx, Mat] = limit(max.toLong)
 
   /**
    * Context-preserving variant of `limit(long)` on [[pekko.stream.javadsl.Source]].
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def limit(max: Long): SourceWithContext[Out, Ctx, Mat] =
     viaScala(_.limit(max))
