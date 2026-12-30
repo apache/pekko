@@ -357,6 +357,7 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
         }
       }
 
+      @tailrec
       private def tryPullNextSourceInQueue(): Unit = {
         // Drain any already-completed/empty or failed sources (materialized inlets, completed
         // futures, or settled pending futures) that became head after the previous head finished,
@@ -378,8 +379,15 @@ private[pekko] final class FlattenConcat[T, M](parallelism: Int)
               removeSource()
             }
           case src: InflightSource[T] @unchecked =>
-            if (isAvailable(out)) pushOut(src)
-            else src.tryPull()
+            if (!isAvailable(out)) src.tryPull()
+            else if (!src.hasNext && src.isClosed && !src.hasFailed) {
+              // A drained source: pushOut would remove it and come back here for the one after it,
+              // one stack frame deeper for every drained source in a row. Remove it and loop instead.
+              queue.dequeue()
+              if (!hasBeenPulled(in)) tryPull(in)
+              if (queue.nonEmpty) tryPullNextSourceInQueue()
+              else if (isClosed(in)) completeStage()
+            } else pushOut(src)
           case _ => // queue empty or unexpected: nothing to pull
         }
       }

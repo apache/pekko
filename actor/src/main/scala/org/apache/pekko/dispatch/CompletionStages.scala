@@ -18,11 +18,15 @@
 package org.apache.pekko.dispatch
 
 import java.util.Optional
+import java.util.concurrent.CompletableFuture.completedFuture
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{ CompletableFuture, CompletionStage, Executor }
 import java.util.function.{ BiConsumer, BiFunction }
 
+import scala.concurrent.ExecutionContext
+
 import org.apache.pekko
+import pekko.util.SerializedSuspendableExecutionContext
 
 /**
  * CompletionStages provides utilities for working with `CompletionStage`s.
@@ -54,20 +58,19 @@ object CompletionStages {
       stages: java.lang.Iterable[? <: CompletionStage[? <: T]],
       predicate: pekko.japi.function.Function[T, java.lang.Boolean]
   ): CompletionStage[Optional[T]] = {
-    def search(iterator: java.util.Iterator[? <: CompletionStage[? <: T]]): CompletionStage[Optional[T]] = {
-      if (iterator.hasNext) {
-        iterator.next().thenCompose { t =>
-          if (predicate.apply(t)) {
-            CompletableFuture.completedFuture(Optional.of(t))
-          } else {
-            search(iterator)
-          }
-        }
-      } else {
-        CompletableFuture.completedFuture(Optional.empty())
-      }
-    }
-    search(stages.iterator())
+    val iterator = stages.iterator()
+    // Reuse SerializedSuspendableExecutionContext to queue callbacks for completed stages without growing the stack.
+    // Each traversal schedules one callback at a time, so a specialized Executor could reduce queue allocations.
+    val executor = SerializedSuspendableExecutionContext(Int.MaxValue)(ExecutionContext.fromExecutor(_.run()))
+
+    def search(): CompletionStage[Optional[T]] =
+      if (!iterator.hasNext) completedFuture(Optional.empty())
+      else
+        iterator.next().thenComposeAsync(
+          t => if (predicate(t)) completedFuture(Optional.of(t)) else search(),
+          executor)
+
+    search()
   }
 
   /**
@@ -104,16 +107,16 @@ object CompletionStages {
 
   private def foldWithNext[T, R](
       iterator: java.util.Iterator[? <: CompletionStage[? <: T]],
-      previous: R,
+      zero: R,
       function: pekko.japi.function.Function2[R, T, R]): CompletionStage[R] = {
-    if (iterator.hasNext) {
-      iterator.next().thenCompose { t =>
-        val next = function.apply(previous, t)
-        foldWithNext[T, R](iterator, next, function)
-      }
-    } else {
-      CompletableFuture.completedFuture(previous)
-    }
+    // As in find, give each traversal its own queue so nested calls can make progress independently.
+    val executor = SerializedSuspendableExecutionContext(Int.MaxValue)(ExecutionContext.fromExecutor(_.run()))
+
+    def loop(previous: R): CompletionStage[R] =
+      if (!iterator.hasNext) completedFuture(previous)
+      else iterator.next().thenComposeAsync(t => loop(function(previous, t)), executor)
+
+    loop(zero)
   }
 
   /**
@@ -187,7 +190,7 @@ object CompletionStages {
   def sequence[T](
       stages: java.lang.Iterable[? <: CompletionStage[? <: T]],
       executor: Executor): CompletionStage[java.util.List[T]] = {
-    var result: CompletionStage[java.util.List[T]] = CompletableFuture.completedFuture(new java.util.ArrayList[T]())
+    var result: CompletionStage[java.util.List[T]] = completedFuture(new java.util.ArrayList[T]())
     val iterator = stages.iterator()
     while (iterator.hasNext) {
       result = combineNext[T](result, iterator.next(), executor)
@@ -210,7 +213,7 @@ object CompletionStages {
       input: java.lang.Iterable[T],
       function: pekko.japi.function.Function[T, CompletionStage[R]],
       executor: Executor): CompletionStage[java.util.List[R]] = {
-    var result: CompletionStage[java.util.List[R]] = CompletableFuture.completedFuture(new java.util.ArrayList[R]())
+    var result: CompletionStage[java.util.List[R]] = completedFuture(new java.util.ArrayList[R]())
     val iterator = input.iterator()
     while (iterator.hasNext) {
       result = combineNext[R](result, function.apply(iterator.next()), executor)

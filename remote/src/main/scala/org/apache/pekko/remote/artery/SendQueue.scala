@@ -13,6 +13,7 @@
 
 package org.apache.pekko.remote.artery
 
+import java.lang.invoke.VarHandle
 import java.util.Queue
 
 import scala.annotation.tailrec
@@ -176,6 +177,14 @@ private[remote] final class SendQueue[T](postStopAction: Vector[T] => Unit)
         if (q eq null) throw new IllegalStateException("offer not allowed before injecting the queue")
         val result = q.offer(message)
         if (result) {
+          // The stage sets `needWakeup`, and `postStop` sets `retired`, before polling the queue, and here the
+          // message is added to the queue before those are read, so that at least one side sees what the other
+          // did. That requires that the store of the message is not reordered with the reads that follow. The
+          // queue doesn't guarantee that: ManyToOneConcurrentArrayQueue stores the element with release
+          // semantics, which is not a barrier for a subsequent volatile read. Without the fence the read can
+          // overtake the store, the stage finds the queue empty and the producer finds that no wakeup is
+          // needed, and the message is stranded in the queue until the next message is offered.
+          VarHandle.fullFence()
           // Checked after the message was added to the queue. A stopped stage doesn't consume the message,
           // so it is passed to the postStopAction like the messages that were pending when the stage
           // stopped, instead of being accepted and left in the queue.
