@@ -28,7 +28,7 @@ import scala.util.{ Failure, Success }
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
-import pekko.NotUsed
+import pekko.{ Done, NotUsed }
 import pekko.pattern.FutureTimeoutSupport
 import pekko.stream._
 import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink }
@@ -38,6 +38,8 @@ import org.scalatest.time.{ Seconds, Span }
 
 class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
+    # A StackOverflowError in a stage has to fail the test: exiting the test JVM is not reported as a failure.
+    pekko.jvm-exit-on-fatal-error = off
   """) with ScriptedTest with FutureTimeoutSupport {
 
   // 100K-element tests need extra headroom, especially on JDK 25+ where
@@ -55,6 +57,23 @@ class FlowFlatMapConcatParallelismSpec extends StreamSpec("""
   val checkValues = List(1, 2, 4, 8, 16, 32, 64, 128)
 
   "A flatMapConcat" must {
+
+    "remove a long run of drained sources without growing the stack" in {
+      // Every source behind the first one is drained from the start, so once the first one is done
+      // they are all removed in one go: far more of them than the stack would hold one frame each.
+      val parallelism = 100000
+      val first = Promise[Int]()
+      val (allSourcesTaken, result) = Source(1 to parallelism)
+        .watchTermination(Keep.right)
+        .flatMapConcat(parallelism,
+          i => if (i == 1) Source.future(first.future) else Source.fromIterator(() => Iterator.empty[Int]))
+        .toMat(Sink.seq)(Keep.both)
+        .run()
+
+      allSourcesTaken.futureValue should ===(Done)
+      first.success(1)
+      result.futureValue should ===(Seq(1))
+    }
 
     for (i <- checkValues) {
       s"work with value presented sources with parallelism: $i" in {
