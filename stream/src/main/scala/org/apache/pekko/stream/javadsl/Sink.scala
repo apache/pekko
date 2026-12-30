@@ -242,7 +242,7 @@ object Sink {
    * try-with-resources, even after short-circuiting or an exception in the Java stream. Closing
    * cancels the upstream if it is still active.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def asJavaStream[T](): Sink[T, java.util.stream.Stream[T]] = scaladsl.Sink.asJavaStream[T]().asJava
 
