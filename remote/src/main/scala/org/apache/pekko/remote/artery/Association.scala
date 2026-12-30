@@ -13,6 +13,7 @@
 
 package org.apache.pekko.remote.artery
 
+import java.lang.invoke.VarHandle
 import java.net.ConnectException
 import java.util.Queue
 import java.util.concurrent.CountDownLatch
@@ -125,6 +126,10 @@ private[remote] object Association {
         if (s ne null) s.offer(message)
         else {
           val result = queue.offer(message)
+          // The reads that follow must not overtake the store of the message, otherwise the wakeup of the hand
+          // over can find the queue empty while the hand over isn't seen here, and the message is stranded in
+          // the queue. ManyToOneConcurrentArrayQueue stores it with release semantics, which allows that.
+          VarHandle.fullFence()
           // The message was offered directly to the queue. This wrapper may have been handed over or
           // replaced meanwhile, so follow the wrappers that replaced it. If one has been handed over,
           // its stage may already have found the queue empty and must be woken up. Otherwise the hand
