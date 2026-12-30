@@ -587,6 +587,17 @@ public class CompletionStagesTests {
     }
 
     @Test
+    public void testSequenceWithManyFailedStages() throws Exception {
+        // a failed stage is not read directly: each of these calls back while the callback is registered
+        final var failures = IntStream.range(0, 30_000).mapToObj(i -> new IllegalStateException("boom")).toList();
+        final var stages = failures.stream().map(CompletableFuture::<Integer>failedFuture).toList();
+
+        final var seen = failureSeenByDependent(CompletionStages.sequence(stages, null));
+        assertInstanceOf(CompletionException.class, seen);
+        assertSame(failures.get(0), seen.getCause());
+    }
+
+    @Test
     public void testSequenceCompletesItsResultOnTheExecutor() throws Exception {
         final var tasks = new ArrayDeque<Runnable>();
         final var stages = List.of(CompletableFuture.completedFuture(1), CompletableFuture.completedStage(2));

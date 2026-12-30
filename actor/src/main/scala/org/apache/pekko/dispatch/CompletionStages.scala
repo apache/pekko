@@ -99,13 +99,21 @@ object CompletionStages {
     case _                      => new CompletionException(ex)
   }
 
-  // A stage as something whose value can be read once it is known. A stage need not be a CompletableFuture, and
-  // one that is may still refuse to be read, like the one behind minimalCompletionStage: toCompletableFuture
-  // is what gives a future that can be read, and null stands for a stage that does not offer one.
-  private def toCompletableFuture[T](stage: CompletionStage[? <: T]): CompletableFuture[T] =
-    try stage.toCompletableFuture.asInstanceOf[CompletableFuture[T]]
+  // A stage as a future whose value can be read once it is known. A stage need not be a CompletableFuture, and
+  // one that is may still refuse to be read, like the one behind minimalCompletionStage, so the stage is asked
+  // for one. toCompletableFuture is optional: a stage that does not offer it gets a future that follows it.
+  private def toCompletableFuture[T](stage: CompletionStage[? <: T]): CompletableFuture[? <: T] =
+    try stage.toCompletableFuture
     catch {
-      case _: UnsupportedOperationException => null
+      case _: UnsupportedOperationException =>
+        val future = new CompletableFuture[T]()
+        val follow: BiConsumer[T, Throwable] = (value, failure) =>
+          failure match {
+            case null => future.complete(value)
+            case _    => future.completeExceptionally(failure)
+          }
+        stage.whenCompleteAsync(follow, SameThread)
+        future
     }
 
   /**
@@ -168,24 +176,17 @@ object CompletionStages {
       do {
         if (!stopped) {
           try {
-            if (awaited) {
-              val ex = failure
-              val v = value
-              failure = null
-              value = null.asInstanceOf[T]
-              if (ex ne null) onFailure(ex) else onValue(v)
-            }
+            if (awaited)
+              failure match {
+                case null => onValue(value)
+                case ex   => onFailure(ex)
+              }
             var waiting = false
             while (!stopped && !waiting) {
               if (!iterator.hasNext) onEnd()
               else {
-                val stage = iterator.next()
-                val future = toCompletableFuture[T](stage)
-                if (future eq null) {
-                  stage.whenCompleteAsync(this, SameThread)
-                  waiting = true
-                } else if (future.isDone && !future.isCompletedExceptionally)
-                  onValue(future.getNow(null.asInstanceOf[T]))
+                val future = toCompletableFuture[T](iterator.next())
+                if (future.isDone && !future.isCompletedExceptionally) onValue(future.join())
                 else {
                   // Also for a failed stage, which calls back at once: failures are handled in one place.
                   // A plain CompletableFuture runs the callback on the thread that completes it as it is,
@@ -216,60 +217,71 @@ object CompletionStages {
     override protected def onEnd(): Unit = complete(Optional.empty())
   }
 
-  /**
-   * `fold` starts with its zero as the accumulated value, `reduce` takes the value of the first stage for it.
-   */
   private final class FoldDriver[T, R](
       iterator: java.util.Iterator[? <: CompletionStage[? <: T]],
-      private var accumulated: R,
-      private var hasAccumulated: Boolean,
+      zero: R,
       function: pekko.japi.function.Function2[R, T, R])
       extends Driver[T, R](iterator) {
-    override protected def onValue(value: T): Unit =
-      if (hasAccumulated) accumulated = function(accumulated, value)
-      else {
-        accumulated = value.asInstanceOf[R]
-        hasAccumulated = true
-      }
+    private var accumulated = zero
 
-    override protected def onEnd(): Unit =
-      if (hasAccumulated) complete(accumulated)
-      else {
-        stop()
-        result.completeExceptionally(new NoSuchElementException("reduce of an empty iterable of CompletionStages"))
-      }
+    override protected def onValue(value: T): Unit = accumulated = function(accumulated, value)
+
+    override protected def onEnd(): Unit = complete(accumulated)
   }
 
   /**
-   * `slots` holds every stage of the call to begin with. Each stage is replaced by its value once that is
-   * known, so the same list ends up as the list of the results, which is why it is used with two element types.
-   * A failed stage does not end the call: the result is completed after the last stage, with the failure of the
-   * first failed stage in the order of the list.
+   * As `FoldDriver`, but starting from the value of the first stage, which there has to be.
    */
-  private final class SequenceDriver[T](slots: java.util.ArrayList[CompletionStage[? <: T]], executor: Executor)
-      extends Driver[T, java.util.List[T]](slots.iterator())
+  private final class ReduceDriver[T, R >: T](
+      iterator: java.util.Iterator[? <: CompletionStage[? <: T]],
+      function: pekko.japi.function.Function2[R, T, R])
+      extends Driver[T, R](iterator) {
+    private var accumulated: R = _
+    private var isEmpty = true
+
+    override protected def onValue(value: T): Unit =
+      if (isEmpty) {
+        accumulated = value
+        isEmpty = false
+      } else accumulated = function(accumulated, value)
+
+    override protected def onEnd(): Unit =
+      if (isEmpty) {
+        stop()
+        result.completeExceptionally(new NoSuchElementException("reduce of an empty iterable of CompletionStages"))
+      } else complete(accumulated)
+  }
+
+  /**
+   * A failed stage does not end the call: the result is completed after the last stage, with the failure of the
+   * first failed stage in the order of the stages. With an executor, it is the executor that completes it.
+   */
+  private final class SequenceDriver[T](
+      stages: java.util.List[CompletionStage[? <: T]],
+      executor: Option[Executor])
+      extends Driver[T, java.util.List[T]](stages.iterator())
       with Runnable {
-    private var index = 0
-    private var firstFailure: Throwable = _
+    private val results = new java.util.ArrayList[T](stages.size)
+    private var firstFailure: Option[Throwable] = None
 
-    override protected def onValue(value: T): Unit = {
-      slots.asInstanceOf[java.util.ArrayList[T]].set(index, value)
-      index += 1
-    }
+    override protected def onValue(value: T): Unit = results.add(value)
 
-    override protected def onFailure(ex: Throwable): Unit = {
-      if (firstFailure eq null) firstFailure = ex
-      index += 1
-    }
+    override protected def onFailure(ex: Throwable): Unit =
+      if (firstFailure.isEmpty) firstFailure = Some(ex)
 
     override protected def onEnd(): Unit = {
       stop()
-      if (executor eq null) run() else executor.execute(this)
+      executor match {
+        case Some(completer) => completer.execute(this)
+        case None            => run()
+      }
     }
 
     override def run(): Unit =
-      if (firstFailure eq null) result.complete(slots.asInstanceOf[java.util.List[T]])
-      else result.completeExceptionally(completionException(firstFailure))
+      firstFailure match {
+        case Some(ex) => result.completeExceptionally(completionException(ex))
+        case None     => result.complete(results)
+      }
   }
 
   /**
@@ -286,7 +298,7 @@ object CompletionStages {
       zero: R,
       stages: java.lang.Iterable[? <: CompletionStage[? <: T]],
       function: pekko.japi.function.Function2[R, T, R]): CompletionStage[R] =
-    new FoldDriver[T, R](stages.iterator(), zero, true, function).start()
+    new FoldDriver[T, R](stages.iterator(), zero, function).start()
 
   /**
    * Reduce the results of the given stages using the given associative function.
@@ -302,19 +314,20 @@ object CompletionStages {
   def reduce[T <: AnyRef, R >: T](
       stages: java.lang.Iterable[? <: CompletionStage[? <: T]],
       function: pekko.japi.function.Function2[R, T, R]): CompletionStage[R] =
-    new FoldDriver[T, R](stages.iterator(), null.asInstanceOf[R], false, function).start()
+    new ReduceDriver[T, R](stages.iterator(), function).start()
 
-  private def newSlots[T](input: java.lang.Iterable[?]): java.util.ArrayList[CompletionStage[? <: T]] =
+  // sized for the input where that is known, so that taking the stages does not copy the list as it grows
+  private def newStageList[T](input: java.lang.Iterable[?]): java.util.ArrayList[CompletionStage[? <: T]] =
     input match {
       case collection: java.util.Collection[?] => new java.util.ArrayList(collection.size)
       case _                                   => new java.util.ArrayList()
     }
 
-  private def sequenceSlots[T](
-      slots: java.util.ArrayList[CompletionStage[? <: T]],
+  private def sequenceStages[T](
+      stages: java.util.List[CompletionStage[? <: T]],
       executor: Executor): CompletionStage[java.util.List[T]] =
-    if (slots.isEmpty) completedFuture(new java.util.ArrayList[T]())
-    else new SequenceDriver[T](slots, executor).start()
+    if (stages.isEmpty) completedFuture(new java.util.ArrayList[T]())
+    else new SequenceDriver[T](stages, Option(executor)).start()
 
   /**
    * Transform a `java.lang.Iterable` of `CompletionStage`s into a single `CompletionStage` with a `java.util.List`
@@ -329,12 +342,9 @@ object CompletionStages {
   def sequence[T](
       stages: java.lang.Iterable[? <: CompletionStage[? <: T]],
       executor: Executor): CompletionStage[java.util.List[T]] = {
-    val slots = newSlots[T](stages)
-    val iterator = stages.iterator()
-    while (iterator.hasNext) {
-      slots.add(Objects.requireNonNull(iterator.next()))
-    }
-    sequenceSlots(slots, executor)
+    val taken = newStageList[T](stages)
+    stages.forEach(stage => taken.add(Objects.requireNonNull(stage)))
+    sequenceStages(taken, executor)
   }
 
   /**
@@ -352,12 +362,9 @@ object CompletionStages {
       input: java.lang.Iterable[T],
       function: pekko.japi.function.Function[T, CompletionStage[R]],
       executor: Executor): CompletionStage[java.util.List[R]] = {
-    val slots = newSlots[R](input)
-    val iterator = input.iterator()
-    while (iterator.hasNext) {
-      slots.add(Objects.requireNonNull(function.apply(iterator.next())))
-    }
-    sequenceSlots(slots, executor)
+    val stages = newStageList[R](input)
+    input.forEach(element => stages.add(Objects.requireNonNull(function(element))))
+    sequenceStages(stages, executor)
   }
 
 }
