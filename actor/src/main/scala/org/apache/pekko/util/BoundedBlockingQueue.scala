@@ -222,7 +222,7 @@ class BoundedBlockingQueue[E <: AnyRef](val maxCapacity: Int, private val backin
     try {
       if (backing.removeAll(c)) {
         val sz = backing.size()
-        if (sz < maxCapacity) notFull.signal()
+        if (sz < maxCapacity) notFull.signalAll()
         if (sz > 0) notEmpty.signal()
         true
       } else false
@@ -234,7 +234,7 @@ class BoundedBlockingQueue[E <: AnyRef](val maxCapacity: Int, private val backin
     try {
       if (backing.retainAll(c)) {
         val sz = backing.size()
-        if (sz < maxCapacity) notFull.signal()
+        if (sz < maxCapacity) notFull.signalAll()
         if (sz > 0) notEmpty.signal()
         true
       } else false
