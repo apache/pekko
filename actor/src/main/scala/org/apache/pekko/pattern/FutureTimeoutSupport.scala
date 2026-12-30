@@ -78,8 +78,8 @@ trait FutureTimeoutSupport {
           try {
             val future = value
             future.handle[Unit]((t: T, ex: Throwable) => {
-              if (t != null) p.complete(t)
               if (ex ne null) p.completeExceptionally(ex)
+              else p.complete(t)
             })
           } catch {
             case NonFatal(ex) => p.completeExceptionally(ex)

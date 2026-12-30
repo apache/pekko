@@ -18,12 +18,13 @@
 package org.apache.pekko.cluster.sharding
 
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import com.typesafe.config.ConfigFactory
 
 import org.apache.pekko
-import pekko.actor.{ Actor, ActorIdentity, ActorRef, Identify, PoisonPill, Props }
+import pekko.actor.{ Actor, ActorIdentity, ActorRef, DeadLetter, Dropped, Identify, PoisonPill, Props }
 import pekko.cluster.Cluster
 import pekko.cluster.ClusterEvent
 import pekko.cluster.MemberStatus
@@ -33,7 +34,8 @@ import pekko.cluster.sharding.ShardRegion.{ ShardId, ShardInitialized }
 import pekko.cluster.sharding.internal.{
   RememberEntitiesCoordinatorStore,
   RememberEntitiesProvider,
-  RememberEntitiesShardStore
+  RememberEntitiesShardStore,
+  RememberEntityStarterManager
 }
 import pekko.coordination.lease.{ LeaseUsageSettings, TestLease, TestLeaseExt }
 import pekko.testkit.{ EventFilter, PekkoSpec, TestProbe, WithLogCapturing }
@@ -261,6 +263,66 @@ class ShardHandoffCoordinationSpec extends PekkoSpec(ShardHandoffCoordinationSpe
       parentProbe.expectNoMessage(200.millis)
       starterProbe.expectNoMessage(200.millis)
       system.stop(parent)
+    }
+
+    "leave remembered entities to the replacement when the store replies after handoff" in {
+      val typeName = nextTypeName("late-remembered")
+      val leaseName = s"lease-$typeName"
+      val settings = settingsWith("remember-entities = on\nwaiting-for-state-timeout = 30s\nhandoff-timeout = 30s")
+        .withLeaseSettings(new LeaseUsageSettings("test-lease", 2.seconds).withLeaseName(leaseName))
+      val remembered = RememberEntitiesShardStore.RememberedEntities(Set("1", "2"))
+      val storeProbe = TestProbe()
+      val starterProbe = TestProbe()
+      val parentProbe = TestProbe()
+
+      def startShard(): ActorRef =
+        parentProbe.childActorOf(
+          Shard.props(
+            typeName = typeName,
+            shardId = "1",
+            entityProps = _ => Props(new ControlledStopEntity(TestProbe().ref)),
+            settings = settings,
+            extractEntityId = extractEntityId,
+            extractShardId = extractShardId,
+            handOffStopMessage = PoisonPill,
+            rememberEntitiesProvider = Some(new TestRememberProvider(storeProbe.ref)),
+            rememberEntityStarterManager = starterProbe.ref))
+
+      val shard = startShard()
+      val termProbe = TestProbe()
+      termProbe.watch(shard)
+      val lease = awaitAssert(testLeaseExt.getTestLease(s"$leaseName-1"))
+      lease.initialPromise.success(true)
+      val store = storeProbe.expectMsgType[ActorRef]
+
+      // keep the shard running after the handoff, so that the late reply reaches it
+      val released = Promise[Boolean]()
+      lease.setNextReleaseResult(released.future)
+      val worker = TestProbe()
+      shard.tell(HandOff("1"), worker.ref)
+      worker.expectMsg(ShardStopped("1"))
+
+      val deadLetterProbe = TestProbe()
+      system.eventStream.subscribe(deadLetterProbe.ref, classOf[DeadLetter])
+      try {
+        shard.tell(remembered, store)
+        deadLetterProbe.fishForMessage() {
+          case DeadLetter(Dropped(message, _, _, recipient), _, _) => message == remembered && recipient == shard
+          case _: DeadLetter                                       => false
+        }
+      } finally system.eventStream.unsubscribe(deadLetterProbe.ref)
+      starterProbe.expectNoMessage(100.millis)
+      parentProbe.expectNoMessage(100.millis)
+
+      released.success(true)
+      termProbe.expectTerminated(shard)
+
+      val replacement = startShard()
+      val replacementStore = storeProbe.expectMsgType[ActorRef]
+      replacement.tell(remembered, replacementStore)
+      starterProbe.expectMsg(RememberEntityStarterManager.StartEntities(replacement, "1", Set("1", "2")))
+      parentProbe.expectMsg(ShardInitialized("1"))
+      system.stop(replacement)
     }
 
     "stop immediately on LeaseLost while HandOffStopper is active" in {
