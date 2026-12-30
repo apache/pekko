@@ -144,7 +144,7 @@ final class SourceWithContext[+Out, +Ctx, +Mat] private[stream] (delegate: Sourc
   /**
    * Adds attributes to this graph while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def addAttributes(attr: Attributes): SourceWithContext[Out, Ctx, Mat] =
     super.addAttributes(attr).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
@@ -152,7 +152,7 @@ final class SourceWithContext[+Out, +Ctx, +Mat] private[stream] (delegate: Sourc
   /**
    * Adds a name while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def named(name: String): SourceWithContext[Out, Ctx, Mat] =
     super.named(name).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
@@ -160,7 +160,7 @@ final class SourceWithContext[+Out, +Ctx, +Mat] private[stream] (delegate: Sourc
   /**
    * Adds an asynchronous boundary while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def async: SourceWithContext[Out, Ctx, Mat] =
     super.async.asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
@@ -168,7 +168,7 @@ final class SourceWithContext[+Out, +Ctx, +Mat] private[stream] (delegate: Sourc
   /**
    * Adds an asynchronous boundary on the given dispatcher while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def async(dispatcher: String): SourceWithContext[Out, Ctx, Mat] =
     super.async(dispatcher).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]
@@ -176,7 +176,7 @@ final class SourceWithContext[+Out, +Ctx, +Mat] private[stream] (delegate: Sourc
   /**
    * Adds an asynchronous boundary with the given dispatcher and input buffer size while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def async(dispatcher: String, inputBufferSize: Int): SourceWithContext[Out, Ctx, Mat] =
     super.async(dispatcher, inputBufferSize).asInstanceOf[SourceWithContext[Out, Ctx, Mat]]

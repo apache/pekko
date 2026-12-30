@@ -144,7 +144,7 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   /**
    * Adds attributes to this graph while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def addAttributes(attr: Attributes): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
     new FlowWithContext(delegate.addAttributes(attr))
@@ -152,7 +152,7 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   /**
    * Adds a name while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def named(name: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
     new FlowWithContext(delegate.named(name))
@@ -160,7 +160,7 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   /**
    * Adds an asynchronous boundary while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def async: FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
     new FlowWithContext(delegate.async)
@@ -168,7 +168,7 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   /**
    * Adds an asynchronous boundary on the given dispatcher while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def async(dispatcher: String): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
     new FlowWithContext(delegate.async(dispatcher))
@@ -176,7 +176,7 @@ final class FlowWithContext[In, CtxIn, Out, CtxOut, +Mat](
   /**
    * Adds an asynchronous boundary with the given dispatcher and input buffer size while retaining the context DSL.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   override def async(dispatcher: String, inputBufferSize: Int): FlowWithContext[In, CtxIn, Out, CtxOut, Mat] =
     new FlowWithContext(delegate.async(dispatcher, inputBufferSize))
