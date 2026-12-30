@@ -185,7 +185,7 @@ trait FlowWithContextOps[+Out, +Ctx, +Mat] {
    * The `parallelism` window includes waiting inputs and completed results. Both limits must be positive
    * and `perPartitionConcurrency` must not exceed `parallelism`.
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def mapAsyncPartitioned[Out2, P](parallelism: Int, perPartitionConcurrency: Int)(
       partitioner: Out => P)(
