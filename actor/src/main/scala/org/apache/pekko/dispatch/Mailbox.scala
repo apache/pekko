@@ -1034,8 +1034,10 @@ object BoundedControlAwareMailbox {
         try {
           var stop = false
           while (size.get() == capacity && !stop) {
-            remaining = notFull.awaitNanos(remaining)
-            stop = remaining <= 0
+            if (pushTimeOut.length >= 0) {
+              remaining = notFull.awaitNanos(remaining)
+              stop = remaining <= 0
+            } else notFull.await()
           }
 
           if (stop) {

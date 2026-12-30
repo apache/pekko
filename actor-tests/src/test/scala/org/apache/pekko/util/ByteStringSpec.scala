@@ -2718,6 +2718,100 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       bssTR.takeRight(3) should ===(ByteString("bcd"))
     }
 
+    "have takeRight behaviour that matches Vector for extreme values" in {
+      val byteStrings = Seq[(String, ByteString)](
+        "empty" -> ByteString.empty,
+        "compact" -> ByteString1C.fromString("abcd"),
+        "sliced" -> ByteString1.fromString("xabcdx").drop(1).dropRight(1),
+        "two fragments" -> (ByteString("ab") ++ ByteString("cd")),
+        "three fragments" -> (ByteString("a") ++ ByteString("bc") ++ ByteString("d")))
+      val counts = (Int.MinValue to Int.MinValue + 6) ++ (-1 to 5) ++ (Int.MaxValue - 1 to Int.MaxValue)
+
+      for {
+        (name, bytes) <- byteStrings
+        n <- counts
+      } withClue(s"$name, n=$n: ") {
+        bytes.takeRight(n).toVector should ===(bytes.toVector.takeRight(n))
+      }
+    }
+
+    "bound the offset and length passed to fromArrayUnsafe like fromArray" in {
+      val array = Array[Byte](1, 2, 3, 4)
+      val arguments = Seq(Int.MinValue, -1, 0, 1, 3, 4, 5, Int.MaxValue)
+      for (offset <- arguments; length <- arguments) withClue(s"offset=$offset, length=$length: ") {
+        val unsafe = ByteString.fromArrayUnsafe(array, offset, length)
+        unsafe should ===(ByteString.fromArray(array, offset, length))
+        unsafe.toVector should ===(ByteString.fromArray(array, offset, length).toVector)
+      }
+    }
+
+    "reject a putLongPart size that does not fit in a Long" in {
+      for (byteOrder <- Seq(ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN); n <- Seq(Int.MinValue, -1, 9, Int.MaxValue))
+        withClue(s"$byteOrder, n=$n: ") {
+          val builder = ByteString.newBuilder.putByte(1).putByte(2)
+          an[IllegalArgumentException] should be thrownBy builder.putLongPart(5L, n)(byteOrder)
+          // the rejected call does not change the builder
+          builder.putLongPart(5L, 0)(byteOrder).result() should ===(ByteString(1, 2))
+        }
+    }
+
+    "ignore empty arrays passed to putByteArrayUnsafe" in {
+      val empty = Array.emptyByteArray
+      val builder = ByteString.newBuilder
+      builder.putByteArrayUnsafe(empty).putByteArrayUnsafe(Array[Byte](1)).putByteArrayUnsafe(empty)
+        .putByteArrayUnsafe(Array[Byte](2))
+      builder.result() should ===(ByteString(1, 2))
+      ByteString.newBuilder.putByteArrayUnsafe(empty).result() should ===(ByteString.empty)
+    }
+
+    "grow the buffer of a builder without Int overflow" in {
+      ByteStringBuilder.newCapacity(0, 1) should ===(16)
+      ByteStringBuilder.newCapacity(16, 17) should ===(32)
+      ByteStringBuilder.newCapacity(16, 100) should ===(128)
+
+      val oneGiB = 1 << 30
+      val maxCapacity = Int.MaxValue - 8
+      ByteStringBuilder.newCapacity(oneGiB / 2, oneGiB) should ===(oneGiB)
+      ByteStringBuilder.newCapacity(16, oneGiB + 1) should ===(maxCapacity)
+      ByteStringBuilder.newCapacity(oneGiB, oneGiB + 1) should ===(maxCapacity)
+      ByteStringBuilder.newCapacity(maxCapacity, Int.MaxValue) should ===(Int.MaxValue)
+    }
+
+    // the bytes 1 to 4 in every layout, where the sliced layouts have a 9 before and after each slice
+    def oneToFour: Seq[(String, ByteString)] = {
+      def sliced(bytes: Byte*): ByteString = ByteString((9.toByte +: bytes :+ 9.toByte).toArray).drop(1).dropRight(1)
+      Seq(
+        "compact" -> ByteString1C(Array[Byte](1, 2, 3, 4)),
+        "sliced" -> sliced(1, 2, 3, 4),
+        "two fragments" -> (ByteString(1, 2) ++ ByteString(3, 4)),
+        "two sliced fragments" -> (sliced(1, 2) ++ sliced(3, 4)),
+        "three fragments" -> (ByteString(1) ++ ByteString(2, 3) ++ ByteString(4)),
+        "three sliced fragments" -> (sliced(1) ++ sliced(2, 3) ++ sliced(4)))
+    }
+
+    "treat a negative offset as 0 in startsWith" in {
+      val prefixes = Seq[Vector[Byte]](
+        Vector(1), Vector(1, 2, 3), Vector(1, 2, 3, 4), Vector(2), Vector(9), Vector(9, 1), Vector(1, 2, 3, 4, 9),
+        Vector(9, 1, 2, 3, 4, 9))
+      for ((name, bytes) <- oneToFour; prefix <- prefixes; offset <- Seq(Int.MinValue, -2, -1, 0, 1))
+        withClue(s"$name, prefix=$prefix, offset=$offset: ") {
+          val expected = bytes.toVector.startsWith(prefix, offset)
+          bytes.startsWith(prefix.toArray, offset) should ===(expected)
+          bytes.startsWith(prefix, offset) should ===(expected)
+          bytes.startsWith(ByteString(prefix.toArray), offset) should ===(expected)
+        }
+    }
+
+    "treat a negative offset as 0 in copyToBuffer" in {
+      for ((name, bytes) <- oneToFour; offset <- Seq(Int.MinValue, -2, -1, 0); capacity <- Seq(2, 4, 6))
+        withClue(s"$name, offset=$offset, capacity=$capacity: ") {
+          val buffer = ByteBuffer.allocate(capacity)
+          bytes.copyToBuffer(buffer, offset) should ===(math.min(capacity, 4))
+          buffer.flip()
+          ByteString(buffer) should ===(ByteString(1, 2, 3, 4).take(capacity))
+        }
+    }
+
     "throw IndexOutOfBoundsException when apply is called with an out-of-bounds index" in {
       val bs1C = ByteString1C(Array[Byte](1, 2, 3))
       an[IndexOutOfBoundsException] should be thrownBy bs1C(-1)
