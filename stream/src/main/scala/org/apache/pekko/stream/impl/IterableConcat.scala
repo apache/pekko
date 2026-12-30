@@ -67,14 +67,7 @@ private[pekko] final class IterableConcat[E](createIterator: () => Iterator[E]) 
       private def tryPushNextOrComplete(): Unit =
         try {
           if (currentIterator eq null) currentIterator = createIterator()
-          if (currentIterator.hasNext) {
-            if (isAvailable(out)) {
-              push(out, currentIterator.next())
-              if (!currentIterator.hasNext) completeStage()
-            }
-          } else {
-            completeStage()
-          }
+          pushNextOrComplete()
         } catch {
           case NonFatal(ex) =>
             if (currentIterator eq null) handleIteratorCreationFailure(ex)
@@ -87,19 +80,32 @@ private[pekko] final class IterableConcat[E](createIterator: () => Iterator[E]) 
         case Supervision.Restart =>
           try {
             currentIterator = createIterator()
-            tryPushNextOrComplete()
+            pushNextOrComplete()
           } catch {
             case NonFatal(restartEx) => failStage(restartEx)
           }
       }
 
+      // As in `IteratorSource`, the attempt that follows a Resume or a Restart is not supervised again:
+      // if it throws as well, the stage fails. Supervising it would retry from within the failure handling,
+      // one stack frame deeper for every failure in a row, and without end for an iterator that always throws.
       private def handleIteratorFailure(ex: Throwable): Unit = decider(ex) match {
         case Supervision.Stop    => failStage(ex)
-        case Supervision.Resume  => tryPushNextOrComplete()
+        case Supervision.Resume  => pushNextOrComplete()
         case Supervision.Restart =>
           currentIterator = createIterator()
-          tryPushNextOrComplete()
+          pushNextOrComplete()
       }
+
+      private def pushNextOrComplete(): Unit =
+        if (currentIterator.hasNext) {
+          if (isAvailable(out)) {
+            push(out, currentIterator.next())
+            if (!currentIterator.hasNext) completeStage()
+          }
+        } else {
+          completeStage()
+        }
 
       setHandlers(in, out, this)
     }

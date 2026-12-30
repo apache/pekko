@@ -211,10 +211,11 @@ import pekko.util.ByteString
       private def nextPhase(next: Int): Unit = {
         if (phase == PeerClosePhase && next != PeerClosePhase) cancelTimer(PeerCloseTimer)
         phase = next.toByte
-        if (next == PeerClosePhase || next == FlushingOutboundPhase) {
-          // These phases write only TLS protocol output, not application messages.
+        // These phases write only TLS protocol output, not application messages. A flush that was not
+        // started by a local write close may still fail the handshake, so keep the plaintext input
+        // until then for it to be cancelled with that failure.
+        if (next == PeerClosePhase || (next == FlushingOutboundPhase && outboundCloseStarted))
           userInput.stopForProtocolClose()
-        }
       }
 
       private def phaseExecutable: Boolean =
@@ -264,9 +265,23 @@ import pekko.util.ByteString
             if (continue) doOutbound(isInboundClosed = false)
 
           case FlushingOutboundPhase =>
-            // Do not turn a provider failure into successful completion while closing.
-            // The pump reports the original failure without attempting another wrap.
-            doWrap()
+            if (!outboundCloseStarted) {
+              // Entered from a CLOSED unwrap during a handshake, whether or not the plaintext output is
+              // still open. A failure that the provider deferred to this wrap is an engine failure:
+              // fail the plaintext output and hand off any terminal alert.
+              try doWrap()
+              catch {
+                case ex: SSLException => failTlsFromEngine(ex)
+              }
+              // The engine may also have nothing more to write, which leaves an orderly peer close.
+              if (phase == FlushingOutboundPhase && engine.isInboundDone &&
+                lastHandshakeStatus != NEED_WRAP && !engine.isOutboundDone)
+                finishLocalWriteClose()
+            } else {
+              // Do not turn a provider failure into successful completion while closing.
+              // The pump reports the original failure without attempting another wrap.
+              doWrap()
+            }
 
           case PeerClosePhase =>
             if (inboundEofWithoutClose)
@@ -382,7 +397,9 @@ import pekko.util.ByteString
         transportInput.isCancelled || engine.isInboundDone
 
       private def pullInputs(): Unit = {
-        userInput.pullIfNeeded(!userInBufferHasRemaining)
+        // No plaintext is wrapped while a close during a handshake is being settled.
+        if (!(phase == FlushingOutboundPhase && engine.isInboundDone))
+          userInput.pullIfNeeded(!userInBufferHasRemaining)
         // Cancelling a coupled TCP read side before close_notify is written can close both directions.
         if (!((phase == PeerClosePhase || phase == FlushingOutboundPhase) && engine.isInboundDone))
           transportInput.pullIfNeeded(transportInput.isEmpty)
@@ -670,8 +687,15 @@ import pekko.util.ByteString
 
           case CLOSED =>
             if (sessionEstablished) flushToUser() else userOutBuffer.clear()
-            // A TLS 1.3 close_notify only closes the inbound direction, so keep draining accepted plaintext.
-            if (phase.toInt != InboundClosedPhase || engine.isOutboundDone || !drainingAcceptedUserInput)
+            if ((stateBits & PlainDataAllowedFlag) == 0 && lastHandshakeStatus == NEED_WRAP &&
+              !engine.isOutboundDone && !transportOutput.isClosed) {
+              // A handshake ended without a new session and the engine has output of its own. A provider
+              // can report a local handshake failure as CLOSED and throw it from the next wrap, so this is
+              // not yet known to be an orderly close: wrap before settling the plaintext output.
+              if (transportOutBuffer.position() > 0) flushToTransport()
+              nextPhase(FlushingOutboundPhase)
+            } else if (phase.toInt != InboundClosedPhase || engine.isOutboundDone || !drainingAcceptedUserInput)
+              // A TLS 1.3 close_notify only closes the inbound direction, so keep draining accepted plaintext.
               finishLocalWriteClose()
 
           case BUFFER_UNDERFLOW =>

@@ -16,6 +16,7 @@ package org.apache.pekko.remote.artery
 import java.util.Queue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.concurrent.Await
 import scala.concurrent.Future
@@ -26,12 +27,15 @@ import org.agrona.concurrent.ManyToOneConcurrentArrayQueue
 import org.apache.pekko
 import pekko.actor.Actor
 import pekko.actor.Props
+import pekko.stream.KillSwitches
 import pekko.stream.scaladsl.Keep
+import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.ImplicitSender
 import pekko.testkit.PekkoSpec
+import pekko.testkit.TestDuration
 import pekko.testkit.TestProbe
 
 object SendQueueSpec {
@@ -152,6 +156,44 @@ class SendQueueSpec extends PekkoSpec("""
       }
 
       downstream.cancel()
+    }
+
+    "not lose the wakeup for a message that is offered while the stage finds the queue empty" in {
+      // Every offer is made around the time that the stage finds the queue empty after the previous
+      // message and asks for a wakeup. The stage must see the message or the producer must see the
+      // request for a wakeup, the message is stranded in the queue when both miss.
+      val queue = createQueue[Integer](128)
+      val received = new AtomicLong
+      val ((sendQueue, killSwitch), done) = Source
+        .fromGraph(new SendQueue[Integer](sendToDeadLetters))
+        .viaMat(KillSwitches.single)(Keep.both)
+        .toMat(Sink.foreach(_ => received.incrementAndGet()))(Keep.both)
+        .run()
+      sendQueue.inject(queue)
+
+      val timeout = 10.seconds.dilated
+      val message = Integer.valueOf(1)
+      var round = 1L
+      while (round <= 500000L) {
+        if (!sendQueue.offer(message))
+          fail(s"offer failed at round $round")
+        val deadline = System.nanoTime() + timeout.toNanos
+        while (received.get() != round) {
+          if (System.nanoTime() - deadline > 0)
+            fail(s"message of round $round was not delivered within $timeout, the wakeup was lost")
+          Thread.onSpinWait()
+        }
+        // vary when the next message is offered, relative to the stage finding the queue empty
+        var spin = round & 31
+        while (spin > 0) {
+          Thread.onSpinWait()
+          spin -= 1
+        }
+        round += 1
+      }
+
+      killSwitch.shutdown()
+      Await.result(done, remainingOrDefault)
     }
 
     "support multiple producers" in {
