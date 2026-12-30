@@ -931,7 +931,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * '''Cancels when''' downstream cancels
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def gather[T](create: function.Creator[? <: javadsl.Gatherer[Out, T]]): javadsl.Flow[In, T, Mat] =
     new Flow(delegate.gather(Gatherers.toScala(create)))

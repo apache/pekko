@@ -380,7 +380,7 @@ final class SubSource[Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def gather[T](create: function.Creator[? <: javadsl.Gatherer[Out, T]]): javadsl.SubSource[T, Mat] =
     new SubSource(delegate.gather(Gatherers.toScala(create)))

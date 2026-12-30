@@ -389,7 +389,7 @@ final class SubFlow[In, Out, Mat](
    *
    * '''Cancels when''' downstream cancels
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def gather[T](create: function.Creator[? <: javadsl.Gatherer[Out, T]]): javadsl.SubFlow[In, T, Mat] =
     new SubFlow(delegate.gather(Gatherers.toScala(create)))

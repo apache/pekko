@@ -1299,7 +1299,7 @@ trait FlowOps[+Out, +Mat] {
    *
    * '''Cancels when''' downstream cancels
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def gather[T](create: () => Gatherer[Out, T]): Repr[T] =
     via(new Gather[Out, T](create))

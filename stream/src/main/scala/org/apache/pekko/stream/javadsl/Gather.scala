@@ -29,7 +29,7 @@ import org.apache.pekko.stream.scaladsl
  * The collector is only valid while the current [[Gatherer]] callback is running.
  * Emitted elements MUST NOT be `null`.
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 @DoNotInherit
 trait GatherCollector[-Out] extends function.Procedure[Out] {
@@ -44,7 +44,7 @@ trait GatherCollector[-Out] extends function.Procedure[Out] {
  * A new gatherer instance is created for each materialization and on each supervision restart.
  * It can keep mutable state in fields or via captured variables.
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 @FunctionalInterface
 trait Gatherer[-In, Out] extends function.Procedure2[In, GatherCollector[Out]] {
@@ -63,7 +63,7 @@ trait Gatherer[-In, Out] extends function.Procedure2[In, GatherCollector[Out]] {
 /**
  * Factory methods for [[Gatherer]].
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 object Gatherers {
 
@@ -74,7 +74,7 @@ object Gatherers {
    * the `onComplete` callback.
    *
    * @param f the one-to-one transformation function
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def oneToOne[In, Out](f: function.Function[? >: In, ? <: Out]): Gatherer[In, Out] = {
     Objects.requireNonNull(f, "f should not be null")
@@ -86,7 +86,7 @@ object Gatherers {
    *
    * @param f the one-to-one transformation function
    * @param onComplete callback invoked when the stage terminates or restarts
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def oneToOne[In, Out](
       f: function.Function[? >: In, ? <: Out],

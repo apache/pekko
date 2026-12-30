@@ -2914,7 +2914,7 @@ final class Source[Out, Mat](delegate: scaladsl.Source[Out, Mat]) extends Graph[
    *
    * '''Cancels when''' downstream cancels
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def gather[T](create: function.Creator[? <: javadsl.Gatherer[Out, T]]): javadsl.Source[T, Mat] =
     new Source(delegate.gather(Gatherers.toScala(create)))

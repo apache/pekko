@@ -24,7 +24,7 @@ import org.apache.pekko.annotation.{ DoNotInherit, InternalApi }
  *
  * The collector is only valid while the current [[Gatherer]] callback is running.
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 @DoNotInherit
 trait GatherCollector[-Out] {
@@ -37,7 +37,7 @@ trait GatherCollector[-Out] {
  * A new gatherer instance is created for each materialization and on each supervision restart.
  * It can keep mutable state in fields or closures.
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 @FunctionalInterface
 trait Gatherer[-In, +Out] {
@@ -56,7 +56,7 @@ trait Gatherer[-In, +Out] {
 /**
  * Factory methods for [[Gatherer]].
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 object Gatherer {
 
@@ -67,7 +67,7 @@ object Gatherer {
    * the `onComplete` callback.
    *
    * @param f the one-to-one transformation function
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def oneToOne[In, Out](f: In => Out): Gatherer[In, Out] = {
     require(f != null, "f should not be null")
@@ -79,7 +79,7 @@ object Gatherer {
    *
    * @param f the one-to-one transformation function
    * @param onComplete callback invoked when the stage terminates or restarts
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def oneToOne[In, Out](f: In => Out, onComplete: () => Unit): Gatherer[In, Out] = {
     require(f != null, "f should not be null")
