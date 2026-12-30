@@ -102,6 +102,15 @@ class SourceWithContextSpec extends StreamSpec {
         .expectComplete()
     }
 
+    "evaluate the filter predicate once per element" in {
+      val seen = scala.collection.mutable.Set.empty[Int]
+      SourceWithContext
+        .fromTuples(Source(Vector((1, "one"), (1, "duplicate"), (2, "two"))))
+        .filter(seen.add)
+        .runWith(Sink.seq)
+        .futureValue shouldBe Seq((1, "one"), (2, "two"))
+    }
+
     "pass through contexts using additional filtering operators" in {
       SourceWithContext
         .fromTuples(Source(Vector((0, "zero"), (1, "one"), (2, "two"), (3, "three"))))
