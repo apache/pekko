@@ -26,6 +26,8 @@ import org.reactivestreams.Publisher
 abstract class BaseTwoStreamsSetup extends PekkoSpec("""
     pekko.stream.materializer.initial-input-buffer-size = 2
     pekko.stream.materializer.max-input-buffer-size = 2
+    # A StackOverflowError in a stage has to fail the test: exiting the test JVM is not reported as a failure.
+    pekko.jvm-exit-on-fatal-error = off
   """) {
 
   val TestException = new RuntimeException("test") with NoStackTrace

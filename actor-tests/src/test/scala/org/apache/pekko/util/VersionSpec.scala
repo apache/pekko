@@ -92,6 +92,24 @@ class VersionSpec extends AnyWordSpec with Matchers {
 
     }
 
+    "not treat the dynver commit count as the patch number in two-component versions" in {
+      // '+' separator
+      Version("1.2+3-1234abcd") should ===(Version("1.2.0+3-1234abcd"))
+      Version("1.2+3-1234abcd").hashCode should ===(Version("1.2.0+3-1234abcd").hashCode)
+      Version("1.2+3-1234abcd") should !==(Version("1.2.3-1234abcd"))
+      Version("1.2+3-1234abcd") should be < Version("1.2.1")
+      Version("1.2+3-1234abcd") should be > Version("1.2")
+      Version("1.2+3-1234abcd") should be > Version("1.2.0")
+      Version("1.2+3-1234abcd") should be < Version("1.2.0+10-1234abcd")
+
+      // '-' separator
+      Version("1.2-3-1234abcd") should ===(Version("1.2.0-3-1234abcd"))
+      Version("1.2-3-1234abcd").hashCode should ===(Version("1.2.0-3-1234abcd").hashCode)
+      Version("1.2-3-1234abcd") should !==(Version("1.2.3-1234abcd"))
+      Version("1.2-3-1234abcd") should be < Version("1.2.1")
+      Version("1.2-3-1234abcd") should be < Version("1.2-10-1234abcd")
+    }
+
     "compare extra without digits" in {
       Version("foo") should ===(Version("foo"))
       Version("foo") should !==(Version("bar"))
