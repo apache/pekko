@@ -214,6 +214,34 @@ class UnfoldResourceAsyncSourceSpec
       probe.expectError()
     }
 
+    for {
+      (strategy, decider) <- List[(String, Supervision.Decider)](
+        "Resume" -> Supervision.resumingDecider,
+        "Restart" -> Supervision.restartingDecider)
+      (description, endOfData) <- List[(String, () => Future[Option[Unit]])](
+        "already completed" -> (() => Future.successful(None)),
+        "completed asynchronously" -> (() => Future(None)))
+    } {
+      s"fail and close only once when Strategy is $strategy and close throws after a read $description" in {
+        val closeCount = new AtomicInteger(0)
+        val probe = TestSubscriber.probe[Unit]()
+        Source
+          .unfoldResourceAsync[Unit, Unit](
+            () => Future.successful(()),
+            _ => endOfData(),
+            _ => {
+              closeCount.incrementAndGet()
+              throw TE("close-error")
+            })
+          .withAttributes(ActorAttributes.supervisionStrategy(decider))
+          .runWith(Sink.fromSubscriber(probe))
+        probe.ensureSubscription()
+        probe.request(1L)
+        probe.expectError(TE("close-error"))
+        closeCount.get() should ===(1)
+      }
+    }
+
     "continue when Strategy is Resume and read throws" in {
       val result = Source
         .unfoldResourceAsync[Int, Iterator[Any]](

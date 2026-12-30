@@ -92,11 +92,17 @@ import pekko.util.OptionVal
               // end of resource reached, lets close it
               maybeResource match {
                 case OptionVal.Some(resource) =>
-                  close(resource).onComplete(getAsyncCallback[Try[Done]] {
-                    case Success(Done) => completeStage()
-                    case Failure(ex)   => failStage(ex)
-                  }.invoke)(parasitic)
+                  // Cleared before closing, so that the resource is closed only once, and a close that throws
+                  // fails the stage here: it is not a failed read for the supervision strategy to decide on.
                   maybeResource = OptionVal.none
+                  try {
+                    close(resource).onComplete(getAsyncCallback[Try[Done]] {
+                      case Success(Done) => completeStage()
+                      case Failure(ex)   => failStage(ex)
+                    }.invoke)(parasitic)
+                  } catch {
+                    case NonFatal(ex) => failStage(ex)
+                  }
 
                 case _ =>
                   // cannot happen, but for good measure
