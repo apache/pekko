@@ -493,6 +493,33 @@ abstract class AbstractFlowConcatSpec extends BaseTwoStreamsSetup {
       concat.runWith(Sink.seq).futureValue should ===(Seq(0, 1, 4, 5))
     }
 
+    "fail when the inlined iterator throws again right after a Resume" in {
+      // Mirrors `IteratorSource.handleIteratorFailure`: the attempt that follows a skipped element
+      // is not supervised again, so a second failure in a row fails the stream.
+      val ex = new RuntimeException("iter-resume-twice") with NoStackTrace
+      val s2 = Source
+        .fromIterator(() => Iterator(1, 2, 3, 4).map(v => if (v == 2 || v == 3) throw ex else v))
+        .withAttributes(supervisionStrategy(resumingDecider))
+      val concat = if (eager) Source.single(0).concat(s2) else Source.single(0).concatLazy(s2)
+
+      if (!eager) concat.traversalBuilder.pendingBuilder.toString should include("IterableConcat")
+      concat.runWith(Sink.seq).failed.futureValue should ===(ex)
+    }
+
+    "fail when the inlined iterator throws at its first element after a Restart" in {
+      // Mirrors `IteratorSource.handleIteratorFailure` with Restart: the first attempt on the fresh
+      // iterator is not supervised again, so an iterator that can never start fails the stream
+      // instead of being recreated without end.
+      val ex = new RuntimeException("iter-restart-always") with NoStackTrace
+      val s2 = Source
+        .fromIterator(() => Iterator.continually[Int](throw ex))
+        .withAttributes(supervisionStrategy(restartingDecider))
+      val concat = if (eager) Source.single(0).concat(s2) else Source.single(0).concatLazy(s2)
+
+      if (!eager) concat.traversalBuilder.pendingBuilder.toString should include("IterableConcat")
+      concat.runWith(Sink.seq).failed.futureValue should ===(ex)
+    }
+
     "fail when the inlined iterator throws and the default (Stop) decider applies" in {
       // Default decider is `stoppingDecider`; without an explicit `withAttributes`, an
       // iterator throw must fail the concat stream — same as `IterableSource` default behaviour.
