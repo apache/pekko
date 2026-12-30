@@ -18,6 +18,7 @@ import static org.apache.pekko.pattern.Patterns.ask;
 import static org.apache.pekko.pattern.Patterns.pipe;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Duration;
@@ -543,6 +544,15 @@ public class PatternsTest {
 
     final String actual = delayedStage.toCompletableFuture().get(3, SECONDS);
     assertEquals(expected, actual);
+  }
+
+  @Test
+  public void testCSAfterSuccessfulNullResult() throws Exception {
+    CompletionStage<Void> delayedStage =
+        Patterns.after(
+            Duration.ofMillis(10), system, () -> CompletableFuture.completedFuture(null));
+
+    assertNull(delayedStage.toCompletableFuture().get(3, SECONDS));
   }
 
   @Test
