@@ -72,18 +72,32 @@ private[pekko] class ReplayingSnapshot[C, E, S](override val setup: BehaviorSetu
           case SnapshotterResponse(r)                     => onSnapshotterResponse(r, receivedPoisonPill)
           case JournalResponse(r)                         => onJournalResponse(r)
           case RecoveryTickEvent(snapshot)                => onRecoveryTick(snapshot)
-          case evt: ReplicatedEventEnvelope[E @unchecked] => onReplicatedEvent(evt)
-          case pe: PublishedEventImpl                     => onPublishedEvent(pe)
-          case cmd: IncomingCommand[C @unchecked]         =>
+          case evt: ReplicatedEventEnvelope[E @unchecked] =>
+            if (receivedPoisonPill) {
+              if (setup.settings.logOnStashing)
+                setup.internalLogger.debug("Discarding message [{}], because actor is to be stopped.", evt)
+              Behaviors.unhandled
+            } else
+              onReplicatedEvent(evt)
+          case pe: PublishedEventImpl =>
+            if (receivedPoisonPill) {
+              if (setup.settings.logOnStashing)
+                setup.internalLogger.debug("Discarding message [{}], because actor is to be stopped.", pe)
+              Behaviors.unhandled
+            } else
+              onPublishedEvent(pe)
+          case cmd: IncomingCommand[C @unchecked] =>
             if (receivedPoisonPill) {
               if (setup.settings.logOnStashing)
                 setup.internalLogger.debug("Discarding message [{}], because actor is to be stopped.", cmd)
               Behaviors.unhandled
             } else
               onCommand(cmd)
-          case get: GetState[S @unchecked] => stashInternal(get)
-          case get: GetSeenSequenceNr      => stashInternal(get)
-          case RecoveryPermitGranted       => Behaviors.unhandled // should not happen, we already have the permit
+          case get: GetState[S @unchecked] =>
+            if (receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+          case get: GetSeenSequenceNr =>
+            if (receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+          case RecoveryPermitGranted => Behaviors.unhandled // should not happen, we already have the permit
         }
         .receiveSignal {
           case (_, PoisonPill) =>

@@ -186,6 +186,43 @@ class RetrySpec extends PekkoSpec with RetrySupport {
       }
     }
 
+    "return a failed Future when attempt returns null and retries remain" in {
+      val counter = new AtomicInteger(0)
+
+      val retried = retry[Int](
+        () => {
+          counter.incrementAndGet()
+          null.asInstanceOf[Future[Int]]
+        },
+        2,
+        100.milliseconds)
+
+      within(3.seconds) {
+        intercept[NullPointerException] { Await.result(retried, remaining) }.getMessage should ===(
+          "attempt returned null")
+      }
+      counter.get() should ===(3)
+    }
+
+    "return a failed Future when attempt returns null and no retries remain" in {
+      val counter = new AtomicInteger(0)
+
+      val retried = retry[Int](
+        () => {
+          counter.incrementAndGet()
+          null.asInstanceOf[Future[Int]]
+        },
+        0,
+        100.milliseconds)
+
+      retried should not be null
+      within(3.seconds) {
+        intercept[NullPointerException] { Await.result(retried, remaining) }.getMessage should ===(
+          "attempt returned null")
+      }
+      counter.get() should ===(1)
+    }
+
     "be able to retry with predicate for value" in {
       val counter = new AtomicInteger(0)
       def attempt(): Future[Int] = {

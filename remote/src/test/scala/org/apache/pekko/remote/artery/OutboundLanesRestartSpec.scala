@@ -98,6 +98,24 @@ class OutboundLanesRestartSpec extends ArteryMultiNodeSpec(s"""
         localProbe.expectMsg("ping3")
         assertOrdinaryLanesActive(association, expected = true)
     }
+
+    "count a message that restarts them as use of the association" in withIdleStoppedLanes {
+      (echoRef, association, localProbe, transport) =>
+        // The idle timer stops the streams of an association that has not been used for a while. A new
+        // stream marks the association as used when its handshake stage sends the first HandshakeReq, which
+        // is after the stream has become visible to the idle timer. The restart is failed here so that
+        // there is no new stream, and only the message itself can mark the association as used.
+        transport
+          .managementCommand(TestManagementCommands.FailOutboundStreamMaterializationOnce(
+            TestException("simulated restart failure")))
+          .futureValue
+
+        val beforeSend = System.nanoTime()
+        EventFilter.warning(pattern = ".*failed to restart.*simulated restart failure.*", occurrences = 1).intercept {
+          echoRef.tell("ping2", localProbe.ref)
+        }
+        (association.associationState.lastUsedTimestamp.get - beforeSend) should be >= 0L
+    }
   }
 
   /**

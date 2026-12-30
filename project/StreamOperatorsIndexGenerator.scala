@@ -155,6 +155,8 @@ object StreamOperatorsIndexGenerator extends AutoPlugin {
         "stream/src/main/scala/org/apache/pekko/stream/javadsl/FileIO.scala",
         "stream/src/main/scala/org/apache/pekko/stream/scaladsl/RestartSource.scala",
         "stream/src/main/scala/org/apache/pekko/stream/javadsl/RestartSource.scala",
+        "stream/src/main/scala/org/apache/pekko/stream/scaladsl/RestartSourceWithContext.scala",
+        "stream/src/main/scala/org/apache/pekko/stream/javadsl/RestartSourceWithContext.scala",
         "stream/src/main/scala/org/apache/pekko/stream/scaladsl/RestartFlow.scala",
         "stream/src/main/scala/org/apache/pekko/stream/javadsl/RestartFlow.scala",
         "stream/src/main/scala/org/apache/pekko/stream/scaladsl/RestartSink.scala",

@@ -28,6 +28,7 @@ import pekko.stream.Materializer
 import pekko.stream.Outlet
 import pekko.stream.SinkShape
 import pekko.stream.SourceShape
+import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
 import pekko.stream.stage.AsyncCallback
 import pekko.stream.stage.GraphStageLogic
 import pekko.stream.stage.GraphStageWithMaterializedValue
@@ -237,6 +238,105 @@ class EagerFutureSinkSpec extends StreamSpec("""
       inner.receivedAt(1).futureValue shouldBe 21
       upstream.finish().futureValue shouldBe Done
       inner.completed.futureValue shouldBe Done
+    }
+
+    "allow sink selection to depend on the first upstream element with one-element prefetch" in assertAllStagesStopped {
+      for (explicit <- List(false, true)) {
+        val selected = Promise[Sink[Int, Future[Int]]]()
+        val source = Source.lazySingle(() => {
+          selected.success(Sink.head[Int])
+          73
+        })
+        val sink =
+          if (explicit) Sink.eagerFutureSink(selected.future, prefetch = 1)
+          else Sink.eagerFutureSink(selected.future)
+
+        withClue(s"Explicit prefetch: $explicit. ") {
+          source.runWith(sink).flatten.futureValue shouldBe 73
+        }
+      }
+    }
+
+    "wait for each inner request when prefetch is zero" in assertAllStagesStopped {
+      val selected = Promise[Sink[Int, SinkControl]]()
+      val (upstream, materialized) = Source.fromGraph(new ControlledSource)
+        .toMat(Sink.eagerFutureSink(selected.future, prefetch = 0))(Keep.both)
+        .run()
+
+      // The fused interpreter processes earlier graph events before this callback.
+      upstream.awaitProcessedEvents().futureValue shouldBe Done
+      upstream.firstPull.isCompleted shouldBe false
+      selected.success(Sink.fromGraph(new ControlledSink(expectedElements = 2)))
+      val inner = materialized.futureValue
+      upstream.awaitProcessedEvents().futureValue shouldBe Done
+      upstream.firstPull.isCompleted shouldBe false
+
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      upstream.firstPull.futureValue shouldBe Done
+      upstream.send(11).futureValue shouldBe Done
+      inner.receivedAt(0).futureValue shouldBe 11
+      upstream.awaitProcessedEvents().futureValue shouldBe Done
+      upstream.secondPull.isCompleted shouldBe false
+
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      upstream.secondPull.futureValue shouldBe Done
+      upstream.send(22, last = true).futureValue shouldBe Done
+      inner.receivedAt(1).futureValue shouldBe 22
+      inner.completed.futureValue shouldBe Done
+    }
+
+    "cancel without pulling if the selected sink cancels with zero prefetch" in assertAllStagesStopped {
+      val selected = Promise[Sink[Int, pekko.NotUsed]]()
+      val (upstream, materialized) = Source.fromGraph(new ControlledSource)
+        .toMat(Sink.eagerFutureSink(selected.future, prefetch = 0))(Keep.both)
+        .run()
+
+      selected.success(Sink.cancelled[Int])
+      materialized.futureValue shouldBe pekko.NotUsed
+      upstream.cancelled.futureValue shouldBe NoMoreElementsNeeded
+      upstream.firstPull.isCompleted shouldBe false
+    }
+
+    "deliver a terminal signal received before selection even with zero prefetch" in assertAllStagesStopped {
+      for (terminal <- List(None, Some(ex))) {
+        val selected = Promise[Sink[Int, SinkControl]]()
+        val source = terminal.fold(Source.empty[Int])(Source.failed[Int])
+        val (terminated, materialized) = source.watchTermination(Keep.right)
+          .toMat(Sink.eagerFutureSink(selected.future, prefetch = 0))(Keep.both)
+          .run()
+
+        terminal match {
+          case None          => terminated.futureValue shouldBe Done
+          case Some(failure) => terminated.failed.futureValue shouldBe theSameInstanceAs(failure)
+        }
+        selected.success(Sink.fromGraph(new ControlledSink(expectedElements = 0)))
+        val inner = materialized.futureValue
+        terminal match {
+          case None          => inner.completed.futureValue shouldBe Done
+          case Some(failure) => inner.completed.failed.futureValue shouldBe theSameInstanceAs(failure)
+        }
+      }
+    }
+
+    "discover a pull-driven empty upstream on the first inner pull with zero prefetch" in assertAllStagesStopped {
+      val evaluated = Promise[Done]()
+      val source = Source.unfold[Unit, Int](()) { _ =>
+        evaluated.success(Done)
+        None
+      }
+      val sink = Sink.fromGraph(new ControlledSink(expectedElements = 0))
+      val inner = source.runWith(Sink.eagerFutureSink(Future.successful(sink), prefetch = 0)).futureValue
+
+      evaluated.isCompleted shouldBe false
+      inner.demand.invokeWithFeedback(()).futureValue shouldBe Done
+      evaluated.future.futureValue shouldBe Done
+      inner.completed.futureValue shouldBe Done
+    }
+
+    "reject prefetch counts other than zero or one at construction" in {
+      val selected = Future.successful(Sink.ignore)
+      for (invalid <- List(-1, 2))
+        intercept[IllegalArgumentException](Sink.eagerFutureSink(selected, prefetch = invalid))
     }
 
     "handle an empty stream with an already-completed future" in {

@@ -70,7 +70,7 @@ trait SnapshotStore extends Actor with ActorLogging {
             SaveSnapshotSuccess(md)
           }
           .recover {
-            case e => SaveSnapshotFailure(metadata, e)
+            case e => SaveSnapshotFailure(md, e)
           }
           .to(self, senderPersistentActor())
 

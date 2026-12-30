@@ -35,6 +35,13 @@ If a new substream would exceed the limit, the supervision decider receives `Too
 even though the grouping function returned a valid key. The default `Stop` fails the stream and its active
 substreams. `Resume` drops the element without retrying it or evicting an existing group.
 
+If the stream of substreams is cancelled, substreams that have already been emitted can continue consuming
+elements for their keys. The operator does not open new groups, and discards elements that do not belong
+to an active substream. When the last active group closes or times out after the stream of substreams
+has been cancelled, the operator cancels upstream as well. If an emitted substream is not subscribed to
+before the subscription timeout elapses, `groupBy` stops routing new elements to that group; a late
+subscriber receives only the elements already buffered for it (at most two) and then completes.
+
 Note: If `allowClosedSubstreamRecreation` is set to `true` substream completion and incoming
 elements are subject to race-conditions. If elements arrive for a stream that is in the process
 of closing these elements might get lost.
@@ -76,6 +83,8 @@ Java
 **backpressures** when there is an element pending for a group whose substream backpressures
 
 **completes** when upstream completes (Until the end of stream it is not possible to know whether new substreams will be needed or not)
+
+**cancels** upstream when the stream of substreams is cancelled and no emitted substream is still active
 
 @@@
 

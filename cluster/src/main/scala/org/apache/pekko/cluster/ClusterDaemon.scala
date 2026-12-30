@@ -36,7 +36,7 @@ import pekko.remote.artery.QuarantinedEvent
 import pekko.remote.{ QuarantinedEvent => ClassicQuarantinedEvent, RemoteSettings }
 import pekko.util.{ Timeout, Version }
 
-import com.typesafe.config.Config
+import com.typesafe.config.{ Config, ConfigValueType }
 
 /**
  * Base trait for all cluster messages. All ClusterMessage's are serializable.
@@ -213,6 +213,12 @@ private[cluster] object InternalClusterAction {
       with NoSerializationVerificationNeeded
   final case class PublishEvent(event: ClusterDomainEvent) extends PublishMessage
 
+  // Sent by the wait-exiting task so that the membership check runs in the ClusterCoreDaemon.
+  // replyTo is also completed by selfExiting.
+  final case class WaitForExiting(replyTo: Promise[Done])
+      extends DeadLetterSuppression
+      with NoSerializationVerificationNeeded
+
   case object ExitingCompleted
 
 }
@@ -366,6 +372,7 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
 
   val vclockNode = VectorClock.Node(Gossip.vclockName(selfUniqueAddress))
   val gossipTargetSelector = new GossipTargetSelector(
+    GossipDifferentViewProbability,
     ReduceGossipDifferentViewProbability,
     cluster.settings.MultiDataCenter.CrossDcGossipProbability)
 
@@ -410,11 +417,18 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   val selfExiting = Promise[Done]()
   val coordShutdown = CoordinatedShutdown(context.system)
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExiting, "wait-exiting") { () =>
-    if (latestGossip.members.isEmpty)
-      Future.successful(Done) // not joined yet
-    else
+    if (selfExiting.isCompleted)
+      Future.successful(Done)
+    else {
+      // This task runs outside the actor, so it must not read membershipState itself. The membership
+      // check is done by the actor, in mailbox order with Welcome and other membership messages.
       // Normally released by the publisher. The phase's configured timeout and recovery still apply.
-      selfExiting.future
+      // selfExiting is also completed in postStop, so a stopped actor doesn't strand the task.
+      val waitExiting = Promise[Done]()
+      waitExiting.completeWith(selfExiting.future)
+      self ! WaitForExiting(waitExiting)
+      waitExiting.future
+    }
   }
   coordShutdown.addTask(CoordinatedShutdown.PhaseClusterExitingDone, "exiting-completed") {
     val sys = context.system
@@ -649,6 +663,10 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
     }: Actor.Receive).orElse(receiveExitingCompleted)
 
   def receiveExitingCompleted: Actor.Receive = {
+    case WaitForExiting(replyTo) =>
+      if (latestGossip.members.isEmpty)
+        replyTo.trySuccess(Done) // not joined yet
+    // otherwise replyTo is completed by selfExiting
     case ExitingCompleted =>
       exitingCompleted()
       sender() ! Done // reply to ask
@@ -673,84 +691,123 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   private lazy val akkaVersion: String = ConfigUtil.getAkkaVersion(context.system.settings.config)
 
   def initJoin(inputConfig: Config): Unit = {
-    val joiningNodeConfig = if (supportsAkkaConfig) {
-      if (inputConfig.hasPath("pekko")) {
-        if (strictAkkaConfig)
-          ConfigUtil.adaptAkkaToPekkoConfig(inputConfig.withoutPath("pekko"))
-        else
-          inputConfig
-      } else {
-        ConfigUtil.adaptAkkaToPekkoConfig(inputConfig)
-      }
-    } else {
-      inputConfig
-    }
-    val joiningNodeVersion =
-      if (joiningNodeConfig.hasPath("pekko.version")) joiningNodeConfig.getString("pekko.version")
-      else "unknown"
-    // When joiningNodeConfig is empty the joining node has version 2.5.9 or earlier.
-    val configCheckUnsupportedByJoiningNode = joiningNodeConfig.isEmpty
-
     val selfStatus = latestGossip.member(selfUniqueAddress).status
-
-    if (removeUnreachableWithMemberStatus.contains(selfStatus)) {
-      // prevents a Down and Exiting node from being used for joining
-      logInfo(
-        "Sending InitJoinNack message from node [{}] to [{}] (version [{}])",
-        selfAddress,
-        sender(),
-        joiningNodeVersion)
-      sender() ! InitJoinNack(selfAddress)
-    } else {
-      logInfo(
-        "Sending InitJoinAck message from node [{}] to [{}] (version [{}])",
-        selfAddress,
-        sender(),
-        joiningNodeVersion)
-      // run config compatibility check using config provided by
-      // joining node and current (full) config on cluster side
-
-      val configWithoutSensitiveKeys = {
-        val allowedConfigPaths =
-          JoinConfigCompatChecker.removeSensitiveKeys(context.system.settings.config, cluster.settings)
-        // build a stripped down config instead where sensitive config paths are removed
-        // we don't want any check to happen on those keys
-        JoinConfigCompatChecker.filterWithKeys(allowedConfigPaths, context.system.settings.config)
-      }
-
-      val configCheckReply =
-        joinConfigCompatChecker.check(joiningNodeConfig, configWithoutSensitiveKeys) match {
-          case Valid =>
-            if (configCheckUnsupportedByJoiningNode)
-              ConfigCheckUnsupportedByJoiningNode
-            else {
-              val nonSensitiveKeys = JoinConfigCompatChecker.removeSensitiveKeys(joiningNodeConfig, cluster.settings)
-              // Send back to joining node a subset of current configuration
-              // containing the keys initially sent by the joining node minus
-              // any sensitive keys as defined by this node configuration
-              val clusterConfig =
-                JoinConfigCompatChecker.filterWithKeys(nonSensitiveKeys, context.system.settings.config)
-              val adjustedConfig = if (supportsAkkaConfig) {
-                ConfigUtil.addAkkaConfig(clusterConfig, akkaVersion)
-              } else clusterConfig
-              CompatibleConfig(adjustedConfig)
-            }
-          case Invalid(messages) =>
-            // messages are only logged on the cluster side
+    val normalizedOpt =
+      try {
+        val cfg = if (supportsAkkaConfig) {
+          if (inputConfig.hasPath("pekko")) {
+            if (strictAkkaConfig)
+              ConfigUtil.adaptAkkaToPekkoConfig(inputConfig.withoutPath("pekko"))
+            else
+              inputConfig
+          } else {
+            ConfigUtil.adaptAkkaToPekkoConfig(inputConfig)
+          }
+        } else {
+          inputConfig
+        }
+        val ver =
+          if (cfg.hasPath("pekko.version") &&
+            cfg.getValue("pekko.version").valueType() == ConfigValueType.STRING)
+            cfg.getString("pekko.version")
+          else "unknown"
+        // When inputConfig is empty the joining node has version 2.5.9 or earlier.
+        Some((cfg, ver, inputConfig.isEmpty))
+      } catch {
+        case NonFatal(ex) =>
+          if (removeUnreachableWithMemberStatus.contains(selfStatus)) {
+            logInfo(
+              "Sending InitJoinNack message from node [{}] to [{}] (version [unknown])",
+              selfAddress,
+              sender())
+            sender() ! InitJoinNack(selfAddress)
+          } else {
             logWarning(
               "Found incompatible settings when [{}] tried to join: {}. " +
-              s"Self version [{}], Joining version [$joiningNodeVersion].",
+              "Self version [{}], Joining version [unknown].",
               sender().path.address,
-              messages.mkString(", "),
+              s"Configuration compatibility check failed with ${ex.getClass.getName}: ${ex.getMessage}",
               context.system.settings.ConfigVersion)
-            if (configCheckUnsupportedByJoiningNode)
-              ConfigCheckUnsupportedByJoiningNode
-            else
-              IncompatibleConfig
+            sender() ! InitJoinAck(selfAddress, IncompatibleConfig)
+          }
+          None
+      }
+
+    normalizedOpt.foreach {
+      case (joiningNodeConfig, joiningNodeVersion, configCheckUnsupportedByJoiningNode) =>
+        if (removeUnreachableWithMemberStatus.contains(selfStatus)) {
+          // prevents a Down and Exiting node from being used for joining
+          logInfo(
+            "Sending InitJoinNack message from node [{}] to [{}] (version [{}])",
+            selfAddress,
+            sender(),
+            joiningNodeVersion)
+          sender() ! InitJoinNack(selfAddress)
+        } else {
+          logInfo(
+            "Sending InitJoinAck message from node [{}] to [{}] (version [{}])",
+            selfAddress,
+            sender(),
+            joiningNodeVersion)
+          // run config compatibility check using config provided by
+          // joining node and current (full) config on cluster side
+
+          val configCheckReply =
+            try {
+              val configWithoutSensitiveKeys = {
+                val allowedConfigPaths =
+                  JoinConfigCompatChecker.removeSensitiveKeys(context.system.settings.config, cluster.settings)
+                // build a stripped down config instead where sensitive config paths are removed
+                // we don't want any check to happen on those keys
+                JoinConfigCompatChecker.filterWithKeys(allowedConfigPaths, context.system.settings.config)
+              }
+
+              joinConfigCompatChecker.check(joiningNodeConfig, configWithoutSensitiveKeys) match {
+                case Valid =>
+                  if (configCheckUnsupportedByJoiningNode)
+                    ConfigCheckUnsupportedByJoiningNode
+                  else {
+                    val nonSensitiveKeys =
+                      JoinConfigCompatChecker.removeSensitiveKeys(joiningNodeConfig, cluster.settings)
+                    // Send back to joining node a subset of current configuration
+                    // containing the keys initially sent by the joining node minus
+                    // any sensitive keys as defined by this node configuration
+                    val clusterConfig =
+                      JoinConfigCompatChecker.filterWithKeys(nonSensitiveKeys, configWithoutSensitiveKeys)
+                    val adjustedConfig = if (supportsAkkaConfig) {
+                      ConfigUtil.addAkkaConfig(clusterConfig, akkaVersion)
+                    } else clusterConfig
+                    CompatibleConfig(adjustedConfig)
+                  }
+                case Invalid(messages) =>
+                  // messages are only logged on the cluster side
+                  logWarning(
+                    "Found incompatible settings when [{}] tried to join: {}. " +
+                    s"Self version [{}], Joining version [$joiningNodeVersion].",
+                    sender().path.address,
+                    messages.mkString(", "),
+                    context.system.settings.ConfigVersion)
+                  if (configCheckUnsupportedByJoiningNode)
+                    ConfigCheckUnsupportedByJoiningNode
+                  else
+                    IncompatibleConfig
+              }
+            } catch {
+              case NonFatal(ex) =>
+                logWarning(
+                  "Found incompatible settings when [{}] tried to join: {}. " +
+                  s"Self version [{}], Joining version [$joiningNodeVersion].",
+                  sender().path.address,
+                  s"Configuration compatibility check failed with ${ex.getClass.getName}: ${ex.getMessage}",
+                  context.system.settings.ConfigVersion)
+                if (configCheckUnsupportedByJoiningNode)
+                  ConfigCheckUnsupportedByJoiningNode
+                else
+                  IncompatibleConfig
+            }
+
+          sender() ! InitJoinAck(selfAddress, configCheckReply)
         }
-
-      sender() ! InitJoinAck(selfAddress, configCheckReply)
-
     }
   }
 
@@ -1339,16 +1396,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   def gossipSpeedupTick(): Unit =
     if (isGossipSpeedupNeeded) gossip()
 
-  def isGossipSpeedupNeeded: Boolean = {
-    if (latestGossip.isMultiDc) {
-      latestGossip.members.exists(m => m.status == Down || m.dataCenter == cluster.selfDataCenter) ||
-      latestGossip.overview.seen
-        .count(membershipState.isInSameDc) < latestGossip.members.count(_.dataCenter == cluster.selfDataCenter) / 2
-    } else {
-      latestGossip.members.exists(m => m.status == Down) ||
-      latestGossip.overview.seen.size < latestGossip.members.size / 2
-    }
-  }
+  def isGossipSpeedupNeeded: Boolean =
+    membershipState.isGossipSpeedupNeeded
 
   /**
    * Sends full gossip to `n` other random members.
@@ -1819,12 +1868,17 @@ private[cluster] class OnMemberStatusChangedListener(callback: Runnable, status:
         done()
   }
 
+  private var isDone = false
+
   private def done(): Unit = {
-    try callback.run()
-    catch {
-      case NonFatal(e) => logError(e, "[{}] callback failed with [{}]", s"On${to.getSimpleName}", e.getMessage)
-    } finally {
-      context.stop(self)
+    if (!isDone) {
+      isDone = true
+      try callback.run()
+      catch {
+        case NonFatal(e) => logError(e, "[{}] callback failed with [{}]", s"On${to.getSimpleName}", e.getMessage)
+      } finally {
+        context.stop(self)
+      }
     }
   }
 

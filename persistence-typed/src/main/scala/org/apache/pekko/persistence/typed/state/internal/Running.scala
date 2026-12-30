@@ -15,6 +15,7 @@ package org.apache.pekko.persistence.typed.state.internal
 
 import scala.annotation.nowarn
 import scala.annotation.tailrec
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.actor.UnhandledMessage
@@ -34,6 +35,7 @@ import pekko.persistence.typed.state.internal.DurableStateBehaviorImpl.{
   GetStateWithReply
 }
 import pekko.persistence.typed.state.scaladsl.Effect
+import pekko.util.OptionVal
 
 /**
  * INTERNAL API
@@ -116,7 +118,13 @@ private[pekko] object Running {
       case get: GetPersistenceIdForTestKit      => onGetPersistenceId(get)
       case get: GetState[S @unchecked]          => onGetState(get)
       case get: GetStateWithReply[S @unchecked] => onGetStateWithReply(get)
-      case _                                    => Behaviors.unhandled
+      case _                                    =>
+        if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+          Behaviors.stopped
+        else if (!isInternalStashEmpty || isUnstashAllInProgress)
+          tryUnstashOne(this)
+        else
+          Behaviors.unhandled
     }
 
     override def onSignal: PartialFunction[Signal, Behavior[InternalProtocol]] = {
@@ -183,43 +191,84 @@ private[pekko] object Running {
     // Used by DurableStateBehaviorTestKit to retrieve the persistence id.
     def onGetPersistenceId(get: GetPersistenceIdForTestKit): Behavior[InternalProtocol] = {
       get.replyTo ! setup.persistenceId
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     def onGetState(get: GetState[S]): Behavior[InternalProtocol] = {
       get.replyTo ! state.state
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     // Used by DurableStateBehaviorTestKit to retrieve the state.
     def onGetStateWithReply(get: GetStateWithReply[S]): Behavior[InternalProtocol] = {
       get.replyTo ! GetStateReply(state.state)
-      this
+      if (state.receivedPoisonPill && isInternalStashEmpty && !isUnstashAllInProgress)
+        Behaviors.stopped
+      else
+        tryUnstashOne(this)
     }
 
     private def handlePersist(
         newState: S,
         cmd: Any,
         sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
+      val previousRevision = _currentRevision
       _currentRevision = state.revision + 1
 
-      val stateAfterApply = state.applyState(setup, newState)
-      val stateToPersist = adaptState(newState)
+      try {
+        val stateAfterApply = state.applyState(setup, newState)
+        val stateToPersist = adaptState(newState)
 
-      val newState2 =
-        internalUpsert(setup.context, cmd, stateAfterApply, stateToPersist)
+        val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
+          case None          => OptionVal.None
+          case Some(handler) =>
+            OptionVal.Some(
+              java.util.Objects.requireNonNull(
+                handler.updateHandler(state.state, stateAfterApply.state, cmd),
+                "ChangeEventHandler.updateHandler must not return null"))
+        }
 
-      (persistingState(newState2, state, sideEffects), false)
+        val newState2 =
+          internalUpsert(setup.context, cmd, stateAfterApply, stateToPersist, changeEvent)
+
+        (persistingState(newState2, state, sideEffects), false)
+      } catch {
+        case NonFatal(ex) =>
+          _currentRevision = previousRevision
+          throw ex
+      }
     }
 
     private def handleDelete(
         cmd: Any,
         sideEffects: Seq[SideEffect[S]]): (Behavior[InternalProtocol], Boolean) = {
+      val previousRevision = _currentRevision
       _currentRevision = state.revision + 1
 
-      val nextState = internalDelete(setup.context, cmd, state)
+      try {
+        val changeEvent: OptionVal[Any] = setup.changeEventHandler match {
+          case None          => OptionVal.None
+          case Some(handler) =>
+            OptionVal.Some(
+              java.util.Objects.requireNonNull(
+                handler.deleteHandler(state.state, cmd),
+                "ChangeEventHandler.deleteHandler must not return null"))
+        }
 
-      (persistingState(nextState, state, sideEffects), false)
+        val nextState = internalDelete(setup.context, cmd, state, changeEvent)
+
+        (persistingState(nextState, state, sideEffects), false)
+      } catch {
+        case NonFatal(ex) =>
+          _currentRevision = previousRevision
+          throw ex
+      }
     }
 
     @tailrec def applyEffects(
@@ -293,18 +342,21 @@ private[pekko] object Running {
 
     override def onMessage(msg: InternalProtocol): Behavior[InternalProtocol] = {
       msg match {
-        case UpsertSuccess                        => onUpsertSuccess()
-        case UpsertFailure(exc)                   => onUpsertFailed(exc)
-        case in: IncomingCommand[C @unchecked]    => onCommand(in)
-        case get: GetPersistenceIdForTestKit      => stashInternal(get)
-        case get: GetState[S @unchecked]          => stashInternal(get)
-        case get: GetStateWithReply[S @unchecked] => stashInternal(get)
-        case DeleteSuccess                        => onDeleteSuccess()
-        case DeleteFailure(exc)                   => onDeleteFailed(exc)
-        case RecoveryTimeout                      => Behaviors.unhandled
-        case RecoveryPermitGranted                => Behaviors.unhandled
-        case _: GetSuccess[?]                     => Behaviors.unhandled
-        case _: GetFailure                        => Behaviors.unhandled
+        case UpsertSuccess                     => onUpsertSuccess()
+        case UpsertFailure(exc)                => onUpsertFailed(exc)
+        case in: IncomingCommand[C @unchecked] => onCommand(in)
+        case get: GetPersistenceIdForTestKit   =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case get: GetState[S @unchecked] =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case get: GetStateWithReply[S @unchecked] =>
+          if (state.receivedPoisonPill) Behaviors.unhandled else stashInternal(get)
+        case DeleteSuccess         => onDeleteSuccess()
+        case DeleteFailure(exc)    => onDeleteFailed(exc)
+        case RecoveryTimeout       => Behaviors.unhandled
+        case RecoveryPermitGranted => Behaviors.unhandled
+        case _: GetSuccess[?]      => Behaviors.unhandled
+        case _: GetFailure         => Behaviors.unhandled
       }
     }
 

@@ -162,6 +162,7 @@ import pekko.stream._
     val publisherSink = name("publisherSink")
     val sourceSink = name("sourceSink")
     val fanoutPublisherSink = name("fanoutPublisherSink")
+    val foreachSink = name("foreachSink")
     val ignoreSink = name("ignoreSink")
     val neverSink = name("neverSink")
     val actorRefSink = name("actorRefSink")

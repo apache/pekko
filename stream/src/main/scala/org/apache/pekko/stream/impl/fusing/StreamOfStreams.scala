@@ -403,33 +403,35 @@ import pekko.util.OptionVal
       private val timeout: FiniteDuration =
         inheritedAttributes.mandatoryAttribute[ActorAttributes.StreamSubscriptionTimeout].timeout
       private var substreamWaitingToBePushed: Option[SubstreamSource] = None
-      private var nextElementKey: K = null.asInstanceOf[K]
+      private var nextElementOwner: SubstreamSource = _
       private var nextElementValue: T = null.asInstanceOf[T]
       private var _nextId = 0
-      private val substreamsJustStared = new java.util.HashSet[Any]()
+      // Only a group that is still accepting upstream elements holds the parent open.
       private var firstPushCounter: Int = 0
+      private var lastCancellation: Throwable = SubscriptionWithCancelException.NoMoreElementsNeeded
+      // More than one substream can have demand while there is a single upstream pull in flight.
+      private var waitingSubstreamPulls = 0
 
       private val tooManySubstreamsOpenException = new TooManySubstreamsOpenException
 
       private def nextId(): Long = { _nextId += 1; _nextId }
 
-      private def hasNextElement = nextElementKey != null
+      private def hasNextElement = nextElementOwner ne null
 
       private def clearNextElement(): Unit = {
-        nextElementKey = null.asInstanceOf[K]
+        nextElementOwner = null
         nextElementValue = null.asInstanceOf[T]
       }
 
       private def tryCompleteAll(): Boolean =
         if (activeSubstreamsMap.isEmpty || (!hasNextElement && firstPushCounter == 0)) {
-          for (value <- activeSubstreamsMap.values().asScala) value.complete()
+          for (value <- activeSubstreamsMap.values().asScala if !value.isClosed) value.complete()
           completeStage()
           true
         } else false
 
       private def tryCancel(cause: Throwable): Boolean =
-        // if there's no active substreams or there's only one but it's not been pushed yet
-        if (activeSubstreamsMap.isEmpty || (activeSubstreamsMap.size == 1 && substreamWaitingToBePushed.isDefined)) {
+        if (activeSubstreamsMap.isEmpty) {
           cancelStage(cause)
           true
         } else false
@@ -442,28 +444,61 @@ import pekko.util.OptionVal
       private def needToPull: Boolean =
         !(hasBeenPulled(in) || isClosed(in) || hasNextElement || substreamWaitingToBePushed.nonEmpty)
 
+      private def pullIfNeeded(): Unit =
+        if ((isAvailable(out) || waitingSubstreamPulls > 0) && needToPull) pull(in)
+
+      private def publishSubstream(substream: SubstreamSource): Unit = {
+        push(out, Source.fromGraph(substream.source))
+        scheduleOnce(substream.key, timeout)
+        substreamWaitingToBePushed = None
+        pullIfNeeded()
+      }
+
       override def onPull(): Unit = {
         substreamWaitingToBePushed match {
-          case Some(substreamSource) =>
-            push(out, Source.fromGraph(substreamSource.source))
-            scheduleOnce(substreamSource.key, timeout)
-            substreamWaitingToBePushed = None
-          case None =>
+          case Some(substreamSource) => publishSubstream(substreamSource)
+          case None                  =>
             if (hasNextElement) {
-              val subSubstreamSource = activeSubstreamsMap.get(nextElementKey)
-              if (subSubstreamSource.isAvailable) {
-                subSubstreamSource.push(nextElementValue)
+              if (nextElementOwner.isAvailable) {
+                nextElementOwner.pushAwaited(nextElementValue)
                 clearNextElement()
+                pullIfNeeded()
               }
-            } else if (!hasBeenPulled(in)) tryPull(in)
+            } else pullIfNeeded()
         }
       }
 
       override def onUpstreamFailure(ex: Throwable): Unit = fail(ex)
 
-      override def onUpstreamFinish(): Unit = if (!tryCompleteAll()) setKeepGoing(true)
+      override def onUpstreamFinish(): Unit =
+        if (!tryCompleteAll()) {
+          val groups = activeSubstreamsMap.values().iterator()
+          while (groups.hasNext) {
+            if (groups.next().completeIfDrained()) groups.remove()
+          }
+          if (!tryCompleteAll()) setKeepGoing(true)
+        }
 
-      override def onDownstreamFinish(cause: Throwable): Unit = if (!tryCancel(cause)) setKeepGoing(true)
+      override def onDownstreamFinish(cause: Throwable): Unit = {
+        lastCancellation = cause
+        // A group that was never emitted can no longer be consumed.
+        val hadWaitingSubstream = substreamWaitingToBePushed.isDefined
+        substreamWaitingToBePushed.foreach { waiting =>
+          waiting.complete()
+          activeSubstreamsMap.remove(waiting.key)
+          firstPushCounter -= 1
+        }
+        substreamWaitingToBePushed = None
+
+        if (isClosed(in)) {
+          if (!tryCompleteAll()) setKeepGoing(true)
+        } else if (!tryCancel(cause)) {
+          // Keep the emitted groups alive until they drain or cancel.
+          setKeepGoing(true)
+          // The waiting group may have blocked an already outstanding substream demand.
+          if (hadWaitingSubstream) pullIfNeeded()
+        }
+      }
 
       override def onPush(): Unit =
         try {
@@ -472,24 +507,29 @@ import pekko.util.OptionVal
           require(key != null, "Key cannot be null")
           val substreamSource = activeSubstreamsMap.get(key)
           if (substreamSource ne null) {
-            if (substreamSource.isAvailable) substreamSource.push(elem)
-            else {
-              nextElementKey = key
+            if (substreamSource.isAvailable) {
+              substreamSource.pushAwaited(elem)
+              pullIfNeeded()
+            } else {
+              nextElementOwner = substreamSource
               nextElementValue = elem
             }
-          } else {
-            if (closedSubstreams.contains(key)) {
-              // If the sub stream is already closed, we just skip the current element and pull the next element.
-              pull(in)
-            } else if (activeSubstreamsMap.size + closedSubstreams.size == maxSubstreams) {
-              throw tooManySubstreamsOpenException
-            } else runSubstream(key, elem)
-          }
+          } else if (isClosed(out)) {
+            // Only existing substreams can still request data.
+            pullIfNeeded()
+          } else if (closedSubstreams.contains(key)) {
+            // Skip an element for a substream that cannot be reopened.
+            pull(in)
+          } else if (activeSubstreamsMap.size + closedSubstreams.size == maxSubstreams) {
+            throw tooManySubstreamsOpenException
+          } else runSubstream(key, elem)
         } catch {
           case NonFatal(ex) =>
             decider(ex) match {
               case Supervision.Stop                         => fail(ex)
-              case Supervision.Resume | Supervision.Restart => if (!hasBeenPulled(in)) pull(in)
+              case Supervision.Resume | Supervision.Restart =>
+                if (isClosed(out)) pullIfNeeded()
+                else if (!hasBeenPulled(in)) pull(in)
             }
         }
 
@@ -497,25 +537,23 @@ import pekko.util.OptionVal
         val substreamSource = new SubstreamSource("GroupBySource " + nextId(), key, value)
         activeSubstreamsMap.put(key, substreamSource)
         firstPushCounter += 1
-        if (isAvailable(out)) {
-          push(out, Source.fromGraph(substreamSource.source))
-          scheduleOnce(key, timeout)
-          substreamWaitingToBePushed = None
-        } else {
-          setKeepGoing(true)
-          substreamsJustStared.add(substreamSource)
-          substreamWaitingToBePushed = Some(substreamSource)
-        }
+        if (isAvailable(out)) publishSubstream(substreamSource)
+        else substreamWaitingToBePushed = Some(substreamSource)
       }
 
       override protected def onTimer(timerKey: Any): Unit = {
         val substreamSource = activeSubstreamsMap.get(timerKey)
         if (substreamSource ne null) {
+          val hadParked = substreamSource.hasNextForSubSource
+          substreamSource.retireWithBuffered()
           if (!allowClosedSubstreamRecreation) {
             closedSubstreams.add(timerKey)
           }
           activeSubstreamsMap.remove(timerKey)
           if (isClosed(in)) tryCompleteAll()
+          else if (isClosed(out)) {
+            if (!tryCancel(lastCancellation) && hadParked) pullIfNeeded()
+          } else if (hadParked) pullIfNeeded()
         }
       }
 
@@ -524,13 +562,68 @@ import pekko.util.OptionVal
       private class SubstreamSource(name: String, val key: K, var firstElement: T)
           extends SubSourceOutlet[T](name)
           with OutHandler {
+        private var awaitingElement = false
+        private var tracksDemand = true
+
         def firstPush(): Boolean = firstElement != null
-        def hasNextForSubSource = hasNextElement && nextElementKey == key
+        def hasNextForSubSource = nextElementOwner eq this
+
+        private def clearDemand(): Unit =
+          if (awaitingElement) {
+            awaitingElement = false
+            waitingSubstreamPulls -= 1
+          }
+
+        def pushAwaited(elem: T): Unit = {
+          clearDemand()
+          push(elem)
+        }
+
+        def completeIfDrained(): Boolean =
+          if (!firstPush() && !hasNextForSubSource) {
+            stopTrackingDemand()
+            cancelTimer(key)
+            complete()
+            true
+          } else false
+
+        // Hand any already-accepted elements directly to SubSource on retirement so late demand
+        // drains them independently without keeping GroupBy alive or blocking peer substreams.
+        def retireWithBuffered(): Unit = {
+          if (firstPush()) firstPushCounter -= 1
+          stopTrackingDemand()
+          val parked =
+            if (hasNextForSubSource) {
+              val elem = nextElementValue
+              clearNextElement()
+              elem :: Nil
+            } else Nil
+          val remaining =
+            if (firstPush()) {
+              val first = firstElement
+              firstElement = null.asInstanceOf[T]
+              first :: parked
+            } else parked
+          if (remaining.nonEmpty) {
+            source.asInstanceOf[SubSource[T]].completeWithBuffered(remaining)
+          }
+          complete()
+        }
+
+        def stopTrackingDemand(): Unit = {
+          clearDemand()
+          tracksDemand = false
+        }
+
         private def completeSubStream(): Unit = {
           complete()
-          activeSubstreamsMap.remove(key)
-          if (!allowClosedSubstreamRecreation) {
-            closedSubstreams.add(key)
+          if (tracksDemand) {
+            stopTrackingDemand()
+            cancelTimer(key)
+            activeSubstreamsMap.remove(key)
+            if (!allowClosedSubstreamRecreation) {
+              closedSubstreams.add(key)
+            }
           }
         }
 
@@ -542,27 +635,34 @@ import pekko.util.OptionVal
         }
 
         override def onPull(): Unit = {
-          cancelTimer(key)
+          if (tracksDemand) cancelTimer(key)
           if (firstPush()) {
-            firstPushCounter -= 1
+            if (tracksDemand) firstPushCounter -= 1
             push(firstElement)
             firstElement = null.asInstanceOf[T]
-            substreamsJustStared.remove(this)
-            if (substreamsJustStared.isEmpty) setKeepGoing(false)
           } else if (hasNextForSubSource) {
             push(nextElementValue)
             clearNextElement()
-          } else if (needToPull) pull(in)
+            pullIfNeeded()
+          } else if (tracksDemand) {
+            awaitingElement = true
+            waitingSubstreamPulls += 1
+            pullIfNeeded()
+          } else completeSubStream()
 
           tryCompleteHandler()
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit = {
-          if (hasNextElement && nextElementKey == key) clearNextElement()
-          if (firstPush()) firstPushCounter -= 1
+          if (hasNextForSubSource) clearNextElement()
+          if (tracksDemand) {
+            lastCancellation = cause
+            if (firstPush()) firstPushCounter -= 1
+          }
           completeSubStream()
-          if (parent.isClosed(out)) tryCancel(cause)
-          if (parent.isClosed(in)) tryCompleteAll() else if (needToPull) pull(in)
+          val masterClosed = parent.isClosed(out)
+          if (parent.isClosed(in)) tryCompleteAll()
+          else if (!masterClosed || !tryCancel(cause)) pullIfNeeded()
         }
 
         setHandler(this)
@@ -901,6 +1001,12 @@ import pekko.util.OptionVal
 /**
  * INTERNAL API
  */
+@InternalApi private[pekko] object SubSource {
+  private[fusing] final case class BufferedCompletion(elements: List[Any])
+  // Once claimed, the source must not retain the receiving callback or its emission iterator.
+  private case object ClaimedBufferedCompletion
+}
+
 @InternalApi private[pekko] final class SubSource[T](
     name: String,
     private[fusing] val externalCallback: AsyncCallback[SubSink.Command])
@@ -913,30 +1019,49 @@ import pekko.util.OptionVal
 
   private val status = new AtomicReference[AnyRef]
 
+  // A retiring owner can leave a finite tail. Each value is emitted on demand by this Source.
+  private[fusing] def completeWithBuffered(elements: List[T]): Unit = {
+    val completion =
+      if (elements.isEmpty) ActorSubscriberMessage.OnComplete
+      else SubSource.BufferedCompletion(elements)
+    @tailrec def seal(): Unit =
+      status.get match {
+        case null =>
+          if (!status.compareAndSet(null, completion)) seal()
+        case callback: AsyncCallback[Any] @unchecked =>
+          if (status.compareAndSet(callback, SubSource.ClaimedBufferedCompletion)) callback.invoke(completion)
+          else seal()
+        case _ => // already terminated
+      }
+    seal()
+  }
+
   def pushSubstream(elem: T): Unit = status.get match {
     case f: AsyncCallback[Any] @unchecked => f.invoke(ActorSubscriberMessage.OnNext(elem))
     case _                                => throw new IllegalStateException("cannot push to uninitialized substream")
   }
 
+  @tailrec
   def completeSubstream(): Unit = status.get match {
     case f: AsyncCallback[Any] @unchecked => f.invoke(ActorSubscriberMessage.OnComplete)
     case null                             =>
-      if (!status.compareAndSet(null, ActorSubscriberMessage.OnComplete))
-        status.get.asInstanceOf[AsyncCallback[Any]].invoke(ActorSubscriberMessage.OnComplete)
-    case OnError(_)                        => // already failed out, keep the exception as that happened first
-    case ActorSubscriberMessage.OnComplete => // it was already completed
-    case _                                 => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
+      if (!status.compareAndSet(null, ActorSubscriberMessage.OnComplete)) completeSubstream()
+    case _: SubSource.BufferedCompletion | SubSource.ClaimedBufferedCompletion => // completion already recorded
+    case OnError(_)                                                            => // already failed out, keep the exception as that happened first
+    case ActorSubscriberMessage.OnComplete                                     => // it was already completed
+    case _                                                                     => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
   }
 
+  @tailrec
   def failSubstream(ex: Throwable): Unit = status.get match {
     case f: AsyncCallback[Any] @unchecked => f.invoke(ActorSubscriberMessage.OnError(ex))
     case null                             =>
       val failure = ActorSubscriberMessage.OnError(ex)
-      if (!status.compareAndSet(null, failure))
-        status.get.asInstanceOf[AsyncCallback[Any]].invoke(failure)
-    case ActorSubscriberMessage.OnComplete => // it was already completed, ignore failure as completion happened first
-    case OnError(_)                        => // already failed out, keep the exception as that happened first
-    case _                                 => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
+      if (!status.compareAndSet(null, failure)) failSubstream(ex)
+    case ActorSubscriberMessage.OnComplete                                     => // it was already completed, ignore failure as completion happened first
+    case _: SubSource.BufferedCompletion | SubSource.ClaimedBufferedCompletion => // completion already recorded
+    case OnError(_)                                                            => // already failed out, keep the exception as that happened first
+    case _                                                                     => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
   }
 
   def timeout(d: FiniteDuration): Boolean =
@@ -948,29 +1073,39 @@ import pekko.util.OptionVal
   override def createLogic(inheritedAttributes: Attributes) = new GraphStageLogic(shape) with OutHandler {
     // check for previous materialization eagerly so we fail with a more useful stacktrace
     private val materializationException: OptionVal[IllegalStateException] =
-      if (status.get.isInstanceOf[AsyncCallback[?]])
-        OptionVal.Some(createMaterializedTwiceException())
-      else
-        OptionVal.None
+      status.get match {
+        case _: AsyncCallback[?] | SubSource.ClaimedBufferedCompletion =>
+          OptionVal.Some(createMaterializedTwiceException())
+        case _ => OptionVal.None
+      }
 
     setHandler(out, this)
 
-    @tailrec private def setCB(cb: AsyncCallback[ActorSubscriberMessage]): Unit = {
+    private def emitBuffered(completion: SubSource.BufferedCompletion): Unit =
+      emitMultiple(out, completion.elements.iterator.asInstanceOf[Iterator[T]], () => completeStage())
+
+    @tailrec private def setCB(cb: AsyncCallback[AnyRef]): Unit = {
       status.get match {
-        case null                               => if (!status.compareAndSet(null, cb)) setCB(cb)
-        case ActorSubscriberMessage.OnComplete  => completeStage()
-        case ActorSubscriberMessage.OnError(ex) => failStage(ex)
-        case _: AsyncCallback[?]                =>
+        case null                                     => if (!status.compareAndSet(null, cb)) setCB(cb)
+        case completion: SubSource.BufferedCompletion =>
+          // Only one materialization may claim the tail.
+          if (status.compareAndSet(completion, SubSource.ClaimedBufferedCompletion)) emitBuffered(completion)
+          else setCB(cb)
+        case ActorSubscriberMessage.OnComplete                         => completeStage()
+        case ActorSubscriberMessage.OnError(ex)                        => failStage(ex)
+        case _: AsyncCallback[?] | SubSource.ClaimedBufferedCompletion =>
           failStage(materializationException.getOrElse(createMaterializedTwiceException()))
         case _ => throw new RuntimeException() // won't happen, compiler exhaustiveness check pleaser
       }
     }
 
     override def preStart(): Unit = {
-      val ourOwnCallback = getAsyncCallback[ActorSubscriberMessage] {
-        case ActorSubscriberMessage.OnNext(elem) => push(out, elem.asInstanceOf[T])
-        case ActorSubscriberMessage.OnComplete   => completeStage()
-        case ActorSubscriberMessage.OnError(ex)  => failStage(ex)
+      val ourOwnCallback = getAsyncCallback[AnyRef] {
+        case ActorSubscriberMessage.OnNext(elem)      => push(out, elem.asInstanceOf[T])
+        case ActorSubscriberMessage.OnComplete        => completeStage()
+        case ActorSubscriberMessage.OnError(ex)       => failStage(ex)
+        case completion: SubSource.BufferedCompletion => emitBuffered(completion)
+        case unexpected                               => throw new MatchError(unexpected)
       }
       setCB(ourOwnCallback)
     }

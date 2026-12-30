@@ -629,7 +629,14 @@ import com.typesafe.config.Config
 
       // cache of seen pid/seqNr
       private var deduplicationCache = mutable.LinkedHashSet.empty[DeduplicationCacheEntry]
-      private val deduplicationCacheEvictThreshold = (settings.deduplicationCapacity * 1.1).toInt
+      private val deduplicationCacheEvictThreshold: Int =
+        if (settings.deduplicationCapacity > 0)
+          math
+            .min(
+              Int.MaxValue.toLong,
+              math.max(settings.deduplicationCapacity.toLong + 1L, (settings.deduplicationCapacity * 1.1).toLong))
+            .toInt
+        else 0
 
       override protected def logSource: Class[?] = classOf[CatchupOrFirehose]
 
@@ -689,7 +696,7 @@ import com.typesafe.config.Config
               if (!tryPushFirehoseValue(deduplicate = true))
                 tryPushCatchupValue(deduplicate = true)
             case CatchUpOnly =>
-              tryPushCatchupValue(deduplicate = false)
+              tryPushCatchupValue(deduplicate = true)
           }
         }
 
@@ -697,7 +704,7 @@ import com.typesafe.config.Config
       }
 
       def isDuplicate(env: EventEnvelope[Any]): Boolean = {
-        if (settings.deduplicationCapacity == 0)
+        if (settings.deduplicationCapacity <= 0)
           false
         else {
           val entry = DeduplicationCacheEntry(env.persistenceId, env.sequenceNr, env.source)
@@ -796,6 +803,7 @@ import com.typesafe.config.Config
               value = OptionVal.Some(env)
 
             case Both(caughtUpTimestamp) =>
+              var switchingToFirehoseOnly = false
               // don't look at pub-sub or backtracking events
               if (env.source == "") {
                 val timestamp = timestampOffset(env).timestamp
@@ -809,11 +817,23 @@ import com.typesafe.config.Config
                     timestamp)
                   catchupKillSwitch.shutdown()
                   mode = FirehoseOnly
-                  deduplicationCache = mutable.LinkedHashSet.empty[DeduplicationCacheEntry]
+                  switchingToFirehoseOnly = true
                 }
               }
 
-              value = OptionVal.Some(env)
+              if (switchingToFirehoseOnly) {
+                firehoseHandler.value match {
+                  case OptionVal.Some(firehoseEnv) if isDuplicate(firehoseEnv) =>
+                    firehoseHandler.value = OptionVal.None
+                  case _ =>
+                }
+                if (!isDuplicate(env)) {
+                  value = OptionVal.Some(env)
+                }
+                deduplicationCache = mutable.LinkedHashSet.empty[DeduplicationCacheEntry]
+              } else {
+                value = OptionVal.Some(env)
+              }
 
             case FirehoseOnly =>
             // skip

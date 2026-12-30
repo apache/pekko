@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 
 import org.apache.pekko
-import pekko.annotation.DoNotInherit
+import pekko.annotation.{ DoNotInherit, InternalApi }
 import pekko.io.UnsynchronizedByteArrayInputStream
 
 object ByteString {
@@ -117,7 +117,11 @@ object ByteString {
    * to operate on the wrapped data. For all other intents and purposes, please use the usual
    * apply and create methods - which provide the immutability guarantees by copying the array.
    */
-  def fromArrayUnsafe(array: Array[Byte], offset: Int, length: Int): ByteString = ByteString1(array, offset, length)
+  def fromArrayUnsafe(array: Array[Byte], offset: Int, length: Int): ByteString = {
+    // the same bounds as fromArray
+    val startIndex = math.max(offset, 0)
+    ByteString1(array, startIndex, math.min(array.length - startIndex, length))
+  }
 
   /**
    * JAVA API
@@ -384,8 +388,9 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
-      var hIdx = offset
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
+      var hIdx = from
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
         if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
@@ -419,17 +424,28 @@ object ByteString {
 
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
-      var hIdx = haystackOffset
-      var nIdx = needleOffset
-      var remaining = len
-      while (remaining >= 8) {
-        if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
-        hIdx += 8
-        nIdx += 8
-        remaining -= 8
+      if (len >= 8) {
+        var hIdx = haystackOffset
+        var nIdx = needleOffset
+        var remaining = len
+        while (remaining >= 8) {
+          if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
+              SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
+          hIdx += 8
+          nIdx += 8
+          remaining -= 8
+        }
+        remaining == 0 ||
+        SWARUtil.getLong(bytes, haystackOffset + len - 8, ByteOrder.BIG_ENDIAN) ==
+          SWARUtil.getLong(needle, needleOffset + len - 8, ByteOrder.BIG_ENDIAN)
+      } else {
+        var i = 0
+        while (i < len) {
+          if (bytes(haystackOffset + i) != needle(needleOffset + i)) return false
+          i += 1
+        }
+        true
       }
-      java.util.Arrays.equals(bytes, hIdx, hIdx + remaining, needle, nIdx, nIdx + remaining)
     }
 
     override def slice(from: Int, until: Int): ByteString =
@@ -446,7 +462,7 @@ object ByteString {
       writeToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int =
-      writeToBuffer(buffer, offset)
+      writeToBuffer(buffer, math.max(offset, 0))
 
     /** INTERNAL API: Specialized for internal use, writing multiple ByteString1C into the same ByteBuffer. */
     private[pekko] def writeToBuffer(buffer: ByteBuffer, offset: Int): Int = {
@@ -599,7 +615,7 @@ object ByteString {
       writeToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int =
-      writeToBuffer(buffer, offset)
+      writeToBuffer(buffer, math.max(offset, 0))
 
     /** INTERNAL API: Specialized for internal use, writing multiple ByteString1C into the same ByteBuffer. */
     private[pekko] def writeToBuffer(buffer: ByteBuffer, offset: Int): Int = {
@@ -818,8 +834,9 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
-      var hIdx = startIndex + offset
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
+      var hIdx = startIndex + from
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
         if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
@@ -862,17 +879,29 @@ object ByteString {
 
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
-      var hIdx = startIndex + haystackOffset
-      var nIdx = needleOffset
-      var remaining = len
-      while (remaining >= 8) {
-        if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
-            SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
-        hIdx += 8
-        nIdx += 8
-        remaining -= 8
+      val base = startIndex + haystackOffset
+      if (len >= 8) {
+        var hIdx = base
+        var nIdx = needleOffset
+        var remaining = len
+        while (remaining >= 8) {
+          if (SWARUtil.getLong(bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
+              SWARUtil.getLong(needle, nIdx, ByteOrder.BIG_ENDIAN)) return false
+          hIdx += 8
+          nIdx += 8
+          remaining -= 8
+        }
+        remaining == 0 ||
+        SWARUtil.getLong(bytes, base + len - 8, ByteOrder.BIG_ENDIAN) ==
+          SWARUtil.getLong(needle, needleOffset + len - 8, ByteOrder.BIG_ENDIAN)
+      } else {
+        var i = 0
+        while (i < len) {
+          if (bytes(base + i) != needle(needleOffset + i)) return false
+          i += 1
+        }
+        true
       }
-      java.util.Arrays.equals(bytes, hIdx, hIdx + remaining, needle, nIdx, nIdx + remaining)
     }
 
     override def copyToArray[B >: Byte](dest: Array[B], start: Int, len: Int): Int = {
@@ -1368,19 +1397,19 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
       if (needleLen == 0) return true
-      val lo = math.max(offset, 0)
-      if (lo >= firstLength) {
+      if (from >= firstLength) {
         // range starts entirely in second
-        second.matchesAt(lo - firstLength, bytes, 0, needleLen)
-      } else if (lo + needleLen <= firstLength) {
+        second.matchesAt(from - firstLength, bytes, 0, needleLen)
+      } else if (from + needleLen <= firstLength) {
         // range ends entirely in first
-        first.matchesAt(lo, bytes, 0, needleLen)
+        first.matchesAt(from, bytes, 0, needleLen)
       } else {
         // range spans both fragments
-        val firstPart = firstLength - lo
-        first.matchesAt(lo, bytes, 0, firstPart) &&
+        val firstPart = firstLength - from
+        first.matchesAt(from, bytes, 0, firstPart) &&
         second.matchesAt(0, bytes, firstPart, needleLen - firstPart)
       }
     }
@@ -1398,6 +1427,23 @@ object ByteString {
         val firstPart = firstLength - startPos
         first.matchesAt(startPos, bytes, 0, firstPart) &&
         second.matchesAt(0, bytes, firstPart, needleLen - firstPart)
+      }
+    }
+
+    private[pekko] override def compareBytesTo(that: ByteString, thatOffset: Int): Boolean =
+      first.compareBytesTo(that, thatOffset) && second.compareBytesTo(that, thatOffset + firstLength)
+
+    private[pekko] override def matchesAt(
+        haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
+      if (len == 0) true
+      else if (haystackOffset >= firstLength)
+        second.matchesAt(haystackOffset - firstLength, needle, needleOffset, len)
+      else if (len <= firstLength - haystackOffset)
+        first.matchesAt(haystackOffset, needle, needleOffset, len)
+      else {
+        val firstPart = firstLength - haystackOffset
+        first.matchesAt(haystackOffset, needle, needleOffset, firstPart) &&
+        second.matchesAt(0, needle, needleOffset + firstPart, len - firstPart)
       }
     }
 
@@ -1659,7 +1705,7 @@ object ByteString {
           true
       }
 
-    /** Compares two equally-sized fragmented ByteStrings in a single pass over both. */
+    /** Compares `this` against a prefix of `that` (`this.length <= that.length`) in a single pass over both. */
     private def compareFragmented(that: ByteStrings): Boolean = {
       val mine = this.bytestrings
       val theirs = that.bytestrings
@@ -1688,11 +1734,13 @@ object ByteString {
     private[pekko] override def matchesAt(
         haystackOffset: Int, needle: Array[Byte], needleOffset: Int, len: Int): Boolean = {
       if (len == 0) return true
+      val firstFrag = bytestrings(0)
       var fragIdx = 0
       var fragOffset = haystackOffset
-      while (fragIdx < bytestrings.length && fragOffset >= bytestrings(fragIdx).length) {
-        fragOffset -= bytestrings(fragIdx).length
-        fragIdx += 1
+      if (haystackOffset >= firstFrag.length) {
+        val located = locateFragment(haystackOffset)
+        fragIdx = (located >>> 32).toInt
+        fragOffset = haystackOffset - located.toInt
       }
       var nIdx = needleOffset
       val end = needleOffset + len
@@ -1731,7 +1779,7 @@ object ByteString {
       copyToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int = {
-      var remainingOffset = offset
+      var remainingOffset = math.max(offset, 0)
       var written = 0
       var i = 0
       val count = bytestrings.length
@@ -1888,82 +1936,105 @@ object ByteString {
         new ByteStrings(bytestrings(fullDrops).drop1(remainingToDrop) +: bytestrings.drop(fullDrops + 1), length - n)
     }
 
-    override def indexOf[B >: Byte](elem: B, from: Int): Int = {
-      if (from >= length) -1
-      else {
-        val byteStringsSize = bytestrings.size
-
-        @tailrec
-        def find(bsIdx: Int, relativeIndex: Int, bytesPassed: Int): Int = {
-          if (bsIdx >= byteStringsSize) -1
-          else {
-            val bs = bytestrings(bsIdx)
-
-            if (bs.length <= relativeIndex) {
-              find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-            } else {
-              val subIndexOf = bs.indexOf(elem, relativeIndex)
-              if (subIndexOf < 0) {
-                find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-              } else subIndexOf + bytesPassed
-            }
+    override def indexOf[B >: Byte](elem: B, from: Int): Int = elem match {
+      case byte: Byte => indexOf(byte, from)
+      case _          =>
+        val start = math.max(from, 0)
+        if (start >= length) -1
+        else {
+          val firstFrag = bytestrings(0)
+          val firstLen = firstFrag.length
+          var fragIdx = 0
+          var bytesPassed = 0
+          var relativeIndex = start
+          if (start < firstLen) {
+            val sub = firstFrag.indexOf(elem, start)
+            if (sub >= 0) return sub
+            fragIdx = 1
+            bytesPassed = firstLen
+            relativeIndex = 0
+          } else {
+            val located = locateFragment(start)
+            fragIdx = (located >>> 32).toInt
+            bytesPassed = located.toInt
+            relativeIndex = start - bytesPassed
           }
+          val numFrags = bytestrings.length
+          while (fragIdx < numFrags) {
+            val bs = bytestrings(fragIdx)
+            val subIndexOf = bs.indexOf(elem, relativeIndex)
+            if (subIndexOf >= 0) return subIndexOf + bytesPassed
+            bytesPassed += bs.length
+            fragIdx += 1
+            relativeIndex = 0
+          }
+          -1
         }
-
-        find(0, math.max(from, 0), 0)
-      }
     }
 
     override def indexOf(elem: Byte, from: Int): Int = {
-      if (from >= length) -1
-      else {
-        val byteStringsSize = bytestrings.size
-
-        @tailrec
-        def find(bsIdx: Int, relativeIndex: Int, bytesPassed: Int): Int = {
-          if (bsIdx >= byteStringsSize) -1
-          else {
-            val bs = bytestrings(bsIdx)
-
-            if (bs.length <= relativeIndex) {
-              find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-            } else {
-              val subIndexOf = bs.indexOf(elem, relativeIndex)
-              if (subIndexOf < 0) {
-                find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-              } else subIndexOf + bytesPassed
-            }
-          }
-        }
-
-        find(0, math.max(from, 0), 0)
+      val start = math.max(from, 0)
+      if (start >= length) return -1
+      val firstFrag = bytestrings(0)
+      val firstLen = firstFrag.length
+      var fragIdx = 0
+      var bytesPassed = 0
+      var relativeIndex = start
+      if (start < firstLen) {
+        val sub = firstFrag.indexOf(elem, start)
+        if (sub >= 0) return sub
+        fragIdx = 1
+        bytesPassed = firstLen
+        relativeIndex = 0
+      } else {
+        val located = locateFragment(start)
+        fragIdx = (located >>> 32).toInt
+        bytesPassed = located.toInt
+        relativeIndex = start - bytesPassed
       }
+      val numFrags = bytestrings.length
+      while (fragIdx < numFrags) {
+        val bs = bytestrings(fragIdx)
+        val subIndexOf = bs.indexOf(elem, relativeIndex)
+        if (subIndexOf >= 0) return subIndexOf + bytesPassed
+        bytesPassed += bs.length
+        fragIdx += 1
+        relativeIndex = 0
+      }
+      -1
     }
 
     override def indexOf(elem: Byte, from: Int, to: Int): Int = {
-      if (from >= length || to <= from) -1
-      else {
-        val byteStringsSize = bytestrings.size
-
-        @tailrec
-        def find(bsIdx: Int, relativeIndex: Int, bytesPassed: Int): Int = {
-          if (bsIdx >= byteStringsSize) -1
-          else {
-            val bs = bytestrings(bsIdx)
-
-            if (bs.length <= relativeIndex) {
-              find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-            } else {
-              val subIndexOf = bs.indexOf(elem, relativeIndex, to - bytesPassed)
-              if (subIndexOf < 0) {
-                find(bsIdx + 1, relativeIndex - bs.length, bytesPassed + bs.length)
-              } else subIndexOf + bytesPassed
-            }
-          }
-        }
-
-        find(0, math.max(from, 0), 0)
+      val start = math.max(from, 0)
+      val end = math.min(to, length)
+      if (start >= end) return -1
+      val firstFrag = bytestrings(0)
+      val firstLen = firstFrag.length
+      var fragIdx = 0
+      var bytesPassed = 0
+      var relativeIndex = start
+      if (start < firstLen) {
+        val sub = firstFrag.indexOf(elem, start, end)
+        if (sub >= 0) return sub
+        fragIdx = 1
+        bytesPassed = firstLen
+        relativeIndex = 0
+      } else {
+        val located = locateFragment(start)
+        fragIdx = (located >>> 32).toInt
+        bytesPassed = located.toInt
+        relativeIndex = start - bytesPassed
       }
+      val numFrags = bytestrings.length
+      while (fragIdx < numFrags && bytesPassed < end) {
+        val bs = bytestrings(fragIdx)
+        val subIndexOf = bs.indexOf(elem, relativeIndex, end - bytesPassed)
+        if (subIndexOf >= 0) return subIndexOf + bytesPassed
+        bytesPassed += bs.length
+        fragIdx += 1
+        relativeIndex = 0
+      }
+      -1
     }
 
     override def lastIndexOf[B >: Byte](elem: B, end: Int): Int = {
@@ -2026,11 +2097,12 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
       if (needleLen == 0) return true
-      // Locate the fragment that contains position `offset`
+      // Locate the fragment that contains position `from`
       var fragIdx = 0
-      var fragOffset = offset
+      var fragOffset = from
       while (fragIdx < bytestrings.length && fragOffset >= bytestrings(fragIdx).length) {
         fragOffset -= bytestrings(fragIdx).length
         fragIdx += 1
@@ -2273,7 +2345,9 @@ object ByteString {
   // *must* be overridden by derived classes.
   override def take(n: Int): ByteString =
     throw new UnsupportedOperationException("Method take is not implemented in ByteString")
-  override def takeRight(n: Int): ByteString = slice(length - n, length)
+  override def takeRight(n: Int): ByteString =
+    if (n <= 0) ByteString.empty // length - n could overflow
+    else slice(length - n, length)
 
   // these methods are optimized in derived classes utilising the maximum knowledge about data layout available to them:
   // *must* be overridden by derived classes.
@@ -2366,45 +2440,68 @@ object ByteString {
    */
   def lastIndexOf(elem: Byte): Int = lastIndexOf(elem, length - 1)
 
-  override def indexOfSlice[B >: Byte](slice: scala.collection.Seq[B], from: Int): Int = {
-    // this is only called if the first byte matches, so we can skip that check
-    def check(startPos: Int): Boolean = {
-      var i = startPos + 1
-      var j = 1
-      // Bounds are guaranteed by the indexOf call limiting the search range, so startPos + slice.length <= length.
-      while (j < slice.length) {
-        if (apply(i) != slice(j)) return false
-        i += 1
-        j += 1
-      }
-      true
-    }
-    val sliceLength = slice.length
-    if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
-    else {
-      slice.head match {
-        case headByte: Byte =>
-          @tailrec def rec(from: Int): Int = {
-            val startPos = indexOf(headByte, from, length - sliceLength + 1)
-            if (startPos == -1) -1
-            else if (check(startPos)) startPos
-            else rec(startPos + 1)
-          }
+  override def indexOfSlice[B >: Byte](slice: scala.collection.Seq[B], from: Int): Int =
+    slice match {
+      case c: ByteString.ByteString1C => indexOfSlice(c.toArrayUnsafe(), from)
+      case bs: ByteString             =>
+        val sliceLength = bs.length
+        if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
+        else if (sliceLength > length) -1
+        else {
+          val headByte = bs.byteAtUnchecked(0)
           if (sliceLength == 1) indexOf(headByte, from)
-          else rec(math.max(0, from))
-        case headElem =>
-          // Non-Byte head: use generic indexOf which handles any B >: Byte via equality
-          @tailrec def rec(pos: Int): Int = {
-            val startPos = indexOf(headElem, pos)
-            if (startPos == -1 || startPos > length - sliceLength) -1
-            else if (check(startPos)) startPos
-            else rec(startPos + 1)
+          else {
+            val limit = length - sliceLength + 1
+            @tailrec def rec(pos: Int): Int = {
+              val startPos = indexOf(headByte, pos, limit)
+              if (startPos == -1) -1
+              else if (bs.compareBytesTo(this, startPos)) startPos
+              else rec(startPos + 1)
+            }
+            rec(math.max(0, from))
           }
-          if (sliceLength == 1) indexOf(headElem, math.max(0, from))
-          else rec(math.max(0, from))
-      }
+        }
+      case _ =>
+        val sliceLength = slice.length
+        if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
+        else if (sliceLength > length) -1
+        else {
+          // this is only called if the first byte matches, so we can skip that check
+          def check(startPos: Int): Boolean = {
+            var i = startPos + 1
+            var j = 1
+            // Bounds are guaranteed by the indexOf call limiting the search range, so startPos + sliceLength <= length.
+            while (j < sliceLength) {
+              if (byteAtUnchecked(i) != slice(j)) return false
+              i += 1
+              j += 1
+            }
+            true
+          }
+          slice.head match {
+            case headByte: Byte =>
+              val limit = length - sliceLength + 1
+              @tailrec def rec(pos: Int): Int = {
+                val startPos = indexOf(headByte, pos, limit)
+                if (startPos == -1) -1
+                else if (check(startPos)) startPos
+                else rec(startPos + 1)
+              }
+              if (sliceLength == 1) indexOf(headByte, from)
+              else rec(math.max(0, from))
+            case headElem =>
+              // Non-Byte head: use generic indexOf which handles any B >: Byte via equality
+              @tailrec def rec(pos: Int): Int = {
+                val startPos = indexOf(headElem, pos)
+                if (startPos == -1 || startPos > length - sliceLength) -1
+                else if (check(startPos)) startPos
+                else rec(startPos + 1)
+              }
+              if (sliceLength == 1) indexOf(headElem, math.max(0, from))
+              else rec(math.max(0, from))
+          }
+        }
     }
-  }
 
   /**
    * Finds index of first occurrence of some slice in this ByteString.
@@ -2417,31 +2514,22 @@ object ByteString {
    * @since 2.0.0
    */
   def indexOfSlice(slice: Array[Byte], from: Int): Int = {
-    // this is only called if the first byte matches, so we can skip that check
-    def check(startPos: Int): Boolean = {
-      var i = startPos + 1
-      var j = 1
-      // let's trust the calling code has ensured that we have enough bytes in this ByteString
-      while (j < slice.length) {
-        if (apply(i) != slice(j)) return false
-        i += 1
-        j += 1
-      }
-      true
-    }
     val sliceLength = slice.length
     if (sliceLength == 0) if (from > length) -1 else math.max(from, 0)
     else if (sliceLength > length) -1
     else {
-      val headByte = slice.head
-      @tailrec def rec(from: Int): Int = {
-        val startPos = indexOf(headByte, from, length - slice.length + 1)
-        if (startPos == -1) -1
-        else if (check(startPos)) startPos
-        else rec(startPos + 1)
-      }
+      val headByte = slice(0)
       if (sliceLength == 1) indexOf(headByte, from)
-      else rec(math.max(0, from))
+      else {
+        val limit = length - sliceLength + 1
+        @tailrec def rec(pos: Int): Int = {
+          val startPos = indexOf(headByte, pos, limit)
+          if (startPos == -1) -1
+          else if (matchesAt(startPos + 1, slice, 1, sliceLength - 1)) startPos
+          else rec(startPos + 1)
+        }
+        rec(math.max(0, from))
+      }
     }
   }
 
@@ -2457,6 +2545,16 @@ object ByteString {
   def indexOfSlice(slice: Array[Byte]): Int = indexOfSlice(slice, 0)
 
   override def lastIndexOfSlice[B >: Byte](slice: scala.collection.Seq[B], end: Int): Int = {
+    slice match {
+      case byteString: ByteString =>
+        // check the length first so that an oversized fragmented slice is not copied for nothing
+        if (byteString.length > length) -1
+        else lastIndexOfSlice(byteString.toArrayUnsafe(), end)
+      case _ => lastIndexOfSliceGeneric(slice, end)
+    }
+  }
+
+  private def lastIndexOfSliceGeneric[B >: Byte](slice: scala.collection.Seq[B], end: Int): Int = {
     val sliceLength = slice.length
     if (sliceLength == 0) if (end < 0) -1 else math.min(end, length)
     else if (sliceLength > length) -1
@@ -2525,18 +2623,6 @@ object ByteString {
     else if (sliceLength > length) -1
     else {
       val tailByte = slice(sliceLength - 1)
-      // Check all bytes of the slice except the last one (which was matched by lastIndexOf)
-      def check(startPos: Int): Boolean = {
-        var i = startPos
-        var j = 0
-        while (j < sliceLength - 1) {
-          // let's trust the calling code has ensured that we have enough bytes in this ByteString
-          if (apply(i) != slice(j)) return false
-          i += 1
-          j += 1
-        }
-        true
-      }
       // Cap end to the max valid slice start position to avoid Int overflow when end is very large
       val effectiveEnd = math.min(end, length - sliceLength)
       val maxEndPos = effectiveEnd + sliceLength - 1
@@ -2545,7 +2631,8 @@ object ByteString {
         if (endPos < sliceLength - 1) -1
         else {
           val startPos = endPos - sliceLength + 1
-          if (check(startPos)) startPos
+          // the last byte of the slice was already matched by lastIndexOf
+          if (matchesAt(startPos, slice, 0, sliceLength - 1)) startPos
           else rec(endPos - 1)
         }
       }
@@ -2577,8 +2664,18 @@ object ByteString {
    */
   def contains(elem: Byte): Boolean = indexOf(elem, 0) != -1
 
+  /**
+   * Tests whether this ByteString contains the given bytes as a contiguous slice.
+   * Similar to Seq's containsSlice function, but it avoids wrapping the array and boxing its bytes.
+   *
+   * @param   slice   the slice to search for.
+   * @return  true if this ByteString contains the given bytes, or if `slice` is empty
+   * @since 2.1.0
+   */
+  def containsSlice(slice: Array[Byte]): Boolean = indexOfSlice(slice, 0) != -1
+
   override def startsWith[B >: Byte](iterable: scala.collection.IterableOnce[B], offset: Int): Boolean = {
-    var i = offset
+    var i = math.max(offset, 0)
     val it = iterable.iterator
     while (it.hasNext) {
       if (i >= length || apply(i) != it.next()) return false
@@ -2591,14 +2688,15 @@ object ByteString {
    * Tests whether this ByteString starts with the given slice.
    *
    * @param bytes the slice to test
-   * @param offset the offset to start testing from
+   * @param offset the offset to start testing from. A negative offset is treated as 0.
    * @return true if this ByteString starts with the given slice
    * @since 2.0.0
    */
   def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
-    if (length - offset < bytes.length) false
+    val from = math.max(offset, 0)
+    if (length - from < bytes.length) false
     else {
-      var i = offset
+      var i = from
       var j = 0
       while (j < bytes.length) {
         // we know that byteString is at least as long as bytes,
@@ -2808,7 +2906,7 @@ object ByteString {
    * and the buffer's current position. This method will not overflow the buffer.
    *
    * @param buffer a ByteBuffer to copy bytes to
-   * @param offset the offset within this ByteString to start copying from
+   * @param offset the offset within this ByteString to start copying from. A negative offset is treated as 0.
    * @return the number of bytes actually copied
    * @since 2.0.0
    */
@@ -3201,6 +3299,25 @@ object CompactByteString {
 }
 
 /**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object ByteStringBuilder {
+
+  /** The largest array length that common JVMs can allocate. */
+  private final val MaxCapacity = Int.MaxValue - 8
+
+  /**
+   * The capacity to grow a buffer to, so that it holds at least `required` bytes. The capacity is
+   * doubled as a `Long`, because an `Int` overflows when more than 1 GiB is required.
+   */
+  def newCapacity(current: Int, required: Int): Int = {
+    var capacity = if (current == 0) 16L else current * 2L
+    while (capacity < required) capacity *= 2
+    math.max(required.toLong, math.min(capacity, MaxCapacity.toLong)).toInt
+  }
+}
+
+/**
  * A mutable builder for efficiently creating a [[org.apache.pekko.util.ByteString]].
  *
  * The created ByteString is not automatically compacted.
@@ -3278,9 +3395,7 @@ final class ByteStringBuilder extends Builder[Byte, ByteString] {
 
   private def ensureTempSize(size: Int): Unit = {
     if (shouldResizeTempFor(size)) {
-      var newSize = if (_tempCapacity == 0) 16 else _tempCapacity * 2
-      while (newSize < size) newSize *= 2
-      resizeTemp(newSize)
+      resizeTemp(ByteStringBuilder.newCapacity(_tempCapacity, size))
     }
   }
 
@@ -3347,9 +3462,11 @@ final class ByteStringBuilder extends Builder[Byte, ByteString] {
   }
 
   private[pekko] def putByteArrayUnsafe(xs: Array[Byte]): this.type = {
-    clearTemp()
-    _builder += ByteString1(xs)
-    _length += xs.length
+    if (xs.length > 0) {
+      clearTemp()
+      _builder += ByteString1(xs)
+      _length += xs.length
+    }
     this
   }
 
@@ -3400,6 +3517,8 @@ final class ByteStringBuilder extends Builder[Byte, ByteString] {
    * Add the `n` least significant bytes of the given Long to this builder.
    */
   def putLongPart(x: Long, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+    if (n < 0 || n > java.lang.Long.BYTES)
+      throw new IllegalArgumentException(s"n=$n must be between 0 and ${java.lang.Long.BYTES}")
     fillArray(n) { (target, offset) =>
       if (byteOrder == ByteOrder.BIG_ENDIAN) {
         val start = n * 8 - 8

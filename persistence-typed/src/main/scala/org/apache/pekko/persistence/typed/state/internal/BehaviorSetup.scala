@@ -24,9 +24,11 @@ import pekko.annotation.InternalApi
 import pekko.persistence._
 import pekko.persistence.state.DurableStateStoreRegistry
 import pekko.persistence.state.scaladsl.DurableStateUpdateStore
+import pekko.persistence.state.scaladsl.DurableStateUpdateWithChangeEventStore
 import pekko.persistence.typed.PersistenceId
 import pekko.persistence.typed.SnapshotAdapter
 import pekko.persistence.typed.state.internal.InternalProtocol.RecoveryTimeout
+import pekko.persistence.typed.state.scaladsl.ChangeEventHandler
 import pekko.persistence.typed.state.scaladsl.DurableStateBehavior
 import pekko.util.OptionVal
 
@@ -50,7 +52,8 @@ private[pekko] final class BehaviorSetup[C, S](
     var holdingRecoveryPermit: Boolean,
     val settings: DurableStateSettings,
     val stashState: StashState,
-    private val internalLoggerFactory: () => Logger) {
+    private val internalLoggerFactory: () => Logger,
+    val changeEventHandler: Option[ChangeEventHandler[Any, S, Any]]) {
 
   import pekko.actor.typed.scaladsl.adapter._
 
@@ -62,6 +65,12 @@ private[pekko] final class BehaviorSetup[C, S](
       .durableStateStoreFor[DurableStateUpdateStore[Any]](
         settings.durableStateStorePluginId,
         settings.durableStateStorePluginConfig.getOrElse(ConfigFactory.empty))
+
+  // fail early if state store doesn't implement change events
+  if (changeEventHandler.isDefined && !durableStateStore.isInstanceOf[DurableStateUpdateWithChangeEventStore[?]])
+    throw new IllegalArgumentException(
+      "Change event handler was defined but the DurableStateStore " +
+      s"[${durableStateStore.getClass.getName}] doesn't implement [DurableStateUpdateWithChangeEventStore]")
 
   def selfClassic: ClassicActorRef = context.self.toClassic
 

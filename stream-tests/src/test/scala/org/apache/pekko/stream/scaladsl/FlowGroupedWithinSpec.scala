@@ -25,6 +25,7 @@ import pekko.stream.ActorAttributes
 import pekko.stream.Supervision
 import pekko.stream.ThrottleMode
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.{ ExplicitlyTriggeredScheduler, TimingTest }
 import pekko.util.ConstantFun
 
@@ -280,6 +281,29 @@ class FlowGroupedWithinSpec extends StreamSpec with ScriptedTest {
       downstream.expectNext(Vector(11): Seq[Long])
       upstream.sendComplete()
       downstream.expectComplete()
+    }
+
+    "not group an element with others when the total weight overflows" in {
+      // 1 + Long.MaxValue overflows to a negative total
+      Source(List(1L, Long.MaxValue, 2L))
+        .groupedWeightedWithin(10L, 1.minute)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(1L))
+        .expectNext(Seq(Long.MaxValue))
+        .expectNext(Seq(2L))
+        .expectComplete()
+    }
+
+    "start a new group when elements within maxWeight overflow the total weight" in {
+      Source(List(Long.MaxValue - 1, 2L, Long.MaxValue - 2, 1L, 1L, 1L))
+        .groupedWeightedWithin(Long.MaxValue, 1.minute)(identity)
+        .runWith(TestSink[Seq[Long]]())
+        .request(4)
+        .expectNext(Seq(Long.MaxValue - 1))
+        .expectNext(Seq(2L, Long.MaxValue - 2))
+        .expectNext(Seq(1L, 1L, 1L))
+        .expectComplete()
     }
 
     "handle zero cost function to get only timed based grouping without limit" taggedAs TimingTest in {

@@ -661,10 +661,8 @@ private[pekko] class ActorCell(
   protected def create(failure: Option[ActorInitializationException]): Unit = {
     def failActor(): Unit = {
       // DO NOT CHANGE this to setFailedFatally(): failed creation leaves no actor instance.
-      // faultCreate requires a self-owned failure that finishCreate can clear.
-      // If #4025 restores the outer `if (!isFailed)` in handleInvokeFailure, let that method set the failure.
-      // Setting it here would suppress the first report to the supervisor.
-      setFailed(self)
+      // handleInvokeFailure owns setting the self-owned failure that faultCreate requires
+      // and finishCreate clears; setting it here would suppress the first report to the supervisor.
       if (_actor ne null) {
         // A failed create bypasses both timer lifecycle hooks. Keep the original failure
         // for supervision and do not run arbitrary postStop code on a partially started actor.

@@ -124,24 +124,35 @@ Scala
 Java
 :   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #splitWhenAfter }
 
-These are useful when you scanned over something and you don't need to care about anything behind it.
-A typical example is counting the number of characters for each line like below.
+To count characters per line, split after each line feed (`\n`). The line feed belongs to the line
+it ends, so filter it out **after** splitting. A blank line then has no characters left to count.
+Starting each substream's `fold` at zero gives that line a count of zero. Use `concatSubstreams`
+to keep the counts in input order. Both examples count UTF-16 code units.
 
 Scala
 :   @@snip [SubstreamDocSpec.scala](/docs/src/test/scala/docs/stream/SubstreamDocSpec.scala) { #wordCount }
 
 Java
-:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #wordCount }
+:   @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #lineLengths }
 
-This prints out the following output.
+    @@snip [SubstreamDocTest.java](/docs/src/test/java/jdocs/stream/SubstreamDocTest.java) { #wordCount }
 
-```
-23
-16
-26
-``` 
+For this finite input, `Sink.seq` collects the counts `[23, 16, 26]`. A final line feed ends the last
+line without adding another one. For example, `a\n\nbc` gives `[1, 0, 2]`: the second line is blank
+and the last line has no trailing line feed.
 
 ![stream-substream-splitWhen-splitAfter.png](../images/stream-substream-splitWhen-splitAfter.png)
+
+@@@ warning
+
+`mergeSubstreams` and `mergeSubstreamsWithParallelism` (for `parallelism > 1`) emit elements from
+concurrent substreams as they become available and **do not preserve ordering across substreams**.
+If a substream created by `splitWhen` or `splitAfter` contains an asynchronous boundary or a
+separate dispatcher (such as `ActorAttributes.IODispatcher`), a smaller or faster later substream
+can overtake an earlier one. With `splitWhen` or `splitAfter`, use `concatSubstreams` when downstream logic depends on
+substream order (for example, before zipping substream results with sequential indices or part numbers).
+
+@@@
 
 #### A sink result for each segment
 

@@ -14,6 +14,7 @@
 package org.apache.pekko.persistence.typed.state.internal
 
 import scala.annotation.nowarn
+import scala.concurrent.Future
 import scala.util.Failure
 import scala.util.Success
 
@@ -28,7 +29,9 @@ import pekko.actor.typed.scaladsl.Behaviors
 import pekko.annotation.InternalApi
 import pekko.annotation.InternalStableApi
 import pekko.persistence._
+import pekko.persistence.state.scaladsl.DurableStateUpdateWithChangeEventStore
 import pekko.persistence.state.scaladsl.GetObjectResult
+import pekko.util.OptionVal
 
 /** INTERNAL API */
 @InternalApi
@@ -50,15 +53,27 @@ private[pekko] trait DurableStateStoreInteractions[C, S] {
       ctx: ActorContext[InternalProtocol],
       cmd: Any,
       state: Running.RunningState[S, C],
-      value: Any): Running.RunningState[S, C] = {
+      value: Any,
+      changeEvent: OptionVal[Any]): Running.RunningState[S, C] = {
 
     val newRunningState = state.nextRevision()
     val persistenceId = setup.persistenceId.id
 
     onWriteInitiated(ctx, cmd)
 
-    ctx.pipeToSelf[Done](
-      setup.durableStateStore.upsertObject(persistenceId, newRunningState.revision, value, setup.tag)) {
+    val upsertResult = changeEvent match {
+      case OptionVal.Some(event) =>
+        setup.durableStateStore match {
+          case store: DurableStateUpdateWithChangeEventStore[Any] @unchecked =>
+            store.upsertObject(persistenceId, newRunningState.revision, value, setup.tag, event)
+          case other =>
+            Future.failed(changeEventNotSupported(other))
+        }
+      case _ =>
+        setup.durableStateStore.upsertObject(persistenceId, newRunningState.revision, value, setup.tag)
+    }
+
+    ctx.pipeToSelf[Done](upsertResult) {
       case Success(_)     => InternalProtocol.UpsertSuccess
       case Failure(cause) => InternalProtocol.UpsertFailure(cause)
     }
@@ -69,20 +84,38 @@ private[pekko] trait DurableStateStoreInteractions[C, S] {
   protected def internalDelete(
       ctx: ActorContext[InternalProtocol],
       @nowarn("msg=never used") cmd: Any,
-      state: Running.RunningState[S, C]): Running.RunningState[S, C] = {
+      state: Running.RunningState[S, C],
+      changeEvent: OptionVal[Any]): Running.RunningState[S, C] = {
 
     val newRunningState: Running.RunningState[S, C] = state.nextRevision().copy(state = setup.emptyState)
     val persistenceId = setup.persistenceId.id
 
     // TODO Might need to call hook method for Telemetry
 
-    ctx.pipeToSelf[Done](setup.durableStateStore.deleteObject(persistenceId, newRunningState.revision)) {
+    val deleteResult = changeEvent match {
+      case OptionVal.Some(event) =>
+        setup.durableStateStore match {
+          case store: DurableStateUpdateWithChangeEventStore[Any] @unchecked =>
+            store.deleteObject(persistenceId, newRunningState.revision, event)
+          case other =>
+            Future.failed(changeEventNotSupported(other))
+        }
+      case _ =>
+        setup.durableStateStore.deleteObject(persistenceId, newRunningState.revision)
+    }
+
+    ctx.pipeToSelf[Done](deleteResult) {
       case Success(_)     => InternalProtocol.DeleteSuccess
       case Failure(cause) => InternalProtocol.DeleteFailure(cause)
     }
 
     newRunningState
   }
+
+  private def changeEventNotSupported(store: Any): IllegalArgumentException =
+    new IllegalArgumentException(
+      "Change event was defined but the DurableStateStore " +
+      s"[${store.getClass.getName}] doesn't implement [DurableStateUpdateWithChangeEventStore]")
 
   // TODO These hook methods are for Telemetry. What more parameters are needed? persistenceId?
   @InternalStableApi

@@ -22,7 +22,7 @@ object Dependencies {
     // https://protobuf.dev/support/version-support/
     // The protoc version can be inferred from the Protobuf Java minor version number.
     // Example: Protobuf Java version 3.25.x uses protoc version 25.x.
-    val protobufJavaVersion = "4.37.0"
+    val protobufJavaVersion = "4.37.1"
     val protocVersion = "37.0"
   }
 
@@ -36,7 +36,7 @@ object Dependencies {
   // (remember to also update the scala-steward pin)
   val agronaVersion = "2.7.2"
   val nettyVersion = "4.2.22.Final"
-  val logbackVersion = "1.6.8"
+  val logbackVersion = "1.6.10"
 
   val jacksonAnnotationsVersion = "2.23"
   val jacksonVersion2 = "2.23.1"
@@ -49,7 +49,7 @@ object Dependencies {
 
   val reactiveStreamsVersion = "1.0.4"
 
-  val zstdJniVersion = "1.6.0-2"
+  val zstdJniVersion = "1.6.0-3"
 
   // for the ML-KEM key exchange examples in the docs, which run as tests
   val bouncyCastleVersion = "1.87"
@@ -84,7 +84,7 @@ object Dependencies {
     // reactive streams
     val reactiveStreams = "org.reactivestreams" % "reactive-streams" % reactiveStreamsVersion
 
-    val lmdb = "org.lmdbjava" % "lmdbjava" % "0.9.4"
+    val lmdb = "org.lmdbjava" % "lmdbjava" % "0.10.0"
 
     val junit = "junit" % "junit" % junitVersion
     val junit6 = "org.junit.jupiter" % "junit-jupiter-engine" % junit6Version
@@ -112,7 +112,7 @@ object Dependencies {
       .excludeAll(ExclusionRule(organization = "org.scala-lang"))
     val jacksonCbor3 = "tools.jackson.dataformat" % "jackson-dataformat-cbor" % jacksonVersion3
 
-    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.16.0"
+    val lz4Java = "at.yawk.lz4" % "lz4-java" % "1.17.1"
 
     val zstdJni = "com.github.luben" % "zstd-jni" % zstdJniVersion
 
@@ -203,8 +203,8 @@ object Dependencies {
     }
 
     object Provided {
-      // TODO remove from "test" config
-      val sigarLoader = "io.kamon" % "sigar-loader" % "1.6.6" % "optional;provided;test"
+      // multi-jvm: that classpath extends test, which doesn't include provided
+      val sigarLoader = "io.kamon" % "sigar-loader" % "1.6.6" % "optional;provided;multi-jvm"
 
       val activation = "com.sun.activation" % "javax.activation" % "1.2.0" % "provided;test"
 
@@ -421,7 +421,10 @@ object Dependencies {
     TestDependencies.scalatestScalaCheck,
     TestDependencies.junit,
     TestDependencies.commonsIo,
-    TestDependencies.jimfs)
+    TestDependencies.jimfs,
+    // for the TLS tests with the SSLEngine of Bouncy Castle
+    Docs.bcprov,
+    Docs.bctls)
 
   lazy val streamTestsTck = l ++= Seq(
     TestDependencies.scalatest,

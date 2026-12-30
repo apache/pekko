@@ -186,4 +186,17 @@ object DurableStateBehavior {
    * @since 1.3.0
    */
   def withStashCapacity(size: Int): DurableStateBehavior[Command, State]
+
+  /**
+   * API May Change: Store additional change event when the state is updated or deleted.
+   * The event can be used in Projections.
+   *
+   * The `DurableStateStore` plugin must implement
+   * [[pekko.persistence.state.scaladsl.DurableStateUpdateWithChangeEventStore]].
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def withChangeEventHandler[ChangeEvent](
+      handler: ChangeEventHandler[Command, State, ChangeEvent]): DurableStateBehavior[Command, State]
 }
