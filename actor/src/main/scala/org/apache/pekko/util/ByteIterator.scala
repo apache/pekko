@@ -45,7 +45,11 @@ object ByteIterator {
 
     final def hasNext: Boolean = from < until
 
-    final def head: Byte = array(from)
+    final def head: Byte = {
+      // the array can have bytes after the end of this iterator
+      if (!hasNext) EmptyImmutableSeq.iterator.next()
+      else array(from)
+    }
 
     final def next(): Byte = {
       if (!hasNext) EmptyImmutableSeq.iterator.next()
@@ -70,8 +74,10 @@ object ByteIterator {
                 bai.clear()
                 this
               } else {
-                val result = MultiByteArrayIterator(List(this, bai))
+                // clone, because clearing an operand must not clear the fragments of the result
+                val result = MultiByteArrayIterator(List(this.clone, bai.clone))
                 this.clear()
+                bai.clear()
                 result
               }
             case mbai: MultiByteArrayIterator => this ++: mbai
@@ -121,8 +127,10 @@ object ByteIterator {
 
     final override def copyToArray[B >: Byte](xs: Array[B], start: Int, len: Int): Int = {
       val n = 0 max ((xs.length - start) min this.len min len)
-      Array.copy(this.array, from, xs, start, n)
-      this.drop(n)
+      if (n > 0) {
+        Array.copy(this.array, from, xs, start, n)
+        this.drop(n)
+      }
       n
     }
 
@@ -165,23 +173,31 @@ object ByteIterator {
 
     private def wrappedByteBuffer: ByteBuffer = ByteBuffer.wrap(array, from, len).asReadOnlyBuffer
 
+    private def checkAvailable(n: Int, elemSize: Int): Unit =
+      if (n > len / elemSize) throw new NoSuchElementException("next on empty iterator")
+
     def getShorts(xs: Array[Short], offset: Int, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+      checkAvailable(n, 2)
       wrappedByteBuffer.order(byteOrder).asShortBuffer.get(xs, offset, n); drop(2 * n)
     }
 
     def getInts(xs: Array[Int], offset: Int, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+      checkAvailable(n, 4)
       wrappedByteBuffer.order(byteOrder).asIntBuffer.get(xs, offset, n); drop(4 * n)
     }
 
     def getLongs(xs: Array[Long], offset: Int, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+      checkAvailable(n, 8)
       wrappedByteBuffer.order(byteOrder).asLongBuffer.get(xs, offset, n); drop(8 * n)
     }
 
     def getFloats(xs: Array[Float], offset: Int, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+      checkAvailable(n, 4)
       wrappedByteBuffer.order(byteOrder).asFloatBuffer.get(xs, offset, n); drop(4 * n)
     }
 
     def getDoubles(xs: Array[Double], offset: Int, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+      checkAvailable(n, 8)
       wrappedByteBuffer.order(byteOrder).asDoubleBuffer.get(xs, offset, n); drop(8 * n)
     }
 
@@ -200,7 +216,7 @@ object ByteIterator {
       def read: Int = if (hasNext) next().toInt & 0xFF else -1
 
       override def read(b: Array[Byte], off: Int, len: Int): Int = {
-        if ((off < 0) || (len < 0) || (off + len > b.length)) throw new IndexOutOfBoundsException
+        if ((off < 0) || (len < 0) || (len > b.length - off)) throw new IndexOutOfBoundsException
         if (len == 0) 0
         else if (!isEmpty) {
           val nRead = math.min(available(), len)
@@ -210,7 +226,8 @@ object ByteIterator {
       }
 
       override def skip(n: Long): Long = {
-        val nSkip = math.min(iterator.len, n.toInt)
+        // bound the distance before narrowing it to an Int
+        val nSkip = math.max(0L, math.min(iterator.len.toLong, n)).toInt
         iterator.drop(nSkip)
         nSkip
       }
@@ -243,7 +260,7 @@ object ByteIterator {
 
     private def current: ByteArrayIterator = iterators.head
     private def dropCurrent(): Unit = { iterators = iterators.tail }
-    final def clear(): Unit = { iterators = MultiByteArrayIterator.empty.iterators }
+    def clear(): Unit = { iterators = MultiByteArrayIterator.empty.iterators }
 
     final def hasNext: Boolean = current.hasNext
 
@@ -305,7 +322,8 @@ object ByteIterator {
         else {
           bi match {
             case bai: ByteArrayIterator =>
-              iterators = this.iterators :+ bai
+              // clone, because clearing the operand must not clear the appended fragment
+              iterators = this.iterators :+ bai.clone
               bai.clear()
               this
             case mbai: MultiByteArrayIterator =>
@@ -389,8 +407,9 @@ object ByteIterator {
     }
 
     override def foreach[@specialized U](f: Byte => U): Unit = {
-      iterators.foreach { _.foreach(f) }
-      clear()
+      // normalize also when f throws, so that the remaining fragments stay reachable
+      try iterators.foreach { _.foreach(f) }
+      finally normalize()
     }
 
     final override def toByteString: ByteString = {
@@ -458,16 +477,11 @@ object ByteIterator {
 
       override def skip(n: Long): Long = {
         @tailrec def skipImpl(n: Long, skipped: Long): Long =
-          if (n > 0) {
-            if (!isEmpty) {
-              val m = current.asInputStream.skip(n)
-              normalize()
-              val newN = n - m
-              val newSkipped = skipped + m
-              if (newN > 0) skipImpl(newN, newSkipped)
-              else newSkipped
-            } else 0
-          } else 0
+          if (n > 0 && !isEmpty) {
+            val m = current.asInputStream.skip(n)
+            normalize()
+            skipImpl(n - m, skipped + m)
+          } else skipped
 
         skipImpl(n, 0)
       }
@@ -490,7 +504,11 @@ abstract class ByteIterator extends BufferedIterator[Byte] {
   def ++(that: IterableOnce[Byte]): ByteIterator = {
     val it = that.iterator
     if (it.isEmpty) this
-    else ByteIterator.ByteArrayIterator(it.toArray)
+    else {
+      val appended = ByteIterator.ByteArrayIterator(it.toArray)
+      // toByteString hands over the remaining bytes of this iterator without copying them
+      toByteString.iterator ++ appended
+    }
   }
 
   // *must* be overridden by derived classes. This construction is necessary
@@ -514,7 +532,8 @@ abstract class ByteIterator extends BufferedIterator[Byte] {
     throw new UnsupportedOperationException("Method drop is not implemented in ByteIterator")
 
   override def slice(from: Int, until: Int): this.type = {
-    if (from > 0) drop(from).take(until - from)
+    if (until <= from) take(0) // until - from could overflow
+    else if (from > 0) drop(from).take(until - from)
     else take(until)
   }
 
@@ -648,7 +667,7 @@ abstract class ByteIterator extends BufferedIterator[Byte] {
       x
     } else if (byteOrder == ByteOrder.LITTLE_ENDIAN) {
       var x = 0L
-      (0 until n).foreach(i => x |= (next() & 0xFF) << 8 * i)
+      (0 until n).foreach(i => x |= (next() & 0xFFL) << 8 * i)
       x
     } else throw new IllegalArgumentException("Unknown byte order " + byteOrder)
   }
@@ -686,6 +705,7 @@ abstract class ByteIterator extends BufferedIterator[Byte] {
    * copyToArray, this method will fail if this.len &lt; n.
    */
   def getByteString(n: Int): ByteString = {
+    if (n > len) throw new NoSuchElementException("next on empty iterator")
     val bs = clone.take(n).toByteString
     drop(n)
     bs

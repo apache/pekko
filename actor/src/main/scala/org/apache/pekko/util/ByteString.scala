@@ -27,7 +27,7 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 
 import org.apache.pekko
-import pekko.annotation.DoNotInherit
+import pekko.annotation.{ DoNotInherit, InternalApi }
 import pekko.io.UnsynchronizedByteArrayInputStream
 
 object ByteString {
@@ -117,7 +117,11 @@ object ByteString {
    * to operate on the wrapped data. For all other intents and purposes, please use the usual
    * apply and create methods - which provide the immutability guarantees by copying the array.
    */
-  def fromArrayUnsafe(array: Array[Byte], offset: Int, length: Int): ByteString = ByteString1(array, offset, length)
+  def fromArrayUnsafe(array: Array[Byte], offset: Int, length: Int): ByteString = {
+    // the same bounds as fromArray
+    val startIndex = math.max(offset, 0)
+    ByteString1(array, startIndex, math.min(array.length - startIndex, length))
+  }
 
   /**
    * JAVA API
@@ -384,8 +388,9 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
-      var hIdx = offset
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
+      var hIdx = from
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
         if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
@@ -457,7 +462,7 @@ object ByteString {
       writeToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int =
-      writeToBuffer(buffer, offset)
+      writeToBuffer(buffer, math.max(offset, 0))
 
     /** INTERNAL API: Specialized for internal use, writing multiple ByteString1C into the same ByteBuffer. */
     private[pekko] def writeToBuffer(buffer: ByteBuffer, offset: Int): Int = {
@@ -610,7 +615,7 @@ object ByteString {
       writeToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int =
-      writeToBuffer(buffer, offset)
+      writeToBuffer(buffer, math.max(offset, 0))
 
     /** INTERNAL API: Specialized for internal use, writing multiple ByteString1C into the same ByteBuffer. */
     private[pekko] def writeToBuffer(buffer: ByteBuffer, offset: Int): Int = {
@@ -829,8 +834,9 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
-      var hIdx = startIndex + offset
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
+      var hIdx = startIndex + from
       var nIdx = 0
       while (needleLen - nIdx >= 8) {
         if (SWARUtil.getLong(this.bytes, hIdx, ByteOrder.BIG_ENDIAN) !=
@@ -1391,19 +1397,19 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
       if (needleLen == 0) return true
-      val lo = math.max(offset, 0)
-      if (lo >= firstLength) {
+      if (from >= firstLength) {
         // range starts entirely in second
-        second.matchesAt(lo - firstLength, bytes, 0, needleLen)
-      } else if (lo + needleLen <= firstLength) {
+        second.matchesAt(from - firstLength, bytes, 0, needleLen)
+      } else if (from + needleLen <= firstLength) {
         // range ends entirely in first
-        first.matchesAt(lo, bytes, 0, needleLen)
+        first.matchesAt(from, bytes, 0, needleLen)
       } else {
         // range spans both fragments
-        val firstPart = firstLength - lo
-        first.matchesAt(lo, bytes, 0, firstPart) &&
+        val firstPart = firstLength - from
+        first.matchesAt(from, bytes, 0, firstPart) &&
         second.matchesAt(0, bytes, firstPart, needleLen - firstPart)
       }
     }
@@ -1773,7 +1779,7 @@ object ByteString {
       copyToBuffer(buffer, offset = 0)
 
     override def copyToBuffer(buffer: ByteBuffer, offset: Int): Int = {
-      var remainingOffset = offset
+      var remainingOffset = math.max(offset, 0)
       var written = 0
       var i = 0
       val count = bytestrings.length
@@ -2091,11 +2097,12 @@ object ByteString {
 
     override def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
       val needleLen = bytes.length
-      if (length - offset < needleLen) return false
+      val from = math.max(offset, 0)
+      if (length - from < needleLen) return false
       if (needleLen == 0) return true
-      // Locate the fragment that contains position `offset`
+      // Locate the fragment that contains position `from`
       var fragIdx = 0
-      var fragOffset = offset
+      var fragOffset = from
       while (fragIdx < bytestrings.length && fragOffset >= bytestrings(fragIdx).length) {
         fragOffset -= bytestrings(fragIdx).length
         fragIdx += 1
@@ -2338,7 +2345,9 @@ object ByteString {
   // *must* be overridden by derived classes.
   override def take(n: Int): ByteString =
     throw new UnsupportedOperationException("Method take is not implemented in ByteString")
-  override def takeRight(n: Int): ByteString = slice(length - n, length)
+  override def takeRight(n: Int): ByteString =
+    if (n <= 0) ByteString.empty // length - n could overflow
+    else slice(length - n, length)
 
   // these methods are optimized in derived classes utilising the maximum knowledge about data layout available to them:
   // *must* be overridden by derived classes.
@@ -2666,7 +2675,7 @@ object ByteString {
   def containsSlice(slice: Array[Byte]): Boolean = indexOfSlice(slice, 0) != -1
 
   override def startsWith[B >: Byte](iterable: scala.collection.IterableOnce[B], offset: Int): Boolean = {
-    var i = offset
+    var i = math.max(offset, 0)
     val it = iterable.iterator
     while (it.hasNext) {
       if (i >= length || apply(i) != it.next()) return false
@@ -2679,14 +2688,15 @@ object ByteString {
    * Tests whether this ByteString starts with the given slice.
    *
    * @param bytes the slice to test
-   * @param offset the offset to start testing from
+   * @param offset the offset to start testing from. A negative offset is treated as 0.
    * @return true if this ByteString starts with the given slice
    * @since 2.0.0
    */
   def startsWith(bytes: Array[Byte], offset: Int): Boolean = {
-    if (length - offset < bytes.length) false
+    val from = math.max(offset, 0)
+    if (length - from < bytes.length) false
     else {
-      var i = offset
+      var i = from
       var j = 0
       while (j < bytes.length) {
         // we know that byteString is at least as long as bytes,
@@ -2896,7 +2906,7 @@ object ByteString {
    * and the buffer's current position. This method will not overflow the buffer.
    *
    * @param buffer a ByteBuffer to copy bytes to
-   * @param offset the offset within this ByteString to start copying from
+   * @param offset the offset within this ByteString to start copying from. A negative offset is treated as 0.
    * @return the number of bytes actually copied
    * @since 2.0.0
    */
@@ -3289,6 +3299,25 @@ object CompactByteString {
 }
 
 /**
+ * INTERNAL API
+ */
+@InternalApi private[pekko] object ByteStringBuilder {
+
+  /** The largest array length that common JVMs can allocate. */
+  private final val MaxCapacity = Int.MaxValue - 8
+
+  /**
+   * The capacity to grow a buffer to, so that it holds at least `required` bytes. The capacity is
+   * doubled as a `Long`, because an `Int` overflows when more than 1 GiB is required.
+   */
+  def newCapacity(current: Int, required: Int): Int = {
+    var capacity = if (current == 0) 16L else current * 2L
+    while (capacity < required) capacity *= 2
+    math.max(required.toLong, math.min(capacity, MaxCapacity.toLong)).toInt
+  }
+}
+
+/**
  * A mutable builder for efficiently creating a [[org.apache.pekko.util.ByteString]].
  *
  * The created ByteString is not automatically compacted.
@@ -3366,9 +3395,7 @@ final class ByteStringBuilder extends Builder[Byte, ByteString] {
 
   private def ensureTempSize(size: Int): Unit = {
     if (shouldResizeTempFor(size)) {
-      var newSize = if (_tempCapacity == 0) 16 else _tempCapacity * 2
-      while (newSize < size) newSize *= 2
-      resizeTemp(newSize)
+      resizeTemp(ByteStringBuilder.newCapacity(_tempCapacity, size))
     }
   }
 
@@ -3435,9 +3462,11 @@ final class ByteStringBuilder extends Builder[Byte, ByteString] {
   }
 
   private[pekko] def putByteArrayUnsafe(xs: Array[Byte]): this.type = {
-    clearTemp()
-    _builder += ByteString1(xs)
-    _length += xs.length
+    if (xs.length > 0) {
+      clearTemp()
+      _builder += ByteString1(xs)
+      _length += xs.length
+    }
     this
   }
 
@@ -3488,6 +3517,8 @@ final class ByteStringBuilder extends Builder[Byte, ByteString] {
    * Add the `n` least significant bytes of the given Long to this builder.
    */
   def putLongPart(x: Long, n: Int)(implicit byteOrder: ByteOrder): this.type = {
+    if (n < 0 || n > java.lang.Long.BYTES)
+      throw new IllegalArgumentException(s"n=$n must be between 0 and ${java.lang.Long.BYTES}")
     fillArray(n) { (target, offset) =>
       if (byteOrder == ByteOrder.BIG_ENDIAN) {
         val start = n * 8 - 8
