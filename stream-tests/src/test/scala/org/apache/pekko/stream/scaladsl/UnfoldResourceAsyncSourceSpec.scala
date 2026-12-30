@@ -36,6 +36,8 @@ import pekko.stream.testkit.Utils._
 import pekko.testkit.TestLatch
 import pekko.testkit.TestProbe
 
+import com.typesafe.config.ConfigFactory
+
 object UnfoldResourceAsyncSourceSpec {
 
   class ResourceDummy[T](
@@ -74,7 +76,10 @@ object UnfoldResourceAsyncSourceSpec {
   }
 }
 
-class UnfoldResourceAsyncSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
+class UnfoldResourceAsyncSourceSpec
+    extends StreamSpec(
+      // A StackOverflowError in a stage has to fail the test: exiting the test JVM is not reported as a failure.
+      ConfigFactory.parseString("pekko.jvm-exit-on-fatal-error = off").withFallback(UnboundedMailboxConfig)) {
 
   import UnfoldResourceAsyncSourceSpec._
   import system.dispatcher
@@ -209,6 +214,34 @@ class UnfoldResourceAsyncSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
       probe.expectError()
     }
 
+    for {
+      (strategy, decider) <- List[(String, Supervision.Decider)](
+        "Resume" -> Supervision.resumingDecider,
+        "Restart" -> Supervision.restartingDecider)
+      (description, endOfData) <- List[(String, () => Future[Option[Unit]])](
+        "already completed" -> (() => Future.successful(None)),
+        "completed asynchronously" -> (() => Future(None)))
+    } {
+      s"fail and close only once when Strategy is $strategy and close throws after a read $description" in {
+        val closeCount = new AtomicInteger(0)
+        val probe = TestSubscriber.probe[Unit]()
+        Source
+          .unfoldResourceAsync[Unit, Unit](
+            () => Future.successful(()),
+            _ => endOfData(),
+            _ => {
+              closeCount.incrementAndGet()
+              throw TE("close-error")
+            })
+          .withAttributes(ActorAttributes.supervisionStrategy(decider))
+          .runWith(Sink.fromSubscriber(probe))
+        probe.ensureSubscription()
+        probe.request(1L)
+        probe.expectError(TE("close-error"))
+        closeCount.get() should ===(1)
+      }
+    }
+
     "continue when Strategy is Resume and read throws" in {
       val result = Source
         .unfoldResourceAsync[Int, Iterator[Any]](
@@ -245,6 +278,31 @@ class UnfoldResourceAsyncSourceSpec extends StreamSpec(UnboundedMailboxConfig) {
         .runWith(Sink.seq)
 
       result.futureValue should ===(Seq(1, 2, 3))
+    }
+
+    for ((description, failRead) <- List[(String, Throwable => Future[Option[Int]])](
+        "throw" -> (ex => throw ex),
+        "return a failed future" -> (ex => Future.failed(ex)))) {
+      s"continue when Strategy is Resume and many reads in a row $description" in {
+        // far more than the stack would hold if every failed read were retried from within the previous one
+        val failedReads = 1000000
+        val error = TE("read-error")
+        val attempts = Iterator.from(1)
+        val result = Source
+          .unfoldResourceAsync[Int, Unit](
+            () => Future.successful(()),
+            _ =>
+              attempts.next() match {
+                case attempt if attempt <= failedReads     => failRead(error)
+                case attempt if attempt == failedReads + 1 => Future.successful(Some(attempt))
+                case _                                     => Future.successful(None)
+              },
+            _ => Future.successful(Done))
+          .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+          .runWith(Sink.seq)
+
+        result.futureValue should ===(Seq(failedReads + 1))
+      }
     }
 
     "close and open stream again when Strategy is Restart and read throws" in {
