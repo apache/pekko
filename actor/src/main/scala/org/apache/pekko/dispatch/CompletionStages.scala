@@ -173,7 +173,9 @@ object CompletionStages {
     private def drain(resumed: Boolean): Unit = {
       // every pass but the first of the call itself starts with the outcome of the stage that was awaited
       var awaited = resumed
-      do {
+      // not a do-while loop, which Scala 3 doesn't have
+      var again = true
+      while (again) {
         if (!stopped) {
           try {
             if (awaited)
@@ -203,7 +205,8 @@ object CompletionStages {
           }
         }
         awaited = true
-      } while (decrementAndGet() != 0)
+        again = decrementAndGet() != 0
+      }
     }
   }
 
