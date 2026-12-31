@@ -370,12 +370,18 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
     viaScala(_.mapContext(extractContext.apply))
 
   /**
-   * Context-preserving variant of [[pekko.stream.javadsl.Source.limit]].
+   * Context-preserving variant of `limit` on [[pekko.stream.javadsl.Source]].
    *
-   * @see [[pekko.stream.javadsl.Source.limit]]
    * @since 2.0.0
    */
-  def limit(max: Int): SourceWithContext[Out, Ctx, Mat] =
+  def limit(max: Int): SourceWithContext[Out, Ctx, Mat] = limit(max.toLong)
+
+  /**
+   * Context-preserving variant of `limit(long)` on [[pekko.stream.javadsl.Source]].
+   *
+   * @since 2.2.0
+   */
+  def limit(max: Long): SourceWithContext[Out, Ctx, Mat] =
     viaScala(_.limit(max))
 
   /**
