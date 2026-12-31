@@ -57,8 +57,7 @@ import pekko.stream.stage.OutHandler
         override def onPull(): Unit = pull(in)
         override def onDownstreamFinish(cause: Throwable): Unit = cancel(in, cause)
       }
-      subInlet.setHandler(subletInOutHandler)
-      subOutlet.setHandler(subletInOutHandler)
+      setSubHandlers(subInlet, subOutlet, subletInOutHandler)
 
       override def onPush(): Unit = subOutlet.push(grab(in))
       override def onUpstreamFinish(): Unit = subOutlet.complete()
@@ -109,8 +108,7 @@ import pekko.stream.stage.OutHandler
       override def onPull(): Unit = subInlet.pull()
       override def onDownstreamFinish(cause: Throwable): Unit = subInlet.cancel(cause)
 
-      subInlet.setHandler(this)
-      setHandler(out, this)
+      setSubHandlers(subInlet, out, this)
 
       override def preStart(): Unit = {
         try {
