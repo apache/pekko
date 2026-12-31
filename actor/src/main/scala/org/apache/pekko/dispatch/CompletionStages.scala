@@ -187,7 +187,8 @@ object CompletionStages {
                 case ex   => onFailure(ex)
               }
             var waiting = false
-            while (!stopped && !waiting) {
+            // checked for every stage, as the result may also be cancelled during a run of completed stages
+            while (!stopped && !waiting && !result.isDone) {
               if (!iterator.hasNext) onEnd()
               else {
                 val future = toCompletableFuture[T](iterator.next())

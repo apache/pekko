@@ -30,6 +30,7 @@ import java.util.Collections;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
@@ -342,6 +343,44 @@ public class CompletionStagesTests {
                 assertEquals(0, calls.get());
                 assertSame(stages.get(awaited + 1), iterator.next());
             }
+        }
+    }
+
+    @Test
+    public void testFindFoldAndReduceStopWhenTheResultIsCancelledDuringARunOfCompletedStages() {
+        final var calls = new AtomicInteger();
+        final var result = new AtomicReference<CompletionStage<?>>();
+        final Runnable cancelResult = () -> {
+            calls.incrementAndGet();
+            result.get().toCompletableFuture().cancel(false);
+        };
+        final List<Function<Iterable<CompletionStage<Integer>>, CompletionStage<?>>> operations = List.of(
+            stages -> CompletionStages.find(stages, i -> {
+                cancelResult.run();
+                return false;
+            }),
+            stages -> CompletionStages.<Integer, Integer>fold(0, stages, (sum, i) -> {
+                cancelResult.run();
+                return sum + i;
+            }),
+            stages -> CompletionStages.<Integer, Integer>reduce(stages, (sum, i) -> {
+                cancelResult.run();
+                return sum + i;
+            }));
+
+        for (final var operation : operations) {
+            calls.set(0);
+            // the first stage is pending, so that the result is known before the function is called
+            final var first = new CompletableFuture<Integer>();
+            result.set(operation.apply(List.of(
+                first,
+                CompletableFuture.completedFuture(1),
+                CompletableFuture.completedFuture(2),
+                CompletableFuture.completedFuture(3))));
+            first.complete(0);
+
+            assertEquals(1, calls.get());
+            assertTrue(result.get().toCompletableFuture().isCancelled());
         }
     }
 
