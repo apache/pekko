@@ -740,6 +740,34 @@ public class CompletionStagesTests {
     }
 
     @Test
+    public void testSequenceUsesTheExecutorOnceWhenAnotherThreadCompletesTheStage() throws Exception {
+        final var completer = Executors.newSingleThreadExecutor();
+        try {
+            for (int round = 0; round < 50_000; round++) {
+                final var tasks = new AtomicInteger();
+                final var pending = new CompletableFuture<Integer>();
+                final var started = new AtomicInteger();
+                // the stage is completed at about the time the call stops waiting for it and returns
+                final var completed = completer.submit(() -> {
+                    started.set(1);
+                    while (pending.getNumberOfDependents() == 0) Thread.onSpinWait();
+                    pending.complete(1);
+                });
+                while (started.get() == 0) Thread.onSpinWait();
+                final var result = CompletionStages.sequence(List.of(pending), task -> {
+                    tasks.incrementAndGet();
+                    task.run();
+                });
+                completed.get(3, TimeUnit.SECONDS);
+                assertEquals(List.of(1), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+                assertEquals(1, tasks.get());
+            }
+        } finally {
+            completer.shutdownNow();
+        }
+    }
+
+    @Test
     public void testSequenceDoesNotUseTheExecutorWhenTheResultIsCancelled() {
         final var tasks = new ArrayDeque<Runnable>();
         final var pending = new CompletableFuture<Integer>();
@@ -777,5 +805,215 @@ public class CompletionStagesTests {
         assertEquals(Collections.emptyList(), traversedEmpty.toCompletableFuture().get(3, TimeUnit.SECONDS));
     }
 
+    // Long enough to overflow the stack if completing one result ran the next call of the chain on top of it.
+    private static final int CHAIN_LENGTH = 100_000;
 
+    // One link of a chain per operation: each takes a stage, passes it to the operation in most cases together
+    // with a completed stage, and gives a stage of the same value.
+    private static Map<String, Function<CompletionStage<Integer>, CompletionStage<Integer>>> chainLinks() {
+        final var zero = CompletableFuture.completedFuture(0);
+        final Executor sameThread = Runnable::run;
+        final var links = new LinkedHashMap<String, Function<CompletionStage<Integer>, CompletionStage<Integer>>>();
+        links.put("find", stage ->
+            CompletionStages.<Integer>find(List.of(stage, zero), i -> true).thenApply(Optional::get));
+        links.put("firstCompletedOf", stage -> CompletionStages.<Integer>firstCompletedOf(List.of(stage)));
+        links.put("fold", stage -> CompletionStages.<Integer, Integer>fold(0, List.of(stage, zero), Integer::sum));
+        links.put("fold, pending stage last", stage ->
+            CompletionStages.<Integer, Integer>fold(0, List.of(zero, stage), Integer::sum));
+        links.put("reduce", stage -> CompletionStages.<Integer, Integer>reduce(List.of(stage, zero), Integer::sum));
+        links.put("sequence", stage ->
+            CompletionStages.<Integer>sequence(List.of(stage, zero), null).thenApply(list -> list.get(0)));
+        links.put("sequence with an executor", stage ->
+            CompletionStages.<Integer>sequence(List.of(stage, zero), sameThread).thenApply(list -> list.get(0)));
+        links.put("traverse", stage -> CompletionStages.<CompletionStage<Integer>, Integer>traverse(
+            List.of(stage, zero), s -> s, null).thenApply(list -> list.get(0)));
+        links.put("traverse with an executor", stage -> CompletionStages.<CompletionStage<Integer>, Integer>traverse(
+            List.of(stage, zero), s -> s, sameThread).thenApply(list -> list.get(0)));
+        return links;
+    }
+
+    private static CompletableFuture<Integer> chain(final CompletionStage<Integer> first, final int length,
+        final List<Function<CompletionStage<Integer>, CompletionStage<Integer>>> links) {
+        CompletionStage<Integer> result = first;
+        for (int i = 0; i < length; i++) {
+            result = links.get(i % links.size()).apply(result);
+        }
+        return result.toCompletableFuture();
+    }
+
+    private static void assertChainSucceeds(final String name,
+        final List<Function<CompletionStage<Integer>, CompletionStage<Integer>>> links) throws Exception {
+        final var first = new CompletableFuture<Integer>();
+        final var result = chain(first, CHAIN_LENGTH, links);
+        assertFalse(result.isDone(), name);
+        first.complete(42);
+        assertEquals(42, result.get(10, TimeUnit.SECONDS).intValue(), name);
+    }
+
+    @Test
+    public void testLongChainsOfCalls() throws Exception {
+        for (final var entry : chainLinks().entrySet()) {
+            assertChainSucceeds(entry.getKey(), List.of(entry.getValue()));
+        }
+    }
+
+    @Test
+    public void testLongChainsOfCallsOnASmallStack() throws Exception {
+        for (final var entry : chainLinks().entrySet()) {
+            final var first = new CompletableFuture<Integer>();
+            final var result = chain(first, CHAIN_LENGTH, List.of(entry.getValue()));
+            // 1 MB is the usual default for a 64-bit JVM, some of which is left for the code of the user
+            final var completer = new Thread(null, () -> first.complete(42), "small-stack", 768 * 1024);
+            completer.start();
+            assertEquals(42, result.get(10, TimeUnit.SECONDS).intValue(), entry.getKey());
+        }
+    }
+
+    @Test
+    public void testLongChainOfDifferentCalls() throws Exception {
+        assertChainSucceeds("all", List.copyOf(chainLinks().values()));
+    }
+
+    @Test
+    public void testLongChainOfReduceAppliesEveryFunction() throws Exception {
+        // the reproducer of #4633
+        final var first = new CompletableFuture<Integer>();
+        final var one = CompletableFuture.completedFuture(1);
+        CompletionStage<Integer> result = first;
+        for (int i = 0; i < CHAIN_LENGTH; i++) {
+            result = CompletionStages.<Integer, Integer>reduce(List.of(result, one), Integer::sum);
+        }
+        first.complete(0);
+        assertEquals(CHAIN_LENGTH, result.toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void testLongChainsOfCallsPropagateFailure() throws Exception {
+        for (final var entry : chainLinks().entrySet()) {
+            final var failure = new IllegalStateException("boom");
+            final var first = new CompletableFuture<Integer>();
+            final var result = chain(first, CHAIN_LENGTH, List.of(entry.getValue()));
+            first.completeExceptionally(failure);
+            final var exception = assertThrows(ExecutionException.class, () -> result.get(10, TimeUnit.SECONDS));
+            assertSame(failure, exception.getCause(), entry.getKey());
+        }
+    }
+
+    @Test
+    public void testLongChainsOfCallsPropagateFunctionFailure() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final var first = new CompletableFuture<Integer>();
+        final var failing = CompletionStages.<Integer, Integer>fold(0, List.of(first), (sum, i) -> {
+            throw failure;
+        });
+        final var result = chain(failing, CHAIN_LENGTH, List.copyOf(chainLinks().values()));
+        first.complete(1);
+        final var exception = assertThrows(ExecutionException.class, () -> result.get(3, TimeUnit.SECONDS));
+        assertSame(failure, exception.getCause());
+    }
+
+    @Test
+    public void testLongChainsOfCallsThroughOtherKindsOfStages() throws Exception {
+        // what is between two calls is not always the plain CompletableFuture that the first of them returned
+        final Map<String, Function<CompletionStage<Integer>, CompletionStage<Integer>>> kinds = Map.of(
+            "thenApply", stage -> stage.thenApply(i -> i),
+            "minimalCompletionStage", stage -> stage.toCompletableFuture().minimalCompletionStage(),
+            "without toCompletableFuture", CompletionStagesTests::withoutToCompletableFuture);
+        for (final var kind : kinds.entrySet()) {
+            for (final var link : chainLinks().entrySet()) {
+                final var first = new CompletableFuture<Integer>();
+                CompletionStage<Integer> stage = first;
+                for (int i = 0; i < 20_000; i++) {
+                    stage = link.getValue().apply(kind.getValue().apply(stage));
+                }
+                first.complete(42);
+                assertEquals(42, stage.toCompletableFuture().get(10, TimeUnit.SECONDS).intValue(),
+                    link.getKey() + " with " + kind.getKey());
+            }
+        }
+    }
+
+    @Test
+    public void testLongChainWithSeveralDependentsPerCall() throws Exception {
+        final var first = new CompletableFuture<Integer>();
+        final var one = CompletableFuture.completedFuture(1);
+        final var calls = new CountDownLatch(2 * CHAIN_LENGTH);
+        CompletionStage<Integer> result = first;
+        for (int i = 0; i < CHAIN_LENGTH; i++) {
+            result.whenComplete((value, failure) -> calls.countDown());
+            result = CompletionStages.<Integer, Integer>fold(0, List.of(result, one), Integer::sum);
+            result.whenComplete((value, failure) -> calls.countDown());
+        }
+        first.complete(0);
+        assertEquals(CHAIN_LENGTH, result.toCompletableFuture().get(10, TimeUnit.SECONDS).intValue());
+        assertTrue(calls.await(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testLongChainWhileAnotherThreadCompletesIt() throws Exception {
+        final var links = List.copyOf(chainLinks().values());
+        final var executor = Executors.newSingleThreadExecutor();
+        try {
+            for (int round = 0; round < 10; round++) {
+                final var first = new CompletableFuture<Integer>();
+                // not coordinated with the calls on purpose: the chain is completed while it is still being built
+                executor.execute(() -> first.complete(42));
+                assertEquals(42, chain(first, CHAIN_LENGTH, links).get(10, TimeUnit.SECONDS).intValue());
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testShortChainIsCompletedByTheThreadThatCompletesTheFirstStage() {
+        final var first = new CompletableFuture<Integer>();
+        final var links = List.copyOf(chainLinks().values());
+        final var completer = chain(first, 2 * links.size(), links).thenApply(i -> Thread.currentThread());
+        first.complete(42);
+        assertTrue(completer.isDone());
+        assertSame(Thread.currentThread(), completer.join());
+    }
+
+    @Test
+    public void testCallbackAnywhereInAChainCanWaitForCallsOfItsOwn() throws Exception {
+        final var links = chainLinks();
+        // at every depth, as how a result is completed depends on how many completions it is nested in
+        for (int length = 0; length < 300; length++) {
+            for (final var entry : links.entrySet()) {
+                final var first = new CompletableFuture<Integer>();
+                // a callback of the user, which completes what it waits for on the thread it runs on
+                final var waiting = chain(first, length, List.of(links.get("reduce"))).thenApply(i -> {
+                    final var pending = new CompletableFuture<Integer>();
+                    final var inner = entry.getValue().apply(pending).thenApply(j -> j + 1).toCompletableFuture();
+                    pending.complete(i);
+                    return inner.orTimeout(3, TimeUnit.SECONDS).join();
+                });
+                first.complete(1);
+                assertEquals(2, waiting.get(10, TimeUnit.SECONDS).intValue(), entry.getKey() + " at " + length);
+            }
+        }
+    }
+
+    @Test
+    public void testFunctionInLongChainCanWaitForCallsOfItsOwn() throws Exception {
+        final var links = chainLinks();
+        final var first = new CompletableFuture<Integer>();
+        // the function runs far down the chain, and completes what it waits for on the thread it runs on
+        final var waiting = CompletionStages.<Integer, Integer>fold(0,
+            List.of(chain(first, 1000, List.copyOf(links.values()))), (sum, i) -> {
+                int total = sum;
+                for (final var link : links.values()) {
+                    final var pending = new CompletableFuture<Integer>();
+                    final var inner = link.apply(pending).toCompletableFuture();
+                    pending.complete(i);
+                    total += inner.get(3, TimeUnit.SECONDS);
+                    total += link.apply(CompletableFuture.completedFuture(i)).toCompletableFuture()
+                        .get(3, TimeUnit.SECONDS);
+                }
+                return total;
+            });
+        first.complete(1);
+        assertEquals(2 * links.size(), waiting.toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
 }
