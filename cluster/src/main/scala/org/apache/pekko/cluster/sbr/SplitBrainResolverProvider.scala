@@ -48,33 +48,36 @@ final class SplitBrainResolverProvider(system: ActorSystem) extends DowningProvi
 
     val cluster = Cluster(system)
     val selfDc = cluster.selfDataCenter
-    val strategy =
+    val selfUniqueAddress = cluster.selfUniqueAddress
+    val createStrategy: () => DowningStrategy =
       settings.DowningStrategy match {
         case KeepMajorityName =>
-          new KeepMajority(selfDc, settings.keepMajorityRole, cluster.selfUniqueAddress)
+          val role = settings.keepMajorityRole
+          () => new KeepMajority(selfDc, role, selfUniqueAddress)
         case StaticQuorumName =>
           val s = settings.staticQuorumSettings
-          new StaticQuorum(selfDc, s.size, s.role, cluster.selfUniqueAddress)
+          () => new StaticQuorum(selfDc, s.size, s.role, selfUniqueAddress)
         case KeepOldestName =>
           val s = settings.keepOldestSettings
-          new KeepOldest(selfDc, s.downIfAlone, s.role, cluster.selfUniqueAddress)
+          () => new KeepOldest(selfDc, s.downIfAlone, s.role, selfUniqueAddress)
         case DownAllName =>
-          new DownAllNodes(selfDc, cluster.selfUniqueAddress)
+          () => new DownAllNodes(selfDc, selfUniqueAddress)
         case LeaseMajorityName =>
           val s = settings.leaseMajoritySettings
-          val leaseOwnerName = cluster.selfUniqueAddress.address.hostPort
+          val leaseOwnerName = selfUniqueAddress.address.hostPort
           val leaseName = s.safeLeaseName(system.name)
           val lease = LeaseProvider(system).getLease(leaseName, s.leaseImplementation, leaseOwnerName)
-          new LeaseMajority(
-            selfDc,
-            s.role,
-            lease,
-            s.acquireLeaseDelayForMinority,
-            s.releaseAfter,
-            cluster.selfUniqueAddress)
+          () =>
+            new LeaseMajority(
+              selfDc,
+              s.role,
+              lease,
+              s.acquireLeaseDelayForMinority,
+              s.releaseAfter,
+              selfUniqueAddress)
       }
 
-    Some(SplitBrainResolver.props(settings.DowningStableAfter, strategy))
+    Some(SplitBrainResolver.props(settings.DowningStableAfter, createStrategy))
   }
 
 }
