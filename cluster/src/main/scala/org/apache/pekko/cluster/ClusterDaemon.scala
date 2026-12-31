@@ -1039,19 +1039,38 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       logInfo("Welcome from [{}]", from.address)
       assertLatestGossip()
       publishMembershipState()
+      detectPrepareForShutdown()
       if (from != selfUniqueAddress)
         gossipTo(from, sender())
       becomeInitialized()
     }
   }
 
-  def startPrepareForShutdown(): Unit = {
+  private def isSelfTerminatingInGossip: Boolean =
+    latestGossip.hasMember(selfUniqueAddress) &&
+    removeUnreachableWithMemberStatus(latestGossip.member(selfUniqueAddress).status)
+
+  private def detectPrepareForShutdown(): Unit = {
+    val selfTerminating = isSelfTerminatingInGossip
     if (!preparingForShutdown) {
-      preparingForShutdown = true
-      val changedMembers = latestGossip.members.collect {
-        case m if MembershipState.allowedToPrepareToShutdown(m.status) =>
-          m.copy(status = PreparingForShutdown)
+      if (latestGossip.members.exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+        logDebug("Detected full cluster shutdown")
+        if (selfTerminating) preparingForShutdown = true
+        else startPrepareForShutdown()
       }
+    } else if (!selfTerminating &&
+      latestGossip.members.exists(m => MembershipState.allowedToPrepareToShutdown(m.status))) {
+      startPrepareForShutdown()
+    }
+  }
+
+  def startPrepareForShutdown(): Unit = {
+    preparingForShutdown = true
+    val changedMembers = latestGossip.members.collect {
+      case m if MembershipState.allowedToPrepareToShutdown(m.status) =>
+        m.copy(status = PreparingForShutdown)
+    }
+    if (changedMembers.nonEmpty) {
       val newGossip = latestGossip.update(changedMembers)
       updateLatestGossip(newGossip)
       changedMembers.foreach { member =>
@@ -1352,6 +1371,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
       }
 
+      detectPrepareForShutdown()
+
       if (selfStatus == Down && localGossip.member(selfUniqueAddress).status != Down) {
         logWarning("Received gossip where this member has been downed, from [{}]", from.address)
         shutdownSelfWhenDown()
@@ -1514,10 +1535,14 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   }
 
   def checkForPrepareForShutdown(): Unit = {
-    if (MembershipState.allowedToPrepareToShutdown(
-        latestGossip.member(selfUniqueAddress).status) &&
-      latestGossip.members
-        .exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+    val selfTerminating = isSelfTerminatingInGossip
+    if (!preparingForShutdown &&
+      latestGossip.members.exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+      logDebug("Detected full cluster shutdown")
+      if (selfTerminating) preparingForShutdown = true
+      else self ! ClusterUserAction.PrepareForShutdown
+    } else if (preparingForShutdown && !selfTerminating &&
+      latestGossip.members.exists(m => MembershipState.allowedToPrepareToShutdown(m.status))) {
       logDebug("Detected full cluster shutdown")
       self ! ClusterUserAction.PrepareForShutdown
     }
