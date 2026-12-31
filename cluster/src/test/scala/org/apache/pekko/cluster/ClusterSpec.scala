@@ -161,6 +161,62 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       expectMsgType[ClusterEvent.MemberRemoved].member.address should ===(selfAddress)
     }
 
+    "preserve ClusterReadView state when MemberEvent or MemberRemoved arrives for an old incarnation on selfAddress" in {
+      val sys2 = ActorSystem(
+        "ClusterReadViewIncarnation",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        c.join(c.selfAddress)
+        awaitAssert {
+          c.selfMember.status should ===(MemberStatus.Up)
+          c.state.leader should ===(Some(c.selfAddress))
+        }
+
+        val oldSelfUid = c.selfUniqueAddress.longUid - 1L
+        val oldSelfDown = TestMember.withUniqueAddress(
+          UniqueAddress(c.selfAddress, oldSelfUid),
+          MemberStatus.Down,
+          c.selfRoles,
+          c.selfDataCenter)
+
+        // MemberEvent for an old incarnation sharing selfAddress must not corrupt selfMember
+        sys2.eventStream.publish(MemberDowned(oldSelfDown))
+        awaitAssert {
+          c.state.members.exists(_.uniqueAddress == oldSelfDown.uniqueAddress) should ===(true)
+        }
+        c.selfMember.uniqueAddress should ===(c.selfUniqueAddress)
+        c.selfMember.status should ===(MemberStatus.Up)
+        c.readView.isAvailable should ===(true)
+
+        // MemberRemoved for the old incarnation must only remove the old incarnation, not trigger selfRemoved()
+        sys2.eventStream.publish(MemberRemoved(oldSelfDown.copy(MemberStatus.Removed), MemberStatus.Down))
+        awaitAssert {
+          c.state.members.exists(_.uniqueAddress == oldSelfDown.uniqueAddress) should ===(false)
+        }
+        c.selfMember.uniqueAddress should ===(c.selfUniqueAddress)
+        c.selfMember.status should ===(MemberStatus.Up)
+        c.readView.isAvailable should ===(true)
+        c.state.members.map(_.uniqueAddress) should contain(c.selfUniqueAddress)
+        c.state.leader should ===(Some(c.selfAddress))
+
+        // MemberRemoved for selfUniqueAddress itself must still trigger selfRemoved()
+        val selfRemovedMember = c.selfMember.copy(MemberStatus.Removed)
+        sys2.eventStream.publish(MemberRemoved(selfRemovedMember, MemberStatus.Exiting))
+        awaitAssert {
+          c.selfMember.status should ===(MemberStatus.Removed)
+          c.state.members should be(empty)
+          c.state.leader should ===(None)
+        }
+      } finally shutdown(sys2)
+    }
+
     "allow join and leave with local address" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
@@ -577,6 +633,75 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       } finally shutdown(sys2)
     }
 
+    "detect full cluster shutdown on non-initiating peers and reject joins and promotions" in {
+      val sys2 = ActorSystem(
+        "ShutdownPeerCore",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val peer = UniqueAddress(c.selfAddress.copy(port = Some(2552)), 42L)
+        val joiner = UniqueAddress(c.selfAddress.copy(port = Some(2553)), 43L)
+        val alreadyJoining = UniqueAddress(c.selfAddress.copy(port = Some(2554)), 44L)
+
+        val selfUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(2)
+        val joiningMember = Member(alreadyJoining, c.selfRoles, Version.Zero)
+        core.updateLatestGossip(Gossip(Gossip.emptyMembers + selfUp + peerUp + joiningMember))
+
+        // Peer initiates full-cluster shutdown, transitioning all Up members (including self) to PreparingForShutdown
+        val peerVclock = VectorClock.Node(Gossip.vclockName(peer))
+        val prepGossip =
+          (core.latestGossip.update(
+            Gossip.emptyMembers +
+            selfUp.copy(MemberStatus.PreparingForShutdown) +
+            peerUp.copy(MemberStatus.PreparingForShutdown)) :+ peerVclock).onlySeen(peer)
+
+        core.receiveGossip(GossipEnvelope(peer, me, prepGossip))
+
+        // Non-initiating peer must immediately record preparingForShutdown = true without bumping vclock/clearing seen
+        core.preparingForShutdown should ===(true)
+        core.latestGossip.version should ===(prepGossip.version)
+        core.latestGossip.seenByNode(me) should ===(true)
+        core.latestGossip.seenByNode(peer) should ===(true)
+
+        // New joins must be rejected on the non-initiating peer
+        core.joining(joiner, c.selfRoles, Version.Zero)
+        core.latestGossip.hasMember(joiner) should ===(false)
+
+        // Already-Joining member must not be promoted to Up during full-cluster shutdown convergence
+        core.membershipState = core.membershipState.copy(
+          latestGossip = core.latestGossip.seen(me).seen(peer).seen(alreadyJoining))
+        core.leaderActionsOnConvergence()
+        core.latestGossip.member(alreadyJoining).status should ===(MemberStatus.Joining)
+        core.latestGossip.member(me).status should ===(MemberStatus.ReadyForShutdown)
+        core.latestGossip.member(peer).status should ===(MemberStatus.ReadyForShutdown)
+
+        // Concurrent merge promoting an existing Joining member to Up after preparingForShutdown == true
+        // must still transition that Up member to PreparingForShutdown instead of leaving it stuck in Up
+        val concurrentPromoteVclock = VectorClock.Node(Gossip.vclockName(alreadyJoining))
+        val concurrentUpGossip =
+          (core.latestGossip.update(
+            Gossip.emptyMembers + joiningMember.copyUp(3)) :+ concurrentPromoteVclock)
+            .onlySeen(peer)
+        core.receiveGossip(GossipEnvelope(peer, me, concurrentUpGossip))
+        core.latestGossip.member(alreadyJoining).status should ===(MemberStatus.PreparingForShutdown)
+      } finally shutdown(sys2)
+    }
+
     "run the OnMemberStatusChangedListener Removed callback only once when MemberRemoved arrives" in {
       val sys2 = ActorSystem(
         "OnMemberRemovedListener",
@@ -623,6 +748,136 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         sys2.stop(listener)
         probe.expectTerminated(listener)
         calls.get() should ===(1)
+      } finally shutdown(sys2)
+    }
+
+    "bump VectorClock when pruning during concurrent gossip merge would collide with an input clock" in {
+      val sys2 = ActorSystem(
+        "VClockPruneCollision",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.cluster.periodic-tasks-initial-delay = 120 seconds
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        val events = TestProbe()(sys2)
+        val checker = JoinConfigCompatChecker.load(sys2.asInstanceOf[ExtendedActorSystem], c.settings)
+        val ref = TestActorRef[ClusterCoreDaemon](Props(new ClusterCoreDaemon(events.ref, checker) {
+          override def shutdown(): Unit = ()
+        }))(sys2)
+        val core = ref.underlyingActor
+        val me = c.selfUniqueAddress
+        val basePort = me.address.port.get
+        val peer2 = UniqueAddress(me.address.copy(port = Some(basePort + 1)), 201L)
+        val peer3 = UniqueAddress(me.address.copy(port = Some(basePort + 2)), 202L)
+        val joiner4 = UniqueAddress(me.address.copy(port = Some(basePort + 3)), 203L)
+
+        val n1 = VectorClock.Node(Gossip.vclockName(me))
+        val n2 = VectorClock.Node(Gossip.vclockName(peer2))
+        val n3 = VectorClock.Node(Gossip.vclockName(peer3))
+
+        val meUp = Member(me, c.selfRoles, Version.Zero).copyUp(1)
+        val peer2Up = Member(peer2, c.selfRoles, Version.Zero).copyUp(2)
+        val peer3Down = Member(peer3, c.selfRoles, Version.Zero).copyUp(3).copy(MemberStatus.Down)
+        val joiner4Joining = Member(joiner4, c.selfRoles, Version.Zero)
+
+        // Local gossip merged peer3's concurrent join of joiner4: vc = {n1->2, n3->1}
+        val localGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + joiner4Joining,
+          version = VectorClock() :+ n1 :+ n1 :+ n3)
+          .onlySeen(me)
+        core.membershipState = core.membershipState.copy(latestGossip = localGossip)
+
+        // Remote gossip from peer2 removed peer3 (with tombstone) without knowing about joiner4: vc = {n1->2, n2->1}
+        val remoteGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down,
+          version = VectorClock() :+ n1 :+ n1 :+ n2)
+          .remove(peer3, 1000L)
+          .onlySeen(peer2)
+
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteGossip))
+        core.latestGossip.hasMember(peer3) should ===(false)
+        core.latestGossip.hasMember(joiner4) should ===(true)
+        core.latestGossip.version.compareTo(remoteGossip.version) should ===(VectorClock.After)
+
+        // Receiving the same remoteGossip again must not overwrite and erase joiner4 via VectorClock.Same
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteGossip))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+
+        // Receiving a subsequent update from peer2 ({n1->2, n2->2}) must be Concurrent (not After) and preserve joiner4
+        val remoteGossipNext = (remoteGossip :+ n2).onlySeen(peer2)
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteGossipNext))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+
+        // Status-only change by pruned node must also trigger the collision bump (Member.equals ignores status)
+        val peer4 = UniqueAddress(me.address.copy(port = Some(basePort + 4)), 204L)
+        val n4 = VectorClock.Node(Gossip.vclockName(peer4))
+        val peer4Down = Member(peer4, c.selfRoles, Version.Zero).copyUp(4).copy(MemberStatus.Down)
+        val joiner4Up = joiner4Joining.copyUp(5)
+        val localStatusGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer4Down + joiner4Up,
+          version = VectorClock() :+ n1 :+ n1 :+ n4)
+          .onlySeen(me)
+        val remoteStatusGossip = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer4Down + joiner4Joining,
+          version = VectorClock() :+ n1 :+ n1 :+ n2)
+          .remove(peer4, 2000L)
+          .onlySeen(peer2)
+        core.membershipState = core.membershipState.copy(latestGossip = localStatusGossip)
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteStatusGossip))
+        core.latestGossip.member(joiner4).status should ===(MemberStatus.Up)
+        core.latestGossip.version.compareTo(remoteStatusGossip.version) should ===(VectorClock.After)
+        core.receiveGossip(GossipEnvelope(peer2, me, remoteStatusGossip))
+        core.latestGossip.member(joiner4).status should ===(MemberStatus.Up)
+
+        // Concurrent removal racing with an independent peer update must NOT bump self's vclockNode
+        // (so all peers merging the same pair produce the same deterministic version without extra merge rounds),
+        // while still healing equal-version divergent payloads if a transitive pruning or mixed-version merge meets!
+        val peerD = UniqueAddress(me.address.copy(port = Some(basePort + 5)), 205L)
+        val memberX = UniqueAddress(me.address.copy(port = Some(basePort + 6)), 206L)
+        val nD = VectorClock.Node(Gossip.vclockName(peerD))
+        val peerDUp = Member(peerD, c.selfRoles, Version.Zero).copyUp(6)
+        val memberXJoining = Member(memberX, c.selfRoles, Version.Zero)
+        val gC = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp + memberXJoining + joiner4Joining,
+          version = VectorClock() :+ n1 :+ nD :+ n3)
+          .onlySeen(me)
+        val gB = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp,
+          version = VectorClock() :+ n1 :+ n2)
+          .remove(peer3, 3000L)
+          .onlySeen(peer2)
+        val expectedMergedVc = VectorClock() :+ n1 :+ n2 :+ nD
+        core.membershipState = core.membershipState.copy(latestGossip = gC)
+        core.receiveGossip(GossipEnvelope(peer2, me, gB))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+        core.latestGossip.hasMember(memberX) should ===(true)
+        // Must preserve the deterministic merged VectorClock without bumping n1
+        core.latestGossip.version should ===(expectedMergedVc)
+
+        // If another peer holds the same VectorClock {n1->1, n2->1, nD->1} with divergent state (without joiner4),
+        // VectorClock.Same with !sameGossipState merges both payloads and bumps self's vclockNode instead of overwriting!
+        val mergedBWithoutJoiner4 = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp + memberXJoining,
+          version = expectedMergedVc)
+          .remove(peer3, 3000L)
+          .onlySeen(peer2)
+        core.receiveGossip(GossipEnvelope(peer2, me, mergedBWithoutJoiner4))
+        core.latestGossip.hasMember(joiner4) should ===(true)
+        core.latestGossip.version.compareTo(expectedMergedVc) should ===(VectorClock.After)
+
+        // Normal removal propagation where merged state equals remoteGossip must NOT needlessly bump vclock
+        val localNoExtra = Gossip(
+          members = Gossip.emptyMembers + meUp + peer2Up + peer3Down + peerDUp,
+          version = VectorClock() :+ n1 :+ n3)
+          .onlySeen(me)
+        core.membershipState = core.membershipState.copy(latestGossip = localNoExtra)
+        core.receiveGossip(GossipEnvelope(peer2, me, gB))
+        core.latestGossip.version should ===(gB.version)
       } finally shutdown(sys2)
     }
 

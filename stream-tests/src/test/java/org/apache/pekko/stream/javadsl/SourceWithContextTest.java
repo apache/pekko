@@ -286,6 +286,21 @@ public class SourceWithContextTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustEvaluateFilterNotPredicateOncePerElement() throws Exception {
+    AtomicInteger calls = new AtomicInteger();
+    List<Pair<Integer, String>> result =
+        Source.from(List.of(1, 2, 3))
+            .asSourceWithContext(Object::toString)
+            .filterNot(value -> calls.incrementAndGet() == 2)
+            .runWith(Sink.seq(), system)
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(List.of(Pair.create(1, "1"), Pair.create(3, "3")), result);
+    assertEquals(3, calls.get());
+  }
+
+  @Test
   public void mustPassContextThroughAdditionalFilteringOperators() throws Exception {
     List<Pair<Object, String>> collectInput =
         List.of(

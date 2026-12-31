@@ -64,6 +64,10 @@ The context-preserving filtering and truncating operators include
 `mapOption`, `drop`, `dropWhile`, `dropWithin`, `dropRepeated`, `take`, `takeWhile`,
 `takeUntil`, `takeWithin`, `limit`, and `limitWeighted`.
 
+`filter` and `filterNot` evaluate their predicate once per element.
+`collect`, `collectFirst` and `collectWhile` use `applyOrElse` so a matching
+case guard runs only once for each element they inspect.
+
 Scala
 :  @@snip [snip](/docs/src/test/scala/docs/stream/operators/WithContextSpec.scala) { #withContextOperators }
 

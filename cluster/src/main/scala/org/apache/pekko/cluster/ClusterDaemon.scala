@@ -1039,19 +1039,38 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       logInfo("Welcome from [{}]", from.address)
       assertLatestGossip()
       publishMembershipState()
+      detectPrepareForShutdown()
       if (from != selfUniqueAddress)
         gossipTo(from, sender())
       becomeInitialized()
     }
   }
 
-  def startPrepareForShutdown(): Unit = {
+  private def isSelfTerminatingInGossip: Boolean =
+    latestGossip.hasMember(selfUniqueAddress) &&
+    removeUnreachableWithMemberStatus(latestGossip.member(selfUniqueAddress).status)
+
+  private def detectPrepareForShutdown(): Unit = {
+    val selfTerminating = isSelfTerminatingInGossip
     if (!preparingForShutdown) {
-      preparingForShutdown = true
-      val changedMembers = latestGossip.members.collect {
-        case m if MembershipState.allowedToPrepareToShutdown(m.status) =>
-          m.copy(status = PreparingForShutdown)
+      if (latestGossip.members.exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+        logDebug("Detected full cluster shutdown")
+        if (selfTerminating) preparingForShutdown = true
+        else startPrepareForShutdown()
       }
+    } else if (!selfTerminating &&
+      latestGossip.members.exists(m => MembershipState.allowedToPrepareToShutdown(m.status))) {
+      startPrepareForShutdown()
+    }
+  }
+
+  def startPrepareForShutdown(): Unit = {
+    preparingForShutdown = true
+    val changedMembers = latestGossip.members.collect {
+      case m if MembershipState.allowedToPrepareToShutdown(m.status) =>
+        m.copy(status = PreparingForShutdown)
+    }
+    if (changedMembers.nonEmpty) {
       val newGossip = latestGossip.update(changedMembers)
       updateLatestGossip(newGossip)
       changedMembers.foreach { member =>
@@ -1286,8 +1305,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       val comparison = remoteGossip.version.compareTo(localGossip.version)
 
       val (winningGossip, talkback, gossipType) = comparison match {
-        case VectorClock.Same =>
-          // same version
+        case VectorClock.Same if sameGossipState(remoteGossip, localGossip) =>
+          // same version and same payload
           val talkback = !exitingTasksInProgress && !remoteGossip.seenByNode(selfUniqueAddress)
           (remoteGossip.mergeSeen(localGossip), talkback, Same)
         case VectorClock.Before =>
@@ -1298,27 +1317,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
           val talkback = !exitingTasksInProgress && !remoteGossip.seenByNode(selfUniqueAddress)
           (remoteGossip, talkback, Newer)
         case _ =>
-          // conflicting versions, merge
-          // We can see that a removal was done when it is not in one of the gossips has status
-          // Down or Exiting in the other gossip.
-          // Perform the same pruning (clear of VectorClock) as the leader did when removing a member.
-          // Removal of member itself is handled in merge (pickHighestPriority)
-          val prunedLocalGossip = localGossip.members.foldLeft(localGossip) { (g, m) =>
-            if (removeUnreachableWithMemberStatus(m.status) && !remoteGossip.members.contains(m)) {
-              gossipLogger.logDebug("Pruned conflicting local gossip: {}", m)
-              g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
-            } else
-              g
-          }
-          val prunedRemoteGossip = remoteGossip.members.foldLeft(remoteGossip) { (g, m) =>
-            if (removeUnreachableWithMemberStatus(m.status) && !localGossip.members.contains(m)) {
-              gossipLogger.logDebug("Pruned conflicting remote gossip: {}", m)
-              g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
-            } else
-              g
-          }
-
-          (prunedRemoteGossip.merge(prunedLocalGossip), true, Merge)
+          // conflicting versions (or equal VectorClock carrying divergent state after pruning / mixed-version merge)
+          (mergeConflictingGossips(remoteGossip, localGossip), true, Merge)
       }
 
       // Don't mark gossip state as seen while exiting is in progress, e.g.
@@ -1371,6 +1371,8 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         coordShutdown.run(CoordinatedShutdown.ClusterLeavingReason)
       }
 
+      detectPrepareForShutdown()
+
       if (selfStatus == Down && localGossip.member(selfUniqueAddress).status != Down) {
         logWarning("Received gossip where this member has been downed, from [{}]", from.address)
         shutdownSelfWhenDown()
@@ -1382,6 +1384,66 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
         gossipTo(from, sender())
       }
       gossipType
+    }
+  }
+
+  private def mergeConflictingGossips(remoteGossip: Gossip, localGossip: Gossip): Gossip = {
+    // We can see that a removal was done when it is not in one of the gossips and has status
+    // Down or Exiting in the other gossip.
+    // Perform the same pruning (clear of VectorClock) as the leader did when removing a member.
+    // Removal of member itself is handled in merge (pickHighestPriority)
+    val prunedLocalGossip = localGossip.members.foldLeft(localGossip) { (g, m) =>
+      if (removeUnreachableWithMemberStatus(m.status) && !remoteGossip.members.contains(m)) {
+        gossipLogger.logDebug("Pruned conflicting local gossip: {}", m)
+        g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
+      } else
+        g
+    }
+    val prunedRemoteGossip = remoteGossip.members.foldLeft(remoteGossip) { (g, m) =>
+      if (removeUnreachableWithMemberStatus(m.status) && !localGossip.members.contains(m)) {
+        gossipLogger.logDebug("Pruned conflicting remote gossip: {}", m)
+        g.prune(VectorClock.Node(Gossip.vclockName(m.uniqueAddress)))
+      } else
+        g
+    }
+
+    // Only bump self's vclockNode when VectorClock pruning collapses merged.version to Same/Before
+    // either input while its payload differs (including equal-version divergent inputs). Ordinary
+    // concurrent merges with a removal do not bump self, preserving deterministic merged versions
+    // across peers and avoiding extra convergence rounds.
+    val merged = prunedRemoteGossip.merge(prunedLocalGossip)
+    if (isVClockPruningCollision(merged, remoteGossip) || isVClockPruningCollision(merged, localGossip))
+      merged :+ vclockNode
+    else
+      merged
+  }
+
+  private def isVClockPruningCollision(merged: Gossip, input: Gossip): Boolean = {
+    val cmp = merged.version.compareTo(input.version)
+    (cmp == VectorClock.Same || cmp == VectorClock.Before) && !sameGossipState(merged, input)
+  }
+
+  private def sameGossipState(a: Gossip, b: Gossip): Boolean =
+    sameMembers(a.members, b.members) &&
+    a.tombstones == b.tombstones &&
+    a.overview.reachability == b.overview.reachability
+
+  private def sameMembers(a: immutable.SortedSet[Member], b: immutable.SortedSet[Member]): Boolean = {
+    if (a.size != b.size) false
+    else {
+      val itA = a.iterator
+      val itB = b.iterator
+      var equal = true
+      while (equal && itA.hasNext) {
+        val m1 = itA.next()
+        val m2 = itB.next()
+        equal = m1.uniqueAddress == m2.uniqueAddress &&
+          m1.status == m2.status &&
+          m1.upNumber == m2.upNumber &&
+          m1.roles == m2.roles &&
+          m1.appVersion == m2.appVersion
+      }
+      equal
     }
   }
 
@@ -1473,10 +1535,14 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
   }
 
   def checkForPrepareForShutdown(): Unit = {
-    if (MembershipState.allowedToPrepareToShutdown(
-        latestGossip.member(selfUniqueAddress).status) &&
-      latestGossip.members
-        .exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+    val selfTerminating = isSelfTerminatingInGossip
+    if (!preparingForShutdown &&
+      latestGossip.members.exists(m => MembershipState.prepareForShutdownStates(m.status))) {
+      logDebug("Detected full cluster shutdown")
+      if (selfTerminating) preparingForShutdown = true
+      else self ! ClusterUserAction.PrepareForShutdown
+    } else if (preparingForShutdown && !selfTerminating &&
+      latestGossip.members.exists(m => MembershipState.allowedToPrepareToShutdown(m.status))) {
       logDebug("Detected full cluster shutdown")
       self ! ClusterUserAction.PrepareForShutdown
     }
