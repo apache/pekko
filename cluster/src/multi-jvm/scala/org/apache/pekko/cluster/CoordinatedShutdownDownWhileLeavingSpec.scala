@@ -25,6 +25,10 @@ import scala.concurrent.duration._
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.CoordinatedShutdown
+import pekko.cluster.ClusterEvent.CurrentClusterState
+import pekko.cluster.ClusterEvent.MemberDowned
+import pekko.cluster.ClusterEvent.MemberEvent
+import pekko.cluster.ClusterEvent.MemberRemoved
 import pekko.cluster.MemberStatus._
 import pekko.remote.testkit.MultiNodeConfig
 import pekko.testkit._
@@ -81,6 +85,10 @@ abstract class CoordinatedShutdownDownWhileLeavingSpec
       enterBarrier("no-convergence")
 
       runOn(leaving) {
+        val eventProbe = TestProbe()
+        cluster.subscribe(eventProbe.ref, classOf[MemberEvent])
+        eventProbe.expectMsgType[CurrentClusterState]
+
         val enteredExiting = Promise[Done]()
         CoordinatedShutdown(system).addTask(CoordinatedShutdown.PhaseClusterExiting, "entered-exiting") { () =>
           enteredExiting.trySuccess(Done)
@@ -96,8 +104,21 @@ abstract class CoordinatedShutdownDownWhileLeavingSpec
         enterBarrier("leaving")
         enterBarrier("downed")
 
-        // well within the cluster-exiting timeout: it is the downing that completes the shutdown
+        // well within the cluster-exiting timeout: it is the downing that completes the shutdown,
+        // and MemberDowned must be published before MemberRemoved(Down).
         within(30.seconds) {
+          eventProbe.fishForMessage(remaining) {
+            case MemberDowned(m) if m.uniqueAddress == cluster.selfUniqueAddress     => true
+            case MemberRemoved(m, _) if m.uniqueAddress == cluster.selfUniqueAddress =>
+              fail("Expected MemberDowned before MemberRemoved on leaving node")
+            case _ => false
+          }
+          val removed = eventProbe.fishForMessage(remaining) {
+            case MemberRemoved(m, _) if m.uniqueAddress == cluster.selfUniqueAddress => true
+            case _                                                                   => false
+          }.asInstanceOf[MemberRemoved]
+          removed.previousStatus should ===(Down)
+
           Await.result(shutdownDone, remaining) should ===(Done)
           awaitCond(cluster.isTerminated)
         }
@@ -133,6 +154,53 @@ abstract class CoordinatedShutdownDownWhileLeavingSpec
       }
 
       enterBarrier("finished")
+    }
+
+    "publish MemberDowned before MemberRemoved when an Up node is downed via gossip" taggedAs LongRunningTest in {
+      runOn(unreachable) {
+        val eventProbe = TestProbe()
+        cluster.subscribe(eventProbe.ref, classOf[MemberEvent])
+        eventProbe.expectMsgType[CurrentClusterState]
+        enterBarrier("up-node-subscribed")
+        enterBarrier("up-node-downed")
+
+        within(30.seconds) {
+          eventProbe.fishForMessage(remaining) {
+            case MemberDowned(m) if m.uniqueAddress == cluster.selfUniqueAddress     => true
+            case MemberRemoved(m, _) if m.uniqueAddress == cluster.selfUniqueAddress =>
+              fail("Expected MemberDowned before MemberRemoved when downed while Up")
+            case _ => false
+          }
+          val removed = eventProbe.fishForMessage(remaining) {
+            case MemberRemoved(m, _) if m.uniqueAddress == cluster.selfUniqueAddress => true
+            case _                                                                   => false
+          }.asInstanceOf[MemberRemoved]
+          removed.previousStatus should ===(Down)
+          awaitCond(cluster.isTerminated)
+          awaitAssert(
+            CoordinatedShutdown(system).shutdownReason() should ===(Some(CoordinatedShutdown.ClusterDowningReason)))
+        }
+        enterBarrier("up-node-shutdown-completed")
+      }
+
+      runOn(leader) {
+        enterBarrier("up-node-subscribed")
+        cluster.down(address(unreachable))
+        enterBarrier("up-node-downed")
+        enterBarrier("up-node-shutdown-completed")
+        markNodeAsUnavailable(unreachable)
+        awaitAssert {
+          clusterView.members.map(_.address) should ===(Set(address(leader)))
+        }
+      }
+
+      runOn(leaving) {
+        enterBarrier("up-node-subscribed")
+        enterBarrier("up-node-downed")
+        enterBarrier("up-node-shutdown-completed")
+      }
+
+      enterBarrier("up-node-finished")
     }
   }
 }
