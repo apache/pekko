@@ -30,6 +30,8 @@ import pekko.testkit.ImplicitSender
 import pekko.testkit.TestActors
 import pekko.util.OptionVal
 
+import org.scalatest.{ Outcome, Pending }
+
 import com.typesafe.config.ConfigFactory
 
 object HandshakeRetrySpec {
@@ -41,6 +43,8 @@ object HandshakeRetrySpec {
   def tcpBackoffConfig(transport: String) = ConfigFactory.parseString(s"""
      pekko.remote.artery.transport = $transport
      pekko.remote.artery.advanced.handshake-timeout = 10s
+     # only used when a system property overrides the transport with aeron-udp
+     pekko.remote.artery.advanced.aeron.image-liveness-timeout = 7s
      pekko.remote.artery.advanced.handshake-retry-interval = 100ms
      pekko.remote.artery.advanced.outbound-restart-backoff = 100ms
   """).withFallback(ArterySpecSupport.defaultConfig)
@@ -88,6 +92,15 @@ class HandshakeRetrySpec extends ArteryMultiNodeSpec(HandshakeRetrySpec.commonCo
 abstract class AbstractHandshakeRetryTcpBackoffSpec(transportName: String)
     extends ArteryMultiNodeSpec(HandshakeRetrySpec.tcpBackoffConfig(transportName))
     with ImplicitSender {
+
+  // These tests are about TCP connection failures. A system property can override the transport of this spec,
+  // as in the nightly Aeron tests.
+  override protected def withFixture(test: NoArgTest): Outcome =
+    if (ArteryMultiNodeSpec.arteryUdpEnabled(system.settings.config)) {
+      info(s"${getClass.getName} is only enabled for the TCP based transports")
+      Pending
+    } else
+      super.withFixture(test)
 
   s"Artery $transportName outbound handshake" must {
 
