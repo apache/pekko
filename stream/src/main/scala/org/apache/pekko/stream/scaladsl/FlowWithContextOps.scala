@@ -201,9 +201,7 @@ trait FlowWithContextOps[+Out, +Ctx, +Mat] {
    * @see `FlowOps.collect`
    */
   def collect[Out2](f: PartialFunction[Out, Out2]): Repr[Out2, Ctx] =
-    via(flow.collect {
-      case (e, ctx) if f.isDefinedAt(e) => (f(e), ctx)
-    })
+    via(flow.collect(collectWithContext(f)))
 
   /**
    * Context-preserving variant of `FlowOps.filter`.
@@ -298,9 +296,7 @@ trait FlowWithContextOps[+Out, +Ctx, +Mat] {
    * @since 2.0.0
    */
   def collectFirst[Out2](f: PartialFunction[Out, Out2]): Repr[Out2, Ctx] =
-    via(flow.collectFirst {
-      case (e, ctx) if f.isDefinedAt(e) => (f(e), ctx)
-    })
+    via(flow.collectFirst(collectWithContext(f)))
 
   /**
    * Context-preserving variant of `FlowOps.collectWhile`.
@@ -311,9 +307,7 @@ trait FlowWithContextOps[+Out, +Ctx, +Mat] {
    * @since 2.0.0
    */
   def collectWhile[Out2](f: PartialFunction[Out, Out2]): Repr[Out2, Ctx] =
-    via(flow.collectWhile {
-      case (e, ctx) if f.isDefinedAt(e) => (f(e), ctx)
-    })
+    via(flow.collectWhile(collectWithContext(f)))
 
   /**
    * Context-preserving variant of `FlowOps.collectType`.
@@ -506,6 +500,20 @@ trait FlowWithContextOps[+Out, +Ctx, +Mat] {
       costCalculation: (Out) => Int,
       mode: ThrottleMode): Repr[Out, Ctx] =
     via(flow.throttle(cost, per, maximumBurst, a => costCalculation(a._1), mode))
+
+  // Keep the single applyOrElse call made by the collect stages when passing through the context.
+  private def collectWithContext[A, B, C](f: PartialFunction[A, B]): PartialFunction[(A, C), (B, C)] =
+    new scala.runtime.AbstractPartialFunction[(A, C), (B, C)] {
+      import pekko.stream.impl.fusing.Collect.NotApplied
+
+      override def isDefinedAt(pair: (A, C)): Boolean = f.isDefinedAt(pair._1)
+
+      override def applyOrElse[T <: (A, C), U >: (B, C)](pair: T, default: T => U): U =
+        f.applyOrElse[A, Any](pair._1, NotApplied) match {
+          case _: NotApplied.type => default(pair)
+          case result             => (result.asInstanceOf[B], pair._2)
+        }
+    }
 
   private[pekko] def flow[T, C]: Flow[(T, C), (T, C), NotUsed] = Flow[(T, C)]
 }

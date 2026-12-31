@@ -180,6 +180,15 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
     (manager, testLease, lifecycleProbe)
   }
 
+  /**
+   * Starts a manager under the name of a manager that has terminated. The watcher of the terminated manager can
+   * see `Terminated` before the guardian has processed the termination and freed the name, so retry until then.
+   */
+  private def startReplacementManager(props: Props, name: String): ActorRef =
+    awaitAssert {
+      system.actorOf(props, name)
+    }
+
   /** Downs the manager while its first lease acquire is still in progress. */
   private def stoppedWhileAcquiring(
       settings: ClusterSingletonManagerSettings = nextSettings()): (ActorRef, TestLease, TestProbe) = {
@@ -440,7 +449,7 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
 
       // same name on the same actor system, so the same lease instance
       val replacementLifecycleProbe = TestProbe()
-      system.actorOf(
+      startReplacementManager(
         ClusterSingletonManager.props(Props(new ImportantSingleton(replacementLifecycleProbe.ref)), PoisonPill,
           settings),
         settings.singletonName)
@@ -468,7 +477,7 @@ class ClusterSingletonLeaseSpec extends PekkoSpec(ConfigFactory.parseString(s"""
       testLease.probe.expectMsg(ReleaseReq(leaseOwner))
 
       val replacementLifecycleProbe = TestProbe()
-      system.actorOf(
+      startReplacementManager(
         ClusterSingletonManager.props(Props(new ImportantSingleton(replacementLifecycleProbe.ref)), PoisonPill,
           settings),
         settings.singletonName)
