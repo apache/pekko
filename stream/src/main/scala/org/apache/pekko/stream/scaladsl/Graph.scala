@@ -344,16 +344,26 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
     extends GraphStage[UniformFanInShape[T, T]]
     with pekko.stream.TypePreservingFanIn {
   require(priorities.nonEmpty, "A Merge must have one or more input ports")
-  require(priorities.forall(_ > 0), "Priorities should be positive integers")
 
-  val in: immutable.IndexedSeq[Inlet[T]] = Vector.tabulate(priorities.size)(i => Inlet[T]("MergePrioritized.in" + i))
+  private val weights: Array[Int] = {
+    val arr = priorities.toArray
+    var i = 0
+    while (i < arr.length) {
+      require(arr(i) > 0, "Priorities should be positive integers")
+      i += 1
+    }
+    arr
+  }
+
+  val in: immutable.IndexedSeq[Inlet[T]] =
+    Vector.tabulate(weights.length)(i => Inlet[T]("MergePrioritized.in" + i))
   val out: Outlet[T] = Outlet[T]("MergePrioritized.out")
   override def initialAttributes: Attributes = DefaultAttributes.mergePrioritized
   override val shape: UniformFanInShape[T, T] = UniformFanInShape(out, in: _*)
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
     new GraphStageLogic(shape) with OutHandler {
-      private var runningUpstreams = priorities.size
+      private var runningUpstreams = in.length
       private val randomGen = new SplittableRandom
 
       override def preStart(): Unit = in.foreach(tryPull)
@@ -403,28 +413,28 @@ final class MergePrioritized[T] private (val priorities: Seq[Int], val eagerComp
       private def upstreamsClosed: Boolean = runningUpstreams == 0
 
       private def select(): Inlet[T] = {
-        var tp = 0
+        var tp = 0L
         var ix = 0
 
         while (ix < in.length) {
           if (isAvailable(in(ix))) {
-            tp += priorities(ix)
+            tp += weights(ix)
           }
           ix += 1
         }
 
-        if (tp == 0) {
+        if (tp == 0L) {
           // no inlets are available
           null.asInstanceOf[Inlet[T]]
         } else {
-          var r = randomGen.nextInt(tp)
+          var r = randomGen.nextLong(tp)
           var next: Inlet[T] = null
           ix = 0
 
           while (ix < in.length && (next eq null)) {
             if (isAvailable(in(ix))) {
-              r -= priorities(ix)
-              if (r < 0) next = in(ix)
+              r -= weights(ix)
+              if (r < 0L) next = in(ix)
             }
             ix += 1
           }

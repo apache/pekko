@@ -13,11 +13,13 @@
 
 package org.apache.pekko.stream.scaladsl
 
+import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream.testkit.TestSubscriber.ManualProbe
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.{ TestSubscriber, TwoStreamsSetup }
 import pekko.stream.{ ClosedShape, Inlet, Outlet }
 
@@ -60,34 +62,86 @@ class GraphMergePrioritizedSpec extends TwoStreamsSetup {
       probe.expectComplete()
     }
 
-    "stream data with priority" in {
-      val elementCount = 20000
-      val source1 = Source.fromIterator(() => Iterator.continually(1).take(elementCount))
-      val source2 = Source.fromIterator(() => Iterator.continually(2).take(elementCount))
-      val source3 = Source.fromIterator(() => Iterator.continually(3).take(elementCount))
+    Seq("List" -> List(1, 8), "Vector" -> Vector(1, 8)).foreach { case (kind, priorities) =>
+      s"reuse a ${kind}-backed stage across independent materializations" in {
+        val stage = MergePrioritized[Int](priorities)
+        stage.asInstanceOf[MergePrioritized[Int]].priorities shouldBe theSameInstanceAs(priorities)
+        val input = Source.maybe[Int].watchTermination(Keep.both)
+        val graph = RunnableGraph.fromGraph(
+          GraphDSL.createGraph(input, input, TestSink[Int]())((_, _, _)) {
+            implicit b => (low, high, sink) =>
+              val merge = b.add(stage)
+              low       ~> merge.in(0)
+              high      ~> merge.in(1)
+              merge.out ~> sink
+              ClosedShape
+          })
 
-      val priorities = Seq(6, 3, 1)
+        val (low1, high1, out1) = graph.run()
+        val (low2, high2, out2) = graph.run()
+        // Both inlets have delivered their element before either subscriber requests. The weighted
+        // selection runs, but neither of its possible winners is a contractual first element.
+        Seq(low1 -> 11, high1 -> 12, low2 -> 21, high2 -> 22).foreach { case ((offer, finished), elem) =>
+          offer.success(Some(elem))
+          Await.result(finished, remainingOrDefault)
+        }
 
+        out2.request(1)
+        val first2 = out2.expectNext()
+        out1.request(2)
+        Set(out1.expectNext(), out1.expectNext()) shouldBe Set(11, 12)
+        out1.expectComplete()
+
+        out2.request(1)
+        Set(first2, out2.expectNext()) shouldBe Set(21, 22)
+        out2.expectComplete()
+      }
+    }
+
+    Seq("List" -> List(6, 3, 1), "Vector" -> Vector(6, 3, 1)).foreach { case (kind, priorities) =>
+      s"stream data with priority ($kind)" in {
+        val elementCount = 20000
+        val source1 = Source.fromIterator(() => Iterator.continually(1).take(elementCount))
+        val source2 = Source.fromIterator(() => Iterator.continually(2).take(elementCount))
+        val source3 = Source.fromIterator(() => Iterator.continually(3).take(elementCount))
+
+        val probe = TestSubscriber.manualProbe[Int]()
+
+        threeSourceMerge(source1, source2, source3, priorities, probe).run()
+
+        val subscription = probe.expectSubscription()
+
+        val builder = Vector.newBuilder[Int]
+        for (_ <- 1 to elementCount) {
+          subscription.request(1)
+          builder += probe.expectNext()
+        }
+        val collected = builder.result()
+
+        val ones = collected.count(_ == 1).toDouble
+        val twos = collected.count(_ == 2).toDouble
+        val threes = collected.count(_ == 3).toDouble
+
+        (ones / twos) should ===(2d +- 1)
+        (ones / threes) should ===(6d +- 1)
+        (twos / threes) should ===(3d +- 1)
+      }
+    }
+
+    "select an inlet when the ready priorities add up to more than Int.MaxValue" in {
       val probe = TestSubscriber.manualProbe[Int]()
 
-      threeSourceMerge(source1, source2, source3, priorities, probe).run()
+      // The delayed consumer lets every inlet become ready before the first weighted selection.
+      threeSourceMerge(
+        Source.single(1),
+        Source.single(2),
+        Source.single(3),
+        Seq(Int.MaxValue, Int.MaxValue, 1),
+        probe).run()
 
-      val subscription = probe.expectSubscription()
-
-      val builder = Seq.newBuilder[Int]
-      for (_ <- 1 to elementCount) {
-        subscription.request(1)
-        builder += probe.expectNext()
-      }
-      val collected = builder.result()
-
-      val ones = collected.count(_ == 1).toDouble
-      val twos = collected.count(_ == 2).toDouble
-      val threes = collected.count(_ == 3).toDouble
-
-      (ones / twos) should ===(2d +- 1)
-      (ones / threes) should ===(6d +- 1)
-      (twos / threes) should ===(3d +- 1)
+      probe.expectSubscription().request(3)
+      Set.fill(3)(probe.expectNext()) shouldBe Set(1, 2, 3)
+      probe.expectComplete()
     }
 
     "stream data when only one source produces" in {
