@@ -22,10 +22,15 @@ import org.junit.jupiter.api.Test;
 import scala.concurrent.Await;
 import scala.concurrent.Future;
 import scala.concurrent.duration.Duration;
+import scala.jdk.javaapi.FutureConverters;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.Collections;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -33,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class CompletionStagesTests {
     private final Duration timeout = Duration.create(5, TimeUnit.SECONDS);
@@ -132,6 +138,258 @@ public class CompletionStagesTests {
     }
 
     @Test
+    public void testFindWithManyCompletedStagesThatAreNotCompletableFutures() throws Exception {
+        final var stages = IntStream.rangeClosed(1, 100_000).mapToObj(CompletableFuture::completedStage).toList();
+        final var result = CompletionStages.find(stages, i -> i == stages.size());
+        assertEquals(Optional.of(stages.size()), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testFoldWithManyCompletedStagesThatAreNotCompletableFutures() throws Exception {
+        final var stages = Collections.nCopies(100_000, CompletableFuture.completedStage(1));
+        assertEquals(stages.size(),
+            CompletionStages.fold(0, stages, Integer::sum).toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void testReduceWithManyCompletedStagesThatAreNotCompletableFutures() throws Exception {
+        final var stages = Collections.nCopies(100_000, CompletableFuture.completedStage(1));
+        assertEquals(stages.size(),
+            CompletionStages.reduce(stages, Integer::sum).toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    // toCompletableFuture is optional for a CompletionStage: this one only offers the other methods, which makes
+    // it a stage whose value can only be had from a callback, also when it is already completed
+    @SuppressWarnings("unchecked")
+    private static <T> CompletionStage<T> withoutToCompletableFuture(final CompletionStage<T> stage) {
+        return (CompletionStage<T>) Proxy.newProxyInstance(CompletionStage.class.getClassLoader(),
+            new Class<?>[] {CompletionStage.class}, (proxy, method, args) -> {
+                if (method.getName().equals("toCompletableFuture")) {
+                    throw new UnsupportedOperationException();
+                }
+                try {
+                    return method.invoke(stage, args);
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            });
+    }
+
+    @Test
+    public void testManyCompletedStagesWithoutToCompletableFuture() throws Exception {
+        final var expected = IntStream.range(0, 30_000).boxed().toList();
+        final var stages =
+            expected.stream().map(i -> withoutToCompletableFuture(CompletableFuture.completedFuture(i))).toList();
+
+        assertEquals(Optional.of(expected.size() - 1), CompletionStages.<Integer>find(stages,
+            i -> i == expected.size() - 1).toCompletableFuture().get(10, TimeUnit.SECONDS));
+        assertEquals(expected.size(), CompletionStages.<Integer, Integer>fold(0, stages,
+            (count, i) -> count + 1).toCompletableFuture().get(10, TimeUnit.SECONDS).intValue());
+        assertEquals(expected.size() - 1, CompletionStages.<Integer, Integer>reduce(stages,
+            Math::max).toCompletableFuture().get(10, TimeUnit.SECONDS).intValue());
+        assertEquals(expected,
+            CompletionStages.<Integer>sequence(stages, null).toCompletableFuture().get(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testPendingAndFailedStagesWithoutToCompletableFuture() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final var pending = new CompletableFuture<Integer>();
+        final var stages = List.of(withoutToCompletableFuture(CompletableFuture.completedFuture(1)),
+            withoutToCompletableFuture(pending), withoutToCompletableFuture(CompletableFuture.completedFuture(3)));
+        final var sequenced = CompletionStages.<Integer>sequence(stages, null);
+        assertFalse(sequenced.toCompletableFuture().isDone());
+        pending.complete(2);
+        assertEquals(List.of(1, 2, 3), sequenced.toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+        final var failed = CompletionStages.<Integer, Integer>fold(0, List.of(stages.get(0),
+            withoutToCompletableFuture(CompletableFuture.<Integer>failedFuture(failure))), Integer::sum);
+        final var seen = failureSeenByDependent(failed);
+        assertInstanceOf(CompletionException.class, seen);
+        assertSame(failure, seen.getCause());
+    }
+
+    @Test
+    public void testFoldWithStagesCompletedByAnotherThread() throws Exception {
+        final var expected = IntStream.range(0, 30_000).boxed().toList();
+        final var pending = new ArrayList<CompletableFuture<Integer>>();
+        final var stages = new ArrayList<CompletionStage<Integer>>();
+        for (final Integer i : expected) {
+            if (i % 3 == 0) {
+                stages.add(CompletableFuture.completedFuture(i));
+            } else if (i % 3 == 1) {
+                stages.add(CompletableFuture.completedStage(i));
+            } else {
+                final var stage = new CompletableFuture<Integer>();
+                pending.add(stage);
+                stages.add(stage);
+            }
+        }
+        final var executor = Executors.newSingleThreadExecutor();
+        try {
+            // not coordinated with the fold on purpose: a stage may be completed before the fold reaches it,
+            // while the fold registers with it, or after the fold has returned to its caller
+            executor.execute(() -> {
+                for (int i = 0; i < pending.size(); i++) {
+                    pending.get(i).complete(3 * i + 2);
+                }
+            });
+            final CompletionStage<List<Integer>> result =
+                CompletionStages.fold(new ArrayList<>(), stages, (list, i) -> {
+                    list.add(i);
+                    return list;
+                });
+            assertEquals(expected, result.toCompletableFuture().get(10, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testFindAndReduceWithStagesCompletedByAnotherThread() throws Exception {
+        final var pending = IntStream.range(0, 10_000).mapToObj(i -> new CompletableFuture<Integer>()).toList();
+        final var found = CompletionStages.<Integer>find(pending, i -> i == pending.size() - 1);
+        final var reduced = CompletionStages.<Integer, Integer>reduce(pending, Integer::sum);
+        assertFalse(found.toCompletableFuture().isDone());
+        assertFalse(reduced.toCompletableFuture().isDone());
+
+        final var executor = Executors.newSingleThreadExecutor();
+        try {
+            executor.execute(() -> {
+                for (int i = 0; i < pending.size(); i++) {
+                    pending.get(i).complete(i);
+                }
+            });
+            assertEquals(Optional.of(pending.size() - 1), found.toCompletableFuture().get(10, TimeUnit.SECONDS));
+            assertEquals(pending.size() * (pending.size() - 1) / 2,
+                reduced.toCompletableFuture().get(10, TimeUnit.SECONDS).intValue());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testFoldRunsFunctionOnCallerThreadForCompletedStagesAndOnCompletingThreadOtherwise()
+        throws Exception {
+        final var pending = new CompletableFuture<Integer>();
+        // the third kind is what the Java API of Pekko returns: by default it runs callbacks on the common pool
+        final List<CompletionStage<Integer>> stages = List.of(
+            CompletableFuture.completedFuture(1), CompletableFuture.completedStage(2),
+            FutureConverters.asJava(Future.successful(3)), withoutToCompletableFuture(CompletableFuture.completedFuture(4)),
+            pending,
+            CompletableFuture.completedFuture(6), CompletableFuture.completedStage(7),
+            FutureConverters.asJava(Future.successful(8)), withoutToCompletableFuture(CompletableFuture.completedFuture(9)));
+        final CompletionStage<List<Thread>> result =
+            CompletionStages.fold(new ArrayList<>(), stages, (threads, i) -> {
+                threads.add(Thread.currentThread());
+                return threads;
+            });
+        assertFalse(result.toCompletableFuture().isDone());
+
+        final var completer = new Thread(() -> pending.complete(5));
+        completer.start();
+        completer.join(3000);
+
+        final var caller = Thread.currentThread();
+        assertEquals(
+            List.of(caller, caller, caller, caller, completer, completer, completer, completer, completer),
+            result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testFoldAdvancesIteratorOnlyAfterPreviousStage() throws Exception {
+        final var first = new CompletableFuture<Integer>();
+        final var iterator =
+            List.<CompletionStage<? extends Integer>>of(first, CompletableFuture.completedFuture(2)).iterator();
+        final var result = CompletionStages.<Integer, Integer>fold(0, () -> iterator, Integer::sum);
+
+        assertTrue(iterator.hasNext());
+        first.complete(1);
+        assertFalse(iterator.hasNext());
+        assertEquals(3, result.toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    @Test
+    public void testReduceOfSingleStageDoesNotApplyFunction() throws Exception {
+        final CompletionStage<Integer> result =
+            CompletionStages.reduce(List.of(CompletableFuture.completedFuture(1)), (sum, i) -> {
+                throw new AssertionError("not expected to be called");
+            });
+        assertEquals(1, result.toCompletableFuture().get(3, TimeUnit.SECONDS).intValue());
+    }
+
+    // a dependent stage must see the failure in the shape the composing methods of CompletableFuture give it
+    private static Throwable failureSeenByDependent(final CompletionStage<?> stage) throws Exception {
+        final var seen = new CompletableFuture<Throwable>();
+        stage.whenComplete((value, failure) -> seen.complete(failure));
+        return seen.get(3, TimeUnit.SECONDS);
+    }
+
+    private static List<CompletionStage<?>> findFoldAndReduce(final List<CompletionStage<Integer>> stages) {
+        return List.of(
+            CompletionStages.find(stages, i -> false),
+            CompletionStages.fold(0, stages, Integer::sum),
+            CompletionStages.<Integer, Integer>reduce(stages, Integer::sum));
+    }
+
+    @Test
+    public void testFailedStageIsSeenAsCompletionException() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final List<CompletionStage<Integer>> failedStages = List.of(CompletableFuture.failedFuture(failure),
+            CompletableFuture.failedStage(failure), new CompletableFuture<>());
+
+        for (final var failed : failedStages) {
+            final var results = findFoldAndReduce(List.of(CompletableFuture.completedFuture(1), failed));
+            // only has an effect on the stage that is still pending, which fails after the calls above
+            failed.toCompletableFuture().completeExceptionally(failure);
+            for (final var result : results) {
+                final var seen = failureSeenByDependent(result);
+                assertInstanceOf(CompletionException.class, seen);
+                assertSame(failure, seen.getCause());
+            }
+        }
+    }
+
+    @Test
+    public void testCompletionExceptionOfFailedStageIsKept() throws Exception {
+        final var failure = new CompletionException(new IllegalStateException("boom"));
+        final List<CompletionStage<Integer>> failedStages =
+            List.of(CompletableFuture.failedFuture(failure), CompletableFuture.failedStage(failure));
+
+        for (final var failed : failedStages) {
+            for (final var result : findFoldAndReduce(List.of(CompletableFuture.completedFuture(1), failed))) {
+                assertSame(failure, failureSeenByDependent(result));
+            }
+        }
+    }
+
+    @Test
+    public void testFunctionFailureIsSeenAsCompletionException() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final List<Function<Integer, CompletionStage<Integer>>> kinds =
+            List.of(CompletableFuture::completedFuture, CompletableFuture::completedStage);
+
+        for (final var kind : kinds) {
+            final var stages = List.of(kind.apply(1), kind.apply(2));
+            final List<CompletionStage<?>> results = List.of(
+                CompletionStages.find(stages, i -> {
+                    throw failure;
+                }),
+                CompletionStages.fold(0, stages, (sum, i) -> {
+                    throw failure;
+                }),
+                CompletionStages.<Integer, Integer>reduce(stages, (sum, i) -> {
+                    throw failure;
+                }));
+            for (final var result : results) {
+                final var seen = failureSeenByDependent(result);
+                assertInstanceOf(CompletionException.class, seen);
+                assertSame(failure, seen.getCause());
+            }
+        }
+    }
+
+    @Test
     public void testFirstCompletedOf() throws Exception {
         final List<CompletionStage<Integer>> stages = new ArrayList<>();
         for (int i = 0; i < 5; i++) {
@@ -196,6 +454,186 @@ public class CompletionStagesTests {
         final List<CompletionStage<Integer>> empty = new ArrayList<>();
         final CompletionStage<List<Integer>> sequencedEmpty = CompletionStages.sequence(empty, executor);
         assertEquals(Collections.emptyList(), sequencedEmpty.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testSequenceWithManyCompletedStages() throws Exception {
+        final var expected = IntStream.range(0, 100_000).boxed().toList();
+        final List<Function<Integer, CompletionStage<Integer>>> kinds =
+            List.of(CompletableFuture::completedFuture, CompletableFuture::completedStage);
+
+        for (final var kind : kinds) {
+            final var stages = expected.stream().map(kind).toList();
+            assertEquals(expected,
+                CompletionStages.sequence(stages, null).toCompletableFuture().get(3, TimeUnit.SECONDS));
+            assertEquals(expected,
+                CompletionStages.traverse(expected, kind::apply, null).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    public void testSequenceKeepsInputOrderWhenStagesCompleteInAnotherOrder() throws Exception {
+        final var expected = IntStream.range(0, 10_000).boxed().toList();
+        final var stages = expected.stream().map(i -> new CompletableFuture<Integer>()).toList();
+        final var result = CompletionStages.sequence(stages, null);
+        assertFalse(result.toCompletableFuture().isDone());
+
+        final var executor = Executors.newSingleThreadExecutor();
+        try {
+            executor.execute(() -> {
+                for (int i = stages.size() - 1; i >= 0; i--) {
+                    stages.get(i).complete(i);
+                }
+            });
+            assertEquals(expected, result.toCompletableFuture().get(10, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testSequenceWithStagesCompletedByAnotherThread() throws Exception {
+        final var expected = IntStream.range(0, 30_000).boxed().toList();
+        final var pending = new ArrayList<CompletableFuture<Integer>>();
+        final var stages = new ArrayList<CompletionStage<Integer>>();
+        for (final Integer i : expected) {
+            if (i % 3 == 0) {
+                stages.add(CompletableFuture.completedFuture(i));
+            } else if (i % 3 == 1) {
+                stages.add(CompletableFuture.completedStage(i));
+            } else {
+                final var stage = new CompletableFuture<Integer>();
+                pending.add(stage);
+                stages.add(stage);
+            }
+        }
+        final var executor = Executors.newSingleThreadExecutor();
+        try {
+            // not coordinated with the call on purpose, as in testFoldWithStagesCompletedByAnotherThread
+            executor.execute(() -> {
+                for (int i = 0; i < pending.size(); i++) {
+                    pending.get(i).complete(3 * i + 2);
+                }
+            });
+            final var result = CompletionStages.sequence(stages, null);
+            assertEquals(expected, result.toCompletableFuture().get(10, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testSequenceTakesAllStagesBeforeItReturns() throws Exception {
+        final var first = new CompletableFuture<Integer>();
+        final var iterator =
+            List.<CompletionStage<? extends Integer>>of(first, CompletableFuture.completedFuture(2)).iterator();
+        final var result = CompletionStages.<Integer>sequence(() -> iterator, null);
+
+        assertFalse(iterator.hasNext());
+        assertFalse(result.toCompletableFuture().isDone());
+        first.complete(1);
+        assertEquals(List.of(1, 2), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testTraverseAppliesFunctionToAllElementsBeforeItReturns() throws Exception {
+        final var stages = List.of(new CompletableFuture<String>(), new CompletableFuture<String>());
+        final var applied = new AtomicInteger();
+        final var result = CompletionStages.<Integer, String>traverse(List.of(0, 1), i -> {
+            applied.incrementAndGet();
+            return stages.get(i);
+        }, null);
+
+        assertEquals(2, applied.get());
+        assertFalse(result.toCompletableFuture().isDone());
+        stages.get(1).complete("b");
+        stages.get(0).complete("a");
+        assertEquals(List.of("a", "b"), result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testSequenceFailsAfterLastStageWithFirstFailureInInputOrder() throws Exception {
+        final var firstFailure = new IllegalStateException("first");
+        final var secondFailure = new IllegalStateException("second");
+        final var first = new CompletableFuture<Integer>();
+        final var second = new CompletableFuture<Integer>();
+        final var third = new CompletableFuture<Integer>();
+        final var result = CompletionStages.sequence(
+            List.of(CompletableFuture.completedFuture(0), first, second, third, CompletableFuture.completedStage(4)),
+            null);
+
+        second.completeExceptionally(secondFailure);
+        first.completeExceptionally(firstFailure);
+        assertFalse(result.toCompletableFuture().isDone());
+        third.complete(3);
+
+        final var seen = failureSeenByDependent(result);
+        assertInstanceOf(CompletionException.class, seen);
+        assertSame(firstFailure, seen.getCause());
+    }
+
+    @Test
+    public void testSequenceWithStageThatFailedBeforeTheCall() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final List<CompletionStage<Integer>> failedStages =
+            List.of(CompletableFuture.failedFuture(failure), CompletableFuture.failedStage(failure));
+
+        for (final var failed : failedStages) {
+            final var seen = failureSeenByDependent(CompletionStages.sequence(
+                List.of(CompletableFuture.completedFuture(1), failed, CompletableFuture.completedFuture(3)), null));
+            assertInstanceOf(CompletionException.class, seen);
+            assertSame(failure, seen.getCause());
+        }
+    }
+
+    @Test
+    public void testSequenceWithManyFailedStages() throws Exception {
+        // a failed stage is not read directly: each of these calls back while the callback is registered
+        final var failures = IntStream.range(0, 30_000).mapToObj(i -> new IllegalStateException("boom")).toList();
+        final var stages = failures.stream().map(CompletableFuture::<Integer>failedFuture).toList();
+
+        final var seen = failureSeenByDependent(CompletionStages.sequence(stages, null));
+        assertInstanceOf(CompletionException.class, seen);
+        assertSame(failures.get(0), seen.getCause());
+    }
+
+    @Test
+    public void testSequenceCompletesItsResultOnTheExecutor() throws Exception {
+        final var tasks = new ArrayDeque<Runnable>();
+        final var stages = List.of(CompletableFuture.completedFuture(1), CompletableFuture.completedStage(2));
+
+        final var sequenced = CompletionStages.sequence(stages, tasks::add);
+        assertFalse(sequenced.toCompletableFuture().isDone());
+        assertEquals(1, tasks.size());
+        tasks.remove().run();
+        assertEquals(List.of(1, 2), sequenced.toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+        final var failure = new IllegalStateException("boom");
+        final var failed = CompletionStages.sequence(
+            List.of(CompletableFuture.completedFuture(1), CompletableFuture.<Integer>failedFuture(failure)), tasks::add);
+        assertFalse(failed.toCompletableFuture().isDone());
+        assertEquals(1, tasks.size());
+        tasks.remove().run();
+        assertSame(failure, failureSeenByDependent(failed).getCause());
+    }
+
+    @Test
+    public void testSequenceFailsWhenTheExecutorRejectsTheTask() throws Exception {
+        final var rejection = new RejectedExecutionException("rejected");
+        final var result = CompletionStages.sequence(List.of(CompletableFuture.completedFuture(1)), task -> {
+            throw rejection;
+        });
+        final var seen = failureSeenByDependent(result);
+        assertInstanceOf(CompletionException.class, seen);
+        assertSame(rejection, seen.getCause());
+    }
+
+    @Test
+    public void testSequenceAndTraverseRejectNullStage() {
+        final var stages = Arrays.<CompletionStage<Integer>>asList(CompletableFuture.completedFuture(1), null);
+        assertThrows(NullPointerException.class, () -> CompletionStages.sequence(stages, null));
+        assertThrows(NullPointerException.class,
+            () -> CompletionStages.<Integer, Integer>traverse(List.of(1), i -> null, null));
     }
 
     @Test
