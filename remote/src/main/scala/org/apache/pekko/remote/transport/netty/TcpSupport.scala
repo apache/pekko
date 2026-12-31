@@ -16,6 +16,7 @@ package org.apache.pekko.remote.transport.netty
 import java.net.InetSocketAddress
 
 import scala.annotation.nowarn
+import scala.collection.immutable
 import scala.concurrent.{ Future, Promise }
 
 import org.apache.pekko
@@ -32,6 +33,9 @@ import io.netty.util.AttributeKey
 
 private[remote] object TcpHandlers {
   private val LISTENER = AttributeKey.valueOf[HandleEventListener]("listener")
+
+  // Events of a channel that has no listener yet, only accessed from the event loop of the channel
+  private val PENDING_EVENTS = AttributeKey.valueOf[immutable.Queue[HandleEvent]]("pending-events")
 }
 
 /**
@@ -45,7 +49,13 @@ private[remote] trait TcpHandlers extends CommonHandlers {
   override def registerListener(
       channel: Channel,
       listener: HandleEventListener,
-      remoteSocketAddress: InetSocketAddress): Unit = channel.attr(LISTENER).set(listener)
+      remoteSocketAddress: InetSocketAddress): Unit =
+    // on the event loop, so that no event can overtake the pending ones
+    channel.eventLoop().execute { () =>
+      channel.attr(LISTENER).set(listener)
+      val pendingEvents = channel.attr(PENDING_EVENTS).getAndSet(null)
+      if (pendingEvents ne null) pendingEvents.foreach(listener.notify)
+    }
 
   override def createHandle(channel: Channel, localAddress: Address, remoteAddress: Address): AssociationHandle =
     new TcpAssociationHandle(localAddress, remoteAddress, transport, channel)
@@ -66,10 +76,20 @@ private[remote] trait TcpHandlers extends CommonHandlers {
     ctx.channel().close() // No graceful close here
   }
 
+  /**
+   * Auto-read is off until a listener is registered, but the `SslHandler` still reads from the channel for the TLS
+   * handshake. The data that it reads can already include the first messages of the remote system, therefore events
+   * are kept until there is a listener for them. Not much can pile up, because the `SslHandler` stops reading as soon
+   * as the handshake is done and a message has been passed on.
+   */
   private def notifyListener(channel: Channel, event: HandleEvent): Unit = {
     val listener = channel.attr(LISTENER).get()
     if (listener ne null) {
       listener.notify(event)
+    } else {
+      val pendingEvents = channel.attr(PENDING_EVENTS)
+      val events = pendingEvents.get()
+      pendingEvents.set((if (events ne null) events else immutable.Queue.empty[HandleEvent]).enqueue(event))
     }
   }
 }
