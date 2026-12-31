@@ -3131,6 +3131,131 @@ class ByteStringSpec extends AnyWordSpec with Matchers with Checkers {
       bs.lastIndexOfSlice(Seq[Int](100)) should ===(-1) // 'd'=100 not present
     }
 
+    "indexOfFirstAndLast matches reference across all ByteString layouts and edge cases" in {
+      def refIndexOfFirstAndLast(
+          arr: Array[Byte], firstByte: Byte, lastByte: Byte, lastOffset: Int, from: Int, to: Int): Int = {
+        if (lastOffset <= 0) -1
+        else {
+          val start = math.max(from, 0)
+          val end = math.min(to, arr.length - lastOffset)
+          if (start >= end) -1
+          else {
+            var i = start
+            while (i < end) {
+              if (arr(i) == firstByte && arr(i + lastOffset) == lastByte) return i
+              i += 1
+            }
+            -1
+          }
+        }
+      }
+
+      def makeLayouts(raw: Array[Byte]): Seq[ByteString] = {
+        val bs1c = ByteString.fromArrayUnsafe(raw.clone())
+        val padded = Array.fill[Byte](7)('P'.toByte) ++ raw ++ Array.fill[Byte](5)('Q'.toByte)
+        val bs1 = ByteString.fromArrayUnsafe(padded).slice(7, 7 + raw.length)
+        if (raw.length < 2) Seq(bs1c, bs1)
+        else {
+          val mid = raw.length / 2
+          val bs2 = ByteString.fromArrayUnsafe(raw.take(mid)) ++ ByteString.fromArrayUnsafe(raw.drop(mid))
+          val bss =
+            if (raw.length >= 6) {
+              val chunks = raw.grouped(math.max(1, raw.length / 5)).map(ByteString.fromArrayUnsafe).toVector
+              chunks.reduce(_ ++ _)
+            } else {
+              ByteString.fromArrayUnsafe(raw.take(1)) ++
+              ByteString.fromArrayUnsafe(raw.slice(1, 2)) ++
+              ByteString.fromArrayUnsafe(raw.drop(2))
+            }
+          Seq(bs1c, bs1, bs2, bss)
+        }
+      }
+
+      // 1. Exhaustive sweep over lengths 0..35 (covers scalar <8, exact 8, overlapping tail 9..15, multi-word 16..35)
+      val alphabet = Array[Byte]('\r'.toByte, '\n'.toByte, 'a'.toByte, 'b'.toByte)
+      val pairs = Seq(
+        ('\r'.toByte, '\n'.toByte),
+        ('\r'.toByte, '\r'.toByte),
+        ('a'.toByte, 'b'.toByte),
+        ('a'.toByte, 'a'.toByte),
+        ('P'.toByte, 'Q'.toByte),
+        ('z'.toByte, 'z'.toByte))
+      for (len <- 0 to 35) {
+        val raw = Array.tabulate[Byte](len)(i => alphabet((i * 5 + i / 3) % alphabet.length))
+        val layouts = makeLayouts(raw)
+        val offsets = Seq(-1, 0, 1, 2, 3, 7, 8, 9, math.max(1, len - 1), len)
+        val bounds = Seq(-1, 0, 1, len / 2, math.max(0, len - 8), math.max(0, len - 1), len, len + 5)
+        for {
+          (fb, lb) <- pairs
+          lastOff <- offsets
+          from <- bounds
+          to <- bounds
+        } {
+          val expected = refIndexOfFirstAndLast(raw, fb, lb, lastOff, from, to)
+          for (bs <- layouts) {
+            withClue(s"len=$len class=${bs.getClass.getSimpleName} fb=$fb lb=$lb off=$lastOff from=$from to=$to") {
+              bs.indexOfFirstAndLast(fb, lb, lastOff, from, to) should ===(expected)
+            }
+          }
+        }
+      }
+
+      // 2. High-bit / negative bytes (0x80..0xFF) and Int.MinValue / Int.MaxValue extreme arguments
+      val binaryRaw: Array[Byte] = Array[Int](
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xFF,
+        0x00, 0x7F, 0x80, 0x81, 0xFE, 0xFF, 0x00, 0x7F, 0x80, 0xFE, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x80
+      ).map(_.toByte)
+      for (bs <- makeLayouts(binaryRaw)) {
+        for {
+          off <- Seq(Int.MinValue, -1, 0, Int.MaxValue)
+          from <- Seq(Int.MinValue, 0, Int.MaxValue)
+          to <- Seq(Int.MinValue, 0, Int.MaxValue)
+        } {
+          bs.indexOfFirstAndLast(0x80.toByte, 0xFF.toByte, off, from, to) should ===(-1)
+        }
+        bs.indexOfFirstAndLast(0x80.toByte, 0xFF.toByte, 1, Int.MinValue, Int.MaxValue) should ===(9)
+        bs.indexOfFirstAndLast(0x80.toByte, 0xFF.toByte, 1, 10, Int.MaxValue) should ===(-1)
+        bs.indexOfFirstAndLast(0xFF.toByte, 0x80.toByte, 2, Int.MinValue, Int.MaxValue) should ===(30)
+      }
+
+      // 3. Many tiny fragments (80 fragments): exercises monotonic targetIdx/targetStart cursor
+      //    and both < 8B scalar and >= 8B SWAR cross-fragment boundary paths in ByteString2 & ByteStrings
+      val manyTinyRaw = Array.tabulate[Byte](160)(i => if (i % 7 == 0) '\r'.toByte else 'x'.toByte)
+      manyTinyRaw(145) = '\r'.toByte
+      manyTinyRaw(158) = '\n'.toByte
+      val manyTiny = manyTinyRaw.grouped(2).map(ByteString.fromArrayUnsafe).reduce(_ ++ _)
+      manyTiny shouldBe a[ByteString.ByteStrings]
+      manyTiny.indexOfFirstAndLast('\r'.toByte, '\n'.toByte, 13, 0, manyTiny.length) should ===(145)
+      manyTiny.indexOfFirstAndLast('\r'.toByte, '\n'.toByte, 13, 146, manyTiny.length) should ===(-1)
+
+      val crossSwarRaw = Array.fill[Byte](256)('a'.toByte)
+      crossSwarRaw(10) = 'X'.toByte
+      crossSwarRaw(220) = 'X'.toByte
+      crossSwarRaw(239) = 'Y'.toByte
+      val crossBs2 =
+        ByteString.fromArrayUnsafe(crossSwarRaw.take(16)) ++ ByteString.fromArrayUnsafe(crossSwarRaw.drop(16))
+      val crossBss16 = crossSwarRaw.grouped(16).map(ByteString.fromArrayUnsafe).reduce(_ ++ _)
+      crossBs2 shouldBe a[ByteString.ByteString2]
+      crossBss16 shouldBe a[ByteString.ByteStrings]
+      for (bs <- Seq(ByteString.fromArrayUnsafe(crossSwarRaw), crossBs2, crossBss16)) {
+        bs.indexOfFirstAndLast('X'.toByte, 'Y'.toByte, 19, 0, bs.length) should ===(220)
+        bs.indexOfFirstAndLast('X'.toByte, 'Y'.toByte, 19, 221, bs.length) should ===(-1)
+      }
+
+      // 4. Realistic dense false starts and multi-chunk HTTP / SSE delimiter payloads
+      val dense = Array.fill[Byte](1024)('\r'.toByte) :+ '\n'.toByte
+      for (bs <- makeLayouts(dense)) {
+        bs.indexOfFirstAndLast('\r'.toByte, '\n'.toByte, 1, 0, bs.length) should ===(1023)
+      }
+      val httpBss =
+        ((0 until 12).map(i => ByteString(s"X-Header-$i: val-$i\r\n")) :+ ByteString("\r\nbody")).reduce(_ ++ _)
+      httpBss shouldBe a[ByteString.ByteStrings]
+      val httpExpected = httpBss.utf8String.indexOf("\r\n\r\n")
+      httpBss.indexOfFirstAndLast('\r'.toByte, '\n'.toByte, 3, 0, httpBss.length) should ===(httpExpected)
+      httpBss.compact.indexOfFirstAndLast('\r'.toByte, '\n'.toByte, 3, 0, httpBss.length) should ===(httpExpected)
+    }
+
     "ByteString1.apply factory returns canonical empty for non-positive length" in {
       (ByteString1(Array[Byte](1, 2, 3), 0, 0) should be).theSameInstanceAs(ByteString1.empty)
       (ByteString1(Array[Byte](1, 2, 3), 0, -1) should be).theSameInstanceAs(ByteString1.empty)
