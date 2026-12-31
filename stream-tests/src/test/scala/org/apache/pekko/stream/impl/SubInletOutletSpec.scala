@@ -27,6 +27,7 @@ import pekko.stream.FlowShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
 import pekko.stream.SinkShape
+import pekko.stream.SourceShape
 import pekko.stream.SubscriptionWithCancelException.NoMoreElementsNeeded
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.RunnableGraph
@@ -40,10 +41,50 @@ import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 
 class SubInletOutletSpec extends StreamSpec {
 
   "SubSinkInlet" should {
+
+    "pullIfOpen once, reject a duplicate and ignore a pull after cancellation" in assertAllStagesStopped {
+      val out = Outlet[String]("out")
+      val stage = new GraphStage[SourceShape[String]] {
+        override val shape: SourceShape[String] = SourceShape(out)
+
+        override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+          private val subIn = new SubSinkInlet[String]("subin")
+          private val receiver = new InHandler {
+            override def onPush(): Unit = {
+              val element = subIn.grab()
+              subIn.pullIfOpen()
+              subIn.cancel()
+              subIn.pullIfOpen()
+              push(out, element)
+              completeStage()
+            }
+          }
+
+          subIn.setHandler(new InHandler {
+            override def onPush(): Unit = failStage(TE("replaced handler was invoked"))
+          })
+          subIn.setHandler(receiver)
+          assert(subIn.currentHandler eq receiver)
+
+          override def preStart(): Unit =
+            Source.repeat("value").runWith(Sink.fromGraph(subIn.sink))(subFusingMaterializer)
+
+          setHandler(out,
+            new OutHandler {
+              override def onPull(): Unit = {
+                subIn.pullIfOpen()
+                intercept[IllegalArgumentException](subIn.pullIfOpen())
+              }
+            })
+        }
+      }
+      Source.fromGraph(stage).runWith(Sink.seq).futureValue shouldBe Seq("value")
+    }
 
     // a contrived custom graph stage just to observe what happens to the SubSinkInlet,
     // it consumes commands from upstream telling it to fail or complete etc. and forwards elements from a side channel
