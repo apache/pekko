@@ -75,12 +75,6 @@ class MyChangeEventJavaStateStore<A> implements DurableStateUpdateWithChangeEven
     return null;
   }
 
-  /** Deprecated. Use the deleteObject overload with revision instead. */
-  @Override
-  public CompletionStage<Done> deleteObject(String persistenceId) {
-    return deleteObject(persistenceId, 0);
-  }
-
   /**
    * Will persist the latest state and store the change event. The `changeEvent` is written to the
    * event journal, with the same `persistenceId` and the `revision` as `sequenceNr`.

@@ -66,7 +66,6 @@ object ChangeEventSpec {
       Future.successful(GetObjectResult(None, 0L))
     override def upsertObject(persistenceId: String, revision: Long, value: Any, tag: String): Future[Done] =
       Future.successful(Done)
-    override def deleteObject(persistenceId: String): Future[Done] = Future.successful(Done)
     override def deleteObject(persistenceId: String, revision: Long): Future[Done] = Future.successful(Done)
   }
 

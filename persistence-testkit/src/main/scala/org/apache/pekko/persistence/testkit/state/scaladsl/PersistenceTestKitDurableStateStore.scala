@@ -154,8 +154,6 @@ class PersistenceTestKitDurableStateStore[A](val system: ExtendedActorSystem)
   private def notifyListeners(listeners: Set[AsyncCallback[Unit]]): Unit =
     listeners.foreach(_.invoke(()))
 
-  override def deleteObject(persistenceId: String): Future[Done] = Future.successful(Done)
-
   override def deleteObject(persistenceId: String, revision: Long): Future[Done] =
     internalDeleteObject(persistenceId, revision, changeEvent = None)
 
