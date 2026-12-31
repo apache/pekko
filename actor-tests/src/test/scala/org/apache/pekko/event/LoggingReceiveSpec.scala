@@ -254,6 +254,10 @@ class LoggingReceiveSpec extends AnyWordSpec with BeforeAndAfterAll {
 
     "log LifeCycle events if requested" in {
       new TestKit(appLifecycle) {
+        // The event stream starts to watch its subscribers asynchronously, so these messages can arrive at any time.
+        ignoreMsg {
+          case Logging.Debug(_, _, msg: String) => msg.startsWith("now watched by")
+        }
         system.eventStream.subscribe(testActor, classOf[Logging.Debug])
         system.eventStream.subscribe(testActor, classOf[Logging.Error])
         within(3.seconds) {
