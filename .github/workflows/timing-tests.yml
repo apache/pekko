@@ -49,7 +49,7 @@ jobs:
         env:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
         run: |-
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 90 sbt \
             -Djava.security.egd=file:/dev/urandom \
             -Dpekko.cluster.assert=on \
             -Dpekko.test.timefactor=2 \

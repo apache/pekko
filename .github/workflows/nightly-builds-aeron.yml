@@ -56,7 +56,7 @@ jobs:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
         # note that this is not running any multi-jvm tests because multi-in-test=false
         run: |-
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 60 sbt \
           -Djava.security.egd=file:/dev/urandom \
           -Dpekko.remote.artery.transport=aeron-udp \
           -Dpekko.test.timefactor=2 \

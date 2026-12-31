@@ -49,7 +49,7 @@ jobs:
       - name: Code style check
         run: |-
           cp .jvmopts-ci .jvmopts
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 30 sbt \
           -Dsbt.override.build.repos=false \
           -Dsbt.log.noformat=false \
           checkCodeStyle
@@ -89,7 +89,7 @@ jobs:
       - name: sbt validateCompile
         run: |-
           scala_version="$(bash .github/scripts/resolve-scala-version.sh "${{ matrix.scalaVersion }}")"
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 20 sbt \
           -Dpekko.mima.enabled=false \
           -Dpekko.test.multi-in-test=false \
           -Dpekko.test.timefactor=2 \
@@ -105,7 +105,7 @@ jobs:
       - name: sbt validatePullRequest
         run: |-
           scala_version="$(bash .github/scripts/resolve-scala-version.sh "${{ matrix.scalaVersion }}")"
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 70 sbt \
           -Dpekko.mima.enabled=false \
           -Dpekko.test.multi-in-test=false \
           -Dpekko.test.timefactor=2 \
@@ -159,7 +159,7 @@ jobs:
           DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
         # note that this is not running any multi-jvm tests because multi-in-test=false
         run: |-
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 45 sbt \
           -Djava.security.egd=file:/dev/urandom \
           -Dpekko.remote.artery.enabled=off \
           -Dpekko.test.timefactor=2 \
@@ -201,7 +201,7 @@ jobs:
 
       - name: sbt TestJdk21/test
         run: |-
-          sbt \
+          bash .github/scripts/run-with-hang-dump.sh 30 sbt \
           -Dpekko.mima.enabled=false \
           -Dpekko.test.multi-in-test=false \
           -Dpekko.test.timefactor=2 \
