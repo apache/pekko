@@ -21,6 +21,7 @@ import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.NotUsed
+import pekko.stream.{ ActorAttributes, Attributes }
 import pekko.stream.impl.TraversalTestUtils
 import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.scaladsl.TestSink
@@ -30,6 +31,55 @@ case class Message(data: String, offset: Long)
 class SourceWithContextSpec extends StreamSpec {
 
   "A SourceWithContext" must {
+
+    "keep the context DSL after setting graph attributes" in {
+      val dispatcher = "pekko.actor.default-dispatcher"
+      val blockingDispatcher = "pekko.actor.default-blocking-io-dispatcher"
+      val source = SourceWithContext.fromTuples(Source.single((1, "ctx")))
+        .addAttributes(Attributes.name("first")).named("second")
+        .async.async(blockingDispatcher).async(dispatcher, 4)
+      val flow = FlowWithContext[Int, String].map(_ + 1)
+        .addAttributes(Attributes.name("first")).named("second")
+        .async.async(blockingDispatcher).async(dispatcher, 4)
+
+      for (attrs <- List(source.getAttributes, flow.getAttributes)) {
+        attrs.get[Attributes.Name] shouldBe Some(Attributes.Name("second"))
+        attrs.contains(Attributes.Name("first")) shouldBe true
+        attrs.attributeList.count(_ == Attributes.AsyncBoundary) shouldBe 3
+        attrs.attributeList.collect { case ActorAttributes.Dispatcher(id) => id } shouldBe
+        List(dispatcher, blockingDispatcher)
+        attrs.get[Attributes.InputBuffer] shouldBe Some(Attributes.InputBuffer(4, 4))
+      }
+
+      source.mapContext(_ + "-source").via(flow.mapContext(_ + "-flow")).runWith(TestSink[(Int, String)]())
+        .request(1).expectNext((2, "ctx-source-flow")).expectComplete()
+    }
+
+    "configure a tuple flow at its own level until it is composed" in {
+      val tupleFlow = Flow.fromMaterializer[(Int, String), (Int, String), NotUsed] { (_, attrs) =>
+        val size = attrs.mandatoryAttribute[Attributes.InputBuffer].max
+        Flow[(Int, String)].map { case (_, ctx) => (size, ctx) }
+      }.withAttributes(Attributes.inputBuffer(2, 2))
+      val flow = FlowWithContext.fromTuples(tupleFlow)
+      val buffer = Attributes.inputBuffer(4, 4)
+      val replaced = flow.withAttributes(buffer)
+      val added = flow.addAttributes(buffer)
+      replaced.getAttributes.filtered[Attributes.InputBuffer] shouldBe List(Attributes.InputBuffer(4, 4))
+      added.getAttributes.filtered[Attributes.InputBuffer] shouldBe
+      List(Attributes.InputBuffer(4, 4), Attributes.InputBuffer(2, 2))
+
+      val source = Source.single((1, "ctx"))
+      for (configured <- List(replaced, added))
+        source.via(configured.asFlow).runWith(TestSink[(Int, String)]())
+          .request(1).expectNext((4, "ctx")).expectComplete()
+
+      val next = Flow.fromMaterializer[(Int, String), (Int, String), NotUsed] { (_, attrs) =>
+        val size = attrs.mandatoryAttribute[Attributes.InputBuffer].max
+        Flow[(Int, String)].map { case (n, ctx) => (n, s"$ctx-$size") }
+      }
+      source.via(flow.via(next).withAttributes(buffer).asFlow).runWith(TestSink[(Int, String)]())
+        .request(1).expectNext((2, "ctx-4")).expectComplete()
+    }
 
     "get created from Source.asSourceWithContext" in {
       val msg = Message("a", 1L)
@@ -86,6 +136,26 @@ class SourceWithContextSpec extends StreamSpec {
         sourceModules - scalaModules shouldBe 1
         transformedModules - sourceModules shouldBe 3
       }
+    }
+
+    "not add element-processing stages when configuring Java context graphs" in {
+      val source = Source.single(1).asSourceWithContext(_.toString).asJava
+      val flow = FlowWithContext[Int, String].map(_ + 1).asJava[Int, String, Int, String, NotUsed]
+      val dispatcher = "pekko.actor.default-dispatcher"
+
+      val configuredSource =
+        source.withAttributes(Attributes.name("source")).addAttributes(Attributes.name("first")).named("second")
+          .async.async(dispatcher).async(dispatcher, 4)
+      val configuredFlow =
+        flow.withAttributes(Attributes.name("flow")).addAttributes(Attributes.name("first")).named("second")
+          .async.async(dispatcher).async(dispatcher, 4)
+
+      def stages(graph: Source[?, ?]): Int =
+        TraversalTestUtils.testMaterialize(graph.to(Sink.ignore).traversalBuilder).attributesAssignments.size
+
+      val original = source.asSource().asScala
+      stages(configuredSource.asSource().asScala) shouldBe stages(original)
+      stages(original.via(configuredFlow.asFlow().asScala)) shouldBe stages(original.via(flow.asFlow().asScala))
     }
 
     "pass through contexts using map and filter" in {

@@ -26,6 +26,15 @@ will work on the element rather than on the @scala[tuple]@java[pair],
 allowing you to focus on your application logic without worrying
 about the context.
 
+You can use `addAttributes`, `named`, and all overloads of `async` on a context source or flow
+and continue with a context operator such as `mapContext`. There is no need to convert to a regular
+source or flow to name a stage or add an asynchronous boundary.
+
+Wrapping a flow with @scala[`FlowWithContext.fromTuples`]@java[`FlowWithContext.fromPairs`] does not
+create an extra attribute scope. `withAttributes` replaces the attributes on that flow, while
+`addAttributes` keeps the existing attributes and gives the new ones precedence. When `via` adds a
+processing stage, attributes on each stage remain more specific than those on the composite flow.
+
 ## Restrictions
 
 Not all operations that are available on @apidoc[Flow] are also available
