@@ -683,6 +683,24 @@ public class CompletionStagesTests {
     }
 
     @Test
+    public void testSequenceKeepsTheFailureOfAStageWhenTheExecutorThrowsAnyNonFatalException() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final var pending = new CompletableFuture<Integer>();
+        // one stage failed before the call, the other one fails after it
+        for (final var failed : List.of(CompletableFuture.<Integer>failedFuture(failure), pending)) {
+            final var result =
+                CompletionStages.sequence(List.of(CompletableFuture.completedFuture(1), failed), task -> {
+                    throw new UnsupportedOperationException("not a rejection");
+                });
+            // only has an effect on the stage that is still pending
+            failed.completeExceptionally(failure);
+            final var seen = failureSeenByDependent(result);
+            assertInstanceOf(CompletionException.class, seen);
+            assertSame(failure, seen.getCause());
+        }
+    }
+
+    @Test
     public void testSequenceDoesNotUseTheExecutorWhenTheResultIsCancelled() {
         final var tasks = new ArrayDeque<Runnable>();
         final var pending = new CompletableFuture<Integer>();

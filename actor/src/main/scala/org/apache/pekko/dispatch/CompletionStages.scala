@@ -20,14 +20,10 @@ package org.apache.pekko.dispatch
 import java.util.{ Objects, Optional }
 import java.util.concurrent.CompletableFuture.completedFuture
 import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
-import java.util.concurrent.{
-  CompletableFuture,
-  CompletionException,
-  CompletionStage,
-  Executor,
-  RejectedExecutionException
-}
+import java.util.concurrent.{ CompletableFuture, CompletionException, CompletionStage, Executor }
 import java.util.function.BiConsumer
+
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 
@@ -265,7 +261,7 @@ object CompletionStages {
   /**
    * A failed stage does not end the call: the result is completed after the last stage, with the failure of the
    * first failed stage in the order of the stages. With an executor, it is the executor that completes it,
-   * unless a stage failed and the executor rejects the task.
+   * unless a stage failed and the executor fails to take the task.
    */
   private final class SequenceDriver[T](
       stages: java.util.List[CompletionStage[? <: T]],
@@ -286,8 +282,9 @@ object CompletionStages {
         case Some(completer) =>
           try completer.execute(this)
           catch {
-            // the failure of the stage tells the caller more than the rejection
-            case _: RejectedExecutionException if firstFailure.nonEmpty => run()
+            // the failure of the stage tells the caller more than the failure of the executor, which need not be a
+            // RejectedExecutionException
+            case NonFatal(_) if firstFailure.nonEmpty => run()
           }
         case None => run()
       }
