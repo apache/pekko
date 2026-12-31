@@ -834,13 +834,14 @@ class CircuitBreaker(
         val start = System.nanoTime()
         val f = materialize(body)
 
-        f.onComplete {
-          case _: Success[?] =>
-            notifyCallSuccessListeners(start)
-            callSucceeds()
-          case Failure(_) =>
+        f.onComplete { fResult =>
+          if (defineFailureFn(fResult)) {
             notifyCallFailureListeners(start)
             callFails()
+          } else {
+            notifyCallSuccessListeners(start)
+            callSucceeds()
+          }
         }
 
         f
