@@ -80,6 +80,17 @@ of each module you use:
 Pass the flags to the `java` command, or through `JAVA_TOOL_OPTIONS` or your build tool's JVM options. These flags are
 about the JDK, not Pekko: other libraries on your classpath may need their own.
 
+### Why can interface-typed stream operators scale poorly on some HotSpot versions?
+
+On affected HotSpot releases, repeated type checks against different interfaces can limit throughput when many
+streams run in parallel. This can affect hot user-supplied operator functions when the JVM cannot eliminate their
+interface checks. Stream fusion alone does not cause this issue.
+
+For the HotSpot C2 fix, use a current OpenJDK build with [JDK-8180450](https://github.com/openjdk/jdk/pull/18309)
+(introduced in JDK 23), or the [JDK 21 backport](https://github.com/openjdk/jdk21u-dev/pull/1090) (first shipped in
+21.0.8). If upgrading is not possible, benchmark your application's workload before changing the operator chain;
+using a concrete element type or one consistent interface type can help on affected builds.
+
 ## Debugging
 
 ### How do I turn on debug logging?
