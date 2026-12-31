@@ -14,13 +14,17 @@
 package org.apache.pekko.pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.typesafe.config.ConfigFactory;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiFunction;
 import org.apache.pekko.actor.*;
 import org.apache.pekko.testkit.PekkoJUnitJupiterActorSystemResource;
@@ -81,6 +85,26 @@ public class CircuitBreakerTest {
         "hello",
         Await.result(FutureConverters.asScala(res), DurationConverters.toScala(fiveSeconds)));
     assertEquals(1, breaker.currentFailureCount());
+  }
+
+  @Test
+  public void customFailurePredicateAcceptsSuccessfulNull() throws Exception {
+    final CircuitBreaker breaker =
+        new CircuitBreaker(
+            system.dispatcher(), system.scheduler(), 1, Duration.ofSeconds(5), Duration.ofMillis(500));
+    final AtomicBoolean checked = new AtomicBoolean(false);
+    final BiFunction<Optional<Void>, Optional<Throwable>, Boolean> fn =
+        (result, error) -> {
+          assertTrue(result.isEmpty());
+          assertTrue(error.isEmpty());
+          checked.set(true);
+          return false;
+        };
+
+    final CompletionStage<Void> result =
+        breaker.callWithCircuitBreakerCS(() -> CompletableFuture.completedFuture(null), fn);
+    assertNull(result.toCompletableFuture().get(5, TimeUnit.SECONDS));
+    assertTrue(checked.get());
   }
 
   @Test
