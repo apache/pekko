@@ -310,6 +310,42 @@ public class CompletionStagesTests {
     }
 
     @Test
+    public void testFindFoldAndReduceStopWhenTheResultIsCancelled() {
+        final var calls = new AtomicInteger();
+        final List<Function<Iterable<CompletionStage<Integer>>, CompletionStage<?>>> operations = List.of(
+            stages -> CompletionStages.find(stages, i -> {
+                calls.incrementAndGet();
+                return false;
+            }),
+            stages -> CompletionStages.<Integer, Integer>fold(0, stages, (sum, i) -> {
+                calls.incrementAndGet();
+                return sum + i;
+            }),
+            stages -> CompletionStages.<Integer, Integer>reduce(stages, (sum, i) -> {
+                calls.incrementAndGet();
+                return sum + i;
+            }));
+
+        for (final var operation : operations) {
+            // the result is cancelled while the first stage is awaited, and then while the second one is
+            for (int awaited = 0; awaited < 2; awaited++) {
+                final var stages = IntStream.range(0, 3).mapToObj(i -> new CompletableFuture<Integer>()).toList();
+                final var iterator = List.<CompletionStage<Integer>>copyOf(stages).iterator();
+                final var result = operation.apply(() -> iterator);
+                for (int i = 0; i < awaited; i++) {
+                    stages.get(i).complete(i);
+                }
+                calls.set(0);
+                result.toCompletableFuture().cancel(false);
+                stages.get(awaited).complete(awaited);
+
+                assertEquals(0, calls.get());
+                assertSame(stages.get(awaited + 1), iterator.next());
+            }
+        }
+    }
+
+    @Test
     public void testReduceOfSingleStageDoesNotApplyFunction() throws Exception {
         final CompletionStage<Integer> result =
             CompletionStages.reduce(List.of(CompletableFuture.completedFuture(1)), (sum, i) -> {
@@ -626,6 +662,35 @@ public class CompletionStagesTests {
         final var seen = failureSeenByDependent(result);
         assertInstanceOf(CompletionException.class, seen);
         assertSame(rejection, seen.getCause());
+    }
+
+    @Test
+    public void testSequenceKeepsTheFailureOfAStageWhenTheExecutorRejectsTheTask() throws Exception {
+        final var failure = new IllegalStateException("boom");
+        final var pending = new CompletableFuture<Integer>();
+        // one stage failed before the call, the other one fails after it
+        for (final var failed : List.of(CompletableFuture.<Integer>failedFuture(failure), pending)) {
+            final var result =
+                CompletionStages.sequence(List.of(CompletableFuture.completedFuture(1), failed), task -> {
+                    throw new RejectedExecutionException("rejected");
+                });
+            // only has an effect on the stage that is still pending
+            failed.completeExceptionally(failure);
+            final var seen = failureSeenByDependent(result);
+            assertInstanceOf(CompletionException.class, seen);
+            assertSame(failure, seen.getCause());
+        }
+    }
+
+    @Test
+    public void testSequenceDoesNotUseTheExecutorWhenTheResultIsCancelled() {
+        final var tasks = new ArrayDeque<Runnable>();
+        final var pending = new CompletableFuture<Integer>();
+        final var result = CompletionStages.sequence(List.of(pending), tasks::add);
+
+        result.toCompletableFuture().cancel(false);
+        pending.complete(1);
+        assertTrue(tasks.isEmpty());
     }
 
     @Test
