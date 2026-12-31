@@ -20,7 +20,13 @@ package org.apache.pekko.dispatch
 import java.util.{ Objects, Optional }
 import java.util.concurrent.CompletableFuture.completedFuture
 import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
-import java.util.concurrent.{ CompletableFuture, CompletionException, CompletionStage, Executor }
+import java.util.concurrent.{
+  CompletableFuture,
+  CompletionException,
+  CompletionStage,
+  Executor,
+  RejectedExecutionException
+}
 import java.util.function.BiConsumer
 
 import org.apache.pekko
@@ -176,7 +182,8 @@ object CompletionStages {
       // not a do-while loop, which Scala 3 doesn't have
       var again = true
       while (again) {
-        if (!stopped) {
+        // the caller may have cancelled the result, or given it a timeout, while a stage was awaited
+        if (!stopped && !result.isDone) {
           try {
             if (awaited)
               failure match {
@@ -257,7 +264,8 @@ object CompletionStages {
 
   /**
    * A failed stage does not end the call: the result is completed after the last stage, with the failure of the
-   * first failed stage in the order of the stages. With an executor, it is the executor that completes it.
+   * first failed stage in the order of the stages. With an executor, it is the executor that completes it,
+   * unless a stage failed and the executor rejects the task.
    */
   private final class SequenceDriver[T](
       stages: java.util.List[CompletionStage[? <: T]],
@@ -275,8 +283,13 @@ object CompletionStages {
     override protected def onEnd(): Unit = {
       stop()
       executor match {
-        case Some(completer) => completer.execute(this)
-        case None            => run()
+        case Some(completer) =>
+          try completer.execute(this)
+          catch {
+            // the failure of the stage tells the caller more than the rejection
+            case _: RejectedExecutionException if firstFailure.nonEmpty => run()
+          }
+        case None => run()
       }
     }
 
