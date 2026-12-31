@@ -39,6 +39,26 @@ class LifecycleInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
       upstream.onComplete()
     }
 
+    "not leave itself as the current interpreter after the start" in new OneBoundedSetup[String](
+      PreStartAndPostStopIdentity(onStart = () => testActor ! (GraphInterpreter.currentInterpreter ne null)),
+      PreStartFailer(() => throw boom)) {
+      expectMsg(true)
+      GraphInterpreter.currentInterpreterOrNull shouldBe null
+      upstream.onComplete()
+    }
+
+    "restore the enclosing interpreter after starting another one" in new OneBoundedSetup[String](
+      PreStartAndPostStopIdentity(onStart = () => {
+        val enclosing = GraphInterpreter.currentInterpreter
+        new OneBoundedSetup[String](PreStartAndPostStopIdentity(onStart =
+          () => testActor ! (GraphInterpreter.currentInterpreter ne enclosing))) {}
+        testActor ! (GraphInterpreter.currentInterpreter eq enclosing)
+      })) {
+      expectMsg(true)
+      expectMsg(true)
+      upstream.onComplete()
+    }
+
     "call postStop in order on stages - when upstream completes" in new OneBoundedSetup[String](
       PreStartAndPostStopIdentity(
         onUpstreamCompleted = () => testActor ! "complete-a",
