@@ -24,7 +24,7 @@ Limits the number of elements from upstream to a given `max` number, if the limi
 
 ![limit marble diagram](../../../images/operators/limit.svg)
 
-@java[`Source`, `SubSource`, and `SourceWithContext` accept a `long` limit. The old `int` overloads are deprecated but remain available.
+@java[`Source`, `SubSource`, and `SourceWithContext` accept an `int` or a `long` limit.
 When passing a `source::limit` method reference to another overloaded method, an explicit `IntFunction` or `LongFunction`
 target may be necessary. Assign the reference to a variable of that type or cast it at the call site.]
 

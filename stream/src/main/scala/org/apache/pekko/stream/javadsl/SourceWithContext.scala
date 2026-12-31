@@ -374,7 +374,6 @@ final class SourceWithContext[+Out, +Ctx, +Mat](delegate: scaladsl.SourceWithCon
    *
    * @since 2.0.0
    */
-  @deprecated("Use limit(long) instead.", since = "2.2.0")
   def limit(max: Int): SourceWithContext[Out, Ctx, Mat] = limit(max.toLong)
 
   /**

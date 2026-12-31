@@ -55,7 +55,7 @@ public class RecipeFlattenList extends RecipeTest {
 
         List<Message> got =
             flattened
-                .limit(10L)
+                .limit(10)
                 .runWith(Sink.seq(), system)
                 .toCompletableFuture()
                 .get(1, TimeUnit.SECONDS);

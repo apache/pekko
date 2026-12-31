@@ -133,7 +133,7 @@ public class SourceWithContextTest extends StreamTestJupiter {
             .takeUntil(value -> value == 3)
             .takeWithin(Duration.ofDays(1))
             .take(2)
-            .limit(2L)
+            .limit(2)
             .limitWeighted(2, value -> 1L)
             .runWith(Sink.seq(), system)
             .toCompletableFuture()
