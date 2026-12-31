@@ -47,6 +47,10 @@ object CompletionStages {
    * Return the first `CompletionStage` in the given `Iterable` that matches the given predicate.
    * If no stage matches the predicate, an empty `Optional` is returned.
    *
+   * The returned stage is normally completed by the thread that completes the last stage it has to wait for.
+   * In a long chain of calls, where each one waits for the result of the one before, it may be completed by the
+   * default executor of `CompletableFuture` instead, so that the chain doesn't overflow the stack.
+   *
    * @param stages   the stages to search through
    * @param predicate the predicate to apply to each completed stage
    * @return a `CompletionStage` that, when completed, will contain an `Optional` with the first matching element,
@@ -64,6 +68,11 @@ object CompletionStages {
    * of the given stages to complete, with the same value or exception.
    *
    * If the given iterable is empty, the returned stage never completes.
+   *
+   * The returned stage is normally completed by the thread that completes the first of the stages.
+   * In a long chain of calls, where each one waits for the result of the one before, it may be completed by the
+   * default executor of `CompletableFuture` instead, so that the chain doesn't overflow the stack.
+   *
    * @param stages the stages
    * @return a `CompletionStage` that, when completed, will contain the result of the first stage to complete
    *         with the same value or exception.
@@ -78,10 +87,7 @@ object CompletionStages {
       val holder = new AtomicReference[CompletableFuture[T]](promise) with BiConsumer[T, Throwable] {
         override def accept(t: T, ex: Throwable): Unit = {
           val current = getAndSet(null)
-          if (current ne null) {
-            if (ex != null) current.completeExceptionally(ex)
-            else current.complete(t)
-          }
+          if (current ne null) completeResult(current, t, ex)
         }
       }
       while (iterator.hasNext && (holder.get() ne null)) {
@@ -93,6 +99,44 @@ object CompletionStages {
 
   // Runs the callback of a stage on the thread that completes the stage, whatever the stage would do by default.
   private val SameThread: Executor = _.run()
+
+  // How many results a thread may complete on top of each other. Low enough for a small stack.
+  private final val MaxNestedCompletions = 256
+
+  /** How many results the current thread is completing, one on top of the other. */
+  private final class Nesting {
+    var depth = 0
+  }
+
+  private val nesting: ThreadLocal[Nesting] = ThreadLocal.withInitial(() => new Nesting)
+
+  /**
+   * Completes the result of a call, with the failure unless that is null.
+   *
+   * To complete a future runs what depends on it, which may be the callback of another call in this file that
+   * then completes its own result, and so on: a long chain of calls would overflow the stack. So once a number
+   * of completions are nested, the next one is left to another thread, which starts with an empty stack.
+   *
+   * It is not queued for the current thread: a callback of the user that this thread is running may be about to
+   * wait for the result, and the queue would never be reached.
+   */
+  private def completeResult[T](result: CompletableFuture[T], value: T, failure: Throwable): Unit =
+    // what nothing depends on yet can't nest
+    if (result.getNumberOfDependents == 0) completeNow(result, value, failure)
+    else {
+      val current = nesting.get()
+      if (current.depth == MaxNestedCompletions)
+        result.defaultExecutor().execute(() => completeResult(result, value, failure))
+      else {
+        current.depth += 1
+        try completeNow(result, value, failure)
+        finally current.depth -= 1
+      }
+    }
+
+  private def completeNow[T](result: CompletableFuture[T], value: T, failure: Throwable): Unit =
+    if (failure ne null) result.completeExceptionally(failure)
+    else result.complete(value)
 
   // What a dependent stage sees after one of the composing methods of CompletableFuture: a CompletionException
   // is kept, anything else becomes the cause of a new one.
@@ -134,7 +178,7 @@ object CompletionStages {
   private abstract class Driver[T, R](iterator: java.util.Iterator[? <: CompletionStage[? <: T]])
       extends AtomicInteger(1)
       with BiConsumer[T, Throwable] {
-    protected final val result = new CompletableFuture[R]()
+    private val result = new CompletableFuture[R]()
     private var stopped = false
     private var value: T = _
     private var failure: Throwable = _
@@ -153,12 +197,15 @@ object CompletionStages {
 
     protected final def complete(value: R): Unit = {
       stop()
-      result.complete(value)
+      completeResult(result, value, null)
     }
 
-    protected final def fail(ex: Throwable): Unit = {
+    protected final def fail(ex: Throwable): Unit = failWith(completionException(ex))
+
+    /** As `fail`, but with the exception as it is. */
+    protected final def failWith(ex: Throwable): Unit = {
       stop()
-      result.completeExceptionally(completionException(ex))
+      completeResult(result, null.asInstanceOf[R], ex)
     }
 
     final def start(): CompletionStage[R] = {
@@ -253,10 +300,8 @@ object CompletionStages {
       } else accumulated = function(accumulated, value)
 
     override protected def onEnd(): Unit =
-      if (isEmpty) {
-        stop()
-        result.completeExceptionally(new NoSuchElementException("reduce of an empty iterable of CompletionStages"))
-      } else complete(accumulated)
+      if (isEmpty) failWith(new NoSuchElementException("reduce of an empty iterable of CompletionStages"))
+      else complete(accumulated)
   }
 
   /**
@@ -293,14 +338,18 @@ object CompletionStages {
 
     override def run(): Unit =
       firstFailure match {
-        case Some(ex) => result.completeExceptionally(completionException(ex))
-        case None     => result.complete(results)
+        case Some(ex) => fail(ex)
+        case None     => complete(results)
       }
   }
 
   /**
    * Aggregate the results of the given stages using the given associative function and a zero value.
    * The stages are processed in the order they are given.
+   *
+   * The returned stage is normally completed by the thread that completes the last stage it has to wait for.
+   * In a long chain of calls, where each one waits for the result of the one before, it may be completed by the
+   * default executor of `CompletableFuture` instead, so that the chain doesn't overflow the stack.
    *
    * @param zero     the zero value
    * @param stages   the stages to aggregate
@@ -318,6 +367,10 @@ object CompletionStages {
    * Reduce the results of the given stages using the given associative function.
    * The stages are processed in the order they are given.
    * If the given iterable is empty, the returned stage is completed with a `NoSuchElementException`.
+   *
+   * The returned stage is normally completed by the thread that completes the last stage it has to wait for.
+   * In a long chain of calls, where each one waits for the result of the one before, it may be completed by the
+   * default executor of `CompletableFuture` instead, so that the chain doesn't overflow the stack.
    *
    * @param stages   the stages to reduce
    * @param function the associative function to use for reduction
@@ -348,6 +401,11 @@ object CompletionStages {
    * of all the results.
    * The stages are processed in the order they are given.
    *
+   * With `null` as the executor, the returned stage is normally completed by the thread that completes the last
+   * stage it has to wait for.
+   * In a long chain of calls, where each one waits for the result of the one before, it may be completed by the
+   * default executor of `CompletableFuture` instead, so that the chain doesn't overflow the stack.
+   *
    * @param stages the stages to sequence
    * @param executor the executor to use for asynchronous execution, or `null` to use synchronous execution
    * @return a `CompletionStage` that, when completed, will contain a `java.util.List` with all the results
@@ -365,6 +423,11 @@ object CompletionStages {
    * Transform a `java.lang.Iterable` of `CompletionStage`s into a single `CompletionStage` with a `java.util.List`
    * of all the results.
    * The stages are processed in the order they are given.
+   *
+   * With `null` as the executor, the returned stage is normally completed by the thread that completes the last
+   * stage it has to wait for.
+   * In a long chain of calls, where each one waits for the result of the one before, it may be completed by the
+   * default executor of `CompletableFuture` instead, so that the chain doesn't overflow the stack.
    *
    * @param input the input iterable
    * @param function the function to apply to each element
