@@ -648,6 +648,24 @@ public class FlowTest extends StreamTestJupiter {
         List.of(List.of("A", "B", "C", "."), List.of("D", "."), List.of("E", "F")), result);
   }
 
+  @Test
+  public void mustBeAbleToUseSplitWhenWithParallelConcatSubstreams() throws Exception {
+    final Iterable<String> input = List.of("A", "B", "C", ".", "D", ".", "E", "F");
+    final Flow<String, List<String>, NotUsed> flow =
+        Flow.of(String.class).splitWhen(elem -> elem.equals(".")).grouped(10).concatSubstreams(2);
+
+    final CompletionStage<List<List<String>>> future =
+        Source.from(input).via(flow).limit(10).runWith(Sink.seq(), system);
+    final List<List<String>> result = future.toCompletableFuture().get(3, TimeUnit.SECONDS);
+
+    assertEquals(
+        List.of(List.of("A", "B", "C"), List.of(".", "D"), List.of(".", "E", "F")), result);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Flow.of(String.class).splitWhen(elem -> elem.equals(".")).concatSubstreams(0));
+  }
+
   public <T> GraphStage<FlowShape<T, T>> op() {
     return new GraphStage<FlowShape<T, T>>() {
       public final Inlet<T> in = Inlet.create("in");

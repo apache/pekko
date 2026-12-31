@@ -154,6 +154,15 @@ substream order (for example, before zipping substream results with sequential i
 
 @@@
 
+If substreams produced by `splitWhen` or `splitAfter` perform asynchronous work (for example,
+`mapAsync` or writing buffered chunks on `ActorAttributes.IODispatcher`) and you want up to
+`parallelism` substreams to run concurrently while still emitting elements strictly in
+substream order, use @apidoc[concatSubstreams(parallelism)](stream.*.SubFlow) {scala="#concatSubstreams(parallelism:Int):F[Out]" java="#concatSubstreams(int)"}
+instead of the sequential @apidoc[concatSubstreams](stream.*.SubFlow) {scala="#concatSubstreams:F[Out]" java="#concatSubstreams()"}.
+Do **not** use `concatSubstreams(parallelism)` with `groupBy`: even when
+`parallelism >= maxSubstreams`, holding back elements from a non-head group while the head group is
+still open can still deadlock `groupBy`.
+
 #### A sink result for each segment
 
 Suppose an empty line ends a batch of numbers. A simple sum only needs a `fold` on each substream.

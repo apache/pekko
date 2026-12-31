@@ -429,6 +429,33 @@ class FlowSplitAfterSpec extends StreamSpec("""
       }
     }
 
+    "preserve substream order while executing substreams concurrently with concatSubstreams(parallelism)" in {
+      val firstStarted = Promise[pekko.Done]()
+      val secondStarted = Promise[pekko.Done]()
+      val releaseFirst = Promise[pekko.Done]()
+
+      val resultFuture = Source(List("a", "b", ".", "c", "."))
+        .splitAfter(_ == ".")
+        .fold(Vector.empty[String])(_ :+ _)
+        .mapAsync(1) { group =>
+          if (group.head == "a") {
+            firstStarted.trySuccess(pekko.Done)
+            releaseFirst.future.map(_ => group)(system.dispatcher)
+          } else {
+            secondStarted.trySuccess(pekko.Done)
+            scala.concurrent.Future.successful(group)
+          }
+        }
+        .concatSubstreams(2)
+        .runWith(Sink.seq)
+
+      Await.result(firstStarted.future, remainingOrDefault) shouldBe pekko.Done
+      Await.result(secondStarted.future, remainingOrDefault) shouldBe pekko.Done
+      releaseFirst.success(pekko.Done)
+
+      Await.result(resultFuture, remainingOrDefault) shouldBe Seq(Vector("a", "b", "."), Vector("c", "."))
+    }
+
   }
 
 }

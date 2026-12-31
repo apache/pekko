@@ -371,6 +371,20 @@ public class SourceTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustBeAbleToUseSplitAfterWithParallelConcatSubstreams() throws Exception {
+    final Iterable<String> input = List.of("A", "B", "C", ".", "D", ".", "E", "F");
+    final Source<List<String>, NotUsed> source =
+        Source.from(input).splitAfter(elem -> elem.equals(".")).grouped(10).concatSubstreams(2);
+
+    final CompletionStage<List<List<String>>> future =
+        source.grouped(10).runWith(Sink.head(), system);
+    final List<List<String>> result = future.toCompletableFuture().get(3, TimeUnit.SECONDS);
+
+    assertEquals(
+        List.of(List.of("A", "B", "C", "."), List.of("D", "."), List.of("E", "F")), result);
+  }
+
+  @Test
   public void mustBeAbleToUseConcat() {
     final TestKit probe = new TestKit(system);
     final Iterable<String> input1 = List.of("A", "B", "C");
