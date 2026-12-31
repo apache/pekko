@@ -254,10 +254,10 @@ import pekko.util.PrettyDuration.PrettyPrintableDuration
               seqNo += 1
               if (unacknowledged.isEmpty)
                 ackTimestamp = System.nanoTime()
-              else
-                checkGiveUp()
               val sendEnvelope = outboundEnvelope.withMessage(SystemMessageEnvelope(msg, seqNo, localAddress))
               unacknowledged.offer(sendEnvelope)
+              // after the offer, so that this message is also sent to dead letters if it gives up here
+              checkGiveUp()
               scheduleOnce(ResendTick, resendInterval)
               if (resending.isEmpty && isAvailable(out))
                 pushCopy(sendEnvelope)

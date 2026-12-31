@@ -30,9 +30,11 @@ import pekko.remote.UniqueAddress
 import pekko.remote.artery.SystemMessageDelivery._
 import pekko.stream.ThrottleMode
 import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.scaladsl.TestSink
+import pekko.stream.testkit.scaladsl.TestSource
 import pekko.testkit.EventFilter
 import pekko.testkit.ImplicitSender
 import pekko.testkit.TestActors
@@ -70,7 +72,7 @@ abstract class AbstractSystemMessageDeliverySpec(c: Config) extends ArteryMultiN
   val addressB = UniqueAddress(address(systemB), AddressUidExtension(systemB).longAddressUid)
   val rootB = RootActorPath(addressB.address)
 
-  private val outboundEnvelopePool = ReusableOutboundEnvelope.createObjectPool(capacity = 16)
+  protected val outboundEnvelopePool = ReusableOutboundEnvelope.createObjectPool(capacity = 16)
 
   system.eventStream.publish(TestEvent.Mute(EventFilter.warning(pattern = ".*negative acknowledgement.*")))
   systemB.eventStream.publish(TestEvent.Mute(EventFilter.warning(pattern = ".*negative acknowledgement.*")))
@@ -329,6 +331,45 @@ class SystemMessageDeliverySpec extends AbstractSystemMessageDeliverySpec(System
       replyProbe.expectMsg(3.seconds, Ack(3L, addressB))
       inboundContextB.deliverLastReply()
       sink.expectComplete()
+    }
+
+    "send the message that finds out that the delivery must give up to dead letters" in {
+      val deadLetters = TestProbe()
+      val controlSubject = new TestControlMessageSubject
+      val giveUpAfter = 100.millis
+      val outboundContext = new TestOutboundContext(addressA, addressB.address, controlSubject) {
+        override lazy val settings: ArterySettings =
+          ArterySettings(
+            ConfigFactory
+              .parseString(s"advanced.give-up-system-message-after = ${giveUpAfter.toMillis} ms")
+              .withFallback(ConfigFactory.load().getConfig("pekko.remote.artery")))
+      }
+      Await.result(outboundContext.completeHandshake(addressB), 3.seconds)
+
+      // the resend interval is long, so that it is the second message and not the resend timer that gives up
+      val (source, sink) = TestSource[OutboundEnvelope]()
+        .via(new SystemMessageDelivery(outboundContext, deadLetters.ref, resendInterval = 1.hour, maxBufferSize = 1000))
+        .toMat(TestSink[OutboundEnvelope]())(Keep.both)
+        .run()
+
+      def envelope(message: TestSysMsg): OutboundEnvelope =
+        outboundEnvelopePool.acquire().init(OptionVal.None, message, OptionVal.None)
+
+      sink.request(10)
+      source.sendNext(envelope(TestSysMsg("msg-1")))
+      sink.expectNext().message.asInstanceOf[SystemMessageEnvelope].message should ===(TestSysMsg("msg-1"))
+      val receivedAt = System.nanoTime()
+      awaitCond((System.nanoTime() - receivedAt).nanos > giveUpAfter)
+
+      source.sendNext(envelope(TestSysMsg("msg-2")))
+      sink.expectError() shouldBe a[GaveUpSystemMessageException]
+
+      def expectDeadLetter(message: TestSysMsg): Unit =
+        deadLetters.expectMsgType[OutboundEnvelope].message.asInstanceOf[SystemMessageEnvelope].message should ===(
+          message)
+      expectDeadLetter(TestSysMsg("msg-1"))
+      expectDeadLetter(TestSysMsg("msg-2"))
+      outboundContext.associationState.isQuarantined() should ===(true)
     }
 
     "deliver all during stress and random dropping" in {
