@@ -120,6 +120,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   }
 
   private val _isTerminated = new AtomicBoolean(false)
+  private val _hasInFlightJoin = new AtomicBoolean(false)
   private val log = Logging.withMarker(system, ClusterLogClass.ClusterCore)
   // ClusterJmx is initialized as the last thing in the constructor
   private var clusterJmx: Option[ClusterJmx] = None
@@ -415,6 +416,14 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    * Exiting. Thereafter the member will be removed from the cluster. Normally this is
    * handled automatically, but in case of network failures during this process it might
    * still be necessary to set the node’s status to Down in order to complete the removal.
+   *
+   * If invoked for `selfAddress` while a join attempt is already in flight, the node will
+   * transition to `Leaving` as soon as `Welcome` is received (continuing to retry a lost
+   * `Welcome` so it cannot block cluster convergence). Until then, further `join` and
+   * `joinSeedNodes` calls are ignored and logged. If invoked before any join has started
+   * while `CoordinatedShutdown` is not running, it cancels any in-progress seed-node discovery
+   * without preventing a subsequent explicit `join` or `joinSeedNodes`; if `CoordinatedShutdown`
+   * is running, subsequent join attempts are ignored and logged.
    */
   def leave(address: Address): Unit =
     clusterCore ! ClusterUserAction.Leave(fillLocal(address))
@@ -497,6 +506,7 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
    */
   @InternalApi private[cluster] def shutdown(): Unit = {
     if (_isTerminated.compareAndSet(false, true)) {
+      _hasInFlightJoin.set(false)
       logInfo("Shutting down...")
 
       system.stop(clusterDaemons)
@@ -512,6 +522,12 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
       logInfo("Successfully shut down")
     }
   }
+
+  @InternalApi private[cluster] def hasInFlightJoin: Boolean =
+    _hasInFlightJoin.get()
+
+  @InternalApi private[cluster] def setHasInFlightJoin(value: Boolean): Unit =
+    _hasInFlightJoin.set(value)
 
   private def closeScheduler(): Unit = scheduler match {
     case x: Closeable => x.close()
