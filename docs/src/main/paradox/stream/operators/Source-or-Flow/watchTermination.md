@@ -34,6 +34,9 @@ It takes the previous materialized value and the watch and returns the new mater
 A successful watch does not mean that all input was consumed, the entire graph finished or the sink completed its cleanup.
 The operator otherwise passes through elements unchanged.
 
+To wait for the sink's own synchronous cleanup, including `postStop`, use
+@ref[Sink.watchTermination](../Sink/watchTermination.md).
+
 ## Examples
 
 @scala[`Keep.right`]@java[`Keep.right()`] keeps the watch. When attaching the sink,
