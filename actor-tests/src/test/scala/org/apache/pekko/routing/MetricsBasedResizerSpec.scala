@@ -53,6 +53,15 @@ object MetricsBasedResizerSpec {
 
   case class TestRouter(routees: Vector[ActorRefRoutee])(implicit system: ActorSystem, timeout: Timeout) {
 
+    // Wait for the routees to start. Before that, their refs point to an UnstartedCell,
+    // and the resizer can miss the message that a routee is already processing.
+    routees.map(_.ref).foreach { ref =>
+      TestKit.awaitCond(ref match {
+          case r: RepointableRef => r.isStarted
+          case _                 => true
+        }, timeout.duration, 10.millis)
+    }
+
     var msgs: Set[TestLatch] = Set()
 
     def mockSend(
@@ -150,10 +159,6 @@ class MetricsBasedResizerSpec extends PekkoSpec(ResizerSpec.config) with Default
 
       val router = TestRouter(routees(2))
       router.sendToAll(await = true)
-      // Send additional messages to ensure mailbox is non-empty when checked,
-      // avoiding a race condition where currentMessage could be null momentarily
-      router.mockSend(await = false, routeeIdx = 0)
-      router.mockSend(await = false, routeeIdx = 1)
 
       resizer.reportMessageCount(router.routees, router.msgs.size)
       resizer.record.underutilizationStreak shouldBe empty
@@ -191,13 +196,8 @@ class MetricsBasedResizerSpec extends PekkoSpec(ResizerSpec.config) with Default
         underutilizationStreak = Some(UnderUtilizationStreak(start = LocalDateTime.now, highestUtilization = 1)))
 
       val router = TestRouter(routees(3))
-      // Send messages to routee 0 and 1, await ensures the actor started processing
       router.mockSend(await = true, routeeIdx = 0)
       router.mockSend(await = true, routeeIdx = 1)
-      // Send additional messages to ensure mailbox is non-empty when checked,
-      // avoiding a race condition where currentMessage could be null momentarily
-      router.mockSend(await = false, routeeIdx = 0)
-      router.mockSend(await = false, routeeIdx = 1)
 
       resizer.reportMessageCount(router.routees, router.msgs.size)
       resizer.record.underutilizationStreak.get.highestUtilization shouldBe 2
