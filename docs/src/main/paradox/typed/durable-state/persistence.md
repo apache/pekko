@@ -250,6 +250,20 @@ call out to something that is running concurrently (for example sending a messag
 It's possible to execute a side effect before persisting the state, but that can result in that the
 side effect is performed but that the state is not stored if the persist fails.
 
+## Stash capacity
+
+Durable state behaviors use the `pekko.persistence.typed.stash-capacity` setting by default.
+The limit applies separately to the stash used while recovering or persisting and to commands
+stashed explicitly by the command handler. Override it for a single behavior with a positive capacity:
+
+Scala
+:  @@snip [DurableStatePersistentBehaviorCompileOnly.scala](/persistence-typed/src/test/scala/docs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorCompileOnly.scala) { #custom-stash-buffer }
+
+Java
+:  @@snip [DurableStatePersistentBehaviorTest.java](/persistence-typed/src/test/java/jdocs/org/apache/pekko/persistence/typed/DurableStatePersistentBehaviorTest.java) { #custom-stash-buffer }
+
+Setting a custom capacity does not change the configured stash overflow strategy.
+
 ## Cluster Sharding and DurableStateBehavior
 
 @ref:[Cluster Sharding](../cluster-sharding.md) is an excellent fit to spread persistent actors over a
