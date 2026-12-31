@@ -453,5 +453,96 @@ class FlowFlattenMergeSpec extends StreamSpec with FutureTimeoutSupport {
       }
     }
 
+    "honor supervision strategy on inner IteratorSource and IterableSource" in {
+      def flakyOnceIterator(value: Int): Iterator[Int] = new Iterator[Int] {
+        private var thrown = false
+        private var emitted = false
+        override def hasNext: Boolean = {
+          if (!thrown) {
+            thrown = true
+            throw new BoomException
+          }
+          !emitted
+        }
+        override def next(): Int = {
+          emitted = true
+          value
+        }
+      }
+
+      val innerIterator = Source
+        .fromIterator(() => flakyOnceIterator(42))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source.single(innerIterator).flatMapConcat(identity).runWith(Sink.seq).futureValue should ===(Seq(42))
+      Source.single(innerIterator).flatMapMerge(2, identity).runWith(Sink.seq).futureValue should ===(Seq(42))
+
+      val innerIterable = Source(new scala.collection.immutable.Iterable[Int] {
+        override def iterator: Iterator[Int] = flakyOnceIterator(99)
+      }).withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source.single(innerIterable).flatMapConcat(identity).runWith(Sink.seq).futureValue should ===(Seq(99))
+
+      val attempts = new AtomicInteger(0)
+      val restartingIterator = Source
+        .fromIterator(() =>
+          if (attempts.incrementAndGet() == 1) Iterator(1, 2).map(v => if (v == 2) throw new BoomException else v)
+          else Iterator(3, 4))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.restartingDecider))
+      Source.single(restartingIterator).flatMapConcat(identity).runWith(Sink.seq).futureValue should ===(Seq(1, 3, 4))
+
+      // Outer enclosing supervision strategy must also apply to inner iterator sources
+      Source
+        .single(Source.fromIterator(() => flakyOnceIterator(7)))
+        .flatMapConcat(identity)
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .futureValue should ===(Seq(7))
+
+      // LinearTraversalBuilder wrapping a pending AtomicTraversalBuilder (ModuleGraph from GraphStage.withAttributes)
+      val wrappedAtomicStage = Source.fromGraph(
+        new pekko.stream.impl.fusing.IteratorSource(
+          () => flakyOnceIterator(55),
+          pekko.stream.impl.Stages.DefaultAttributes.iterableSource)
+          .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider)))
+      Source.single(wrappedAtomicStage).flatMapConcat(identity).runWith(Sink.seq).futureValue should ===(Seq(55))
+
+      // Inner stoppingDecider must override outer enclosing resumingDecider
+      val innerStopping = Source
+        .fromIterator(() => flakyOnceIterator(1))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.stoppingDecider))
+      Source
+        .single(innerStopping)
+        .flatMapConcat(identity)
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+        .runWith(Sink.seq)
+        .failed
+        .futureValue shouldBe a[BoomException]
+    }
+
+    "emit the elements before a failure when a custom decider stops an iterator source" in {
+      val logged = new AtomicInteger(0)
+      val logAndStop: Supervision.Decider = _ => {
+        logged.incrementAndGet()
+        Supervision.Stop
+      }
+      val failing = Source
+        .fromIterator(() => Iterator(1, 2, 3, 4).map(v => if (v == 4) throw new BoomException else v))
+        .withAttributes(ActorAttributes.supervisionStrategy(logAndStop))
+      val probe = Source.single(failing).flatMapMerge(2, identity).runWith(TestSink[Int]())
+      (1 to 3).foreach(probe.requestNext(_))
+      probe.request(1).expectError() shouldBe a[BoomException]
+      logged.get() should ===(1)
+    }
+
+    "continue with the next source when supervision skips the last elements of an iterator" in {
+      def failing(elems: Int*) = Source
+        .fromIterator(() => elems.iterator.map(v => if (v < 0) throw new BoomException else v))
+        .withAttributes(ActorAttributes.supervisionStrategy(Supervision.resumingDecider))
+      Source(List(failing(1, -1), failing(-1), failing(-1, 2), failing(3)))
+        .flatMapMerge(2, identity)
+        .runWith(Sink.seq)
+        .futureValue
+        .sorted should ===(Seq(1, 2, 3))
+    }
+
   }
 }
