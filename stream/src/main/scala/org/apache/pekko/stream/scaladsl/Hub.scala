@@ -611,6 +611,9 @@ private[pekko] class BroadcastHub[T](startAfterNrOfConsumers: Int, bufferSize: I
       new Array[LongMap[Consumer]](bufferSize * 2)
     private var activeConsumers = 0
 
+    def unregister(id: Long, previousOffset: Int, finalOffset: Int): Unit =
+      callbackPromise.future.foreach(_.invoke(UnRegister(id, previousOffset, finalOffset)))(ExecutionContext.parasitic)
+
     override def preStart(): Unit = {
       setKeepGoing(true)
       callbackPromise.success(getAsyncCallback[HubEvent](onEvent))
@@ -966,15 +969,25 @@ private[pekko] class BroadcastHub[T](startAfterNrOfConsumers: Int, bufferSize: I
             }
           }
 
-          override def postStop(): Unit = {
-            // If `postStop` is called before the consumer has processed the `RegistrationPending`'s `Initialize` event,
-            // then the `Initialize` message will fail with a `StreamDetachedException`,
-            // upon which the `RegistrationPending` logic itself unregisters this consumer.
-            // In particular, this client must not send the `Unregister` event itself because the values in
-            // `previousPublishedOffset` and `offset` are wrong.
-            if ((hubCallback ne null) && offsetInitialized)
-              hubCallback.invoke(UnRegister(id, previousPublishedOffset, offset))
-          }
+          override def postStop(): Unit =
+            // The hub callback may not have arrived yet, because the hub can also initialize this consumer
+            // while handling the `RegistrationPending` of another one.
+            if (offsetInitialized) logic.unregister(id, previousPublishedOffset, offset)
+            else withdrawRegistration()
+
+          // If the hub has already taken the registration, then its `Initialize` message will fail with a
+          // `StreamDetachedException`, upon which the `RegistrationPending` logic itself unregisters this consumer.
+          // In particular, this client must not send the `UnRegister` event itself because the values in
+          // `previousPublishedOffset` and `offset` are wrong.
+          // If the hub is closed, then there is nothing left to undo.
+          @tailrec private def withdrawRegistration(): Unit =
+            logic.state.get() match {
+              case previousState @ Open(callbackFuture, registrations) if registrations.exists(_.id == id) =>
+                val newRegistrations = registrations.filterNot(_.id == id)
+                if (!logic.state.compareAndSet(previousState, Open(callbackFuture, newRegistrations)))
+                  withdrawRegistration()
+              case _ => ()
+            }
 
           private def onCommand(cmd: ConsumerEvent): Unit = cmd match {
             case HubCompleted(Some(ex)) => failStage(ex)

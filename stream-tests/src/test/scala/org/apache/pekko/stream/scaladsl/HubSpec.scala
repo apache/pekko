@@ -15,6 +15,7 @@ package org.apache.pekko.stream.scaladsl
 
 import java.util.concurrent.{ CountDownLatch, TimeUnit }
 
+import scala.annotation.nowarn
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 
@@ -30,13 +31,28 @@ import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.stream.testkit.scaladsl.TestSource
-import pekko.stream.{ Attributes, Inlet, KillSwitches, Materializer, SinkShape }
+import pekko.stream.{
+  ActorAttributes,
+  ActorMaterializer,
+  ActorMaterializerSettings,
+  Attributes,
+  Inlet,
+  KillSwitches,
+  Materializer,
+  SinkShape
+}
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
 
 import org.scalatest.time.{ Seconds, Span }
 
-class HubSpec extends StreamSpec {
+class HubSpec extends StreamSpec("""
+    hub-spec.single-thread-dispatcher {
+      type = Dispatcher
+      executor = "thread-pool-executor"
+      thread-pool-executor.fixed-pool-size = 1
+    }
+  """) {
   implicit val ec: ExecutionContext = system.dispatcher
 
   // Long-stream tests (20K elements) need extra headroom on JDK 25+
@@ -845,6 +861,93 @@ class HubSpec extends StreamSpec {
 
       in.sendComplete()
       sinkProbe2.cancel()
+    }
+
+    "not count a consumer that stopped before it was registered" in assertAllStagesStopped {
+      val source = Source(1 to 20).runWith(BroadcastHub.sink(startAfterNrOfConsumers = 2, bufferSize = 4))
+
+      val cancelledMat = Materializer(system)
+      val cancelledSupervisor = watch(cancelledMat.supervisor)
+      source.runWith(Sink.cancelled)(cancelledMat)
+      cancelledMat.shutdown()
+      expectTerminated(cancelledSupervisor)
+
+      val downstream1 = source.runWith(TestSink[Int]()).request(21)
+      downstream1.expectNoMessage(100.millis)
+      val downstream2 = source.runWith(TestSink[Int]()).request(21)
+      downstream1.expectNextN(1 to 20).expectComplete()
+      downstream2.expectNextN(1 to 20).expectComplete()
+    }
+
+    "not count a consumer that stopped before the hub handled its registration" in assertAllStagesStopped {
+      val registering = Promise[Done]()
+      val continue = new CountDownLatch(1)
+      def blockFirstRegistration(id: Long): Unit =
+        if (id == 0) {
+          registering.success(Done)
+          continue.await(10.seconds.dilated.toMillis, TimeUnit.MILLISECONDS)
+        }
+
+      val source = Source(1 to 20).runWith(Sink.fromGraph(new BroadcastHub[Int](2, 4, blockFirstRegistration)))
+      val stoppedMat = Materializer(system)
+      try {
+        val downstream1 = source.runWith(TestSink[Int]()).request(21)
+        Await.result(registering.future, 3.seconds.dilated)
+
+        val stoppedSupervisor = watch(stoppedMat.supervisor)
+        // Leaves the consumer time to announce its registration to the hub, which is blocked.
+        source.runWith(TestSink[Int]())(stoppedMat).request(1).expectNoMessage(100.millis)
+        stoppedMat.shutdown()
+        expectTerminated(stoppedSupervisor)
+        continue.countDown()
+
+        downstream1.expectNoMessage(100.millis)
+        val downstream2 = source.runWith(TestSink[Int]()).request(21)
+        downstream1.expectNextN(1 to 20).expectComplete()
+        downstream2.expectNextN(1 to 20).expectComplete()
+      } finally {
+        continue.countDown()
+        stoppedMat.shutdown()
+      }
+    }
+
+    "unregister a consumer that stopped before the hub's callback reached it" in assertAllStagesStopped {
+      val upstream = TestPublisher.probe[Int]()
+      val source =
+        Source.fromPublisher(upstream).runWith(BroadcastHub.sink(startAfterNrOfConsumers = 2, bufferSize = 8))
+
+      // The hub's callback reaches the first consumer through the only thread of this dispatcher.
+      val dispatcher = "hub-spec.single-thread-dispatcher"
+      @nowarn("msg=deprecated")
+      val blockedMat = ActorMaterializer(ActorMaterializerSettings(system).withDispatcher(dispatcher))
+      val continue = new CountDownLatch(1)
+      try {
+        val downstream1 = Source
+          .lazySource(() => source.merge(Source.single(0)))
+          .toMat(TestSink[Int]())(Keep.right)
+          .withAttributes(ActorAttributes.dispatcher("pekko.test.stream-dispatcher"))
+          .run()(blockedMat)
+          .ensureSubscription()
+        blockedMat.executionContext.execute(() => continue.await(10.seconds.dilated.toMillis, TimeUnit.MILLISECONDS))
+        // The consumer has started, so its registration is pending.
+        downstream1.requestNext(0)
+
+        // The hub registers both consumers when it handles the registration of the second one.
+        val downstream2 = source.runWith(TestSink[Int]()).request(21)
+        upstream.sendNext(1)
+        downstream2.expectNext(1)
+        downstream1.cancel()
+
+        (2 to 20).foreach { elem =>
+          upstream.sendNext(elem)
+          downstream2.expectNext(elem)
+        }
+        upstream.sendComplete()
+        downstream2.expectComplete()
+      } finally {
+        continue.countDown()
+        blockedMat.shutdown()
+      }
     }
 
     "deliver all elements in order to many consumers" in {
