@@ -16,15 +16,105 @@ package org.apache.pekko.stream.impl.fusing
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.actor.{ ActorRef, Props, Terminated }
+import pekko.stream.impl.{ GraphStageIsland, GraphStageTag, Phase, PhaseIsland, PhasedFusingActorMaterializer }
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
+import pekko.stream.scaladsl.{ Keep, RunnableGraph, Sink, Source }
 import pekko.stream.stage._
-import pekko.stream.testkit.StreamSpec
+import pekko.stream.testkit.{ StreamSpec, TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
-import pekko.stream.{ Attributes, ClosedShape }
+import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
+import pekko.stream.{ ActorAttributes, ActorMaterializerSettings, Attributes, ClosedShape, SystemMaterializer }
+import pekko.testkit.TestProbe
 
 class LifecycleInterpreterSpec extends StreamSpec with GraphInterpreterSpecKit {
 
   val boom = TE("Boom!")
+
+  "Actor interpreter startup" must {
+    "skip an empty initial shell but initialize a portless stage" in {
+      val baseMaterializer = SystemMaterializer(system).materializer.asInstanceOf[PhasedFusingActorMaterializer]
+      val actors = Vector.newBuilder[ActorRef]
+      val observingMaterializer = new PhasedFusingActorMaterializer(
+        baseMaterializer.system,
+        baseMaterializer.settings,
+        baseMaterializer.defaultAttributes,
+        baseMaterializer.dispatchers,
+        baseMaterializer.supervisor,
+        baseMaterializer.haveShutDown,
+        baseMaterializer.flowNames) {
+        override private[pekko] def actorOf(props: Props, name: String): ActorRef = {
+          val ref = super.actorOf(props, name)
+          actors += ref
+          ref
+        }
+      }
+
+      val shells = Vector.newBuilder[GraphInterpreterShell]
+      val observingPhase = new Phase[Any] {
+        override def apply(
+            settings: ActorMaterializerSettings,
+            attributes: Attributes,
+            materializer: PhasedFusingActorMaterializer,
+            name: String): PhaseIsland[Any] = {
+          val phase = PhasedFusingActorMaterializer.DefaultPhase(settings, attributes, materializer, name)
+          shells += phase.asInstanceOf[GraphStageIsland].shell
+          phase
+        }
+      }
+
+      val lifecycle = TestProbe()
+      val runnable = RunnableGraph.fromGraph(
+        ZeroPortStage(onStart = () => lifecycle.ref ! "started", onStop = () => lifecycle.ref ! "stopped").async)
+      observingMaterializer.materialize(
+        runnable,
+        observingMaterializer.defaultAttributes and
+        ActorAttributes.dispatcher("pekko.actor.default-blocking-io-dispatcher"),
+        observingPhase,
+        PhasedFusingActorMaterializer.DefaultPhases.updated(GraphStageTag, observingPhase))
+
+      val startedActors = actors.result()
+      startedActors.size shouldBe 2
+      val termination = TestProbe()
+      startedActors.foreach(termination.watch)
+      val terminatedActors = termination.receiveN(startedActors.size).collect { case Terminated(ref) => ref }
+      terminatedActors.toSet shouldBe startedActors.toSet
+      lifecycle.expectMsg("started")
+      lifecycle.expectMsg("stopped")
+
+      // The actors have terminated, so an uninitialized shell cannot just be waiting to start.
+      val materializedShells = shells.result()
+      materializedShells.map(s => if (s.logics eq null) 0 else s.logics.length) shouldBe Vector(0, 1)
+      materializedShells.map(_.isInitialized) shouldBe Vector(false, true)
+    }
+
+    "keep running when an empty shell is fused into it" in {
+      val directUpstream = TestPublisher.probe[Int]()
+      val directDownstream = TestSubscriber.probe[Int]()
+      val host = new SimpleLinearGraphStage[Int] {
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          new GraphStageLogic(shape) with InHandler with OutHandler {
+            // Connects both sides directly, so the fused shell has no logic of its own.
+            override def preStart(): Unit =
+              Source.fromPublisher(directUpstream).to(Sink.fromSubscriber(directDownstream)).run()(
+                subFusingMaterializer)
+            override def onPush(): Unit = push(out, grab(in))
+            override def onPull(): Unit = pull(in)
+            setHandlers(in, out, this)
+          }
+      }
+      val (upstream, downstream) = TestSource[Int]().via(host).toMat(TestSink[Int]())(Keep.both).run()
+
+      directDownstream.request(1)
+      directUpstream.sendNext(1)
+      directDownstream.expectNext(1)
+      downstream.request(1)
+      upstream.sendNext(2)
+      downstream.expectNext(2)
+      upstream.sendComplete()
+      downstream.expectComplete()
+    }
+  }
 
   "Interpreter" must {
 

@@ -951,6 +951,12 @@ import org.reactivestreams.Subscription
   val subFusingMaterializerImpl = new SubFusingActorMaterializerImpl(_initial.mat, registerShell)
 
   def tryInit(shell: GraphInterpreterShell): Boolean =
+    // Every connection is owned by logics, and boundaries are logics too, so a shell without any logic has nothing to
+    // run. That happens when all operators of an island ended up in other islands.
+    if (shell.logics.length == 0) false
+    else tryInitNonEmpty(shell)
+
+  private def tryInitNonEmpty(shell: GraphInterpreterShell): Boolean =
     try {
       currentLimit = shell.init(self, subFusingMaterializerImpl, enqueueToShortCircuit, currentLimit)
       if (GraphInterpreter.Debug)
