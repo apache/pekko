@@ -75,6 +75,68 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
   def leaderActions(): Unit =
     cluster.clusterCore ! LeaderActionsTick
 
+  private def verifyShutdownWaitsForInFlightJoin(joinerConfig: String = "")(
+      startShutdown: (Cluster, Address) => Future[Done]): Unit = {
+    val nodeConfig: String =
+      """
+      pekko.actor.provider = "cluster"
+      pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
+      pekko.cluster.jmx.enabled = off
+      pekko.remote.classic.netty.tcp.port = 0
+      pekko.remote.artery.canonical.port = 0
+      pekko.cluster.gossip-interval = 100ms
+      pekko.cluster.leader-actions-interval = 100ms
+      pekko.cluster.retry-unsuccessful-join-after = 150ms
+      pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+      pekko.coordinated-shutdown.terminate-actor-system = off
+      """
+
+    val sysSeed = ActorSystem("InFlightJoinShutdownSpec", ConfigFactory.parseString(nodeConfig))
+    val sysJoiner = ActorSystem(
+      "InFlightJoinShutdownSpec",
+      ConfigFactory.parseString(joinerConfig).withFallback(ConfigFactory.parseString(nodeConfig)))
+    try {
+      val seedCluster = Cluster(sysSeed)
+      val joinerCluster = Cluster(sysJoiner)
+      val joinerRemovedProbe = TestProbe()(sysJoiner)
+      joinerCluster.subscribe(joinerRemovedProbe.ref, classOf[MemberRemoved])
+      joinerRemovedProbe.expectMsgType[CurrentClusterState]
+
+      // Start CoordinatedShutdown while the Join is in flight and wait until CoordinatedShutdownLeave
+      // has submitted both Leave(self) and Subscribe, then flush clusterCore -> publisher FIFO order.
+      val shutdownFuture =
+        EventFilter.info(pattern = "Received Leave for self .* while trying to join", occurrences = 1).intercept {
+          startShutdown(joinerCluster, seedCluster.selfAddress)
+        }(sysJoiner)
+      val syncProbe = TestProbe()(sysJoiner)
+      joinerCluster.sendCurrentClusterState(syncProbe.ref)
+      syncProbe.expectMsgType[CurrentClusterState](5.seconds).members should be(empty)
+      shutdownFuture.isCompleted should ===(false)
+
+      // Now bootstrap sysSeed; sysJoiner's retry Join receives Welcome, transitions immediately to Leaving -> Exiting -> Removed
+      seedCluster.join(seedCluster.selfAddress)
+      Await.result(shutdownFuture, 15.seconds) should ===(pekko.Done)
+      joinerCluster.isTerminated should ===(true)
+
+      var selfRemovedOpt: Option[MemberRemoved] = None
+      while (selfRemovedOpt.isEmpty) {
+        val removed = joinerRemovedProbe.expectMsgType[MemberRemoved](10.seconds)
+        if (removed.member.uniqueAddress == joinerCluster.selfUniqueAddress)
+          selfRemovedOpt = Some(removed)
+      }
+      selfRemovedOpt.get.previousStatus should ===(MemberStatus.Exiting)
+
+      // Seed node must converge cleanly with only itself and zero stranded Joining/Leaving ghost member
+      awaitAssert({
+          seedCluster.state.members.map(_.uniqueAddress) should ===(Set(seedCluster.selfUniqueAddress))
+          seedCluster.selfMember.status should ===(MemberStatus.Up)
+        }, max = 10.seconds)
+    } finally {
+      shutdown(sysJoiner)
+      shutdown(sysSeed)
+    }
+  }
+
   "A Cluster" must {
 
     "use the address of the remote transport" in {
@@ -1015,17 +1077,21 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
         core.seedNodeProcess should ===(None)
         core.joinSeedNodesDeadline should ===(None)
 
-        // CoordinatedShutdown's Leave(self) and subsequent ticks must NOT resume retrying Join after unsuccessful timeout
+        // The Join that was sent may have been accepted, so CoordinatedShutdownLeave has to wait for its Welcome,
+        // and a lost Welcome has to be asked for again
+        c.hasInFlightJoin should ===(true)
         ref.receive(ClusterUserAction.Leave(c.selfAddress))
+        c.hasInFlightJoin should ===(true)
         val retryAfter = Deadline.now + 100.millis
         awaitAssert(retryAfter.isOverdue() should ===(true), max = 2.seconds)
         EventFilter.debug(
           pattern = s"Trying to join \\[${java.util.regex.Pattern.quote(peer.address.toString)}\\]",
-          occurrences = 0).intercept {
+          occurrences = 1).intercept {
           ref.receive(LeaderActionsTick)
         }(sys2)
+        core.seedNodeProcess should ===(None)
 
-        // Late JoinTo must be ignored, and an already-in-flight late Welcome must still leave immediately
+        // A late JoinTo must be ignored, and the late Welcome must lead to Leaving immediately
         ref.receive(ClusterUserAction.JoinTo(peer.address))
         val peerUp = Member(peer, c.selfRoles, Version.Zero).copyUp(1)
         val selfJoining = Member(me, c.selfRoles, Version.Zero)
@@ -1038,68 +1104,29 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
     }
 
     "wait in CoordinatedShutdown PhaseClusterLeave when a remote Join is already in flight so seed node is not stranded with Joining ghost" in {
-      val nodeConfig: String =
-        """
-        pekko.actor.provider = "cluster"
-        pekko.loggers = ["org.apache.pekko.testkit.TestEventListener"]
-        pekko.cluster.jmx.enabled = off
-        pekko.remote.classic.netty.tcp.port = 0
-        pekko.remote.artery.canonical.port = 0
-        pekko.cluster.gossip-interval = 100ms
-        pekko.cluster.leader-actions-interval = 100ms
-        pekko.cluster.retry-unsuccessful-join-after = 150ms
-        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
-        pekko.coordinated-shutdown.terminate-actor-system = off
-        """
-
-      val sysSeed = ActorSystem("InFlightJoinShutdownSpec", ConfigFactory.parseString(nodeConfig))
-      val sysJoiner = ActorSystem("InFlightJoinShutdownSpec", ConfigFactory.parseString(nodeConfig))
-      try {
-        val seedCluster = Cluster(sysSeed)
-        val joinerCluster = Cluster(sysJoiner)
-        val joinerRemovedProbe = TestProbe()(sysJoiner)
-        joinerCluster.subscribe(joinerRemovedProbe.ref, classOf[MemberRemoved])
-        joinerRemovedProbe.expectMsgType[CurrentClusterState]
-
-        // Start remote Join from sysJoiner while sysSeed is still uninitialized so Welcome is not yet received,
-        // deterministically placing sysJoiner into `state.members.isEmpty && hasInFlightJoin == true`.
-        joinerCluster.join(seedCluster.selfAddress)
+      verifyShutdownWaitsForInFlightJoin() { (joinerCluster, seedAddress) =>
+        // Start remote Join while the seed node is still uninitialized so Welcome is not yet received,
+        // deterministically placing the joiner into `state.members.isEmpty && hasInFlightJoin == true`.
+        joinerCluster.join(seedAddress)
         awaitAssert {
           joinerCluster.hasInFlightJoin should ===(true)
         }
+        CoordinatedShutdown(joinerCluster.system).run(CoordinatedShutdown.UnknownReason)
+      }
+    }
 
-        // Trigger graceful CoordinatedShutdown while Join is in flight and wait until CoordinatedShutdownLeave
-        // has submitted both Leave(self) and Subscribe, then flush clusterCore -> publisher FIFO order.
-        val shutdownFuture =
-          EventFilter.info(pattern = "Received Leave for self .* while trying to join", occurrences = 1).intercept {
-            CoordinatedShutdown(sysJoiner).run(CoordinatedShutdown.UnknownReason)
-          }(sysJoiner)
-        val syncProbe = TestProbe()(sysJoiner)
-        joinerCluster.sendCurrentClusterState(syncProbe.ref)
-        syncProbe.expectMsgType[CurrentClusterState](5.seconds).members should be(empty)
-        shutdownFuture.isCompleted should ===(false)
-
-        // Now bootstrap sysSeed; sysJoiner's retry Join receives Welcome, transitions immediately to Leaving -> Exiting -> Removed
-        seedCluster.join(seedCluster.selfAddress)
-        Await.result(shutdownFuture, 15.seconds) should ===(pekko.Done)
-        joinerCluster.isTerminated should ===(true)
-
-        var selfRemovedOpt: Option[MemberRemoved] = None
-        while (selfRemovedOpt.isEmpty) {
-          val removed = joinerRemovedProbe.expectMsgType[MemberRemoved](10.seconds)
-          if (removed.member.uniqueAddress == joinerCluster.selfUniqueAddress)
-            selfRemovedOpt = Some(removed)
-        }
-        selfRemovedOpt.get.previousStatus should ===(MemberStatus.Exiting)
-
-        // Seed node must converge cleanly with only itself and zero stranded Joining/Leaving ghost member
-        awaitAssert({
-            seedCluster.state.members.map(_.uniqueAddress) should ===(Set(seedCluster.selfUniqueAddress))
-            seedCluster.selfMember.status should ===(MemberStatus.Up)
-          }, max = 10.seconds)
-      } finally {
-        shutdown(sysJoiner)
-        shutdown(sysSeed)
+    "wait in CoordinatedShutdown PhaseClusterLeave when joining the seed nodes was unsuccessful while a remote Join is in flight" in {
+      verifyShutdownWaitsForInFlightJoin("pekko.cluster.shutdown-after-unsuccessful-join-seed-nodes = 500ms") {
+        (joinerCluster, seedAddress) =>
+          joinerCluster.joinSeedNodes(List(seedAddress))
+          // The seed node doesn't answer InitJoin with InitJoinAck yet, so send the Join with a manual join.
+          joinerCluster.join(seedAddress)
+          val coordinatedShutdown = CoordinatedShutdown(joinerCluster.system)
+          awaitAssert {
+            coordinatedShutdown.shutdownReason() should ===(Some(CoordinatedShutdown.ClusterJoinUnsuccessfulReason))
+          }
+          // The future of the CoordinatedShutdown that is already running
+          coordinatedShutdown.run(CoordinatedShutdown.UnknownReason)
       }
     }
 

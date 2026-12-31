@@ -732,12 +732,11 @@ private[cluster] class ClusterCoreDaemon(publisher: ActorRef, joinConfigCompatCh
       ShutdownAfterUnsuccessfulJoinSeedNodes)
     deferredJoinGeneration += 1L
     joinSeedNodesDeadline = None
-    inFlightJoinTargets = Set.empty
-    inFlightJoinAppVersion = None
-    syncInFlightJoinFlag()
     joinAbortedForShutdown = true
     selfLeavingBeforeJoin = true
-    becomeUninitialized()
+    stopSeedNodeProcess()
+    // If a Join was sent, the other node may have added this node already. Keep that join in flight, so that
+    // CoordinatedShutdownLeave waits for the Welcome and this node can leave instead of staying behind as Joining.
     CoordinatedShutdown(context.system).run(CoordinatedShutdown.ClusterJoinUnsuccessfulReason)
   }
 
