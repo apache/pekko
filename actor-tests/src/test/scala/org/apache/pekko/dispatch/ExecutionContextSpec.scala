@@ -26,7 +26,7 @@ import pekko.actor.Props
 import pekko.testkit.CallingThreadDispatcher
 import pekko.testkit.TestActorRef
 import pekko.testkit.TestProbe
-import pekko.testkit.{ DefaultTimeout, PekkoSpec, TestLatch }
+import pekko.testkit.{ DefaultTimeout, PekkoSpec, TestBarrier, TestLatch }
 import pekko.util.SerializedSuspendableExecutionContext
 
 object ExecutionContextSpec {
@@ -257,6 +257,75 @@ class ExecutionContextSpec extends PekkoSpec(ExecutionContextSpec.config) with D
   }
 
   "A SerializedSuspendableExecutionContext" must {
+    "schedule a single runner and preserve submission order across batches" in {
+      val scheduled = new java.util.ArrayDeque[Runnable]()
+      val underlying = ExecutionContext.fromExecutor(task => scheduled.addLast(task))
+      val sec = SerializedSuspendableExecutionContext(2)(underlying)
+      var seen = Vector.empty[Int]
+
+      sec.execute(() => {
+        seen :+= 1
+        sec.execute(() => seen :+= 3)
+      })
+      sec.execute(() => seen :+= 2)
+
+      scheduled.size() should ===(1)
+      scheduled.removeFirst().run()
+      seen should ===(Vector(1, 2))
+      scheduled.size() should ===(1)
+      scheduled.removeFirst().run()
+      seen should ===(Vector(1, 2, 3))
+      scheduled.isEmpty should ===(true)
+    }
+
+    "retain tasks submitted during and after a runner suspends itself until resume" in {
+      val scheduled = new java.util.ArrayDeque[Runnable]()
+      val underlying = ExecutionContext.fromExecutor(task => scheduled.addLast(task))
+      val sec = SerializedSuspendableExecutionContext(3)(underlying)
+      var seen = Vector.empty[Int]
+
+      sec.execute(() => {
+        sec.suspend()
+        sec.execute(() => seen :+= 1)
+      })
+      scheduled.removeFirst().run()
+      sec.execute(() => seen :+= 2)
+      scheduled.isEmpty should ===(true)
+      seen shouldBe empty
+
+      sec.resume()
+      scheduled.size() should ===(1)
+      scheduled.removeFirst().run()
+      seen should ===(Vector(1, 2))
+      scheduled.isEmpty should ===(true)
+    }
+
+    "run each task exactly once when execute races with resume" in {
+      val sec = SerializedSuspendableExecutionContext(1)(ExecutionContext.fromExecutor(_.run()))
+      val barrier = TestBarrier(2)
+      val completed = new AtomicInteger
+      val rounds = 1 to 10000
+
+      val submitter = Future {
+        rounds.foreach { _ =>
+          barrier.await()
+          sec.execute(() => completed.incrementAndGet())
+          barrier.await()
+        }
+      }(system.dispatcher)
+
+      // With inline execution the task must have run by the time both calls return.
+      val counts = rounds.map { _ =>
+        sec.suspend()
+        barrier.await()
+        sec.resume()
+        barrier.await()
+        completed.get()
+      }
+      Await.result(submitter, remainingOrDefault)
+      counts.lazyZip(rounds).foreach { (count, round) => count should ===(round) }
+    }
+
     "be suspendable and resumable" in {
       val sec = SerializedSuspendableExecutionContext(1)(ExecutionContext.global)
       val counter = new AtomicInteger(0)

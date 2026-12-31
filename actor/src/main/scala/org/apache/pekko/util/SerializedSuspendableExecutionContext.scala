@@ -93,7 +93,7 @@ private[pekko] final class SerializedSuspendableExecutionContext(throughput: Int
   final def attach(): Unit = if (!isEmpty() && state.compareAndSet(Off, On)) context.execute(this)
   override final def execute(task: Runnable): Unit =
     try add(task)
-    finally attach()
+    finally if (state.get == Off) attach()
   override final def reportFailure(t: Throwable): Unit = context.reportFailure(t)
 
   /**
