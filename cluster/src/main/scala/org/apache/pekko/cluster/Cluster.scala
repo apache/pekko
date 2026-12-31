@@ -15,8 +15,10 @@ package org.apache.pekko.cluster
 
 import java.io.Closeable
 import java.util.concurrent.CompletionStage
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.varargs
 import scala.concurrent.Future
@@ -121,8 +123,9 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
 
   private val _isTerminated = new AtomicBoolean(false)
   private val log = Logging.withMarker(system, ClusterLogClass.ClusterCore)
-  // ClusterJmx is initialized as the last thing in the constructor
+  private val jmxLock = new Object
   private var clusterJmx: Option[ClusterJmx] = None
+  private val readViewRef = new AtomicReference[ClusterReadView](null)
 
   logInfo("Starting up, Pekko version [{}] ...", system.settings.ConfigVersion)
 
@@ -230,17 +233,36 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
   }
 
   private[cluster] val readView: ClusterReadView = new ClusterReadView(this)
+  readViewRef.set(readView)
+  if (isTerminated)
+    readView.close()
 
-  system.registerOnTermination(shutdown())
+  if (!isTerminated) {
+    val registeredOnTermination =
+      try {
+        system.registerOnTermination(shutdown())
+        true
+      } catch {
+        case _: RejectedExecutionException =>
+          shutdown()
+          false
+      }
 
-  if (JmxEnabled)
-    clusterJmx = {
-      val jmx = new ClusterJmx(this, log)
-      jmx.createMBean()
-      Some(jmx)
+    if (registeredOnTermination && !isTerminated) {
+      if (JmxEnabled) {
+        jmxLock.synchronized {
+          if (!isTerminated && clusterJmx.isEmpty) {
+            val jmx = new ClusterJmx(this, log)
+            jmx.createMBean()
+            clusterJmx = Some(jmx)
+          }
+        }
+      }
+
+      if (!isTerminated)
+        logInfo("Started up successfully")
     }
-
-  logInfo("Started up successfully")
+  }
 
   // ======================================================
   // ===================== PUBLIC API =====================
@@ -501,13 +523,17 @@ class Cluster(val system: ExtendedActorSystem) extends Extension {
 
       system.stop(clusterDaemons)
 
-      // readView might be null if init fails before it is created
-      if (readView ne null)
-        readView.close()
+      // readView might not be published yet if init fails or shutdown races with startup
+      val rv = readViewRef.get()
+      if (rv ne null)
+        rv.close()
 
       closeScheduler()
 
-      clusterJmx.foreach { _.unregisterMBean() }
+      jmxLock.synchronized {
+        clusterJmx.foreach(_.unregisterMBean())
+        clusterJmx = None
+      }
 
       logInfo("Successfully shut down")
     }
