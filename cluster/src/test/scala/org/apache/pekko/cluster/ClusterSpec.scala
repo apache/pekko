@@ -161,6 +161,62 @@ class ClusterSpec extends PekkoSpec(ClusterSpec.config) with ImplicitSender {
       expectMsgType[ClusterEvent.MemberRemoved].member.address should ===(selfAddress)
     }
 
+    "preserve ClusterReadView state when MemberEvent or MemberRemoved arrives for an old incarnation on selfAddress" in {
+      val sys2 = ActorSystem(
+        "ClusterReadViewIncarnation",
+        ConfigFactory.parseString("""
+        pekko.actor.provider = cluster
+        pekko.cluster.jmx.enabled = off
+        pekko.remote.classic.netty.tcp.port = 0
+        pekko.remote.artery.canonical.port = 0
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        """))
+      try {
+        val c = Cluster(sys2)
+        c.join(c.selfAddress)
+        awaitAssert {
+          c.selfMember.status should ===(MemberStatus.Up)
+          c.state.leader should ===(Some(c.selfAddress))
+        }
+
+        val oldSelfUid = c.selfUniqueAddress.longUid - 1L
+        val oldSelfDown = TestMember.withUniqueAddress(
+          UniqueAddress(c.selfAddress, oldSelfUid),
+          MemberStatus.Down,
+          c.selfRoles,
+          c.selfDataCenter)
+
+        // MemberEvent for an old incarnation sharing selfAddress must not corrupt selfMember
+        sys2.eventStream.publish(MemberDowned(oldSelfDown))
+        awaitAssert {
+          c.state.members.exists(_.uniqueAddress == oldSelfDown.uniqueAddress) should ===(true)
+        }
+        c.selfMember.uniqueAddress should ===(c.selfUniqueAddress)
+        c.selfMember.status should ===(MemberStatus.Up)
+        c.readView.isAvailable should ===(true)
+
+        // MemberRemoved for the old incarnation must only remove the old incarnation, not trigger selfRemoved()
+        sys2.eventStream.publish(MemberRemoved(oldSelfDown.copy(MemberStatus.Removed), MemberStatus.Down))
+        awaitAssert {
+          c.state.members.exists(_.uniqueAddress == oldSelfDown.uniqueAddress) should ===(false)
+        }
+        c.selfMember.uniqueAddress should ===(c.selfUniqueAddress)
+        c.selfMember.status should ===(MemberStatus.Up)
+        c.readView.isAvailable should ===(true)
+        c.state.members.map(_.uniqueAddress) should contain(c.selfUniqueAddress)
+        c.state.leader should ===(Some(c.selfAddress))
+
+        // MemberRemoved for selfUniqueAddress itself must still trigger selfRemoved()
+        val selfRemovedMember = c.selfMember.copy(MemberStatus.Removed)
+        sys2.eventStream.publish(MemberRemoved(selfRemovedMember, MemberStatus.Exiting))
+        awaitAssert {
+          c.selfMember.status should ===(MemberStatus.Removed)
+          c.state.members should be(empty)
+          c.state.leader should ===(None)
+        }
+      } finally shutdown(sys2)
+    }
+
     "allow join and leave with local address" in {
       val sys2 = ActorSystem(
         "ClusterSpec2",
