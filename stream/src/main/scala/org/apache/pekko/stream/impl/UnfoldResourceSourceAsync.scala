@@ -13,6 +13,7 @@
 
 package org.apache.pekko.stream.impl
 
+import scala.annotation.tailrec
 import scala.concurrent.ExecutionContext.parasitic
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.util.control.NonFatal
@@ -56,27 +57,34 @@ import pekko.util.OptionVal
         case Failure(t) => failStage(t)
       }.invokeWithFeedback _
 
-      private val errorHandler: PartialFunction[Throwable, Unit] = {
-        case NonFatal(ex) =>
-          decider(ex) match {
-            case Supervision.Stop =>
-              failStage(ex)
-            case Supervision.Restart =>
-              try {
-                restartResource()
-              } catch {
-                case NonFatal(ex) => failStage(ex)
-              }
-            case Supervision.Resume => onPull()
+      /**
+       * Applies the supervision strategy to a failed read. Returns `true` when the strategy is to resume,
+       * in which case the caller has to read again.
+       */
+      private def resumeAfter(ex: Throwable): Boolean = decider(ex) match {
+        case Supervision.Stop =>
+          failStage(ex)
+          false
+        case Supervision.Restart =>
+          try {
+            restartResource()
+          } catch {
+            case NonFatal(ex) => failStage(ex)
           }
+          false
+        case Supervision.Resume => true
       }
 
       private val readCallback = getAsyncCallback[Try[Option[T]]] { result =>
         inFlightRead = null
-        handle(result)
+        if (handle(result)) onPull()
       }.invoke _
 
-      private def handle(result: Try[Option[T]]): Unit = result match {
+      /**
+       * Returns `true` when the read failed and the supervision strategy is to resume,
+       * in which case the caller has to read again.
+       */
+      private def handle(result: Try[Option[T]]): Boolean = result match {
         case Success(data) =>
           data match {
             case Some(d) => push(out, d)
@@ -84,34 +92,50 @@ import pekko.util.OptionVal
               // end of resource reached, lets close it
               maybeResource match {
                 case OptionVal.Some(resource) =>
-                  close(resource).onComplete(getAsyncCallback[Try[Done]] {
-                    case Success(Done) => completeStage()
-                    case Failure(ex)   => failStage(ex)
-                  }.invoke)(parasitic)
+                  // Cleared before closing, so that the resource is closed only once, and a close that throws
+                  // fails the stage here: it is not a failed read for the supervision strategy to decide on.
                   maybeResource = OptionVal.none
+                  try {
+                    close(resource).onComplete(getAsyncCallback[Try[Done]] {
+                      case Success(Done) => completeStage()
+                      case Failure(ex)   => failStage(ex)
+                    }.invoke)(parasitic)
+                  } catch {
+                    case NonFatal(ex) => failStage(ex)
+                  }
 
                 case _ =>
                   // cannot happen, but for good measure
                   throw new IllegalStateException("Reached end of data but there is no open resource")
               }
           }
-        case Failure(t) => errorHandler(t)
+          false
+        case Failure(t) => resumeAfter(t)
       }
 
       override def preStart(): Unit = createResource()
 
-      override def onPull(): Unit = maybeResource match {
+      // A loop, not a call from the failure handling back into onPull: with a resuming supervision strategy
+      // any number of reads in a row may throw or return an already failed future.
+      @tailrec
+      final override def onPull(): Unit = maybeResource match {
         case OptionVal.Some(resource) =>
-          try {
-            val future = readData(resource)
-            inFlightRead = future
-            future.value match {
-              case Some(value) =>
-                inFlightRead = null
-                handle(value)
-              case None => future.onComplete(readCallback)(parasitic)
+          val readAgain =
+            try {
+              val future = readData(resource)
+              inFlightRead = future
+              future.value match {
+                case Some(value) =>
+                  inFlightRead = null
+                  handle(value)
+                case None =>
+                  future.onComplete(readCallback)(parasitic)
+                  false
+              }
+            } catch {
+              case NonFatal(ex) => resumeAfter(ex)
             }
-          } catch errorHandler
+          if (readAgain) onPull()
 
         case OptionVal.None =>
         // we got a pull but there is no open resource, we are either
