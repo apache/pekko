@@ -686,7 +686,8 @@ class CircuitBreakerSpec extends PekkoSpec("""
 
     "reset failure count after success" taggedAs TimingTest in {
       val breaker = multiFailureCb()
-      breaker().withCircuitBreaker(Future(sayHi))
+      // already completed, so that this success is counted before the failures and doesn't reset their count
+      breaker().withCircuitBreaker(Future.successful(sayHi))
       for (_ <- 1 to 4) breaker().withCircuitBreaker(Future(throwException))
       awaitAssert(breaker().currentFailureCount shouldBe 4, awaitTimeout)
       breaker().withCircuitBreaker(Future(sayHi))
