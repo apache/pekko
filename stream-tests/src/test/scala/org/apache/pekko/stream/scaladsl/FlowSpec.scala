@@ -25,6 +25,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.stream._
 import pekko.stream.impl._
+import pekko.stream.javadsl.GraphDslTest
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -652,6 +653,60 @@ class FlowSpec extends StreamSpec(ConfigFactory.parseString("""
         .materializeIntoSource(Source(List(1, 2, 3)), Sink.seq)
 
       source.runWith(Sink.head).futureValue should ===(List(2, 4, 6))
+    }
+
+    "materialize mapOption as one linear stage with the original mapper location in both DSLs" in {
+      val scalaFlow = Flow[String].mapOption(s => Some(s))
+      val javaFlow = GraphDslTest.mapOptionFlow().asScala
+      for ((flow, file) <- Seq(scalaFlow -> "FlowSpec.scala", javaFlow -> "GraphDslTest.java")) {
+        flow.shape.in.s shouldBe "MapOption.in"
+        flow.shape.out.s shouldBe "MapOption.out"
+
+        val graph = Source.single("a").via(flow).to(Sink.ignore)
+        val result = TraversalTestUtils.testMaterialize(graph.traversalBuilder)
+        result.attributesAssignments should have size 3
+        result.connections shouldEqual 2
+
+        val stages =
+          result.attributesAssignments.map(_._2).filter(_.get[Attributes.Name].contains(Attributes.Name("mapOption")))
+        stages should have size 1
+        stages.head.get[Attributes.SourceLocation].get.locationName should include(s"$file:")
+      }
+    }
+
+    "apply mapOption supervision to exceptions and nulls in both DSLs" in {
+      val scalaFlow = Flow[String].mapOption {
+        case "throw" => throw TestException
+        case "null"  => null
+        case "empty" => None
+        case s       => Some(s)
+      }
+      val javaFlow = pekko.stream.javadsl.Flow.create[String]().mapOption[String] {
+        case "throw" => throw TestException
+        case "null"  => null
+        case "empty" => java.util.Optional.empty[String]()
+        case s       => java.util.Optional.of(s)
+      }.asScala
+
+      Seq(scalaFlow, javaFlow).foreach { flow =>
+        Source.single("throw").via(flow).runWith(Sink.head).failed.futureValue should ===(TestException)
+        Source.single("null").via(flow).runWith(Sink.head).failed.futureValue shouldBe a[NullPointerException]
+        Seq(Supervision.resumingDecider, Supervision.restartingDecider).foreach { decider =>
+          Source(List("first", "throw", "null", "empty", "last"))
+            .via(flow.withAttributes(ActorAttributes.supervisionStrategy(decider)))
+            .runWith(Sink.seq).futureValue should ===(Seq("first", "last"))
+        }
+      }
+    }
+
+    "reject Some(null) in mapOption unless supervision skips it" in {
+      val flow = Flow[Int].mapOption(i => Some(if (i == 0) null else i.toString))
+      Source.single(0).via(flow).runWith(Sink.head).failed.futureValue shouldBe a[NullPointerException]
+      Seq(Supervision.resumingDecider, Supervision.restartingDecider).foreach { decider =>
+        Source(0 to 1)
+          .via(flow.withAttributes(ActorAttributes.supervisionStrategy(decider)))
+          .runWith(Sink.seq).futureValue should ===(Seq("1"))
+      }
     }
 
     "mapOption" in {

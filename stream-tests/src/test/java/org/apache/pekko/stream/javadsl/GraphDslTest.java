@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -249,6 +250,11 @@ public class GraphDslTest extends StreamTestJupiter {
     final List<Integer> result =
         source.runWith(Sink.seq(), system).toCompletableFuture().get(3, TimeUnit.SECONDS);
     assertEquals(List.of(1, 3, 5, 7, 9), result);
+  }
+
+  // Keep the lambda in Java so FlowSpec can verify its source location.
+  public static Flow<String, String, NotUsed> mapOptionFlow() {
+    return Flow.<String>create().mapOption(s -> Optional.of(s));
   }
 
   // Keep the lambda in Java so FlowWireTapSpec can verify its source location.

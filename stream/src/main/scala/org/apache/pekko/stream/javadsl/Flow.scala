@@ -38,8 +38,7 @@ import pekko.event.{ LogMarker, LoggingAdapter, MarkerLoggingAdapter }
 import pekko.japi.Pair
 import pekko.japi.function
 import pekko.japi.function.Creator
-import pekko.stream.impl.Stages.DefaultAttributes
-import pekko.stream.impl.fusing.{ ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
+import pekko.stream.impl.fusing.{ MapOptionJava, ResourceMapper, StatefulMapConcat, WireTapFunction, ZipWithIndexJava }
 import pekko.stream.{ javadsl, _ }
 import pekko.util.ConstantFun
 import pekko.util.Timeout
@@ -715,7 +714,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
-   * '''Emits when''' the mapping function returns `Optional`
+   * '''Emits when''' the mapping function returns a non-empty `Optional`
    *
    * '''Backpressures when''' downstream backpressures
    *
@@ -726,9 +725,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    * @since 1.3.0
    */
   def mapOption[T](f: function.Function[? >: Out, ? <: Optional[? <: T]]): javadsl.Flow[In, T, Mat] =
-    new Flow(delegate.map(f(_)).collect {
-      case e if e.isPresent => e.get()
-    }.addAttributes(DefaultAttributes.mapOption))
+    new Flow(delegate.via(new MapOptionJava[Out, T](f)))
 
   /**
    * Calls `f` synchronously before forwarding each element. A slow function slows the stream.

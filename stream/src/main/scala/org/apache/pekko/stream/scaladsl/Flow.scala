@@ -1116,7 +1116,7 @@ trait FlowOps[+Out, +Mat] {
    * @since 1.3.0
    */
   def mapOption[T](f: Out => Option[T]): Repr[T] =
-    map(f).collect { case Some(value) => value }.addAttributes(DefaultAttributes.mapOption)
+    via(new MapOption(f))
 
   /**
    * Calls `f` synchronously before forwarding each element. A slow function slows the stream.
