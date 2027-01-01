@@ -18,6 +18,7 @@
 name: Nightly Multi JVM Tests
 
 on:
+  pull_request:
   schedule:
     - cron: "0 2 * * *"
   workflow_dispatch:
