@@ -739,6 +739,13 @@ private[cluster] final class ClusterDomainEventPublisher
     val oldState = membershipState
     // keep the latest state to be sent to new subscribers
     membershipState = newState
+    val oldGossip = oldState.latestGossip
+    val newGossip = newState.latestGossip
+    if (cluster.isTerminated) {
+      cluster.updatePublishedClusterMembers(PublishedClusterMembers.empty)
+    } else if ((newGossip.members ne oldGossip.members) || (newGossip.tombstones ne oldGossip.tombstones)) {
+      cluster.updatePublishedClusterMembers(PublishedClusterMembers.fromGossip(newGossip, selfUniqueAddress.address))
+    }
     publishDiff(oldState, newState, publish)
   }
 
@@ -748,5 +755,6 @@ private[cluster] final class ClusterDomainEventPublisher
 
   def clearState(): Unit = {
     membershipState = emptyMembershipState
+    cluster.updatePublishedClusterMembers(PublishedClusterMembers.empty)
   }
 }
