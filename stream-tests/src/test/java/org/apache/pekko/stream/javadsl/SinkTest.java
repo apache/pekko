@@ -195,6 +195,19 @@ public class SinkTest extends StreamTestJupiter {
   }
 
   @Test
+  public void mustCollectInOrderWithParallelismOne() throws Exception {
+    final Sink<CharSequence, CompletionStage<String>> sink =
+        StreamConverters.javaCollectorParallelUnordered(1, () -> Collectors.joining(","));
+
+    final CompletionStage<String> result =
+        Source.from(List.of("b", "a", "b", "c")).runWith(sink, system);
+    assertEquals("b,a,b,c", result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+
+    final CompletionStage<String> empty = Source.<String>empty().runWith(sink, system);
+    assertEquals("", empty.toCompletableFuture().get(3, TimeUnit.SECONDS));
+  }
+
+  @Test
   public void mustBeAbleToUseCollectorOnSink() throws Exception {
     // #collect-to-list
     final List<Integer> list = List.of(1, 2, 3);
@@ -202,6 +215,29 @@ public class SinkTest extends StreamTestJupiter {
         Source.from(list).runWith(Sink.collect(Collectors.toList()), system);
     // #collect-to-list
     assertEquals(list, result.toCompletableFuture().get(1, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void mustNotShareCollectorContainers() throws Exception {
+    final Sink<Integer, CompletionStage<List<Integer>>> sink = Sink.collect(Collectors.toList());
+    final List<Integer> first =
+        Source.range(1, 3).runWith(sink, system).toCompletableFuture().get(3, TimeUnit.SECONDS);
+    final List<Integer> second =
+        Source.single(4).runWith(sink, system).toCompletableFuture().get(3, TimeUnit.SECONDS);
+    assertNotSame(first, second);
+    assertEquals(List.of(1, 2, 3), first);
+    assertEquals(List.of(4), second);
+  }
+
+  @Test
+  public void mustRejectANullCollectorResult() {
+    final Sink<Integer, CompletionStage<String>> sink =
+        Sink.collect(Collectors.collectingAndThen(Collectors.toList(), ignored -> null));
+    final CompletionStage<String> result = Source.single(1).runWith(sink, system);
+    final ExecutionException failure =
+        assertThrows(
+            ExecutionException.class, () -> result.toCompletableFuture().get(3, TimeUnit.SECONDS));
+    assertInstanceOf(NullPointerException.class, failure.getCause());
   }
 
   @Test
