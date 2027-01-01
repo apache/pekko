@@ -13,6 +13,8 @@
 
 package org.apache.pekko.pattern
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.annotation.nowarn
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
@@ -348,6 +350,23 @@ class CircuitBreakerSpec extends PekkoSpec("""
         val result = breaker().withSyncCircuitBreaker(2, evenNumberIsFailure)
         checkLatch(breaker.openLatch)
 
+        breaker().currentFailureCount should ===(1)
+        result should ===(2)
+      }
+
+      "call timeout is zero" taggedAs TimingTest in {
+        val breaker =
+          new Breaker(new CircuitBreaker(system.scheduler, 1, Duration.Zero, longResetTimeout))
+        val predicateCalls = new AtomicInteger(0)
+        val countingEvenNumberIsFailure: Try[Int] => Boolean = { result =>
+          predicateCalls.incrementAndGet()
+          evenNumberIsFailure(result)
+        }
+
+        val result = breaker().withSyncCircuitBreaker(2, countingEvenNumberIsFailure)
+        checkLatch(breaker.openLatch)
+
+        predicateCalls.get should ===(1)
         breaker().currentFailureCount should ===(1)
         result should ===(2)
       }
