@@ -25,6 +25,28 @@ class LastSinkSpec extends StreamSpec with ScriptedTest {
 
   implicit val ec: ExecutionContextExecutor = system.dispatcher
 
+  checkLast("last", Sink.last[Int], 42)
+  checkLast("lastOption", Sink.lastOption[Int], Some(42))
+
+  private def checkLast[R](name: String, sink: Sink[Int, Future[R]], expected: R): Unit = {
+    s"Sink.$name" must {
+      "yield the only element" in {
+        Source.single(42).runWith(sink).futureValue shouldBe expected
+      }
+
+      "propagate failure before receiving an element" in {
+        val ex = new RuntimeException("upstream failure")
+        (Source.failed[Int](ex).runWith(sink).failed.futureValue should be).theSameInstanceAs(ex)
+      }
+
+      "propagate failure after receiving an element" in {
+        val ex = new RuntimeException("upstream failure")
+        val source = Source(1 to 2).map(n => if (n == 2) throw ex else n)
+        (source.runWith(sink).failed.futureValue should be).theSameInstanceAs(ex)
+      }
+    }
+  }
+
   "A Flow with Sink.last" must {
 
     "yield the last value" in {
@@ -37,31 +59,25 @@ class LastSinkSpec extends StreamSpec with ScriptedTest {
       result.futureValue shouldEqual 10
     }
 
-    "yield the first error" in {
-      val ex = new RuntimeException("ex")
-      (intercept[RuntimeException] {
-        Await.result(Source.failed[Int](ex).runWith(Sink.last), 1.second)
-      } should be).theSameInstanceAs(ex)
-    }
-
-    "yield NoSuchElementException for empty stream" in {
+    "fail on an empty stream even after a previous materialization received elements" in {
+      val sink = Sink.last[Int]
+      Source(1 to 3).runWith(sink).futureValue shouldBe 3
       intercept[NoSuchElementException] {
-        Await.result(Source.empty[Int].runWith(Sink.last), 1.second)
+        Await.result(Source.empty[Int].runWith(sink), 1.second)
       }.getMessage should be("last of empty stream")
     }
 
   }
   "A Flow with Sink.lastOption" must {
 
-    "yield the last value" in {
-      Await.result(Source(1 to 42).map(identity).runWith(Sink.lastOption), 1.second) should be(Some(42))
+    "distinguish a final None element from an empty stream" in {
+      val sink = Sink.lastOption[Option[Int]]
+      Source(List(Some(42), None)).runWith(sink).futureValue shouldBe Some(None)
+      Source.empty[Option[Int]].runWith(sink).futureValue shouldBe None
     }
 
-    "yield the first error" in {
-      val ex = new RuntimeException("ex")
-      (intercept[RuntimeException] {
-        Await.result(Source.failed[Int](ex).runWith(Sink.lastOption), 1.second)
-      } should be).theSameInstanceAs(ex)
+    "yield the last value" in {
+      Await.result(Source(1 to 42).map(identity).runWith(Sink.lastOption), 1.second) should be(Some(42))
     }
 
     "yield None for empty stream" in {
