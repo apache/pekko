@@ -28,7 +28,7 @@ import pekko.stream.impl.Stages.DefaultAttributes
 import pekko.stream.impl._
 import pekko.stream.impl.fusing.{ CountSink, GraphStages, SourceSink }
 import pekko.stream.stage._
-import pekko.{ Done, NotUsed, util }
+import pekko.{ Done, NotUsed }
 
 import org.reactivestreams.{ Publisher, Subscriber }
 
@@ -471,8 +471,9 @@ object Sink {
    *  2. completes and returns [[scala.concurrent.Future]] of `true` if the stream is empty (i.e. completes before signalling any elements);
    *  3. completes and returns [[scala.concurrent.Future]] of `false` if the predicate is false for any element.
    *
-   * The materialized value [[scala.concurrent.Future]] will be completed with the value `true` or `false`
-   * when the input stream ends, or completed with `Failure` if there is a failure signaled in the stream.
+   * The materialized value completes as soon as the result is known. The predicate is not called again.
+   * An upstream failure before that point fails the result. If the predicate throws a non-fatal
+   * exception, stopping supervision fails the result; resuming or restarting supervision skips that element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
@@ -485,9 +486,7 @@ object Sink {
    * @since 1.1.0
    */
   def forall[T](p: T => Boolean): Sink[T, Future[Boolean]] =
-    Flow[T].foldWhile(true)(util.ConstantFun.scalaIdentityFunction)(_ && p(_))
-      .toMat(Sink.head)(Keep.right)
-      .named("forallSink")
+    fromGraph(new PredicateSink(p, shortCircuitOn = false, emptyResult = true, name = "forallSink"))
 
   /**
    * A `Sink` that will test the given predicate `p` for every received element and
@@ -495,8 +494,9 @@ object Sink {
    *  2. completes and returns [[scala.concurrent.Future]] of `true` if the stream is empty (i.e. completes before signalling any elements);
    *  3. completes and returns [[scala.concurrent.Future]] of `false` if the predicate is true for any element.
    *
-   * The materialized value [[scala.concurrent.Future]] will be completed with the value `true` or `false`
-   * when the input stream ends, or completed with `Failure` if there is a failure signaled in the stream.
+   * The materialized value completes as soon as the result is known. The predicate is not called again.
+   * An upstream failure before that point fails the result. If the predicate throws a non-fatal
+   * exception, stopping supervision fails the result; resuming or restarting supervision skips that element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
@@ -509,9 +509,7 @@ object Sink {
    * @since 1.2.0
    */
   def none[T](p: T => Boolean): Sink[T, Future[Boolean]] =
-    Flow[T].foldWhile(true)(util.ConstantFun.scalaIdentityFunction)(_ && !p(_))
-      .toMat(Sink.head)(Keep.right)
-      .named("noneSink")
+    fromGraph(new PredicateSink(p, shortCircuitOn = true, emptyResult = true, name = "noneSink"))
 
   /**
    * A `Sink` that will test the given predicate `p` for every received element and
@@ -519,8 +517,9 @@ object Sink {
    *  2. completes and returns [[scala.concurrent.Future]] of `false` if the stream is empty (i.e. completes before signalling any elements);
    *  3. completes and returns [[scala.concurrent.Future]] of `false` if the predicate is false for all elements.
    *
-   * The materialized value [[scala.concurrent.Future]] will be completed with the value `true` or `false`
-   * when the input stream ends, or completed with `Failure` if there is a failure signaled in the stream.
+   * The materialized value completes as soon as the result is known. The predicate is not called again.
+   * An upstream failure before that point fails the result. If the predicate throws a non-fatal
+   * exception, stopping supervision fails the result; resuming or restarting supervision skips that element.
    *
    * Adheres to the [[ActorAttributes.SupervisionStrategy]] attribute.
    *
@@ -533,9 +532,7 @@ object Sink {
    * @since 1.1.0
    */
   def exists[T](p: T => Boolean): Sink[T, Future[Boolean]] =
-    Flow[T].foldWhile(false)(!_)(_ || p(_))
-      .toMat(Sink.head)(Keep.right)
-      .named("existsSink")
+    fromGraph(new PredicateSink(p, shortCircuitOn = true, emptyResult = false, name = "existsSink"))
 
   /**
    * A `Sink` that will invoke the given function for every received element, giving it its previous
