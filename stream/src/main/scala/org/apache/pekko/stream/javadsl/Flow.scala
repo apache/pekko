@@ -2883,6 +2883,8 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *        With recreation enabled, only active keys count. If a new substream would exceed the limit,
    *        the supervision decider receives `TooManySubstreamsOpenException`. The default `Stop` fails
    *        the stream and active substreams. `Resume` drops that element and keeps the existing groups.
+   *        Pass `-1` for no limit. Memory use then grows with the number of keys: close substreams that are
+   *        no longer needed and enable recreation, so that the operator doesn't remember their keys.
    * @param f computes the key for each element
    * @param allowClosedSubstreamRecreation enables recreation of already closed substreams if elements with their
    *        corresponding keys arrive after completion
@@ -2907,6 +2909,7 @@ final class Flow[In, Out, Mat](delegate: scaladsl.Flow[In, Out, Mat]) extends Gr
    *        If a new substream would exceed the limit, the supervision decider receives
    *        `TooManySubstreamsOpenException`. The default `Stop` fails the stream and active substreams.
    *        `Resume` drops that element and keeps the existing groups.
+   *        Pass `-1` for no limit. Memory use then grows with the number of keys, even if substreams close.
    * @see [[#groupBy]]
    */
   def groupBy[K](maxSubstreams: Int, f: function.Function[? >: Out, ? <: K]): SubFlow[In, Out, Mat] =

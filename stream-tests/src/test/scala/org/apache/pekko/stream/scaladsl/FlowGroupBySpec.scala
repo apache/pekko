@@ -380,6 +380,36 @@ class FlowGroupBySpec extends StreamSpec("""
       down.expectComplete()
     }
 
+    "not limit the number of active substreams if maxSubstreams is -1" in {
+      // No substream completes before upstream does.
+      Source(1 to 2000)
+        .concat(Source(1 to 2000))
+        .groupBy(-1, identity)
+        .fold(0)(_ + _)
+        .mergeSubstreams
+        .runWith(Sink.seq)
+        .futureValue should contain theSameElementsAs (2 to 4000 by 2)
+    }
+
+    "not limit the number of closed substreams if maxSubstreams is -1" in {
+      def firstTwoOfEachKey(allowClosedSubstreamRecreation: Boolean) =
+        Source(1 to 2000)
+          .mapConcat(key => List(key, key, key))
+          .groupBy(-1, identity, allowClosedSubstreamRecreation)
+          .take(2)
+          .mergeSubstreams
+          .runWith(Sink.seq)
+          .futureValue
+
+      firstTwoOfEachKey(false) should contain theSameElementsAs (1 to 2000).flatMap(key => List(key, key))
+      firstTwoOfEachKey(true).toSet should ===((1 to 2000).toSet)
+    }
+
+    "reject a maxSubstreams below -1" in {
+      an[IllegalArgumentException] should be thrownBy Flow[Int].groupBy(-2, identity)
+      an[IllegalArgumentException] should be thrownBy Flow[Int].groupBy(Int.MinValue, identity, true)
+    }
+
     // Characterize the current Restart branch separately from the documented Resume behavior.
     List(Supervision.Resume, Supervision.Restart).foreach { directive =>
       s"keep the active substream when exceeding maxSubstreams with $directive" in {

@@ -35,6 +35,12 @@ If a new substream would exceed the limit, the supervision decider receives `Too
 even though the grouping function returned a valid key. The default `Stop` fails the stream and its active
 substreams. `Resume` drops the element without retrying it or evicting an existing group.
 
+Pass `-1` as `maxSubstreams` if the number of keys isn't known in advance and `groupBy` should open a
+substream for every new key. Then merge the substreams with `mergeSubstreams`: if only a finite number of them
+can run at the same time, a new substream has to wait, and the elements of all other keys wait with it, which
+can @ref[deadlock](../../stream-substream.md#groupby) the stream. See the warning below for what `-1` means
+for memory use.
+
 If the stream of substreams is cancelled, substreams that have already been emitted can continue consuming
 elements for their keys. The operator does not open new groups, and discards elements that do not belong
 to an active substream. When the last active group closes or times out after the stream of substreams
@@ -51,6 +57,12 @@ of closing these elements might get lost.
 If `allowClosedSubstreamRecreation` is set to `false` (default behavior) the operator keeps track of all
 keys of streams that have already been closed. If you expect an infinite number of keys this can cause
 memory issues. Elements belonging to those keys are drained directly and not sent to the substream.
+
+With `maxSubstreams` set to `-1`, nothing limits the number of active substreams or remembered keys. If you
+expect an infinite number of keys, set `allowClosedSubstreamRecreation` to `true` and make sure that every
+substream completes, for example with @ref[takeWithin](takeWithin.md), which completes it after a fixed time.
+The next element for the same key then opens a new substream. A substream that never completes stays in memory
+until the stream ends.
 
 @@@
 
