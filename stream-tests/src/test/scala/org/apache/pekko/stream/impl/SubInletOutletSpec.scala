@@ -40,10 +40,72 @@ import pekko.stream.testkit.StreamSpec
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 
 class SubInletOutletSpec extends StreamSpec {
 
+  "Substream boundaries" should {
+    import pekko.stream.impl.fusing.SubSink
+    import pekko.stream.scaladsl.Flow
+
+    "pass messages and terminal signals as elements without consulting their equality" in {
+      val tricky = new AnyRef {
+        override def equals(other: Any): Boolean = throw new AssertionError("compared an element with a signal")
+        override def hashCode(): Int = 0
+      }
+      val elements = List[AnyRef](
+        tricky,
+        ActorSubscriberMessage.OnComplete,
+        ActorSubscriberMessage.OnError(TE("data")),
+        ActorSubscriberMessage.OnNext("data"),
+        SubSink.SubstreamComplete,
+        new SubSink.SubstreamFailure(TE("also data")),
+        new Object)
+      // SetupFlowStage crosses a SubSourceOutlet and then a SubSinkInlet.
+      val flow = Flow.fromMaterializer((_, _) => Flow[AnyRef])
+      val result = Source(elements).via(flow).runWith(Sink.seq).futureValue
+      result.size shouldBe elements.size
+      result.zip(elements).foreach { case (actual, expected) => assert(actual eq expected) }
+    }
+
+    "preserve the message protocol of the original SubSink constructor" in {
+      val events = pekko.testkit.TestProbe()
+      val sink = new SubSink[AnyRef](name = "legacy", externalCallback = events.ref ! _)
+      sink.pullSubstream()
+      Source.single(ActorSubscriberMessage.OnComplete).runWith(Sink.fromGraph(sink))
+      events.expectMsg(ActorSubscriberMessage.OnNext(ActorSubscriberMessage.OnComplete))
+      events.expectMsg(ActorSubscriberMessage.OnComplete)
+    }
+  }
+
   "SubSinkInlet" should {
+    "deliver an element before completion when both arrived before the parent started" in {
+      val events = pekko.testkit.TestProbe()
+      class Parent extends GraphStageLogic(ClosedShape) {
+        val subIn = new SubSinkInlet[String]("early")
+        subIn.setHandler(new InHandler {
+          override def onPush(): Unit = events.ref ! subIn.grab()
+          override def onUpstreamFinish(): Unit = {
+            events.ref ! Done
+            completeStage()
+          }
+        })
+        subIn.pull()
+        override def preStart(): Unit = setKeepGoing(true)
+      }
+
+      val parent = new Parent
+      // Finish the side stream first so both signals must wait for the parent's beforePreStart.
+      assertAllStagesStopped {
+        Source.single("first").runWith(Sink.fromGraph(parent.subIn.sink))
+      }
+      pekko.stream.scaladsl.RunnableGraph.fromGraph(new GraphStage[ClosedShape] {
+        override val shape = ClosedShape
+        override def createLogic(attributes: Attributes): GraphStageLogic = parent
+      }).run()
+      events.expectMsg("first")
+      events.expectMsg(Done)
+    }
 
     // a contrived custom graph stage just to observe what happens to the SubSinkInlet,
     // it consumes commands from upstream telling it to fail or complete etc. and forwards elements from a side channel

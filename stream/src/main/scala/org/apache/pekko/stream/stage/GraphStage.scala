@@ -32,7 +32,6 @@ import pekko.japi.function.{ Effect, Procedure }
 import pekko.pattern.ask
 import pekko.stream.Attributes.SourceLocation
 import pekko.stream._
-import pekko.stream.impl.ActorSubscriberMessage
 import pekko.stream.impl.fusing.{ GraphInterpreter, GraphStageModule, SubSink, SubSource }
 import pekko.stream.impl.{ ReactiveStreamsCompliance, TraversalBuilder }
 import pekko.stream.scaladsl.GenericGraphWithChangedAttributes
@@ -1717,30 +1716,37 @@ abstract class GraphStageLogic private[stream] (val inCount: Int, val outCount: 
    * materialization or one of the methods invoked by the graph operator machinery, such as `onPush` and `onPull`.
    */
   class SubSinkInlet[T](name: String) {
-    import ActorSubscriberMessage._
+    import SubSink._
 
     private var handler: InHandler = _
     private var elem: T = null.asInstanceOf[T]
     private var closed = false
     private var pulled = false
 
-    private val _sink = new SubSink[T](name,
-      getAsyncCallback[ActorSubscriberMessage] { msg =>
+    private val _sink = SubSink[T](name,
+      getAsyncCallback[Any] { msg =>
         if (!closed) msg match {
-          case OnNext(e) =>
-            elem = e.asInstanceOf[T]
-            pulled = false
-            handler.onPush()
-          case OnComplete =>
-            closed = true
-            handler.onUpstreamFinish()
-            GraphStageLogic.this.completedOrFailed(this)
-          case OnError(ex) =>
-            closed = true
-            handler.onUpstreamFailure(ex)
-            GraphStageLogic.this.completedOrFailed(this)
+          case signal: SubstreamSignal =>
+            signal match {
+              case done if done eq SubstreamComplete =>
+                closed = true
+                handler.onUpstreamFinish()
+                GraphStageLogic.this.completedOrFailed(this)
+              case failure: SubstreamFailure =>
+                closed = true
+                handler.onUpstreamFailure(failure.cause)
+                GraphStageLogic.this.completedOrFailed(this)
+              case escaped => onElement(decodeElement[T](escaped))
+            }
+          case e => onElement(e.asInstanceOf[T])
         }
-      }.invoke _)
+      })
+
+    private def onElement(value: T): Unit = {
+      elem = value
+      pulled = false
+      handler.onPush()
+    }
 
     GraphStageLogic.this.created(this)
 
